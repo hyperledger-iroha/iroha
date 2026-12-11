@@ -291,7 +291,12 @@ pub struct PrivateSettlementRunOptions {
     /// than three counted members is promoted to its whole committee, at most twice in one call; a
     /// leg with three sends one upload per call to each member that is neither bound nor conflicted
     /// in the current round, in the first pass of a resuming call or in the pass that finds every
-    /// pending leg at the threshold; otherwise the pass uploads nothing. Three members of a pending
+    /// pending leg at the threshold. In that first pass of a resuming call, a leg with three
+    /// counted members but fewer than three of them at the threshold instead challenges once, with
+    /// the journaled certificate, each member that is not counted in the pass, a conflicted member
+    /// included, with at most one rehydration when the upload fails other than by 409
+    /// `private_settlement_conflict` or an admission refusal; a matching acknowledgement restores
+    /// that member's binding. Otherwise the pass uploads nothing. Three members of a pending
     /// committee reporting `Aborted` or `Expired` end the call with a
     /// [`PrivateSettlementError::Protocol`] error before any upload or Prepare vote request,
     /// whatever the other legs answer, and the round stays as it was journaled. After the first

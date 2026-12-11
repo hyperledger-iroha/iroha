@@ -192,7 +192,8 @@ fn continues_waiting_round(journal: &WorkflowJournalV1, phase: usize) -> bool {
 /// a promotion under another availability certificate, so such a member holds the record that
 /// this journal's Prepare statement names. A member that refused it with 409
 /// `private_settlement_conflict` is conflicted and never counted. Only a whole-committee
-/// promotion sends to a conflicted member again. A leg whose Prepare vote collection fails
+/// promotion, or the challenge in the first Prepare pass of a call that resumes the round,
+/// sends to a conflicted member again. A leg whose Prepare vote collection fails
 /// loses both sets, so the next pass promotes its whole committee again (see the Prepare branch
 /// of `collect_phase`). Beside them the entry holds the current call's upload counts: per leg,
 /// the whole-committee promotions and the members sent the single upload, and whether the
@@ -257,8 +258,9 @@ impl PrepareCall {
         }
     }
 
-    // Count the uploads `selection` sends and the pass that selects them.
-    fn record(&mut self, selection: &[(usize, Option<Vec<usize>>)]) {
+    // Count the uploads `selection` sends and the pass that selects them. A challenge and its
+    // rehydration are one charge.
+    fn record(&mut self, selection: &[(usize, Option<PrivateSettlementMemberUploadsV1>)]) {
         for (leg, members) in selection {
             match members {
                 None => {
@@ -266,9 +268,9 @@ impl PrepareCall {
                         *whole = whole.saturating_add(1);
                     }
                 }
-                Some(members) => {
+                Some(uploads) => {
                     if let Some(single) = self.single.get_mut(*leg) {
-                        single.extend(members.iter().copied());
+                        single.extend(uploads.members.iter().copied());
                     }
                 }
             }
@@ -476,8 +478,11 @@ impl PrivateSettlementLegEvidence {
         round: Option<(Digest32, u32)>,
         statement: Hash,
         legs: usize,
-        select: impl FnOnce(&PrepareCall) -> Vec<(usize, Option<Vec<usize>>)>,
-    ) -> std::result::Result<Vec<(usize, Option<Vec<usize>>)>, PrivateSettlementError> {
+        select: impl FnOnce(&PrepareCall) -> Vec<(usize, Option<PrivateSettlementMemberUploadsV1>)>,
+    ) -> std::result::Result<
+        Vec<(usize, Option<PrivateSettlementMemberUploadsV1>)>,
+        PrivateSettlementError,
+    > {
         let Some(bound) = round else {
             return Ok(select(&PrepareCall::new(legs)));
         };
@@ -627,9 +632,10 @@ const WHOLE_PROMOTIONS_PER_CALL: u8 = 2;
 
 // What one Prepare pass uploads, per pending leg in the order given and independent of its
 // siblings: `None` promotes the leg to its whole committee under the promotion quorum rule,
-// `Some` sends one upload to each listed roster member. Inputs: this pass's status read of the
-// pending legs (`None` on a first start), per leg the members bound and the members conflicted
-// in this process, and this call's counts so far.
+// `Some` sends one upload to each listed roster member, rehydrating each at most once when the
+// uploads are a challenge. Inputs: this pass's status read of the pending legs (`None` on a
+// first start), per leg the members bound and the members conflicted in this process, and this
+// call's counts so far.
 //
 // A member is counted by the status read when it is bound and reports a non-terminal row. A
 // leg with fewer than three such members is short (every leg on a first start and in a new
@@ -638,65 +644,77 @@ const WHOLE_PROMOTIONS_PER_CALL: u8 = 2;
 // to each member that is neither bound nor conflicted and was not sent it in this call, only
 // in the first Prepare pass of a call that resumes the round or in a pass whose status read
 // finds three counted members of every pending leg at the threshold; otherwise it sends
-// nothing, so a committee whose bound members are being audited receives no upload.
+// nothing, so a committee whose bound members are being audited receives no upload. In that
+// first pass, a leg with fewer than three of its counted members at the threshold instead
+// challenges each member that the status read does not count and that was not sent the upload
+// in this call: a conflicted member and a bound member without a non-terminal row included,
+// whatever its own row says.
 fn audit_uploads(
     pending: &[usize],
     committee: impl Fn(usize) -> usize,
     status: Option<&[Vec<Option<PrivateSettlementLifecycleDtoV1>>]>,
     (bound, conflicted): (&[BTreeSet<usize>], &[BTreeSet<usize>]),
     call: &PrepareCall,
-) -> Vec<(usize, Option<Vec<usize>>)> {
+) -> Vec<(usize, Option<PrivateSettlementMemberUploadsV1>)> {
     let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
-    // Per pending leg, the members counted by the status read alone and those of them at the
-    // audit threshold.
+    // Per pending leg, the members counted by the status read alone and how many of them are
+    // at the audit threshold.
     let standing = pending
         .iter()
         .enumerate()
         .map(|(position, leg)| {
             let rows = status.and_then(|status| status.get(position));
-            let counted = rows
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .filter_map(|(member, row)| {
-                    row.filter(|lifecycle| {
-                        !terminal_lifecycle(*lifecycle) && bound[*leg].contains(&member)
-                    })
-                });
-            counted.fold((0_usize, 0_usize), |(counted, audited), lifecycle| {
-                (
-                    counted + 1,
-                    audited + usize::from(audited_lifecycle(lifecycle)),
-                )
-            })
+            let mut counted = BTreeSet::new();
+            let mut audited = 0_usize;
+            for (member, row) in rows.into_iter().flatten().enumerate() {
+                if let Some(lifecycle) = row.filter(|lifecycle| {
+                    !terminal_lifecycle(*lifecycle) && bound[*leg].contains(&member)
+                }) {
+                    counted.insert(member);
+                    audited += usize::from(audited_lifecycle(lifecycle));
+                }
+            }
+            (counted, audited)
         })
         .collect::<Vec<_>>();
-    // A pass of a resuming call before any other Prepare pass of the call, or a pass that
-    // finds every pending leg ready by its status read alone.
-    let single = status.is_some()
-        && (!call.passed || standing.iter().all(|(_, audited)| *audited >= quorum));
+    // A pass of a resuming call before any other Prepare pass of the call.
+    let first = status.is_some() && !call.passed;
+    // That pass, or a pass that finds every pending leg ready by its status read alone.
+    let single =
+        first || (status.is_some() && standing.iter().all(|(_, audited)| *audited >= quorum));
     pending
         .iter()
         .zip(standing)
-        .filter_map(|(leg, (counted, _))| {
-            if counted < quorum {
+        .filter_map(|(leg, (counted, audited))| {
+            if counted.len() < quorum {
                 let whole = call.whole.get(*leg).copied().unwrap_or(u8::MAX);
                 return (whole < WHOLE_PROMOTIONS_PER_CALL).then_some((*leg, None));
             }
             if !single {
                 return None;
             }
+            let challenge = first && audited < quorum;
             let members = (0..committee(*leg))
                 .filter(|member| {
-                    !bound[*leg].contains(member)
-                        && !conflicted[*leg].contains(member)
+                    let selected = if challenge {
+                        !counted.contains(member)
+                    } else {
+                        !bound[*leg].contains(member) && !conflicted[*leg].contains(member)
+                    };
+                    selected
                         && !call
                             .single
                             .get(*leg)
                             .is_some_and(|sent| sent.contains(member))
                 })
                 .collect::<Vec<_>>();
-            (!members.is_empty()).then_some((*leg, Some(members)))
+            (!members.is_empty()).then_some((
+                *leg,
+                Some(PrivateSettlementMemberUploadsV1 {
+                    members,
+                    rehydrate: challenge,
+                }),
+            ))
         })
         .collect()
 }
@@ -1288,7 +1306,16 @@ mod tests {
     fn per_call_upload_counts_start_afresh_with_each_call_and_each_round() {
         let (round, statement) = (Some(([7; 32], 1)), Hash::new(b"kept statement"));
         let evidence = PrivateSettlementLegEvidence::default();
-        let whole_and_single = vec![(0, None), (1, Some(vec![2, 3]))];
+        let whole_and_single = vec![
+            (0, None),
+            (
+                1,
+                Some(PrivateSettlementMemberUploadsV1 {
+                    members: vec![2, 3],
+                    rehydrate: false,
+                }),
+            ),
+        ];
         let mut seen = Vec::new();
         for _ in 0..2 {
             let selected = evidence
@@ -1339,9 +1366,17 @@ mod tests {
 #[cfg(test)]
 mod audit_readiness_tests {
     use super::{
-        BTreeSet, PrepareCall, PrivateSettlementLifecycleDtoV1::*, audit_uploads, audited_quorums,
-        terminal_custody,
+        BTreeSet, PrepareCall, PrivateSettlementLifecycleDtoV1::*,
+        PrivateSettlementMemberUploadsV1, audit_uploads, audited_quorums, terminal_custody,
     };
+
+    // One upload to each of `members`, rehydrated once each when `rehydrate` (a challenge).
+    fn single(members: &[usize], rehydrate: bool) -> Option<PrivateSettlementMemberUploadsV1> {
+        Some(PrivateSettlementMemberUploadsV1 {
+            members: members.to_vec(),
+            rehydrate,
+        })
+    }
 
     #[test]
     fn waits_for_each_independent_threshold_before_requesting_prepare() {
@@ -1436,7 +1471,9 @@ mod audit_readiness_tests {
 
     // A leg with three counted members sends one upload per call to each member that is
     // neither bound nor conflicted: in the first pass of a resuming call, or in a pass whose
-    // status read finds every pending leg ready. Otherwise nothing is uploaded.
+    // status read finds every pending leg ready. Otherwise nothing is uploaded. In the first
+    // pass, a leg below the threshold challenges instead (see the next test); a leg at it never
+    // does, and its conflicted member is not sent the upload.
     #[test]
     fn a_counted_leg_sends_each_unbound_unconflicted_member_one_upload_per_call() {
         let pending = [0, 1];
@@ -1456,7 +1493,13 @@ mod audit_readiness_tests {
                 (&bound, &conflicted),
                 &first
             ),
-            vec![(0, Some(vec![3]))]
+            vec![(0, single(&[3], true))]
+        );
+        let ready = vec![vec![Some(Audited); 4], vec![Some(Audited); 4]];
+        assert_eq!(
+            audit_uploads(&pending, four, Some(&ready), (&bound, &conflicted), &first),
+            vec![(0, single(&[3], false))],
+            "a first pass at the threshold sends the unrehydrated upload and no challenge"
         );
         let mut later = first.clone();
         later.passed = true;
@@ -1471,10 +1514,9 @@ mod audit_readiness_tests {
             .is_empty(),
             "a waiting pass of the same call uploads nothing"
         );
-        let ready = vec![vec![Some(Audited); 4], vec![Some(Audited); 4]];
         assert_eq!(
             audit_uploads(&pending, four, Some(&ready), (&bound, &conflicted), &later),
-            vec![(0, Some(vec![3]))]
+            vec![(0, single(&[3], false))]
         );
         later.single[0] = [3].into();
         assert!(
@@ -1485,6 +1527,109 @@ mod audit_readiness_tests {
         let all = vec![(0..4).collect::<BTreeSet<_>>(); 2];
         let none = vec![BTreeSet::new(); 2];
         assert!(audit_uploads(&pending, four, Some(&ready), (&all, &none), &first).is_empty());
+    }
+
+    // In the first pass of a resuming call, a leg with three counted members but fewer than three
+    // of them at the threshold challenges each member that its status read does not count: a
+    // conflicted member whatever its row says, a bound member without a row and a bound member
+    // with a terminal row. A challenge may be rehydrated and is charged to the call before
+    // dispatch, so neither a later pass of the call nor a member already sent the upload in it
+    // is challenged. A first start and a leg at the threshold challenge nobody, and a short leg
+    // is still promoted to its whole committee.
+    #[test]
+    fn a_resuming_call_s_first_pass_challenges_each_uncounted_member_of_a_leg_below_the_threshold()
+    {
+        let pending = [0, 1];
+        let four = |_: usize| 4;
+        let every = (0..4).collect::<BTreeSet<_>>();
+        // Leg 0: member 3 is conflicted and reports `Audited`. Leg 1: every member is bound and
+        // member 3 reports no row.
+        let bound = vec![[0, 1, 2].into(), every.clone()];
+        let conflicted = vec![[3].into(), BTreeSet::new()];
+        let status = vec![
+            vec![
+                Some(Audited),
+                Some(Audited),
+                Some(Collecting),
+                Some(Audited),
+            ],
+            vec![Some(Audited), Some(Collecting), Some(Audited), None],
+        ];
+        let first = PrepareCall::new(2);
+        let challenged =
+            audit_uploads(&pending, four, Some(&status), (&bound, &conflicted), &first);
+        assert_eq!(
+            challenged,
+            vec![(0, single(&[3], true)), (1, single(&[3], true))]
+        );
+        // A bound member with a terminal row is not counted either.
+        let terminal = vec![
+            vec![
+                Some(Audited),
+                Some(Audited),
+                Some(Collecting),
+                Some(Aborted),
+            ],
+            vec![Some(Audited); 4],
+        ];
+        let all = vec![every.clone(); 2];
+        let none = vec![BTreeSet::new(); 2];
+        assert_eq!(
+            audit_uploads(&pending, four, Some(&terminal), (&all, &none), &first),
+            vec![(0, single(&[3], true))]
+        );
+        // The challenge is one charge recorded before dispatch: a later pass of the same call
+        // challenges nobody, and a member already sent the upload in it is not challenged.
+        let mut charged = first.clone();
+        charged.record(&challenged);
+        assert!(charged.passed);
+        assert_eq!(charged.single, vec![BTreeSet::from([3]); 2]);
+        assert!(
+            audit_uploads(
+                &pending,
+                four,
+                Some(&status),
+                (&bound, &conflicted),
+                &charged
+            )
+            .is_empty(),
+            "no challenge in a later pass of the call"
+        );
+        let mut resent = first.clone();
+        resent.single[0] = [3].into();
+        assert_eq!(
+            audit_uploads(
+                &pending,
+                four,
+                Some(&status),
+                (&bound, &conflicted),
+                &resent
+            ),
+            vec![(1, single(&[3], true))]
+        );
+        // A first start reads no status: every leg is short and goes to its whole committee.
+        assert_eq!(
+            audit_uploads(&pending, four, None, (&bound, &conflicted), &first),
+            vec![(0, None), (1, None)]
+        );
+        // Three counted members at the threshold: no challenge, so neither the conflicted member
+        // of leg 0 nor the bound member of leg 1 without a row is sent anything.
+        let ready = vec![
+            vec![Some(Audited); 4],
+            vec![Some(Audited), Some(Audited), Some(Audited), None],
+        ];
+        assert!(
+            audit_uploads(&pending, four, Some(&ready), (&bound, &conflicted), &first).is_empty()
+        );
+        // A short leg is still promoted to its whole committee beside a challenged sibling.
+        let short = vec![
+            vec![Some(Audited), Some(Audited), None, Some(Audited)],
+            status[1].clone(),
+        ];
+        assert_eq!(
+            audit_uploads(&pending, four, Some(&short), (&bound, &conflicted), &first),
+            vec![(0, None), (1, single(&[3], true))]
+        );
     }
 
     // Terminal custody is judged per leg, whatever a sibling answers.

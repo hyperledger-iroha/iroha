@@ -326,6 +326,19 @@ impl PrivateSettlementPromotionV1 {
     }
 }
 
+/// The single uploads of one selected leg: the roster members sent one upload each, and whether
+/// each of them may be rehydrated once (a challenge).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrivateSettlementMemberUploadsV1 {
+    /// The roster indices sent one upload each.
+    members: Vec<usize>,
+    /// Whether a listed member whose upload fails other than by
+    /// [`PrivateSettlementLegUploadConflictV1`] or an admission refusal gets one availability
+    /// request with the original material and, when it answers with its own share, one more
+    /// upload.
+    rehydrate: bool,
+}
+
 /// Every member's last definitive answer to one promotion, per selected leg, recorded as each
 /// upload returns: `Some` an acknowledgement, `None` the store conflict.
 struct PrivateSettlementPromotionAnswersV1(
@@ -3508,15 +3521,19 @@ impl Client {
     /// listed with `None` is promoted to its whole committee under the promotion quorum rule:
     /// `n - f` acknowledgements, with at most one rehydration of each failed endpoint, else the
     /// preferred admission refusal or the first failure. A leg listed with members is sent one
-    /// upload per listed member and no rehydration, and a shortfall there is no failure: the
-    /// caller already holds the acknowledgements it counts. The final manifest and every leg's
-    /// endpoint list are still checked over the whole bundle before any request.
+    /// upload per listed member, and a shortfall there is no failure: the caller already holds
+    /// the acknowledgements it counts. Those uploads get no rehydration unless they are a
+    /// challenge (`rehydrate`): then a listed member whose upload fails other than by
+    /// [`PrivateSettlementLegUploadConflictV1`] or an admission refusal gets one availability
+    /// request with the original material, under the whole-committee path's signer check, and,
+    /// when it answers, one more upload. The final manifest and every leg's endpoint list are
+    /// still checked over the whole bundle before any request.
     fn promote_leg_members_v1(
         &self,
         materials: &[PrivateSettlementProvisionalLegMaterialV1],
         certificates: &[PrivateSettlementSidecarAvailabilityV1],
         committee_endpoints: &[Vec<Url>],
-        selection: &[(usize, Option<Vec<usize>>)],
+        selection: &[(usize, Option<PrivateSettlementMemberUploadsV1>)],
     ) -> PrivateSettlementPromotionV1 {
         let answers = PrivateSettlementPromotionAnswersV1::new(selection.len());
         let result = self.promote_recorded_legs_v1(
@@ -3539,7 +3556,7 @@ impl Client {
         materials: &[PrivateSettlementProvisionalLegMaterialV1],
         certificates: &[PrivateSettlementSidecarAvailabilityV1],
         committee_endpoints: &[Vec<Url>],
-        selection: &[(usize, Option<Vec<usize>>)],
+        selection: &[(usize, Option<PrivateSettlementMemberUploadsV1>)],
         answers: &PrivateSettlementPromotionAnswersV1,
     ) -> Result<()> {
         let final_manifest =
@@ -3565,8 +3582,9 @@ impl Client {
         }
         if selection.iter().any(|(leg, members)| {
             *leg >= materials.len()
-                || members.as_ref().is_some_and(|members| {
-                    members
+                || members.as_ref().is_some_and(|uploads| {
+                    uploads
+                        .members
                         .iter()
                         .any(|member| *member >= committee_endpoints[*leg].len())
                 })
@@ -3580,7 +3598,7 @@ impl Client {
         // definitive answer is recorded as its upload returns, so a leg that falls short and
         // a sibling's failure leave every answer already received in `answers`.
         collect_private_settlement_legs_v1(selection.len(), |selected| {
-            let (leg, members) = (selection[selected].0, selection[selected].1.as_deref());
+            let (leg, members) = (selection[selected].0, selection[selected].1.as_ref());
             let (material, certificate, endpoints) = (
                 &materials[leg],
                 &certificates[leg],
@@ -3599,13 +3617,35 @@ impl Client {
                     self.upload_private_settlement_leg_to_v1(&endpoints[index], &request),
                 )
             };
-            if let Some(members) = members {
-                // A failed upload here is no failure: only its definitive answer is kept.
+            if let Some(uploads) = members {
+                // A failed upload here is no failure: only its definitive answer is kept. A
+                // challenge rehydrates a listed member at most once, and only after an upload
+                // that failed other than by the store conflict or an admission refusal: the
+                // exact original material, the whole-committee path's signer check, and then
+                // one more upload, whose answer replaces the first.
                 collect_private_settlement_committee_responses_v1(|index| {
-                    if !members.contains(&index) {
+                    if !uploads.members.contains(&index) {
                         return Ok(None);
                     }
-                    upload(index).map(Some)
+                    match upload(index) {
+                        Err(error)
+                            if uploads.rehydrate
+                                && !error.is::<PrivateSettlementLegUploadConflictV1>()
+                                && !error.is::<PrivateSettlementAdmissionError>() =>
+                        {
+                            let hydrated = self.request_private_settlement_availability_share_v1(
+                                &endpoints[index],
+                                material,
+                            )?;
+                            if hydrated.share.signer
+                                != material.committee_authority.validators[index]
+                            {
+                                return Ok(None);
+                            }
+                            upload(index).map(Some)
+                        }
+                        answered => answered.map(Some),
+                    }
                 })?;
                 return Ok(());
             }

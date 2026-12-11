@@ -1267,7 +1267,18 @@ leg on its own:
   each member that is neither bound nor conflicted, at most once per member in
   one call: in the first Prepare pass of a call that resumes the round, and
   otherwise in the pass whose status read finds three counted members of every
-  pending leg at the threshold. A failed upload there is no failure of the pass.
+  pending leg at the threshold. In that first pass of a resuming call, such a
+  leg with fewer than three of its counted members at the threshold instead
+  sends that one upload, with the journaled certificate, to every member that is
+  not counted in the pass: also to a conflicted member and to a bound member
+  that reports no row, whatever a status row says about it. If that upload fails
+  other than by 409 `private_settlement_conflict` or an admission refusal, the
+  member gets at most one rehydration: one availability request with the
+  original material and, when that member answers it, one more upload. The
+  upload and its rehydration are charged to the member's allowance for the call
+  before anything is sent. A matching acknowledgement binds the member again,
+  and a repeated 409 leaves it conflicted. A failure there is no failure of the
+  pass.
 - Otherwise the pass uploads nothing, so a committee whose bound members are
   still being audited receives no upload, however short the poll interval.
 
