@@ -772,7 +772,7 @@ batch. No path skips or reorders a step.
 | W1 | Authority class is single key or multisig | `ProtocolAuthority` (new) | `PRTRY:TX_UNSUPPORTED_AUTHORITY` (`SignatureRejectionCode::UnsupportedAuthority`) |
 | W2 | Witness variant matches the class | `AuthorityWitnessMismatch` (new) | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` (new `SignatureRejectionCode::AuthorityWitnessMismatch`) |
 | W2b | Bundle presence matches the class: absent for single key, present for multisig | `UnexpectedMultisigSignatures` / `MissingMultisigSignatures` (existing, moved here) | as today |
-| W3 | Witness structure, decoding no key. Single key: the key bytes pass the algorithm's structural envelope (`iroha_crypto::validate_public_key_structure(algorithm, payload)`: exact length for every fixed-length algorithm; for SM2 the identifier prefix, UTF-8 identifier, length and SEC1 tag; section 5.7). Multisig: version 1, 1 to 65,535 members, members strictly increasing in canonical order, non-zero weights, non-zero threshold at most the total weight, every member key structurally valid | `MalformedAuthorityWitness` (new) | `PRTRY:TX_SIGNATURE_MALFORMED` |
+| W3 | Witness structure, decoding no key. Single key: the key bytes pass the algorithm's structural envelope (`iroha_crypto::validate_public_key_structure(algorithm, payload)`: exact length for every fixed-length algorithm; for SM2 the identifier prefix, UTF-8 identifier, length and SEC1 tag; section 5.7). Multisig: version 1, 1 to 65,535 members, canonical encoded length at most `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` (section 7.1; `MultisigPolicyError::PolicyTooLarge`), members strictly increasing in canonical order, non-zero weights, non-zero threshold at most the total weight, every member key structurally valid | `MalformedAuthorityWitness` (new) | `PRTRY:TX_SIGNATURE_MALFORMED` |
 | W4 | `authority_witness.account_id() == payload.authority`, a hash over the canonical bytes with no key decoding | `AuthorityWitnessMismatch` | `PRTRY:TX_AUTHORITY_WITNESS_MISMATCH` |
 | A | For each key the transaction uses (the single key; for multisig, the members the bundle references, after the bundle checks of section 5.4): the algorithm is in the committed `CryptoAdmissionPolicyV1`; this build implements it; the key decodes canonically | `AlgorithmNotPermitted`; `UnsupportedImplementation`; `MalformedAuthorityWitness` | as today; `PRTRY:TX_SIGNATURE_MALFORMED` for the last |
 | S | Signature verification (existing; multisig per 5.4) | as today | as today |
@@ -881,6 +881,55 @@ Notes:
   `UnsupportedAuthority`, and a disallowed algorithm gets
   `AlgorithmNotPermitted`, not a route's own error. Inspection that submits
   nothing stays independent of live policy.
+- **Which Torii routes are admission paths.** A Torii route is an admission
+  path, bound by this table's order and by "preparation follows L and A", when
+  the signed-transaction bytes it holds are client-supplied, or not yet
+  authenticated as server-authored, at the point where it would hash them. It
+  then derives no identity (envelope, intent, payload or entrypoint hash) before
+  the envelope checks, L, W1 to W4, bundle presence and A. The routes fall into
+  these classes, as the above-Core lane traced them for the unit 1b review:
+  - server-authored and authenticated before any hash, so not admission paths:
+    prepared onboarding and faucet submit, which verify the server's signature
+    over the prepared envelope, binding its wire SHA-256 and hash, before
+    `decode_canonical_prepared_transaction` and `prepared_submit_outcome` hash
+    it, and the SoraFS runtime forwarders, which sign with the node's own
+    signer;
+  - client-signed, with Core's pre-signature checks
+    (`submission_pre_signature_checks`) before the first hash: the contract-call
+    routes (`prepare_contract_call_request` builds the transaction only after
+    the checks and the signature), the multisig propose, approve and cancel
+    routes with their contract-call forms, the account recovery mutations, the
+    SoraFS routes that take a caller-signed transaction (pin register, capacity
+    declaration and telemetry, reserve, moderation, repair and orderbook) and
+    the private-settlement bundle route;
+  - routes that hash nothing in Torii and hand the transaction to Core
+    (`accept_transaction_for_ingress`): `/v1/pipeline/transaction-entrypoints`,
+    the Torii proxy's `SubmitTransaction`, the anonymous ballot route and, from
+    unit 1b (section 9.4, D4), the single and batch submission handlers;
+  - one exception, the exact-replay reconciliation of `POST /v1/assets/transfer`
+    (next note).
+
+  Transaction inspection (MCP) hashes a client artifact for display and submits
+  nothing, so it is not an admission path.
+- **The exact replay of a detached transfer (open item 40).**
+  `POST /v1/assets/transfer` (`routing.rs` `submit_asset_transfer_request`, its
+  Submit state) answers an exact replay of a transaction that the node already
+  holds or has committed with that transaction's outcome, so a client whose
+  applied transfer lost its response, and who retries after the TTL, hears that
+  it was applied; a refusal as expired would invite a second payment. This is
+  the one named exception to "preparation follows L and A", and it is narrow. It
+  applies only when the envelope checks refuse the transaction for its time
+  window alone (`TransactionExpired`). The route then runs L, W1 to W4, bundle
+  presence and A, and only if all pass derives the identity and looks up the
+  exact replay. A known transaction is reported after its signature verifies
+  (S); an unknown one, or one that any of those checks refuses, gets the
+  envelope checks' refusal. The order of the refusals the route reports is
+  unchanged, and no identity is derived for an input that L, W1 to W4 or A would
+  refuse. The proof Core returns for this case permits the replay lookup only:
+  never admission, never the signature-evidence cache, and never skipping S. In
+  every other case the route derives the identity only after the checks pass, as
+  every admission path does. Until `1b-torii-handler-work` lands (section 9.4)
+  the route hashes the transaction before the checks, as at the base commit.
 - **Lane certification defers.** A lane's intrinsic signature check
   (`sumeragi/lanes/global.rs` `StatelessChecks`) maps `UnsupportedImplementation`
   to the existing local deferral (`sumeragi/lanes/mod.rs`), never to a
@@ -1056,9 +1105,12 @@ change made at the cutover.
   In the preimage an SM2 payload of at most 255 bytes (`d ≤ 188`) takes the
   `0x00` form with a one-byte length and a longer one (`d ≥ 189`) the `0x02`
   form with a two-byte length; vectors V9 and V10 pin both sides.
-- A multisig witness is bounded by the policy limits above and by the
-  governed `max_tx_bytes`, which counts the whole envelope (step L).
-  `max_signatures` is unchanged.
+- A multisig witness is bounded by the policy limits above and by the governed
+  `max_tx_bytes`, which counts the whole envelope (step L). Its policy is at
+  most `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` (262,144) encoded bytes, a fixed
+  constant, and parameter validation keeps `max_tx_bytes` at or above 1 MiB, so
+  every stored policy fits a transaction with every member's signature (section
+  7.1, open item 45). `max_signatures` is unchanged.
 - Decoding is bounded by the enclosing frame's Norito limits; no witness is
   decoded outside a bounded frame.
 
@@ -1085,8 +1137,9 @@ meter and the Nexus fee receipt check) bills one function, the data model's
 single owner since `a85641095e`), and a draft quote bills
 `fee_metered_draft_bytes`, so admission, the meter and settlement bill the same
 number. The primary signature and the multisig bundle stay
-unbilled per byte, as today. Without this the witness, up to 8,258 bytes for a
-single key and up to `max_tx_bytes` for a policy, would travel free while the
+unbilled per byte, as today. Without this the witness, whose key has up to
+8,258 raw bytes for a single key and whose policy has up to 262,144 canonical
+bytes (section 7.1), would travel free while the
 payload shrinks. The controller-record write is metered as gas (section 7.1).
 Both are declared under `execution_semantics` (section 9.1).
 
@@ -1153,8 +1206,8 @@ immediately.
 | `StreamTokenGatewayPolicyV1` (`sorafs/stream_token_gateway/native.rs`) | `operators`, `observers` become `BTreeMap<AccountId, AccountController>` | map values | in place of the sets | yes (policy digest) | after the existing bounded shape and digest checks (the 16-entry bound first), in this order: every entry binds (`id.is_bound_to(controller)`, the section 4 form of `controller.account_id() == id`); account disjointness; key disjointness over the controllers (as today); this validation also carries the Check's key disjointness (next row) | `StreamTokenGatewayAdmissionErrorV1::BindingMismatch` |
 | `StreamTokenGatewayCheckV1` (`sorafs/stream_token_gateway/native/check.rs`) | none: membership in the current policy's maps stands in for a witness | | | | stateless `validate_binding`: `expected_operator != expected_observer` only, key disjointness dropped; then Core `roles()`: both IDs members of the current policy's maps (gateway Check rule below) | stateless: `StreamTokenGatewayAdmissionErrorV1::BindingMismatch`; `roles()`: Core `TransitionError::BindingMismatch` |
 | `SignerPurposeBindingV1::MusubiProviderAttestation` (`sorafs_manifest/src/signer/protocol.rs`; irohad `external_software_signer/musubi_subject.rs`, `musubi_attestation.rs`) | `provider_owner_controller`, `completion_signer_controller` | `Vec<u8>`, canonical Norito `AccountController` | each after its account field | yes (governed policy digest) | non-empty and within `MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1` (8 KiB; `sorafs_manifest`'s `validates_role`, which has no data-model dependency, writes the literal `8 * 1024`), the bound `validate_musubi_account_id_v1` already applies to a Musubi account identity, which today embeds the controller, so it refuses no controller Musubi admits today; canonical decode; `account_id()` equals the account bytes; all before any private-key operation or endpoint probe; member weights and thresholds then read from these controllers, and the attestation's carried `signer_policy` (the `MusubiProviderBundleVerificationAttestationV1` row above) is the bound completion controller's policy | the daemon's existing invalid-binding refusal |
-| Provider attestation journal (`sorafs_node/src/provider_attestation_journal.rs`) | none | | | | the adapter qualification names the completion signer's `AccountId`, compared byte for byte with the completion evidence's signer; `musubi_provider_attestation_controller_policy_digest_v1`, its digest domain and the qualification's `controller_policy_digest` are deleted, because the ID already commits to the controller; the native adapter's approval pin is replaced as below the table | `MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification` |
-| `AccountOnboardingPlanReceiptV1` (`iroha/src/client.rs`, Torii `AccountOnboardingPlanReceiptDto`; also the wallet's `verify_trusted_issuer`, `iroha_wallet/src/onboarding.rs`, and Python `PythonAccountOnboardingPlanReceiptV1` with `verify_python_account_onboarding_receipt_v1`, `iroha_python_rs/src/lib.rs`) | `authority_public_key` | `PublicKey` | after `signature` | no | `body.authority` equals the pinned authority; `AccountId::new(authority_public_key) ==` pinned authority; signature | the existing receipt verification failure |
+| Provider attestation journal (`sorafs_node/src/provider_attestation_journal.rs`) | none | | | | the adapter qualification names the completion signer's `AccountId`, compared byte for byte with the completion evidence's signer; `musubi_provider_attestation_controller_policy_digest_v1`, its digest domain and the qualification's `controller_policy_digest` are deleted, because the ID already commits to the controller; the native adapter's approval pin is replaced as below the table | `MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification` in the journal; `MusubiProviderAttestationSignerErrorV1::Rejected` in irohad's provider-ingest runtime |
+| `AccountOnboardingPlanReceiptV1` (`iroha/src/client.rs`, Torii `AccountOnboardingPlanReceiptDto`; also the wallet's `verify_trusted_issuer`, `iroha_wallet/src/onboarding.rs`, and Python `PythonAccountOnboardingPlanReceiptV1` with `verify_python_account_onboarding_receipt_v1`, `iroha_python_rs/src/lib.rs`; every SDK parser of the receipt from series step 3, section 6.7) | `authority_public_key` | `PublicKey` | after `signature` | no | `body.authority` equals the pinned authority; `AccountId::new(authority_public_key) ==` pinned authority; signature | the existing receipt verification failure |
 | Prepared onboarding and prepared transaction payloads signed by the server authority (Torii `routing.rs` `account_onboarding_receipt_signature_is_valid`, `prepared_transaction_payload_signature_is_valid`; client `verify_account_onboarding_prepared_transaction_v1`, `verify_account_faucet_prepared_transaction_v1`, `verify_account_onboarding_proof_required_result_v1` and the SDK mirrors) | none: every verifier already holds the key | | | | Torii: its configured onboarding or faucet signer key, bound with `bind_signer_key`; clients: the `authority_public_key` of the plan receipt they verified first (onboarding prepared and proof-required results) or of the retained faucet advertisement (faucet), bound to the same authority; then the server signature | existing verification failures |
 | `AccountFaucetAdvertisement` (`iroha_torii_shared/src/account_faucet_policy.rs`) | `authority_public_key` | `PublicKey` | after `authority` | not signed: clients retain the advertisement and pin the authority ID | `AccountId::new(authority_public_key) ==` pinned faucet authority, at discovery and in `AccountFaucetPolicyV1::try_new` (below the table); the prepared claim envelope's signature then verifies under that key | discovery's "faucet policy authority key is invalid"; then the existing prepared-envelope verification failure |
 | POS manifest in the example apps (`examples/android/retail-wallet/.../PosManifest.kt`, `examples/ios/NoritoDemo/Sources/PosManifest.swift`) | `operator_public_key` | 32-byte Ed25519 key | next to the operator signature | no | `AccountId::new(key) ==` operator ID; signature | the example parser's error |
@@ -1162,13 +1215,25 @@ immediately.
 | Torii canonical requests | `X-Iroha-Public-Key` or the multisig policy in `X-Iroha-Witness` | | headers | no | section 6.3 | section 6.3 |
 | Iroha Connect approval | `account_public_key` | `PublicKey` | after `account_id` | **yes** | section 6.4 | section 6.4 |
 | KAGEMUSHA enrollment and account authorization | `account_public_key` | `PublicKey` (Ed25519) | after `account` | **yes** (originals digest) | section 6.5 | section 6.5 |
-| DA ingest and pin authorizations (`DaIngestAuthorizationV1`) | none: signer entries already carry keys | | | | single-key owner: one entry with `AccountId::new(signer) == owner`; multisig owner: execution reads the record (section 7.1); Torii ingest compares the signers with the keys canonical auth verified (section 6.3), and has no policy source for a multisig owner authenticated by an off-chain signing key (open item 22) | section 7.1 |
+| DA ingest and pin authorizations (`DaIngestAuthorizationV1`) | none: signer entries already carry keys | | | | single-key owner: one entry with `AccountId::new(signer) == owner`; multisig owner: execution reads the record (section 7.1); Torii ingest compares the signers with the keys canonical auth verified (section 6.3), and for a multisig owner authenticated by an off-chain signing key reads the owner's record from committed State from series step 4 (open item 22) | section 7.1 |
 
 Only tests verify `TicketEnvelopeV1` and `AliasAttestation` signatures.
 Core's stream-ticket registration checks the commitment only (`streaming.rs`
 `register_stream_ticket`). `verify_alias_attestation` (Core `alias/mod.rs`) is
 `#[cfg(test)]`, and only tests construct `AliasService`. Their rows bind any
 verifier that is added.
+
+**Musubi ingress broker.** The publication service binds its configured ingress
+broker when it is constructed (`MusubiPublicationPrivateServiceV1::new`): the
+broker's signing provider supplies its policy (absent for a single-key broker,
+whose key the provider binds), which must bind the broker account
+(`IdentityMismatch`) and fit one bounded approval set
+(`policy_fits_publication_approval_bound`), and the service attaches it to every
+receipt it signs. The service configuration and the journal binding carry the
+bound policy, and `controller_fits_publication_approval_bound`, which reads the
+controller from the ID, is deleted. This is series step 3 work for the 3b owner,
+not the flip's: the flip leaves no caller that reads a controller from an ID
+(section 9.4).
 
 **Gateway Check rule.** At the cutover the stateless
 `StreamTokenGatewayCheckV1::validate_binding` keeps only
@@ -1364,13 +1429,46 @@ closed with the binding error instead of accepting a wrong key.
 - **Multisig:** `CanonicalRequestWitnessV1` (`soracloud/schema.rs`) gains
   `policy: MultisigPolicy`, and its signature entries become
   `{member: u16, signature}`; `X-Iroha-Signature` and `X-Iroha-Public-Key` are
-  absent. New bound `CANONICAL_REQUEST_WITNESS_MAX_POLICY_BYTES_V1` = 256 KiB of
-  canonical policy bytes (100 ML-DSA-87 members); the 64-signature cap and the
-  768 KiB decoded-witness cap (`app_auth.rs`) stay, so the base64 witness still
-  fits the largest configurable head (1 MiB). The default `max_header_bytes`
-  (64 KiB) admits about 48 KB of decoded witness; a 2-of-3 ML-DSA-65 witness is
-  about 12.5 KB (16.7 KB in base64). Larger policies need an operator-raised
-  head budget or the body form, which carries the same fields (open item 28).
+  absent. Each bound counts one quantity (the spec lane's S6-Q3 ruling):
+  `X-Iroha-Witness` is at most 1,048,576 characters of strict padded base64;
+  `CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1` (768 KiB, 786,432) bounds the
+  decoded frame, its 40-byte header included, and cannot rise, because its
+  base64 is the largest configurable head (1 MiB); the 64-signature cap stays;
+  and the policy is bounded by the stored-policy bound
+  `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` (262,144; section 7.1, open item 45),
+  counted as the `policy` field's payload in the canonical layout
+  (`encoded_len_exact`), where every key and signature byte costs two bytes. The
+  policy's own canonical decode enforces that bound: Torii decodes the field as
+  `MultisigPolicy` (`app_auth.rs` `BoundedCanonicalRequestWitnessWireV1`), whose
+  decode runs `CanonicalPolicyValidation` and refuses `PolicyTooLarge` before
+  the binding and before any key is decoded, and Torii maps that refusal, as any
+  other decode refusal, to the existing `NotPermitted` ("invalid canonical
+  request witness payload"). Torii and the client keep no separate policy check
+  and no second constant; the step 6 lane deletes theirs once every
+  `MultisigPolicy` constructor passes `CanonicalPolicyValidation`. Pinned sizes
+  (`iroha_torii_shared`
+  `canonical_request_witness::tests::witness_size_arithmetic_is_pinned`): an
+  ML-DSA-87 policy is 16 + 5,201 N bytes from four members (50 members, 260,066
+  bytes), an ML-DSA-65 member 3,921 bytes (66 members) and an Ed25519 member 79
+  (about 3,318); one entry is 9,269 bytes for ML-DSA-87, 6,633 for ML-DSA-65 and
+  143 for Ed25519; the fixed part with a 50-byte subject is 404 bytes with a
+  256-byte nonce. The 50-member ML-DSA-87 witness with every member signing is
+  723,934 bytes (965,248 in base64). Over every account algorithm, with the
+  policy at exactly 262,144 bytes and up to 64 entries each naming its own
+  member, the largest frame is 733,586 bytes (36 ML-DSA-87 and 28 Aigis-Sig2-SM3
+  signers, entries 471,024), so the one constant serves both surfaces; 262,144
+  plus 64 ML-DSA-87 entries cannot occur, because 64 such signers need 64
+  members, 332,864 bytes of policy. Between series step 6 and the flip the
+  subject ID still embeds the policy, so the header witness of an
+  embedded-policy account reaches 983,951 bytes for 50 all-signing ML-DSA-87
+  members, and Torii refuses header witnesses for such accounts beyond about 39
+  all-signing ML-DSA-87 members, at the decoded-size cap; this is transitional
+  within the series, no network runs that state, no second cap value is
+  introduced, and the flip removes it (coordinator ruling (a), 2026-12-11). The
+  default `max_header_bytes` (64 KiB) admits about 48 KB of decoded witness; a
+  2-of-3 ML-DSA-65 witness with two signatures and a 16-byte nonce is 25,218
+  bytes (33,624 in base64). Larger witnesses need an operator-raised head budget
+  or the body form, which carries the same fields (open item 28).
 - **Proxies in front of Torii.** Torii's head budget is
   `torii.transport.http.max_header_bytes` (`iroha_config`
   `defaults::torii::transport::http::MAX_HEADER_BYTES`, 64 KiB, configurable
@@ -1384,14 +1482,14 @@ closed with the binding error instead of accepting a wrong key.
   - `X-Iroha-Public-Key`: Ed25519, ML-DSA-65 and ML-DSA-87 values fit. Values
     above about 8,170 characters do not: an SM2 key whose distinguishing
     identifier exceeds about 6,060 bytes, up to the 11,012-character bound.
-  - `X-Iroha-Witness`: a witness above about 6.1 KB of canonical bytes does
-    not fit. Today's witness with two ML-DSA-65 signatures already exceeds it:
-    each entry carries the signer key (1,952 bytes) and the signature (3,309
-    bytes), so the two entries alone are 10,522 bytes (14,032 base64
-    characters) before the subject account adds the policy it embeds. After
-    the cutover two ML-DSA-65 signatures alone are 6,618 bytes (8,824
-    characters), and the 2-of-3 ML-DSA-65 witness above is 16.7 KB in
-    base64.
+  - `X-Iroha-Witness`: a witness above 6,129 decoded bytes does not fit (8,172
+    base64 characters, what an 8 KiB field buffer leaves after the
+    `X-Iroha-Witness: ` name). Today's witness with two ML-DSA-65 signatures
+    already exceeds it: each entry carries the signer key and the signature,
+    each byte framed as two, so the two entries alone are 21,092 bytes (28,124
+    base64 characters) before the subject account adds the policy it embeds.
+    After the cutover two ML-DSA-65 entries alone are 13,266 bytes (17,688
+    characters), and the 2-of-3 ML-DSA-65 witness above is 33,624 characters.
 
   Every proxy on the path to Torii therefore needs a header buffer of at least
   Torii's `max_header_bytes` for those requests to reach Torii (section 9.2
@@ -1412,28 +1510,53 @@ closed with the binding error instead of accepting a wrong key.
   strictly increasing and below the member count; each signature under its
   member's key; the weight at least the threshold. Refusals use the existing
   canonical-auth `NotPermitted` errors.
-- `app_auth` hands handlers the keys it verified
-  (`VerifiedCanonicalRequest`: `account`, `signer`, `verified_signers`,
-  `offchain_signing_key`), not a controller. DA ingest
-  (`da/ingest.rs` `authenticate_da_ingest_request`) requires every DA
-  authorization signer to be one of `verified_signers`, which works for both
-  classes. For an owner authenticated by its off-chain signing key it instead
-  requires each signer to be a member of the owner's controller
-  (`is_controller_member`), which for a multisig owner reads the policy from
-  the ID; after the cutover that request carries no policy (open item 22).
+- `app_auth` hands handlers the keys it verified (`VerifiedCanonicalRequest`:
+  `account`, `signer`, `verified_signers`, `offchain_signing_key`), not a
+  controller. DA ingest (`da/ingest.rs` `authenticate_da_ingest_request`)
+  requires every DA authorization signer to be one of `verified_signers`, which
+  works for both classes. For an owner authenticated by its off-chain signing
+  key it instead requires each signer to be a member of the owner's controller
+  (`is_controller_member`), which for a multisig owner reads the policy from the
+  ID until series step 4 and from the owner's controller record in the committed
+  State view from step 4, so the request carries nothing new and needs nothing
+  after the flip (open item 22).
 - **Account inspection** (`POST /v1/accounts/inspect`, `account_inspection.rs`)
   returns `account_id` (I105), `account_id_hex` (`0x` hex of the ID bytes; it
   replaces `canonical_hex`), `kind` (`single_key`, `multisig` or `protocol`,
   from the header; it replaces `controller.kind`, `single` or `multisig`),
   `curve_id` and `algorithm` (from the clear curve byte; `null` unless single
-  key, and `algorithm` also `null` for an unassigned curve) and `controller`
-  (`AccountController` JSON from the record, `null` when none; it replaces
-  `controller.algorithm` and `controller.public_key_hex`). The `controller`
-  field makes the endpoint read State: the handler reads the record from the
-  committed State view, and the module documentation, which says the endpoint
-  never queries ledger data, is amended to name the record as its one read. The
-  response bound `MAX_RESPONSE_BYTES` (64 KiB) must fit that JSON (open item
-  23).
+  key, and `algorithm` also `null` for an unassigned curve) and `controller`,
+  which replaces `controller.algorithm` and `controller.public_key_hex`.
+  `controller` is required and never `null`: it is an object whose `status`
+  takes one of three values, a closed set (a client refuses any other):
+  - `{"status": "recorded", "record": …}`: the committed record exists, and the
+    whole response with it fits `MAX_RESPONSE_BYTES` (64 KiB); `record` is its
+    `AccountController` JSON;
+  - `{"status": "absent"}`: no controller record exists for the ID (section
+    7.1);
+  - `{"status": "too_large"}`: a record exists, but the response with it would
+    exceed `MAX_RESPONSE_BYTES`; the record is read with `FindAccountController`
+    (next item).
+
+  A multisig record of about twelve ML-DSA-87 members already exceeds the bound.
+  Torii serializes the response with the record through its bounded JSON writer
+  (`json_with_limit`) and, only when that bound refuses it, answers with
+  `too_large`, which always fits; any other refusal keeps the route's existing
+  error. The answer depends only on the record and the bound, a large controller
+  never reads as `null`, and the other fields survive (open item 23). The
+  `controller` field makes the endpoint read State: the handler reads the record
+  from the committed State view, and the module documentation, which says the
+  endpoint never queries ledger data, is amended to name the record as its one
+  read.
+- **`FindAccountController`** (new in series step 6) is a singular query
+  `FindAccountController { id: AccountId }` that returns the record's
+  `AccountController`, read from `WorldReadOnly::account_controller` (series
+  step 4). With no record it refuses with `FindError::AccountController(id)`
+  (series step 4), never with an empty or default controller. It travels through
+  the ordinary query route in Norito, so inspection's 64 KiB does not bound it.
+  Its response bound admits every record State can hold: each is at most
+  `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` (262,144) encoded bytes (section
+  7.1).
 - `iroha tools address convert --format public-key` (`iroha_cli/src/address.rs`)
   is removed.
 
@@ -1455,8 +1578,11 @@ account-inspection `MAX_ACCOUNT_BYTES` (32 KiB), `EXPLORER_CURSOR_MAX_KEY_BYTES`
 `ADDRESS_INPUT_MAX_LINE_BYTES_V1` (4 KiB; its comment is updated),
 `MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1`,
 `COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1` and
-`MAX_PROVIDER_INGEST_ACCOUNT_BYTES_V1` (8 KiB; they now also bound controller
-witnesses), `MAX_BILLING_ACCOUNT_ID_BYTES` (512),
+`MAX_PROVIDER_INGEST_ACCOUNT_BYTES_V1` (8 KiB; the Musubi bound also bounds
+the binding's controller fields, section 6.2, and the completion bound the
+completion's controller witness, counted at its section 5.8 length and checked
+by the runtime; provider ingest bounds no controller),
+`MAX_BILLING_ACCOUNT_ID_BYTES` (512),
 `ACTIVE_ENTRY_CANONICAL_OVERHEAD_BYTES_V1` (64 KiB) and the KAGEMUSHA bounds of
 section 6.5. Caps pinned in `specs/zk_resource_contract.json` may be tightened
 later only together with that contract.
@@ -1610,12 +1736,19 @@ Details the series step fixes:
   and 12 call the runtime's open begin, whose pending challenge open finish
   checks against. Every other selector reaches neither and refuses a key (a
   null pointer with length 0 is required, else `-1`, the bridge's `INVALID`).
-- **Challenge after a key refusal.** Enrollment authorize and E5 retain
-  consume their challenge on a refused key exactly as on an invalid signature,
-  so a key refusal gives a caller no retry that a bad signature would not;
-  open finish and Spartan authorize keep their pending challenge after a key
-  refusal, as open finish keeps it after a refused signature (`open.rs`
-  `finish_with_start` takes the admission only on success).
+- **Challenge after a key refusal.** A refused key leaves each flow's challenge
+  as an invalid signature leaves it, so a key refusal gives a caller no retry
+  that a bad signature would not. Enrollment authorize consumes its challenge in
+  both cases (`prekey_owner.rs`, `pending.take()`). E5 retain keeps its pending
+  request in both cases: the key check returns before anything is touched, an
+  invalid signature fails while the request is still held, and only success
+  clears it (`owner.rs` `retain_request`). Open finish and Spartan authorize
+  keep their pending challenge in both cases (`open.rs` `finish_with_start`
+  takes the admission only on success). Keeping a challenge gives nothing away:
+  a refused key is refused before any use, and whether a key binds an account is
+  public, since anyone can check it from the key and the account ID, so retrying
+  keys learns nothing; and a failed Ed25519 verification reveals nothing that
+  helps forge a signature over the same challenge.
 - **Retry after promotion.** A finish retry for a runtime already promoted
   returns the opened wallet without reading the key (or the signature): it
   authorizes nothing and consumes no challenge, because the account
@@ -1623,9 +1756,14 @@ Details the series step fixes:
   (`kagemusha_wallet_ffi/open.rs` `finish`, "without reopening custody or
   consuming account authorization again"). Section 6.5's order governs every
   account authorization; a retry is not one.
-- **Revision.** `connect_norito_kagemusha_wallet_revision_v1` stays 1 through
-  the series. The changed C layouts and the two changed signatures are told
-  apart by the bridge ABI, which moves once, at step 6 (section 6.7).
+- **Revision and names.** `connect_norito_kagemusha_wallet_revision_v1` stays 1
+  through the series, and the bridge ABI stays 33 until step 6, so during steps
+  3 to 5 neither tells the changed C layouts and the two changed signatures from
+  the old ones. Their names do: step 3 renames the five exports, the two request
+  structs and the five JNI methods, with no alias (section 6.7, open item 42). A
+  caller built against the other layout then fails at link time or at symbol
+  resolution instead of passing arguments the callee reads differently. From
+  step 6 the ABI number tells them apart as well.
 
 The circuits bind only the 32-byte `kagemusha_wallet_account_digest_v1` of the
 canonical account frame, so their shapes are unchanged and only digest values
@@ -1821,20 +1959,84 @@ exported as `CONNECT_NORITO_BRIDGE_ABI_VERSION`) moves from 33 to 34, with every
 loader check, packaging script and README that names ABI 33 (about 160 files).
 It moves once, at series step 6. Each export below changes in the series step
 that needs it to compile, and by step 6 at the latest (section 9.4).
-`NATIVE_SIGNER_JNI_CONTRACT_REVISION` (`connect_norito_bridge/src/lib.rs`)
-stays 7: it counts JNI descriptor changes that the bridge-wide ABI cannot
-distinguish, and ABI 34 distinguishes these. Exports and native functions that
-gain a parameter:
+
+**Changing an existing export.** A commit that changes the signature or the
+argument layout of an existing C export, or the parameter list of a JNI native
+method, either moves the bridge ABI number in the same commit or renames the
+export, with no alias, wrapper or `#define` for the old name. A library and a
+caller built from different commits then fail at load or symbol resolution
+(`dlsym` gives nil, JNI raises `UnsatisfiedLinkError`) rather than call with
+arguments the callee reads differently, which in C and JNI is undefined
+behaviour: a write through a garbage pointer or a read past the caller's struct.
+Nothing else tells such builds apart: the header check
+(`ci/check_connect_norito_bridge_header.sh`) proves only that Rust and the C
+header agree within one commit, `scripts/check_kotlin_jni.py` checks export
+names only, and the ABI and KAGEMUSHA wallet-revision handshakes pass for any
+two builds with equal numbers. The rule covers local builds, which pair a
+library with sources from another commit (`target/norito-bridge-local`, a
+host-native library under `IROHA_NATIVE_LIBRARY_PATH`), as well as releases.
+Applied to the series: the exports that change at step 6 (the Connect approval
+encoder, preimage and verify exports and the read-permission multisig exports,
+with their JNI forms) change in the commit that moves the ABI to 34, which
+satisfies the rule, so they keep their names; the five KAGEMUSHA exports, their
+two request structs and their five JNI methods change at step 3 and are renamed
+there (open item 42, names below). The committed-query finalize export and its
+JNI method gain the authority key at step 2 without an ABI move, so step 2
+renames them, with no alias, to
+`connect_norito_committed_transaction_query_finalize_with_authority_key_v1` and
+`nativeFinalizeCommittedTransactionQueryWithAuthorityKey` (coordinator ruling,
+2026-12-11). New exports, such as the key-admission exports, need neither. Every
+JNI method renamed under this rule is exported only under its JNI long name,
+which carries the parameter descriptor, and never under the short name, so a
+Kotlin declaration with other parameters fails to link (`UnsatisfiedLinkError`)
+instead of binding the short name: the five KAGEMUSHA methods at step 3 (long
+names below) and `nativeFinalizeCommittedTransactionQueryWithAuthorityKey` at
+step 2, under its signature-mangled long name (coordinator ruling, 2026-12-11).
+A renamed C export keeps its entry in `NoritoBridgeRetention.c` in the
+code-point order that the retention test
+(`swift_native_export_retention_test.py`) checks; `3dc591ce9b` restored that
+order after an earlier in-place rename. The Python and JavaScript native modules
+check their arguments at the call, so a mismatch there is refused, not misread.
+
+`NATIVE_SIGNER_JNI_CONTRACT_REVISION` (`connect_norito_bridge/src/lib.rs`) stays
+7: it counts JNI descriptor changes that neither the bridge-wide ABI nor a new
+name distinguishes, and every change below is distinguished by one of them.
+Exports and native functions that gain a parameter:
 
 | Export | Gains |
 | --- | --- |
-| `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key, encoded as the single-key witness `SignedQuery.authority_key` |
+| `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key, encoded as the single-key witness `SignedQuery.authority_key`; renamed in series step 2, with no alias, to `connect_norito_committed_transaction_query_finalize_with_authority_key_v1` and JNI `nativeFinalizeCommittedTransactionQueryWithAuthorityKey` (rule above) |
 | `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key, one canonical Norito `PublicKey` frame after `account_id` (section 6.4) |
 | `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export `connect_norito_account_read_permission_multisig_payload_hash` and JNI `nativeFinalizeAccountReadPermissionMultisig`, `nativeAccountReadPermissionMultisigPayloadHash` | the authority policy, one canonical Norito `MultisigPolicy` frame right after `authority` (C `authority_policy`, `authority_policy_len`; JNI `authorityPolicy`), and no signer key: the signer is the policy's member at index 0 |
 | `connect_norito_encode_account_read_permission_multisig_signed_transaction` and its `_alg` form | the authority policy, in the same place; the private key's public key must equal the policy's member at index 0 |
 | Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key, and it builds with `try_build_with_signature`; `PyAccountId.public_key_hex` (Python `AccountId.public_key_hex`) and its helper `require_single_signatory` are removed, and its callers in `iroha_python/client.py` (`_verify_prepared_transaction_authentication_v1`, `_copy_account_onboarding_proof_required_v1`) take the key that section 6.2 names for prepared payloads |
-| `connect_norito_kagemusha_spartan_begin_account_v1`, `connect_norito_kagemusha_spartan_authorize_account_v1` (JNI `NativeSpartanBridge` `beginAccount`, `authorizeAccount`), `connect_norito_kagemusha_wallet_open_begin_v1`, `connect_norito_kagemusha_wallet_open_finish_v1`, `connect_norito_kagemusha_wallet_enrollment_v1` (JNI `KagemushaWalletNativeV1` `openBegin`, `openFinish`, `enrollment`) | the 32-byte Ed25519 account public key: a struct field after the account pair where a request struct carries the account (open begin, Spartan begin, enrollment on the selectors of section 6.5), otherwise a parameter before the signature (open finish, Spartan authorize); every key refusal (null pointer, length other than 32, checked before any owner lookup or challenge use, a key that does not bind, a key other than the retained one) returns `-1`; each call runs the section 6.5 checks, and open finish and Spartan authorize refuse a key other than the one begin retained (series step 3). The JNI forms read exactly 32 bytes; Kotlin's finish and retry pass the key explicitly, so Native compares it with the retained one, rather than re-reading it from the originals. Swift's open-finish and Spartan-authorize declarations and request structs follow in the same step, so IrohaSwift and `examples/ios` change in the step 3 commit, not at step 6; the Android device probe's manifest gains an `accountPublicKey` pin (a manifest value, not a per-command input) |
+| `connect_norito_kagemusha_spartan_begin_account_v1`, `connect_norito_kagemusha_spartan_authorize_account_v1` (JNI `NativeSpartanBridge` `beginAccount`, `authorizeAccount`), `connect_norito_kagemusha_wallet_open_begin_v1`, `connect_norito_kagemusha_wallet_open_finish_v1`, `connect_norito_kagemusha_wallet_enrollment_v1` (JNI `KagemushaWalletNativeV1` `openBegin`, `openFinish`, `enrollment`) | the 32-byte Ed25519 account public key: a struct field after the account pair where a request struct carries the account (open begin, Spartan begin, enrollment on the selectors of section 6.5), otherwise a parameter before the signature (open finish, Spartan authorize); every key refusal (null pointer, length other than 32, checked before any owner lookup or challenge use, a key that does not bind, a key other than the retained one) returns `-1`; each call runs the section 6.5 checks, and open finish and Spartan authorize refuse a key other than the one begin retained (series step 3). The JNI forms read exactly 32 bytes; Kotlin's finish and retry pass the key explicitly, so Native compares it with the retained one, rather than re-reading it from the originals. Swift's open-finish and Spartan-authorize declarations and request structs follow in the same step, so IrohaSwift and `examples/ios` change in the step 3 commit, not at step 6; the Android device probe's manifest gains an `accountPublicKey` pin (a manifest value, not a per-command input). Each export, its request struct and its JNI method is renamed in the same step, with no alias (names below) |
 | Python native Connect glue (`iroha_python_rs/src/connect_key_bindings.rs` `build_connect_approve_preimage`, `verify_connect_approval_signature`) | the account public key frame after `account_id`, decoded and bound before the preimage or the signature, in place of `require_single_signatory`; the Approve dict glue in `iroha_python_rs/src/lib.rs` carries `account_public_key` both ways (section 6.4) |
+
+The KAGEMUSHA names from step 3 insert `with_account_key` before the `_v1`
+suffix, and the old names are removed (open item 42; the names are the s3k
+lane's):
+
+| Before step 3 | From step 3 |
+| --- | --- |
+| `connect_norito_kagemusha_wallet_open_begin_v1` | `connect_norito_kagemusha_wallet_open_begin_with_account_key_v1` |
+| `connect_norito_kagemusha_wallet_open_finish_v1` | `connect_norito_kagemusha_wallet_open_finish_with_account_key_v1` |
+| `connect_norito_kagemusha_spartan_begin_account_v1` | `connect_norito_kagemusha_spartan_begin_account_with_account_key_v1` |
+| `connect_norito_kagemusha_spartan_authorize_account_v1` | `connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1` |
+| `connect_norito_kagemusha_wallet_enrollment_v1` | `connect_norito_kagemusha_wallet_enrollment_with_account_key_v1` |
+| `connect_norito_kagemusha_wallet_open_request_v1` (typedef) | `connect_norito_kagemusha_wallet_open_request_with_account_key_v1` |
+| `connect_norito_kagemusha_wallet_enrollment_request_v1` (tag and typedef) | `connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1` |
+| JNI `KagemushaWalletNativeV1` `openBegin`, `openFinish`, `enrollment` | `openBeginWithAccountKey`, `openFinishWithAccountKey`, `enrollmentWithAccountKey`, exported only as `Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B`, `Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B` and `Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B` |
+| JNI `NativeSpartanBridge` `beginAccount`, `authorizeAccount` | `beginAccountWithAccountKey`, `authorizeAccountWithAccountKey`, exported only as `Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B` and `Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B` |
+
+The item and result structs
+(`connect_norito_kagemusha_wallet_enrollment_item_v1`,
+`connect_norito_kagemusha_wallet_result_v1`) and every other KAGEMUSHA export
+keep their names. Every binding by name changes in the same commit:
+`NoritoBridgeRetention.c`, the header check's lists, the export-retention tests,
+and Swift's `resolveNativeSymbol` and `dlsym` strings. The five renamed JNI
+methods are exported under the long names in the table only, as the rule for
+changing an existing export requires.
 
 Swift calls the Connect approval encoder (`NativeBridge.swift`
 `encodeControlApproveFrame`), so its `ConnectApprove` gains `accountPublicKey`,
@@ -1854,10 +2056,11 @@ the bound policy. If the builder is widened beyond 1-of-1 policies, the caller
 names the signing member's index, not a key, and the key is the policy's member
 at that index. The policy frame is at most 4,096 bytes, a bound that covers the
 only shape these exports can complete (1-of-1 with an Ed25519 member): the
-finalize export refuses any other member algorithm (`UnsupportedAlgorithm`).
-A 1-of-1 policy whose member is an SM2 key with a long distinguishing
-identifier (up to 8,258 bytes, section 5.7) exceeds the bound, so the
-payload-hash export refuses it with `-4`; no export of this bridge could
+finalize export refuses any other member algorithm (`UnsupportedAlgorithm`). The
+frame of a 1-of-1 policy with one Ed25519 member is 133 bytes. A 1-of-1 policy
+whose member is an SM2 key longer than 2,012 bytes (a distinguishing identifier
+above 1,945 bytes; SM2 keys reach 8,258 bytes, section 5.7) exceeds the bound,
+so the payload-hash export refuses it with `-4`; no export of this bridge could
 finalize that transaction. Every check runs before
 any signature, and no code number is new:
 - a null policy gives `-1`;
@@ -1884,9 +2087,33 @@ nothing: `finalize_signed_transaction` already receives the signer's
 algorithm from the authority's clear curve byte and the binding from
 `AccountId::new` in place of `try_signatory`.
 
-The Python onboarding receipt mirror (`iroha_python_rs/src/lib.rs`
-`PythonAccountOnboardingPlanReceiptV1`) gains `authority_public_key` with the
-section 6.2 receipt, in series step 3.
+Every SDK parser of the onboarding receipt gains `authority_public_key` with the
+section 6.2 receipt, in series step 3, and binds `AccountId::new(key)` to the
+pinned authority before the signature: the Python mirror
+(`iroha_python_rs/src/lib.rs` `PythonAccountOnboardingPlanReceiptV1`) and the
+pure-Python wrapper in front of it (`iroha_python/client.py`), Swift
+(`ToriiClient.swift`), C# (`Torii/ToriiModels.cs`), Kotlin
+(`AccountOnboardingModels.kt`), the Java duplicate
+(`AccountOnboardingJsonParser.java`) and `scripts/taira_devnet.py` with its test
+receipt. Each requires the old three-key set or refuses unknown fields today, so
+it would refuse every receipt from step 3 until it changed; an SDK that refuses
+valid receipts for three steps is a break with no benefit (coordinator ruling,
+2026-12-11). The Python faucet path in the same module takes the advertisement's
+`authority_public_key`, not a key read from the ID.
+
+**SDK Musubi codecs.** The SDK mirrors of the three section 6.2 Musubi objects
+gain `signer_policy` after `approvals` in series step 3, with the Rust objects
+(coordinator ruling, 2026-12-11): Swift `MusubiInstructionsV1.swift` (the
+receipt, attestation and delegation encoders), `MusubiModelsV1.swift` and
+`MusubiVerificationModelsV1.swift` (their JSON key sets); Kotlin
+`MusubiInstructionsV1.kt`, `MusubiModelsV1.kt` and `MusubiJsonV1.kt`; and the
+Java duplicates of those three (`java/iroha_android`). An SDK that writes two
+fields builds frames the node refuses at decode, and one whose JSON parser
+requires exactly `{payload, approvals}` refuses the Torii attestation route. The
+SDK fixture tests read `fixtures/musubi/instructions_v1.json` and
+`fixtures/musubi/sdk_v1.json`, which stay red from step 3b until phase 4
+regenerates them, so the tests are red over the same steps (section 9.1); no
+fixture forces a later step. JavaScript, Python and C# have no Musubi codec.
 
 **Key admission.** `CurveId::admit_public_key(self, key: &[u8]) ->
 Result<PublicKey, AccountAddressError>` (`iroha_data_model/src/account/curve.rs`)
@@ -2247,13 +2474,13 @@ are charged at transaction level, like write 3, in the open fee meter:
   payload.
 
 That level is the coordinator's provisional ruling and Codex's recommendation
-(open item 21, option (b)), not an owner decision, and so is counting record
-gas toward `gas_limit_per_block`: `enforce_transaction_gas_fits_block` keeps
-its existing base check first, then checks prior block usage, the caller's gas
-and outstanding record gas as separate `u128` components. Open item 21 also
-asks how the quote prices these writes, and whether it is intended that record
-writes outside a signed fee meter (a data or time trigger running
-`AddSignatory`) reserve and pay nothing for record gas.
+(open item 21, option (b)), not an owner decision, and so is counting record gas
+toward `gas_limit_per_block`: `enforce_transaction_gas_fits_block` keeps its
+existing base check first, then checks prior block usage, the caller's gas and
+outstanding record gas as separate `u128` components. Open item 21 also asks
+whether it is intended that record writes outside a signed fee meter (a data,
+time or by-call trigger running `AddSignatory`, which runs after the meter
+closes) reserve and pay nothing for record gas.
 
 Every multisig account therefore has a record (none is created implicitly),
 protocol accounts never have one, and a single-key account lacks one only while
@@ -2264,9 +2491,152 @@ the record, and a rekey writes a record for the new ID and leaves the old one.
 A bound controller is unique to its ID, so a record stays correct after its
 account is rekeyed or unregistered, and reads of a former ID (rekey events,
 historical multisig proposals) resolve through it. Admission never reads it.
-Torii exposes it as a nullable `controller` on account reads, in account
-inspection (section 6.3) and through a `FindAccountController` query, so wallets
-and explorers can show keys and multisig members.
+From series step 6 Torii exposes it as account inspection's `controller` object
+(section 6.3) and through the `FindAccountController` query, so wallets and
+explorers can show keys and multisig members. Every account read carries the
+same required object, `recorded`, `absent` or `too_large`, decided per row
+against the route's own byte bound by the same bounded writer, and never `null`,
+which would read as no record (the coordinator's ruling, 2026-12-11):
+`GET /v1/accounts` and `POST /v1/accounts/query` (`AccountRow`),
+`GET /v1/accounts/{account_id}` (`AccountReadResponse`),
+`GET /v1/explorer/accounts`, `POST /v1/explorer/accounts/query` and
+`GET /v1/explorer/accounts/{account_id}` (`ExplorerAccountDto`), and the trusted
+internal `/v1/internal/accounts/{account_id}` (`InternalAccountReadResponse`),
+which the App API's fan-out merges. A `select` projection that leaves the field
+out omits it, as it omits any field. The MCP account tools forward to these
+routes.
+
+**Stored policy bound** (spec lane ruling at the coordinator's request,
+2026-12-11; open item 45). No controller record exists whose policy cannot be
+carried, together with a bundle of every member's signature, after the flip in a
+transaction's authority witness under every `max_tx_bytes` that parameter
+validation admits, and in a canonical-request witness (section 6.3). The bound
+is a fixed protocol constant, `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` = 262,144
+(`iroha_data_model::account`): the length of the policy's canonical Norito
+payload under the default encode flags, as `encoded_len_exact` counts it, the
+quantity the canonical-request bound counts (section 6.3; the same constant). It
+is not derived from the `max_tx_bytes` in force at a write, which governance can
+lower later. Instead parameter validation refuses a `max_tx_bytes` below
+`MAX_TX_BYTES_FLOOR_V1` = 1,048,576 (`iroha_data_model::parameter::system`), at
+genesis and at every parameter change, and the existing coherence rule
+(`max_tx_bytes` plus the 64 KiB block reserve at most `max_block_bytes`) carries
+the floor to the block budgets. Under the default flags every key and signature
+byte costs two bytes (section 2.3). A maximal ML-DSA-87 policy (2,592-byte keys,
+4,627-byte signatures) is 16 + 5,201 N bytes from four members: 50 members,
+260,066 bytes; one bundle entry is 9,269 bytes, so every member signing adds
+463,450. Over every account algorithm, with no limit on the number of entries,
+the largest policy and bundle is BLS normal's (111-byte members, 207-byte
+entries), about 751 KB. With the primary signature and the envelope's fixed
+fields such a transaction stays under about 760 KB, so the floor leaves more
+than 250 KB for the payload (the s4 lane's end-to-end test measures the
+transaction frame), and in bytes a quorum of any size fits one transaction; in
+count a direct bundle stays limited by `max_signatures` and a canonical request
+by 64 entries, and a policy that needs more signers acts through
+`MultisigPropose` and `MultisigApprove`, which read the record, as at the base
+commit.
+
+The bound limits the multisig class, which the ID admits up to 65,535 members
+(pinned by `iroha_torii_shared`
+`canonical_request_witness::tests::witness_size_arithmetic_is_pinned`):
+
+| Algorithm | Key bytes | Encoded member | Members within 262,144 |
+| --- | --- | --- | --- |
+| Ed25519 | 32 | 79 | about 3,318 |
+| ML-DSA-65 | 1,952 | 3,921 | 66 |
+| ML-DSA-87 | 2,592 | 5,201 | 50 |
+
+Every write meets the bound at two sites. Policy construction
+(`CanonicalPolicyValidation`, under `MultisigPolicy::new` and every canonical
+decode of a policy) refuses with `MultisigPolicyError::PolicyTooLarge` after the
+version and member-count checks and before any member key is compared or
+decoded: decode takes the length from the field's extent, construction sums the
+members' encoded lengths. `record_account_controller` re-checks it before the
+insert (`AccountAdmissionError::InvalidAccountController`). So registration with
+a controller, `MultisigRegister`, `ReplaceAccountController`, `AddSignatory`,
+`RemoveSignatory`, `SetAccountQuorum`, `FinalizeAccountRecovery`, their fee
+quotes, genesis (Taira's fresh genesis included) and snapshot restore all meet
+it, and a transaction's witness meets it at step W3 (section 5.3). Consequences:
+`/v1/multisig/spec` and `FindAccountController` answer at most 262,144 encoded
+bytes (about 330 KB of JSON); inspection's 64 KiB is still smaller than the
+largest record, so `too_large` stays reachable (section 6.3); each rekey writes
+at most 262,144 bytes and pays record gas for each, so growth by single
+additions stays quadratic but priced (about 430 MB over about 3,318 paid
+additions for the largest Ed25519 policy); and Minamoto's import refuses a
+larger existing policy as an adoption blocker (section 9.3.3, I6).
+
+**Fee quote and charge** (spec lane ruling at the coordinator's request,
+2026-12-11; open item 21). The byte and instruction terms of the fee do not
+change. For every executable kind the quote's gas term is the largest gas term
+execution can charge, and execution can reach it: a lower quote would admit a
+transaction that then fails on fees, and a higher one would refuse a cap or a
+payer balance that suffices. Below, `w` is write 3's gas when the authority is
+single key and the quoted State has no record for it, and 0 otherwise, and `L`
+is the declared gas limit. The authoritative quote runs in
+`execute_transaction_body` before the fee meter opens, on the State the
+transaction starts from; a queue-time quote is only a pre-filter.
+- Native instructions (`Instructions`, and a `Batch` with no contract call): the
+  quote is the instruction gas, plus `w`, plus the record gas of every
+  transaction-level write the instructions make, found by simulating them in
+  order over the State's records (`quoted_controller_record_gas`):
+  `MultisigRegister` from its policy; `AddSignatory`, `RemoveSignatory` and
+  `SetAccountQuorum` from the named account's record as earlier instructions
+  leave it; `FinalizeAccountRecovery` from the stored request of its generation;
+  and a `MultisigApprove` from the stored proposal's instructions, only when
+  that approval executes them (the hash matches, the proposal has not expired at
+  the block's timestamp, and the recorded approvals with this one reach the
+  threshold). A `MultisigPropose` stores its instructions and executes none, so
+  it adds nothing. A write counts only when its record is missing, as execution
+  reserves only then. Execution reserves the same writes, so the charge equals
+  the quote when every instruction succeeds, and a failure charges the work and
+  the reservations made before it. `L` bounds the instruction gas only; record
+  gas is on top of it.
+- Contract code (`Ivm`, `IvmProved`, `ContractCall`, a `Batch` with a contract
+  call, and a generic carrier, whose quote also prices `L`): the quote is
+  `L + w`. `L` bounds the recorded work and the instruction-level record gas
+  together: a reservation that would take the work recorded so far plus the
+  instruction-level record gas, itself included, above `L` is refused
+  (`NotPermitted`) and fails the transaction. Every VM path records its work
+  before it applies the artifacts that reserve, so the check sees that work. A
+  later contract call of a batch runs with `L` less the work and
+  instruction-level record gas so far, and with the block's remaining gas less
+  every reservation, write 3 included; the batch's native items count as work
+  from its start. Write 3 stays outside `L`, so the charge (work, plus `w`, plus
+  instruction-level record gas) is at most `L + w`, and a cap signed as `L`
+  times the rate suffices exactly when `w` is 0.
+
+The transaction's fee payer (its authority or its sponsor program) pays write 3
+and every record write reserved under its open meter, including those queued by
+a contract and those of a proposal its approval executes. A record that a
+contract's queued `Register<Account>` or `ReplaceAccountController` writes is
+instruction gas, which the VM meters per queued instruction as part of its work,
+so it is inside `L` too. The rule reads the State, the signed transaction,
+consensus parameters and the block's timestamp, and nothing node-local.
+
+Worked examples, gas term only (`g` is instruction gas, `r` a record's gas):
+- `Instructions` [`MultisigRegister`] from a single-key authority without a
+  record: the quote and the charge are `g + w + r`, with `r` the gas of the
+  policy's record; if that account is already registered with the identical
+  policy, registration writes nothing and both drop `r`. A `Batch` with no
+  contract call is the same.
+- `Ivm` with `L` = 100 and an authority with a record (`w` = 0): the quote is
+  100; the VM works 70 and the contract queues an `AddSignatory` with `r` = 30,
+  so 70 + 30 = 100 is admitted and charged; with `r` = 31 the reservation is
+  refused, and the charged rejection bills 70. `IvmProved`, whose replay work is
+  recorded before its queued effects apply, and `ContractCall` are the same.
+- `Batch` [`AddSignatory` with `g` = 10 and `r` = 20, then a contract call] with
+  a limit `L` of 100 and `w` = 0: the quote is 100. Work is 10 from the start,
+  the reservation checks 10 + 20 ≤ 100, and the call runs with 70; if it works
+  60, its queued writes may reserve 10 more.
+- A generic carrier with `L` = 100: the quote is `100 + w`; its native and
+  engine gas share `L` with any reservation its artifacts make.
+
+`contract_code_work_and_record_gas_share_the_declared_gas_limit`
+(`executor_execution_fee.rs`) pins the shared limit at the meter (70 + 30
+admitted, one more refused), and `isi_gas_fees` pins the quote at `L` for
+authorities that have records. Step 4 adds tests for the rest: an `Ivm` first
+transaction quoting `L + w`, a batch's later-call limit, the charge after a
+refused reservation, the approval and proposal quotes, the generic carrier, and
+a quote at least the charge for one transaction of each kind.
 
 The record is consensus state. Execution reads it only for an account that is
 named but did not sign the enclosing transaction and whose object cannot carry
@@ -2322,6 +2692,7 @@ symbols).
   | `Register<Account>` (`domain/asset_alias_scope.rs` `precheck_register_account` and the handler) | existing duplicate refusal (`Repetition`), before any controller check (order below) | without a controller: clear-curve check; with one: binding (`AccountControllerMismatch`, new), then key validation and algorithm admission | without a controller: `AccountControllerRequired` (new); with one: the multisig registration checks below | refused outside the initial genesis (`ProtocolAccountRegistration`, new); a controller never binds (`AccountControllerMismatch`) |
   | ZK-AMS provisioning target (`isi/privacy.rs`) | refused, as today (target must not exist) | clear-curve check | refused before any state change: "ZK-AMS provisioning target must not be multisig" | refused before any state change: "ZK-AMS provisioning target must not be a protocol account" |
   | SCCP recipient (`isi/sccp/recipients.rs` `classify_account`) | single key: clear-curve check (`InadmissibleController`); multisig and protocol: creditable, no controller check | clear-curve check, then the registration precheck | `UnregistrableRecipient` (the registration precheck refuses it) | `UnregistrableRecipient` (the registration precheck refuses it) |
+| SCCP refund sender (`isi/sccp/settle.rs` `refund`, open item 43) | credited as today; a movement refusal keeps the refund pending | the clear-curve check, then the registration precheck; registered without a controller | re-registered from its kept record: the binding, validation, algorithm and implementation checks of a multisig registration, with no implicit-creation fee or count, as a single-key sender's registration has none, and no record write, because the identical record exists; a retired rekey predecessor is refused by the existing prechecks and strands, as for every class; `specs/sccp.md` section 4.16 gains the matching sentence in the same commit | `UnregistrableRecipient`: the amount strands |
 
   `Register<Account>` checks, in order: reserved native metadata; the
   duplicate (`Repetition`), so a registered destination reports the duplicate
@@ -2449,6 +2820,43 @@ symbols).
     becomes `spec.account_id() == account`. Historical approvals
     (`validate_historical_multisig_proposal_approvals`) read the policy of the
     proposal's account from the controller record, which survives rekey.
+  - From series step 4, Torii's `/v1/multisig/spec` (`MultisigSpecResponseDto`)
+    returns `resolved_multisig_account_id` and `spec`, the data model's
+    `MultisigSpec` JSON `{policy, transaction_ttl_ms}` with the `MultisigPolicy`
+    JSON as `policy`, in place of `{signatories, quorum, transaction_ttl_ms}`.
+    Its loader (`routing.rs` `load_multisig_spec_from_world`) keeps its first
+    three checks (the account exists, its `MultisigAccountState` decodes, and
+    the state names the account), takes the policy from the controller record
+    and the TTL from the state, and keeps the binding above, so a missing,
+    single-key or misbound record is the internal inconsistency error
+    (`conversion_error`), not a wrong answer. Every write binds the record to
+    its ID and restore re-checks every record (section 7.1); that is why the
+    binding never fires, not a reason to remove it. The comparison with the
+    `multisig/spec` metadata is deleted: the committed controller record is the
+    only source of the policy, and the key stays reserved and unwritten (section
+    11). Torii's approval routes read the same spec (member IDs
+    `AccountId::new(member key)`, weights summed against the threshold). The
+    OpenAPI schema `MultisigSpecPayload`, which `MultisigSpecResponse.spec`
+    references, changes in the same commit in all three copies of `torii.json`
+    (`crates/iroha_torii/assets/openapi/`, `artifacts/openapi/` and
+    `artifacts/openapi/versions/current/`), and an OpenAPI manifest refresh
+    follows the step 4 commit, as `51f0ae129e` followed unit B7. The response
+    carries the whole policy, which clients need to sign: the stored-policy
+    bound (section 7.1, open item 45) limits it to 262,144 encoded bytes, about
+    330 KB of JSON, so no route bound refuses it. Open item 23's bound is
+    account inspection's and does not apply to this route. The above-Core lane
+    owns these Torii changes.
+  - SDK readers of the route move at series step 6 (section 6.7). Only
+    JavaScript (the Node and browser clients) and Swift read it, and both return
+    `spec` as untyped JSON, so the step 4 response decodes unchanged; no SDK
+    source reads `spec.quorum` or `spec.signatories`. Swift's typed
+    `MultisigSpecPayload`, into which no reader decodes, and the old-shape mocks
+    of both test suites (stale, not red) move at step 6. The known gap between
+    the two steps: an application that reads `spec.quorum` or `spec.signatories`
+    from the untyped value gets nothing, and a fetched spec fed into the
+    JavaScript instruction builders fails loudly ("quorum is required"). Kotlin,
+    Java, Python and C# have no reader. The Rust client's `MultisigSpecResponse`
+    holds the data model's `MultisigSpec` and changes with it at step 4.
   - `iroha multisig inspect` (`iroha_cli/src/main_shared.rs`) fetches the
     controller through Torii and checks `policy.account_id() == id` before
     printing members and threshold; it no longer prints a CTAP2 digest.
@@ -2587,18 +2995,22 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`), series step 2 again (block roots contain `SealedCommitment` entrypoints), and series step 4 again if `NewAccount` is reachable from the block root's schema through `InstructionBox`, which the printed value shows (drafted, not yet measured) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase, re-derived at integration because it depends on the whole tree (section 9.4), and again in phase 4 |
 | `iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json` (I105 account literals in its alias, manifest and order records, and finalized block hashes) | `iroha_core` `iroha_core_group_04` `pin_registry::pin_registry_snapshot_matches_fixture` | already red before the series, independently of this cutover: the test chain's genesis signs `default_genesis_confidential_policy_hash`, whose SCCP input gained `ton_testnet` in f3bebe5cdd. Its account literals move again at the flip, so it is regenerated once, in phase 4 | the same test with `UPDATE_FIXTURES=1` (`--features iroha-core-tests`), which writes the file and then fails |
 | `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` (historical signed bytes, never rewritten) | `iroha_core` `state/world_state_accumulator_tests.rs` `retired_schema_genesis_does_not_bind_the_current_empty_world`, which now fails at decode, before the property it tests; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire` | series step 1 | none: the bytes are history and are not regenerated. Phase 4 resolves the readers (open item 34; provisional ruling: delete the test) |
-| `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1; series step 2 moves it again (`SignedQuery` and `SignedSealedTransactionCommitment` gain a field), series step 3 again (the section 6.2 types that gain a key or policy, which its drafts edit by hand and only the generator confirms), and series step 4 again (`NewAccount`, `MultisigSpec`, `MultisigAccountState`, eight new `AccountAdmissionError` variants and `FindError::AccountController`) (steps 3 and 4 drafted, not yet measured) | `kagami advanced schema` |
-| `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` (which no test checks) | `tests/manual_frame_identity/query_time.rs` `public_query_and_time_frames_match_capture` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
+| `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1; series step 2 moves it again (`SignedQuery` and `SignedSealedTransactionCommitment` gain a field), series step 3 again (the section 6.2 types that gain a key or policy, which its drafts edit by hand and only the generator confirms), and series step 4 again (`NewAccount`, `MultisigSpec`, `MultisigAccountState`, eight new `AccountAdmissionError` variants and `FindError::AccountController`), and series step 6 again (the `FindAccountController` query, section 6.3) (steps 3, 4 and 6 drafted, not yet measured) | `kagami advanced schema` |
+| `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` (which no test checks) | `tests/manual_frame_identity/query_time.rs` `public_query_and_time_frames_match_capture` | series step 2. Step 2 turns no client test red, measured in box `low` on step 2 with B5 and B3: no client-crate test checks a step 2 row (the `iroha` library 1,418 passed and 7 failed, the seven step 1 reds of `prepared_transaction_signature_v1.json`; the JavaScript host 248 passed and 3 failed, the step 1 fixture reds that `c02ed690ee` names; the JavaScript codec 135 passed). The bridge's and the Python binding's step 2 tests run only where `iroha_core` compiles with step 2, in the box that integrates the step 2 commit, because both take `iroha_core` as a dev-dependency | the ignored `capture_current_query_and_time_identity_frames` |
 | `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs`, its only checker, which compares it with C#'s own codec | series step 6 (the C# codec change); the file is stale from series step 2, which no test detects | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
 | `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`: its oracle observation and VPN lease escrow rows (step 3a), its Musubi archive registration and provider bundle attestation registration rows (3b), and its `AbortAtomicPrivateSettlementV1`, `FinalizeAtomicPrivateSettlementV1` and `RegisterAtomicPrivateSettlementPrepareV1` rows (the settlement manifest gains `sponsor_policy`); later section 6.2 objects and the flip change more; and its SHA-256 in the fixture's `.md` | `iroha_data_model/src/isi/generated_record_identity_tests.rs`, which pins the SHA-256 and decodes every captured frame in the per-record tests. Red at 3a and 3b: the inventory tests `oracle_submit_oracle_observation`, `vpn_open_vpn_lease_escrow`, `musubi_register_musubi_archive_v1` and `musubi_register_musubi_provider_bundle_attestation_v1`; `native_capture::sorafs_values::current_completion_records_keep_full_governed_and_signed_canonical_frames` (its provider bundle attestation row); and `populated_record_values_preserve_the_original_capture` | series step 3: 3a and 3b measured in box `low` on step 2 plus 3a and 3b; the private settlement rows drafted, not yet measured | the ignored `print_native_record_capture_v1` (`isi/generated_record_inventory.rs`), through `native_capture::print_all`, which first needs `current_constructors()` entries for the oracle and VPN records |
 | `fixtures/kagemusha/wallet_enrollment_worker_exchange_v1.json` (the E5 account signatures and `request_sha256`, which the account key changes); `fixtures/kagemusha/wallet_v1_vectors.json` stays green until the flip | `iroha_core_zk` `kagemusha_wallet_enrollment_v1/issuer_worker_protocol_tests.rs` `private_prepared_exchange_shared_vectors_match_native_packets` | series step 3 (drafted, not yet measured); the only KAGEMUSHA fixture that step 3 turns red | the ignored `regenerate_private_prepared_exchange_shared_vectors` in the same file |
-| `specs/runtime_baseline_instruction_layouts.tsv`, rows `iroha.instruction.v1::oracle::SubmitOracleObservation` and `iroha.instruction.v1::vpn::OpenVpnLeaseEscrow` (3a), `iroha.musubi.v1.archive.register`, `iroha.musubi.v1.provider_bundle_attestation.register` and `iroha.musubi.v1.release.publish` (3b), and `iroha.instruction.v1::sorafs::MutateSorafsStreamTokenGateway` (the gateway policy's maps, section 6.2); the flip changes every row whose layout contains `AccountId` | `iroha_data_model` `isi/registry.rs` `baseline_instruction_layouts_stay_frozen` | series step 3: the 3a and 3b rows measured in box `low` on step 2 plus 3a and 3b; the gateway row drafted, not yet measured | the ignored `print_baseline_instruction_layouts` in the same module, which prints to stdout (section 9.2 inventory) |
+| `specs/runtime_baseline_instruction_layouts.tsv`, rows `iroha.instruction.v1::oracle::SubmitOracleObservation` and `iroha.instruction.v1::vpn::OpenVpnLeaseEscrow` (3a), `iroha.musubi.v1.archive.register`, `iroha.musubi.v1.provider_bundle_attestation.register` and `iroha.musubi.v1.release.publish` (3b), and `iroha.instruction.v1::sorafs::MutateSorafsStreamTokenGateway` (the gateway policy's maps, section 6.2); the flip changes every row whose layout contains `AccountId` | `iroha_data_model` `isi/registry.rs` `baseline_instruction_layouts_stay_frozen` | series step 3: the 3a and 3b rows measured in box `low` on step 2 plus 3a and 3b; the gateway row drafted, not yet measured; every re-pin falls under open item 41 | the ignored `print_baseline_instruction_layouts` in the same module, which prints to stdout (section 9.2 inventory) |
 | `fixtures/musubi/instructions_v1.json` (case 13) and `fixtures/musubi/sdk_v1.json` (`/routes/2/response/attestation` lacks `signer_policy`) | `iroha_data_model` grouped target `iroha_data_model_group_02`: `musubi_instruction_fixture` `shared_musubi_instruction_fixture_matches_its_typed_owner` and `musubi_sdk_fixture` `shared_musubi_sdk_fixture_matches_its_typed_owner` | series step 3b, measured in box `low` on step 2 plus 3a and 3b | `iroha_data_model` `src/bin/musubi_fixtures.rs`, which renders both files |
+| The SDK Musubi fixture tests, which read the two files above: Swift `MusubiInstructionsV1Tests` and `MusubiSdkV1Tests`, Kotlin `MusubiInstructionsV1FixtureTest` and `MusubiSdkV1FixtureTest`, Java `MusubiInstructionsV1FixtureTests` and `MusubiSdkV1FixtureTests` | the tests themselves | series step 3, when the SDK codecs and JSON parsers gain `signer_policy` (section 6.7) and the committed files still lack it; the Swift tests run from step 6 (section 9.4); drafted, not yet measured | none of their own: they pass once phase 4 regenerates the two files |
 | `iroha_musubi_service/tests/fixtures/musubi_publication_frames.json`, its `SeedIngress.authorization` and `optional_authorization` frames (the publisher authorization carries its signer policy, section 6.2) | `iroha_musubi_service` `src/tests/wire_fixtures.rs` `publication_wire_frames_match_v1_goldens` | series step 3 (drafted, not yet measured) | the ignored `regenerate_publication_wire_frames_v1` in the same file |
-| `iroha_data_model/tests/fixtures/instruction_box_generated_identity_frames.json`, its `RegisterBox` `Account` case (the `NewAccount` frame gains `controller`), and its SHA-256 in the fixture's `.md` | `isi/generated_box_identity_tests.rs` `register_box_preserves_captured_variants`, which decodes the captured root frame | series step 4 (drafted, not yet measured) | none maintained: the `.md` records one-time captures, and the 2026-10-13 recapture used a temporary capture test, so the case is recaptured the same way |
-| `iroha_kagami/samples/codec/account.json` and `account.bin` (`NewAccount`) | `iroha_kagami` `src/codec.rs` `successful_json_conversion_replaces_output_after_conversion`, `json_norito_roundtrip` and `norito_to_rust_decodes_checked_in_framed_sample`; `tests/codec.rs` `account_roundtrip` and `base64_samples_cannot_bypass_typed_roundtrip` | series step 4 (drafted, not yet measured): the JSON lacks the required `controller` and the binary lacks the field | `"controller": null` added to the JSON by hand, then the ignored `tests/codec.rs` `regenerate_codec_samples`, which writes the `.bin` |
-| The native World schema hash `BEFAAB6E…` and the empty-World root `487F1544…` | `iroha_core` `state/world_state_accumulator_tests.rs` `current_world_schema_and_empty_predecessor_match_the_canonical_inventory` | series step 4 (drafted, not yet measured): `world.account_controllers` joins the selection schema | none: re-pinned by hand from the test's failure output |
-| `specs/runtime_baseline_catalog.json`, a new `Storage` row for `world.account_controllers` (`ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json`, the anchor's historical copy, is not affected) | `iroha_core` `runtime/catalog/tests.rs` `the_baseline_matches_its_pinned_inventory` | series step 4 (drafted, not yet measured), until step 5 rewrites the file at the latest; the flip moves it again (the `state_layout` row) | the ignored `regenerate_runtime_baseline_catalog` in the same file. Step 5 runs it for its HostProfile row and selection (section 9.4), which also writes this row; running it in step 4's compile phase keeps step 5's diff to its own rows |
+| `iroha_data_model/tests/fixtures/instruction_box_generated_identity_frames.json`, its `RegisterBox` `Account` case (the `NewAccount` frame gains `controller`), and its SHA-256 in the fixture's `.md` | `isi/generated_box_identity_tests.rs` `register_box_preserves_captured_variants`, which decodes the captured root frame | series step 4, measured in box `s4` on `a85641095e` plus step 4: "decode captured instruction box: LengthMismatch" | none maintained: the `.md` records one-time captures, and the 2026-10-13 recapture used a temporary capture test, so the case is recaptured the same way |
+| `iroha_kagami/samples/codec/account.json` and `account.bin` (`NewAccount`) | `iroha_kagami` `src/codec.rs` `successful_json_conversion_replaces_output_after_conversion`, `json_norito_roundtrip` and `norito_to_rust_decodes_checked_in_framed_sample`; `tests/codec.rs` `account_roundtrip` | series step 4: the JSON lacks the required `controller` and the binary lacks the field. measured in box `s4` on `a85641095e` plus step 4, all four red: "missing field `controller`" in the two JSON tests, "length mismatch" in the framed sample, and `account_roundtrip` | `"controller": null` added to the JSON by hand, then the ignored `tests/codec.rs` `regenerate_codec_samples`, which writes the `.bin` |
+| The native World schema hash `BEFAAB6E…` and the empty-World root `487F1544…` | `iroha_core` `state/world_state_accumulator_tests.rs` `current_world_schema_and_empty_predecessor_match_the_canonical_inventory` | series step 4: `world.account_controllers` joins the selection schema. Measured in box `s4` on `abe64704d0` plus step 4 alone: the schema hash is red, built as `0B851280…`; the empty-World root is asserted after the hash, so it stays unmeasured until the hash is re-pinned from the integrated tree | none: re-pinned by hand from the test's failure output |
+| `specs/runtime_baseline_catalog.json`, a new `Storage` row for `world.account_controllers` (`ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json`, the anchor's historical copy, is not affected) | `iroha_core` `runtime/catalog/tests.rs` `the_baseline_matches_its_pinned_inventory` | series step 4, measured in box `s4` on `a85641095e` plus step 4 without the generator run: the selection moves from `56c23286…` (pinned) to `edd6e546…` (built), which also turns the Taira selection pins red (below). It stays red until step 4's compile phase or step 5 rewrites the file; the flip moves it again (the `state_layout` row) | the ignored `regenerate_runtime_baseline_catalog` in the same file. Step 5 runs it for its HostProfile row and selection (section 9.4), which also writes this row; running it in step 4's compile phase keeps step 5's diff to its own rows |
+| `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`, its `Register<Account>` row (the `NewAccount` frame gains `controller`), and its SHA-256 in the fixture's `.md` | `iroha_data_model` `isi/generated_record_identity_tests.rs` `inventory::register_account` | series step 4, measured in box `s4` on `a85641095e` plus step 4: "decode captured Register<Account>: length mismatch" | none maintained for this row: it is recaptured with a temporary capture test, as the box frames' `Account` case is |
+| `specs/runtime_baseline_instruction_layouts.tsv`, rows `iroha.register` and `iroha.instruction.v1::smart_contract_code::RegisterSmartContractCode` | `iroha_data_model` `isi/registry.rs` `baseline_instruction_layouts_stay_frozen`, which hashes each payload's whole schema closure | series step 4, measured in box `s4` on `a85641095e` plus step 4: both rows changed. `iroha.register` reaches `NewAccount`. `RegisterSmartContractCode` reaches the appended error variants through its manifest's trigger filters: `ContractManifest` → `EntrypointDescriptor` → `TriggerDescriptor` → `EventFilterBox` → `PipelineEventFilterBox` → `TransactionEventFilter` → `TransactionStatus` → `TransactionRejectionReason` → `ValidationFail` → `InstructionExecutionError` → `AccountAdmissionError`, and `TransactionRejectionReason` → `FindError`. The appended variants change no existing encoding, but the pin hashes the closure, and it admits a re-pin only for "a change the owner accepts into the baseline" (open item 41) | the ignored `print_baseline_instruction_layouts` in the same module, as for the step 3 rows |
+| The Taira selection pins: `iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR}`, the live chain's certified selections | `iroha_cli` library: three `taira_parliament_bootstrap::tests` and seven `taira_read_scope::tests`; `iroha_core` library: twelve tests in `runtime::taira_activation`, `runtime::taira_keyed_state`, `runtime::catalog::parliament_runtime_enactment`, `runtime::ironwood` and `query::native_receipts::lifecycle`, among them `this_release_reconstructs_the_selection_taira_runs`, which compare the selections this release rebuilds from `release_catalog()` with the ones Taira runs | series step 4, measured in box `s4` on `a85641095e` plus step 4, 10 CLI and 12 Core tests: the baseline selection moves (the catalog and layout rows above), so every rebuilt selection differs (`SCOPED_SUCCESSOR` built as `b63614fc…`, pinned `108d5cfd…`; the reconstruction built as `4def57ab…` against `f4f73c12…`, keyed `eb8182bf…` against `fa2c1273…`). Expected red from step 4 (coordinator ruling, open item 26) | none: the constants name the live chain's selections. Phase 4 re-derives them from Taira's fresh genesis once it is qualified locally, or retires them there if the owner decides open item 26 that way (section 9.2) |
 | `ivm/tests/fixtures/baseline_v1/` (`abi_v1.descriptor.bin`, `host_profile_abi_v1.descriptor.bin`, `frozen_values.json`, `runtime_baseline_catalog.json`, `manifest.json`, README, the 296 artifacts, `oracle/oracle.jsonl`) | `ivm/tests/baseline_v1_fixtures.rs`, `baseline_v1_differential.rs`, `kotodama_lang/tests/baseline_v1_corpus.rs`, `ivm_artifact_admission` `baseline_profile_tests` | series step 5 (drafted, not yet measured), until open item 25 is decided | none that runs at a later commit: `scripts/ivm_baseline_v1/capture.py` targets the anchor (section 6.6); open item 25 decides what replaces it |
 | `fixtures/kagemusha/wallet_v1_vectors.json`, `wallet_enrollment_worker_configuration_v1.json` and `wallet_account_check_code_v1.json`, and the retained hundred-payer run (`output/merchant-hundred-payers-20261024`, outside the tree) | `iroha_data_model` `kagemusha_wallet_v1/vectors_tests.rs` `kagemusha_wallet_v1_vectors_file_matches_the_generated_vectors` and the vectors' other Rust, Swift and Kotlin readers; `iroha_core_zk` `issuer_worker_configuration_tests.rs` `private_configuration_shared_data_vectors_match_native_projection` and Python `test_native_wallet_worker_configuration.py`; Kotlin `KagemushaWalletAccountCheckCodeV1Test` and Swift `KagemushaWalletAccountCheckCodeV1Tests`; `iroha_core_zk` `tests/kagemusha_suffix_corpus.rs` | the flip; series step 3 leaves them unchanged (drafted, not yet measured). `ordinary_load_receipt_v1.json` and `ordinary_first_load_receipt_v1.json`, which step 3 also leaves unchanged, are red from step 1 (measured; their row above) | `IROHA_UPDATE_KAGEMUSHA_WALLET_VECTORS=1` for the wallet vectors (`vectors_tests.rs`); the ignored `regenerate_private_configuration_shared_data_vectors` for the configuration; none in the tree for the check codes, whose account frames come from `multisig_wire_v1.json`, or for the retained run |
 
@@ -2617,18 +3029,28 @@ fixture's `source_provenance` closure hash. Among the carriers is the
 the IVM schedule hashes bind no argument string and no metering record changes
 (above). Step 4's compile phase runs the ignored
 `regenerate_state_table_inventory` for `specs/state_table_inventory.json`, whose
-row and counts its draft writes by hand, so that file is not expected red.
+row and counts its draft writes by hand, so that file is not expected red; box
+`s4` measured it green on `a85641095e` plus step 4, where the hand row equals
+the generator's.
 
-Source pins are refreshed in the commit that edits the pinned file, not in
-phase 4, because they pin source text, which a series commit fixes:
+Source pins are refreshed in the commit that edits the pinned file, not in phase
+4, because they pin source text, which a series commit fixes: the Lean
+instruction catalog anchors (`scripts/formal/isi_catalog.py --check`, then
+`--refresh` after the model is re-reviewed). Each series step's commit carries
+the re-review of the models its handlers change and the refreshed anchors. One
+exception, a coordinator ruling (2026-12-11):
 `scripts/panic_recovery_boundaries.inventory`, whose whole-file SHA-256 rows
 cover the Torii recovery-boundary source closure and the irohad files the
-section 6.2 objects touch (checked by `python3 scripts/check_panic_recovery_boundaries.py`;
-`--print-inventory` prints the observed rows, digest and counts for review and
-there is no write flag, so the rows are replaced from that output; the guard
-already failed on the working tree of 2026-12-11, independently of this
-cutover), and the Lean instruction catalog anchors (`scripts/formal/isi_catalog.py
---check`, then `--refresh` after the model is re-reviewed).
+section 6.2 objects touch (checked by
+`python3 scripts/check_panic_recovery_boundaries.py`; `--print-inventory` prints
+the observed rows, digest and counts for review and there is no write flag, so
+the rows are replaced from that output). It is already stale on main, by more
+than 900 lines, for reasons unrelated to this cutover, so no series commit can
+make its guard pass. It is re-pinned once, in phase 4, after a check that the
+staleness hides no new unreviewed boundary. Until then each series step's lane
+names, in its handback, every new panic-recovery boundary its step introduces,
+so that the check starts from a list (step 4's `executor_controller_record.rs`,
+a `#[path]` module of the pinned `executor.rs`, is a candidate).
 
 Not affected although their sources change at series step 3:
 `fixtures/sdk/frame_identity_observations.v1.json` and its SHA-256 pin in
@@ -2707,14 +3129,15 @@ configuration and edge renderer:
    latest before the fresh genesis, from which Torii requires the header.
 
 Inventory: what Taira's fresh genesis invalidates beyond the regeneration
-list of section 9.1, and the decision each needs. Nothing here is decided.
+list of section 9.1, and the decision each needs. Nothing here is decided by
+the owner; one coordinator ruling is in effect (the selection pins, below).
 
 | Item | Why it is affected | Decision needed |
 | --- | --- | --- |
-| `specs/runtime_baseline_storage_layouts.tsv` (generator `capture_runtime_baseline_storage_layouts`, which refuses to overwrite, so the file is removed first) and `specs/runtime_baseline_instruction_layouts.tsv` (`print_baseline_instruction_layouts`, which prints to stdout) | pinned by `baseline_storage_layouts_stay_frozen` and `baseline_instruction_layouts_stay_frozen`; layouts containing `AccountId` change at the flip, and the instruction layout of `MutateSorafsStreamTokenGateway` already at series step 3, when the gateway policy's account sets become maps to controllers (section 6.2; section 9.1 lists the row) | regenerate |
+| `specs/runtime_baseline_storage_layouts.tsv` (generator `capture_runtime_baseline_storage_layouts`, which refuses to overwrite, so the file is removed first) and `specs/runtime_baseline_instruction_layouts.tsv` (`print_baseline_instruction_layouts`, which prints to stdout) | pinned by `baseline_storage_layouts_stay_frozen` and `baseline_instruction_layouts_stay_frozen`; layouts containing `AccountId` change at the flip, and the instruction layout of `MutateSorafsStreamTokenGateway` already at series step 3, when the gateway policy's account sets become maps to controllers (section 6.2; section 9.1 lists the row) | regenerate; the instruction layout rows under open item 41; the storage layout rows, red on main before the cutover and moved again at step 4 (`world.account_controllers`, the `NewAccount` controller) and the flip, under open item 44 |
 | `specs/runtime_ironwood_catalog.json` (`regenerate_ironwood_catalog_identity`) | its predecessor is the baseline selection `56c23286…` | regenerate, or retire with the Ironwood transition if that is Taira-only history |
 | Code and tests for the current chain's one-time certified steps: `iroha_core` `runtime::taira_activation`, `taira_keyed_state`, `taira_parliament_bootstrap`, `sorafs_repair` and the data-model `runtime::taira_*` and `isi::taira_*` with their CLI, irohad rehearsal and campaign counterparts | they act only on the current chain | retire, or keep as history that no test executes (open item 26) |
-| The live-selection reconstruction tests (`this_release_reconstructs_the_selection_taira_runs` in `taira_activation` and `taira_keyed_state`) | they rebuild selections observed on the current chain | as the row above |
+| The live-selection reconstruction tests (`this_release_reconstructs_the_selection_taira_runs` in `taira_activation` and `taira_keyed_state`) and the other Taira selection pins (`taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR}`; 10 CLI and 12 Core tests in all, section 9.1) | they rebuild the current chain's selections from this release's catalog, so they fail from series step 4, which moves the baseline selection from `56c23286…` to `edd6e546…` (measured in box `s4`), not first at the fresh genesis | coordinator ruling (2026-12-11), in effect unless the owner decides open item 26 otherwise: they are expected reds from step 4 with their section 9.1 row, and phase 4 re-derives them from the fresh genesis once it is qualified locally, or retires them there if the owner decides item 26 that way. They are not retired at step 4, which would pre-empt item 26, and step 4's table and layout changes do not ship as release additions to keep the selection still, which would be a compatibility path for a chain the owner has decided to restart |
 | The network-identity gates: `runtime/sorafs_repair.rs` `TAIRA_NETWORK` (today's genesis hash), `taira_activation.rs` `is_taira`, `keyed_state.rs` `is_taira_time_ironwood` | a `NetworkId` is the genesis hash, so they never match the new chain | as the row above |
 | Continuity fixtures and their readers: `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt`, `iroha_data_model/tests/fixtures/taira_20261022_nexus_amx_context_v1.bin` | their readers decode retired-layout account bytes | keep the bytes as history that no test executes; retire or rewrite the readers (open item 34 for the World accumulator's test) |
 | The baseline record's gates (`runtime/ivm_baseline_and_c10_profiles.md`, phase 4 and step 6: both `taira_activation` reconstruction tests and unchanged `7531b45d…` and `d50c38a8…` goldens) | they cannot hold after the cutover | amend the baseline record |
@@ -3019,7 +3442,11 @@ as well.
 - **I6. Multisig.** For every multisig ID, the policy decoded from the old ID
   becomes its controller record. The policy fields of the predecessor's
   `MultisigAccountState` and `MultisigSpec` must equal that policy, or adoption
-  is refused. Those fields are then dropped (section 7.3).
+  is refused. Those fields are then dropped (section 7.3). A policy whose
+  canonical encoding exceeds `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` (section
+  7.1) is not imported: adoption is refused, and the import lists every such
+  account with its encoded length, an adoption blocker for the owner (open item
+  45).
 
   Pending proposals carry. Their instructions and approver sets map, and their
   state keys, which hash account frames, are recomputed. Approvals are recorded
@@ -3362,7 +3789,8 @@ The cutover lands in four phases.
      phase; a browser transport sends it only once Taira's CORS allow-lists
      name it and are deployed (section 9.2);
    - `CurveId::admit_public_key` admits a key without building an account
-     (section 6.7, key admission);
+     (section 6.7, key admission), and the JavaScript host's
+     `accountPublicKeyAdmit` export over it landed in `c02ed690ee`;
    - in each SDK one module owns account ID encoding and every read out of an
      ID, and the two reference-provider checks that would invert move to its
      class accessor (section 6.7, preparation in the SDKs).
@@ -3379,17 +3807,26 @@ The cutover lands in four phases.
       preparation behind L and A (below);
    2. the query and sealed-commitment witnesses (sections 5.5 and 5.6);
    3. the object witnesses of section 6.2 and the KAGEMUSHA account key of
-      section 6.5 (its objects and the originals digest), with the native
-      inputs they need: the five KAGEMUSHA exports, the JavaScript host's
-      faucet key input and the Python onboarding receipt mirror (section 6.7);
-   4. the controller record, with registration, rekey and the multisig single
-      source (sections 7.1 and 7.3);
+      section 6.5 (its objects and the originals digest), with the native inputs
+      they need (the five KAGEMUSHA exports, renamed; the JavaScript host's
+      faucet key input; and the Python onboarding receipt mirror) and the SDK
+      parts that read or write those objects: every SDK parser of the onboarding
+      receipt and the Python faucet path, the JavaScript contract deployment
+      manifest (`smartContractDeployment.js`,
+      `smartContractDeploymentSubmit.js`) and faucet advertisement
+      (`accountFaucet.js`), and the SDK Musubi codecs (sections 6.2 and 6.7);
+   4. the controller record, with registration, rekey, the multisig single
+      source and the stored-policy bound with its `max_tx_bytes` floor
+      (sections 7.1 and 7.3, open item 45);
    5. the IVM ABI change (section 6.6);
-   6. the Torii header requirement, with Connect (section 6.4), the native
-      bridge ABI's one move to 34 (`PRIVACY_BRIDGE_ABI_VERSION_V1`, from which
-      the bridge constant derives), the key-admission exports and the SDKs,
-      including their hand codecs of `SignedTransaction` and C#'s of
-      `SignedQuery` (sections 6.3 and 6.7).
+   6. the Torii header requirement and the controller reads (the
+      `FindAccountController` query, account inspection's `controller` object
+      and the same object on every account read, section 7.1), with Connect
+      (section 6.4), the native bridge ABI's one move to 34
+      (`PRIVACY_BRIDGE_ABI_VERSION_V1`, from which the bridge constant derives),
+      the C and JNI key-admission exports (the JavaScript host's landed in
+      preparation, `c02ed690ee`) and the SDKs, including their hand codecs of
+      `SignedTransaction` and C#'s of `SignedQuery` (sections 6.3 and 6.7).
 
    Series step 1 is one commit, `bab0e101d3`. It spans the data model (the
    carried witness and `SignedTransaction::verify_signature`), Core's steps W1
@@ -3409,22 +3846,41 @@ The cutover lands in four phases.
    the base commit behind L and A on every ingress:
    - D1: preparation splits into framing with the counting length, which L
      needs, and identities (envelope, intent and payload hashes, the entrypoint
-     frame, metadata JSON depths), computed lazily and readable only with proof
-     that the pre-signature checks passed. One owner type per candidate holds
-     the candidate and its prepared metadata, so S reads the message, and L the
-     length, of the candidate that owns them;
-   - D2: block validation runs the per-input gate (the envelope checks, L, W1
-     to W4, the bundle checks and A) over every external input before
-     execution-context alignment and the Merkle, duplicate and committed
-     checks;
+     frame, metadata JSON depths), computed lazily. One owner type per candidate
+     holds the candidate and its prepared metadata, so S reads the message, and
+     L the length, of the candidate that owns them. A proof that the
+     pre-signature checks ran is bound to the candidate it was produced for.
+     Identities, depths and Ed25519 equation receipts are readable only through
+     the owner, so no proof unlocks another candidate's metadata. The
+     block-input proof borrows the inputs it gated, and the genesis proof exists
+     only on the genesis-authority path;
+   - D2: block validation runs the per-input gate (the envelope checks, L, W1 to
+     W4, the bundle checks and A) over every external input immediately before
+     the first operation that reads any input's identity, metadata depths or
+     evidence. Every check that reads no input keeps its position, and no pair
+     of outcomes flips between rejection and deferral relative to the behaviour
+     before unit 1b: the only observable change is the reason a block reports
+     when a refused input coexists with a fault that a check reading inputs
+     finds. Under an active Norito decode-limit or encode-work scope, the gate's
+     L measurement and the metadata depth parse run on the caller's thread under
+     its budget, so B2's inherited decode allowance applies to the parse;
    - D3: gossip keeps byte-identical frame deduplication first and moves the
-     entrypoint known-status and intent lookups after the gate;
+     entrypoint known-status and intent lookups after the gate. Every entrypoint
+     kind (external, sealed commitment, sealed reveal, anonymous ballot) passes
+     at least L before any hash, and a sealed reveal's inner signed transaction
+     passes its gate before its identity is derived. One change is accepted: a
+     re-gossiped transaction that this node already holds or committed, and that
+     the gate now refuses (it expired, or the limits or policy changed), is no
+     longer skipped as known; ordinary admission refuses and logs it, and a
+     local deferral there retains the gossip job;
    - D4: Torii decode returns framing only, and unit 1b carries two Torii edits:
      the ingress handler (`lib.rs`) compares the decoded transaction with the
-     submitted one by value before acceptance, so nothing is hashed before L and
-     A, and keeps its hash comparison after acceptance;
-     `tests/transaction_crypto_decode.rs` takes the hash from the accepted
-     transaction;
+     submitted one by value over the whole envelope (payload, signature, bundle
+     and witness), before acceptance and after it, and hashes the submission
+     nowhere, taking every hash it reports from the accepted transaction. This
+     is stricter than the intent-hash comparison it replaces, which a change
+     outside the payload passed. `tests/transaction_crypto_decode.rs` takes the
+     hash from the accepted transaction;
    - the evidence lookup: since step 1 an evidence-cache hit
      (`tx/signature_evidence.rs` `get_single`, called from block preparation)
      serializes the whole envelope and hashes its canonical identities before
@@ -3432,19 +3888,33 @@ The cutover lands in four phases.
      candidate (section 5.3, cached evidence). Unit 1b keeps the comparison and
      measures the candidate's L, a count only, before that derivation.
 
-   Under D2 a block with a block-level fault and a faulty input reports the
-   input's refusal (for example the limit error) where it reported the
-   block-level one (for example `DuplicateTransactions`). The block is refused
-   either way, and every honest node reports the same error. Regression
+   Under D2 a block with a refused input and a fault that a check reading inputs
+   finds (for example `DuplicateTransactions`) reports the input's refusal (for
+   example the limit error) where it reported the block-level one. The block is
+   refused either way, and every honest node reports the same error. Regression
    evidence: per-ingress counters (Torii decode, shared and queue preparation,
    gossip, block) of identity hashes, metadata depth parses and evidence
    lookups, each zero for an envelope one byte over governed L and for a
-   correctly bound input with a policy-denied algorithm; the real Torii single
-   submission handler, in the follow-up unit `1b-torii-handler-work`, which
-   lands after unit 1b and before step 2; warm and cold evidence; and blocks
-   with two faults, each reporting the first error D2 chooses.
+   correctly bound input with a policy-denied algorithm. Each zero has a
+   positive control on the same path, where the same input within L and the
+   policy counts at least one, and the counters see raw hash calls on the input
+   (`SignedTransaction::hash`, `hash_as_entrypoint`, an entrypoint hash), not
+   only the derivation helpers' sites, so a direct hash added before L fails
+   them. Further evidence: the real Torii single submission handler, in the
+   follow-up unit `1b-torii-handler-work`, which lands after unit 1b and before
+   step 2; warm and cold evidence; blocks with two faults, each reporting the
+   first error D2 chooses; and blocks that pair a refused or locally deferring
+   input with each fault that a check reading no input finds, each keeping the
+   outcome, rejection or deferral, that it had before unit 1b.
 
-   The units that make local refusals defer (B1 to B7 and A8, section 11,
+   `1b-torii-handler-work` also brings `POST /v1/assets/transfer` under section
+   5.3 with its one exception (open item 40). For an input that the envelope
+   checks refuse for its time window alone and that passes L, W1 to W4, bundle
+   presence and A, Core returns a proof bound to that input (D1) that permits
+   the exact-replay lookup only. It never admits the transaction, never reads or
+   writes the signature-evidence cache, and never lets the route skip S.
+
+   The units that make local refusals defer (B1 to B9 and A8, section 11,
    decided during implementation on 2026-12-11) are each their own commit and
    may land as soon as each compiles after step 1, before or after unit 1b. None
    of them changes a witness rule. Landed since step 1: the crypto allocation
@@ -3457,16 +3927,69 @@ The cutover lands in four phases.
    `TransactionBuilder::try_build_with_carried_witness`, which binds the witness
    as steps W1 to W4 and the bundle checks of sections 5.3 and 5.4 do); the
    single owner of the fee basis (`a85641095e`, section 5.8); the SoraFS
-   forwarders' local-refusal unit B6 (`31c9ed637b`); and the test repair
-   `020a705115`. Still to land before step 2: unit 1b, `1b-torii-handler-work`
-   and the other local-refusal units. All of them land before any network
-   qualification (section 11). The encode-refusal unit (B5) and step 2 both edit
+   forwarders' local-refusal unit B6 (`31c9ed637b`); the test repair
+   `020a705115`; unit B7 (`c819f34aed`), which documents the deferred-admission
+   503 on the twelve operations that admit transactions; the OpenAPI manifest
+   refresh `51f0ae129e`, generated at `c810a3e1d5`, whose OpenAPI inputs equal
+   B7's; the identity probe `7fd378d759`, a test-only count of
+   `SignedTransaction` identity work, with its census classification
+   `75dd787437` and its dependency budget refresh `3feaabf418`; the clippy
+   cleanup below Core `770e781400` and the JavaScript host's default-algorithm
+   fix `36ed9c53f6`, neither of which changes behaviour; and `3dc591ce9b`, which
+   restores the code-point order of the Swift bridge retention table. Still to
+   land before step 2: unit 1b, `1b-torii-handler-work` and the other
+   local-refusal units. All of them land before any network qualification
+   (section 11). The encode-refusal unit (B5) and step 2 both edit
    `transaction/signed.rs`, so step 2 is prepared on top of B5.
+
+   B3's Core consumer covers DA as well (independent review of series step 3's
+   objects, DA1 and DA2, both required before B3 lands). DA1: Core's DA checks
+   (`da/mod.rs` pin-intent and pin-scope validation, `da/proposal_queue.rs`
+   `matches`) map a missing verifier
+   (`iroha_crypto::Error::UnsupportedImplementation`) in block validation to the
+   crypto deferral (`AcceptTransactionFail::CryptoImplementationUnavailable`,
+   which becomes a `BlockValidationError`), never to
+   `InvalidAuthorizationSignatures`, `UnauthorizedOwner` or
+   `InvalidPinScopeSignatures`; the proposal queue keeps "unpaired" apart from
+   "cannot verify"; and State apply and World preparation
+   (`sanitize_pin_intents_with_lane_check`) never drop a committed intent for a
+   missing implementation. DA2: `validate_pin_intent_authorizations`, after the
+   tuple, scope, network and payload checks, resolves the owner rule
+   (registration; the record for a multisig owner) and checks it on the signer
+   keys alone (single key: exactly one witness, `bind_signer_key`; multisig:
+   every signer a member and their weight at least the threshold; protocol:
+   refused) before any signature work, then verifies the authorization set and
+   the pin-scope set once each. Today it verifies both sets, verifies them again
+   and binds last, so a non-binding witness would be deferred on a node without
+   the verifier and refused with `UnauthorizedOwner` on another; a regression
+   signs with a non-binding key and an invalid signature and expects
+   `UnauthorizedOwner`.
+
+   What apply does on a missing implementation after validation passed: dropping
+   the intent would make this node's State differ from the others', the
+   divergence the sealed-reveal reader's accepted limit avoids by stopping the
+   node (section 11). The Core lane proposes one of two behaviours: apply the
+   committed intent without re-verifying its signatures, keeping the
+   State-dependent owner checks, because the signature verdict is the certified
+   block's and depends on no State; or stop the node before it commits anything,
+   as the sealed-reveal reader does. The spec lane prefers the first: unlike the
+   sealed-reveal case, the verdict it would recompute is not State-dependent, so
+   the node need not stop. In shipped nodes neither runs, because every build
+   containing `iroha_core` has every backend (section 11). The rest of the
+   review goes to other lanes: DA4 (the data model's DA `try_sign` and
+   `try_add_signature` refuse a non-binding key before signing, section 5.1) to
+   the below-Core lane, DA5 (the client's `da.rs` and the CLI's `da_common.rs`
+   call a missing implementation invalid) to the client and CLI lanes, and DA6
+   (Torii verifies each ingest twice) to the above-Core lane, as a cost fix.
 
    Main also gained `c5c1d6b55e`, a Sumeragi mutation registration that is not a
    cutover unit. A rehearsal stack in box `flp`, on main `c5c1d6b55e`, applied
    every lane export for B5, B3 and steps 2 to 5 in landing order with no
-   textual conflict; unit 1b was not yet exported.
+   textual conflict; unit 1b was not yet exported. The JavaScript host's part of
+   step 6, its key-admission export, is already on main as `c02ed690ee`
+   (preparation, above), and step 6's Rust side (Torii, Connect and the bridge
+   ABI move, sections 6.3, 6.4 and 6.7) is drafted by its own lane in box `s6`
+   on the rehearsal stack.
 
    In series step 2, `SignedQuery::authority_key()` and
    `SignedSealedTransactionCommitment::authority_key()` bind the carried field
@@ -3519,22 +4042,39 @@ The cutover lands in four phases.
    stays red from step 5 (section 9.1) until open item 25 is decided, which it
    must be before phase 4.
 
-   Native bridge. An export's signature changes in the series step that needs
-   it to compile: the committed-query finalize export and its JNI form
-   (section 6.7) in step 2, when `SignedQuery` gains its field, and the five
+   Native bridge. An export's signature changes in the series step that needs it
+   to compile: the committed-query finalize export and its JNI form (section
+   6.7) in step 2, when `SignedQuery` gains its field, renamed, with the SDK
+   callers that bind it by name (IrohaSwift's
+   `CommittedTransactionInclusionV1.swift`, `NativeBridge.swift` and
+   `NoritoBridgeRetention.c`, and Kotlin's committed-query reader), and the five
    KAGEMUSHA exports and their JNI forms in step 3, with the runtime methods
    they call and the consumers that must compile against them: Kotlin's
    `kagemusha-wallet-android`, IrohaSwift and `examples/ios` (the Swift
    declarations of open finish and Spartan authorize change), and the Android
-   probe manifest. Every other change in the section 6.7 table lands by step 6. The ABI constant
-   (`PRIVACY_BRIDGE_ABI_VERSION_V1`) moves from 33 to 34 once, at step 6, so
-   ABI 34 names one set of exports. From step 1 the bridge's transaction frames
-   differ from those of an ABI 33 artifact, and from step 2 its exports do, so
-   no ABI 33 artifact is built from a series commit. The SDK suites that load
-   the bridge (the native-dependent Kotlin `core-jvm` tests, the Android
-   host-native tests and the Swift package tests) need one built from the
-   commit under test, so they run from step 6. Their pinned-byte fixtures fail
-   until phase 4, as the others do.
+   probe manifest. Every other change in the section 6.7 table lands in step 6.
+   The ABI constant (`PRIVACY_BRIDGE_ABI_VERSION_V1`) moves from 33 to 34 once,
+   at step 6, so ABI 34 names one set of exports. Until then a bridge built from
+   a series commit reports ABI 33 as the base commit's does, although its
+   transaction frames differ from step 1 and its exports from step 2. The export
+   names tell such builds apart until the ABI number does: each export whose
+   signature or argument layout changes before step 6 is renamed, with its JNI
+   form, in the step that changes it (section 6.7, open item 42), so a library
+   and a caller from different commits fail at symbol resolution, and the strict
+   SDK decoders refuse the changed frames (section 6.7, hand codecs). No ABI 33
+   artifact is released from a series commit, but local builds are, and the
+   names protect them. The SDK suites that load the bridge (the native-dependent
+   Kotlin `core-jvm` tests, the Android host-native tests and the Swift package
+   tests) need one built from the commit under test, so they run from step 6.
+   Their pinned-byte fixtures fail until phase 4, as the others do. From step 4
+   until step 6 the SDK multisig builders (Kotlin `MultisigSpec.kt`, Swift
+   `MultisigSpecBuilder.swift`, the JavaScript instruction builders, and the
+   Python and C# builders) still emit
+   `{signatories, quorum, transaction_ttl_ms}`, which a node from step 4
+   refuses, so SDK multisig registration is knowingly broken for those two
+   steps: the builders move at step 6 with the other SDK multisig types (section
+   6.7), no series commit is deployable, and the suites that would exercise them
+   against the bridge run from step 6.
 
    The first series commit adds the section 9.1 declaration to
    `first_release_history_cutover.md` and `first_release_history_cutover.json`.
@@ -3919,9 +4459,11 @@ Decided during implementation (2026-12-10), for owner review:
   `SignedSealedTransactionCommitment` alike (section 5.5).
 - An export of the native bridge changes in the series step that needs it to
   compile (the committed-query finalize export in step 2, the KAGEMUSHA exports
-  in step 3), and every section 6.7 change lands by step 6. The ABI constant moves to 34 once, at step 6. No
-  ABI 33 artifact is built from a series commit, so the SDK suites that load
-  the bridge run from step 6 (sections 6.7 and 9.4).
+  in step 3), and every other section 6.7 change lands in step 6. The ABI
+  constant moves to 34 once, at step 6; an export changed before then is renamed
+  in its step, so names tell series builds apart until the ABI does (section
+  6.7, open item 42). The SDK suites that load the bridge run from step 6
+  (sections 6.7 and 9.4).
 - The SDK canonical-request auth object carries the public key and the signer
   stays a signing callback. The key is optional until series step 6 and
   required for single-key requests after it, and every SDK classes
@@ -3950,14 +4492,15 @@ Decided during implementation (2026-12-10), for owner review:
   The JavaScript host's `accountPublicKeyAdmit` calls it since `c02ed690ee`,
   and C `connect_norito_account_public_key_admit_v1` and JNI
   `nativeAdmitAccountPublicKey` call it from series step 6 (section 6.7).
-- The five KAGEMUSHA exports take the 32-byte key, and each runs the section
-  6.5 checks itself; open finish and Spartan authorize also refuse a key other
-  than the one their pending challenge retained. The section 6.5 objects and
+- The five KAGEMUSHA exports take the 32-byte key, and each runs the section 6.5
+  checks itself; open finish and Spartan authorize also refuse a key other than
+  the one their pending challenge retained. The section 6.5 objects and
   originals digest land in series step 3 with the other object witnesses, and
-  the five exports change there because they must to compile (sections 6.5 and
-  9.4).
-- `NATIVE_SIGNER_JNI_CONTRACT_REVISION` stays 7, because ABI 34 distinguishes
-  the changed descriptors (section 6.7).
+  the five exports change there because they must to compile, and are renamed
+  there with their request structs and JNI methods (sections 6.5 and 9.4, open
+  item 42).
+- `NATIVE_SIGNER_JNI_CONTRACT_REVISION` stays 7, because ABI 34 or a new name
+  distinguishes each changed descriptor (section 6.7).
 - The JavaScript host's faucet key input and the Python onboarding receipt
   mirror are section 6.2 objects and land in series step 3;
   `PRIVACY_BRIDGE_ABI_VERSION_V1` moves from 33 to 34 at step 6 with the bridge
@@ -4028,16 +4571,18 @@ The coordinator's provisional rulings:
     compile phase.
 - Series step 3, KAGEMUSHA (the S3K lane's questions): the key is a C struct
   field where a request struct carries the account and otherwise a parameter
-  before the signature; a refused key consumes the enrollment challenge as an
-  invalid signature does; the wallet revision stays 1; the enrollment
-  selectors 0, 1, 5, 8 and 12 carry the key; the Android device probe's key is
-  a manifest pin; Kotlin's finish and retry take the key explicitly; the Swift
-  lane changes IrohaSwift and `examples/ios` in the step 3 commit; the
-  excluded `experiments/kagemusha-spartan` crate is patched only if step 3's
-  compile phase can compile it, and is otherwise left alone and recorded
-  (sections 6.5 and 6.7). The draft's 1,024-byte key-frame bound was not
-  accepted until it was shown to admit every key a KAGEMUSHA account can have
-  (next list).
+  before the signature; a refused key leaves each challenge as an invalid
+  signature does (enrollment authorize consumes it, E5 retain keeps its request,
+  as corrected after the independent review of step 3); the wallet revision
+  stays 1, and the changed exports, request structs and JNI methods are renamed
+  instead (open item 42); the enrollment selectors 0, 1, 5, 8 and 12 carry the
+  key; the Android device probe's key is a manifest pin; Kotlin's finish and
+  retry take the key explicitly; the Swift lane changes IrohaSwift and
+  `examples/ios` in the step 3 commit; the excluded
+  `experiments/kagemusha-spartan` crate is patched only if step 3's compile
+  phase can compile it, and is otherwise left alone and recorded (sections 6.5
+  and 6.7). The draft's 1,024-byte key-frame bound was not accepted until it was
+  shown to admit every key a KAGEMUSHA account can have (next list).
 - Series step 1, after Codex's round 3A review: the remainder of section 5.3's
   preparation rule lands as unit 1b, after step 1 and before step 2, with D2.
   That is open item 32, an owner decision this ruling only anticipates.
@@ -4058,7 +4603,8 @@ The coordinator's provisional rulings:
     `Invalid`), in genesis (`InvalidSignature`, `InvalidTransactionSignature`)
     and in the two DA boolean signature helpers; the other mappers Codex lists
     lose the cause too. Each preserves the typed crypto failure, as gossip does
-    with `crypto_public_key_decode_deferred`.
+    with `crypto_public_key_decode_deferred`. Its Core consumer includes DA's
+    checks (section 9.4, DA1 and DA2).
   - B4 (finding 4): a failed read of a sealed reveal's pending record becomes
     replay non-membership, a `u64::MAX` sort key or a completed
     `InternalError`. One fallible lookup serves all three callers; it is absent
@@ -4089,6 +4635,53 @@ The coordinator's provisional rulings:
     on the batch, pin, multisig, contract-call multisig and recovery routes,
     although each can return 503 with `Retry-After`.
 
+  The independent review of step 5 added one, confirmed by the s5 lane:
+  - B8: CoreHost syscalls turn a decoder's local refusal (an allocator refusal,
+    or an enclosing decode budget: `VmDeferral::DecodeDeferred`) into a
+    deterministic trap, and fallback readings take the next reading on such a
+    refusal, so a node-local failure becomes a result that a node with the
+    memory does not reach. The sites: `decode_tlv_typed`
+    (`smartcontracts/ivm/host.rs`, which maps every error of
+    `decode_canonical_norito` to `VmTrap::DecodeError`) and every sibling
+    pointer-ABI, JSON, metadata and query-page decode; the AXT proof-envelope
+    decodes, in the host and in block validation, which also record a `Proof`
+    reject; and the STARK open-proof decode behind `ZK_VERIFY_BATCH`'s
+    `ERR_DECODE` status. Each becomes a deferral through `VMError::Deferred`,
+    which block validation reports as `ExecutionDeferred` and retries; malformed
+    bytes still trap with the same code on every node. Step 5's
+    recovery-controller decode adds a caller of `decode_tlv_typed` (section
+    6.6). It lands before step 2.
+
+  B5's export leaves two sites that read a local encode refusal
+  (`EncodeRefusal::Allocation` or `EncodeWork`) as a verdict; the spec lane's
+  ruling at the coordinator's request (2026-12-11):
+  - B9, a further local-refusal unit: the genesis checks (`block.rs`
+    `AuthenticatedGenesisOutputSource::transaction_for` and
+    `authenticate_genesis_block_intents`) and the provider-admission genesis
+    checks (`query/provider_admission.rs` `authenticate_genesis_record`,
+    `provider_admission/originals.rs` `read_matching_originals`) map every
+    `verify_signature` error to an invalid signature, so a node that runs out of
+    memory reports a valid genesis invalid, and a query answers a client
+    "invalid" for a record that is valid. Each keeps the typed cause, as B3 does
+    for an unavailable implementation at the same genesis sites: a local refusal
+    defers (genesis is not recorded as invalid and is retried; the query answers
+    the route's deferral, not "invalid"), and `NoCanonicalEncoding`, which every
+    node finds, stays the invalid signature. It needs B5's typed refusal, so it
+    lands after B5, inside B3, which edits the same genesis sites, or as its own
+    commit, at the Core lane's choice; like every local-refusal unit, before
+    step 2 (ordering below).
+  - An accepted limit: the sealed-reveal replay-membership reader (`tx.rs`
+    `sealed_reveal_authenticated_at_block_start`) stops the node on such a
+    refusal. Reading it as "unauthenticated" would make this node commit a
+    replay membership other nodes do not; the panic stops the node before it
+    commits anything, and a restart retries the block. The membership's funded
+    append already stops the node on the same condition, so a deferral at the
+    reader alone would change nothing: both would have to carry one through
+    block-start replay membership, a change to that path rather than to a
+    mapper. The refusal is node-local: this node lacks the memory or encode-work
+    allowance to re-encode a reveal its block already holds. B5's export marks
+    the site with a `TODO(account-id cutover)` naming the limit.
+
   They land as separate commits stacked after series step 1, not in the
   witness commit, each with a regression on the real refused input and a
   statement of what two honest nodes then do. The call-site part of finding 1
@@ -4104,19 +4697,96 @@ The coordinator's provisional rulings:
 
   Ordering, adopted from round 3B: every local-refusal unit and unit 1b land
   before any network qualification (the four-validator proof, Taira's genesis
-  qualification), because two of them can change a block verdict: B2 (a
-  node-local JSON parser refusal becomes a committed transaction-limit
-  verdict) and B5 (panics under an exhausted encode budget in block
-  preparation). A local-refusal unit may land as soon as it compiles after
-  step 1, also before unit 1b; unit 1b and every local-refusal unit land
-  before step 2 (the coordinator's provisional ruling; section 9.4 gives the
-  reason for B5).
+  qualification), because three of them can change a block verdict: B2 (a
+  node-local JSON parser refusal becomes a committed transaction-limit verdict),
+  B5 (panics under an exhausted encode budget in block preparation) and B8 (a
+  node-local decode refusal becomes a committed IVM trap). A local-refusal unit
+  may land as soon as it compiles after step 1, also before unit 1b; unit 1b and
+  every local-refusal unit land before step 2 (the coordinator's provisional
+  ruling; section 9.4 gives the reason for B5).
 - Series step 1, round 3B: the pre-commit review of the compiled step 1 was
   done by two independent Opus 5.5 reviewers, one for Torii, the daemon, the
   CLI and the clients and one for the Core and data-model delta, not by
   Codex, which was unavailable for this round. Both found that step 1 can
   land. Their findings are B6, B7, unit 1b's evidence-lookup site, open item
   33 and the private-settlement route of section 5.3.
+- Unit 1b, review of the exported candidate (an independent Opus 5.5 reviewer,
+  2026-12-11) and the coordinator's rulings on it, recorded in sections 5.3 and
+  9.4:
+  - F1: the candidate did not implement D1's owner pairing. Its identity, depth
+    and receipt accessors trusted the caller to pair a proof with the matching
+    candidate's metadata, and the block-input proof was copyable and could be
+    minted anywhere in the crate. No production path was found to mispair them.
+    Ruled: the rework implements D1 as written.
+  - F2: the candidate's block gate also preceded checks that read no input (the
+    DA proof policy, the confidential feature digest, the parent's time and the
+    time floor). A block with such a fault and a locally deferring input was
+    deferred where it had been rejected, and one with an unavailable parent
+    history and a refused input was rejected where it had been deferred. Ruled:
+    the gate runs immediately before the first read of an input's identity,
+    depths or evidence, and no outcome flips between rejection and deferral
+    (D2).
+  - F3: under Norito metering the candidate ran the depth parse and the L
+    measurement on pool workers, outside the caller's budget. Ruled: on the
+    caller's thread (D2).
+  - F4 and F6: accepted changes, recorded in D3 (a refused re-gossip of a known
+    transaction) and D4 (value equality over the whole envelope).
+  - F5: gossip hashed sealed and ballot entrypoints before any check. Ruled: L
+    first for every entrypoint kind, and a sealed reveal's inner transaction
+    gated before its identity is derived (D3).
+  - F7: the counters saw only the derivation helpers, and three of the four
+    paths had no positive control. Ruled: the regression standard of section
+    9.4.
+  - F8: Torii routes beyond the two submission handlers. Ruled: the route scope
+    of section 5.3, with one exception, open item 40.
+- Series step 3, after the independent reviews of its object witnesses and of
+  KAGEMUSHA (2026-12-11), the coordinator's rulings:
+  - Every SDK parser of the onboarding receipt, the Python faucet path, the
+    JavaScript contract deployment manifest and the SDK Musubi codecs change in
+    step 3 with the objects they read or write (sections 6.7 and 9.4).
+  - The Musubi publication service binds its ingress broker's policy at
+    construction in step 3, and its configuration and journal binding carry it
+    (section 6.2).
+  - The changed KAGEMUSHA exports, request structs and JNI methods are renamed
+    at step 3: open item 42.
+- Series step 4, compiled and tested in box `s4` (2026-12-11), and the rulings
+  on it:
+  - The fee quote and charge for record gas (section 7.1): the spec lane's
+    ruling at the coordinator's request. The draft's rule for contract code
+    stands; the draft must quote a `MultisigApprove` only when it executes the
+    proposal, quote nothing for a `MultisigPropose`, and give the generic
+    carrier the same bound as the other contract code.
+  - The Taira selection pins fail from step 4: the coordinator's ruling (a) of
+    open item 26, recorded in sections 9.1 and 9.2.
+  - The baseline instruction layout rows that the cutover alone moves (series
+    steps 3 and 4 and the flip): the coordinator's ruling of open item 41.
+  - `/v1/multisig/spec` assembles the spec from the controller record and the
+    multisig state; its loader keeps the binding `spec.account_id() == account`
+    and drops the `multisig/spec` metadata comparison, and the SDK readers
+    follow at step 6 (section 7.3): the coordinator's ruling, with the
+    above-Core lane as Torii's owner and the independent review of step 4.
+  - A refund to an SCCP sender without an account row re-registers a multisig
+    sender from its kept record: open item 43, the spec lane's ruling at the
+    coordinator's request after the independent review of step 4.
+  - The panic-recovery inventory, stale on main for other reasons, is re-pinned
+    once in phase 4, and each step's lane names the new boundaries it adds; the
+    Lean anchors are refreshed in each step's commit (section 9.1). The
+    coordinator's ruling.
+  - The SDK multisig builders are knowingly behind from step 4 to step 6, and
+    the controller reads (`FindAccountController`, the inspection and account
+    `controller`) land at step 6 (section 9.4).
+  - Every account read carries account inspection's three-state `controller`
+    object, decided per row and never `null` (section 7.1): the coordinator's
+    ruling on the step 6 lane's question.
+  - The baseline storage layouts, red on main before the cutover moves them:
+    open item 44, the coordinator's ruling for the local candidate; the drift
+    already on main is the owner's decision.
+  - The stored multisig policy bound, 262,144 encoded bytes, with a 1 MiB floor
+    on `max_tx_bytes`: open item 45, the spec lane's ruling at the coordinator's
+    request; it lands with step 4.
+  - DA ingest by an off-chain signing key for a multisig owner reads the owner's
+    controller record from committed State from step 4: open item 22, the spec
+    lane's ruling at the coordinator's request.
 - What step 1 cannot regression-test, and why: "unavailable, then denied, in
   one bundle" and the lane executor's missing-backend case cannot be
   constructed, because every build that contains `iroha_core` has every
@@ -4146,14 +4816,14 @@ was asked:
 - The client's faucet discovery refusal stays, and the onboarding receipt's
   shared vector carries the key only inside `receipt_json` (section 6.2).
 - New size bounds admit every key or policy their accounts can have: the
-  KAGEMUSHA key frame (1,024 bytes; KAGEMUSHA accounts are single-key Ed25519
-  by an existing rule, section 6.5), the bridge's 4,096-byte policy frame
-  (only a 1-of-1 Ed25519 policy can be finalized, section 6.7), the Musubi
-  binding's controller fields (8 KiB, the bound Musubi already applies to an
-  account identity that embeds its controller, section 6.2) and
+  KAGEMUSHA key frame (1,024 bytes; KAGEMUSHA accounts are single-key Ed25519 by
+  an existing rule, section 6.5), the bridge's 4,096-byte policy frame (only a
+  1-of-1 Ed25519 policy can be finalized, section 6.7), the Musubi binding's
+  controller fields (8 KiB, the bound Musubi already applies to an account
+  identity that embeds its controller, section 6.2) and
   `ACCOUNT_FAUCET_POLICY_MAX_BYTES` (24 KiB, the SM2 ceiling, section 6.3).
-  Torii's canonical-request policy bound (256 KiB) does not admit the largest
-  multisig policies (open item 28).
+  Torii's canonical-request policy bound is the stored-policy bound (256 KiB,
+  open item 45), so it admits every policy a record can hold.
 - A finish retry of a promoted KAGEMUSHA runtime reads no key, because it
   authorizes nothing (section 6.5).
 - Minamoto, from the Minamoto lane's choices (commit `d8bac65972`): `T`'s
@@ -4242,8 +4912,9 @@ list hold the evidence.
     1b after series step 1 and before step 2, with local-refusal units free
     to land in between (section 9.4). Under D2 a block with two
     faults can report the per-input refusal (for example the limit error)
-    where it reported a block-level one (for example
-    `DuplicateTransactions`); the verdict is unchanged.
+    where it reported a block-level one (for example `DuplicateTransactions`);
+    the verdict is unchanged, and so is whether a block is rejected or deferred
+    (unit 1b review, above).
   - Blocks: nothing under the provisional ruling; under (a), the landing of
     series step 1; under (c), the section 5.3 text and its evidence.
   - Meanwhile: step 1 lands the part of the rule that the witness touches,
@@ -4269,6 +4940,9 @@ list hold the evidence.
     block as separate components; `CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK =
     false` (`executor_execution_fee.rs`) would stop the count and skip the
     reservation's block check, leaving the fee basis unchanged.
+  - Quote and charge: ruled in section 7.1 (spec lane, at the coordinator's
+    request, 2026-12-11); the declared gas limit is the bound for writes made by
+    contract code.
 - **Item 25, the `baseline_v1` evidence.**
   - Question: how the anchor-captured corpus is carried through the ABI move.
   - Options: (i) hybrid substitution and re-execution with an allowlist;
@@ -4332,16 +5006,23 @@ list hold the evidence.
 - **Item 22, DA ingest by an off-chain key for a multisig owner.**
   - Options: Torii reads the owner's record from committed State; the request
     carries the policy; or such ingest is refused.
-  - Recommended: Torii reads the record, by the coordinator.
-  - Blocks: Torii's DA ingest for multisig owners at the flip.
-  - Meanwhile: single-key owners.
+  - Ruling: Torii reads the record, from series step 4, by the spec lane at
+    the coordinator's request (2026-12-11), in effect unless the owner
+    decides otherwise.
+  - Blocks: nothing under the ruling; Torii changes in step 4.
+  - Meanwhile: until step 4 Torii reads the policy from the ID.
 - **Item 23, account inspection response size.**
   - Options: a bound that fits the largest record, or a large controller only
     through `FindAccountController`.
-  - Recommended: the second, by the spec lane: a 65,535-member policy can
-    reach hundreds of megabytes, which no response bound fits.
-  - Blocks: Torii's account inspection at step 6.
-  - Meanwhile: every other route.
+  - Recommended: the second, by the spec lane: a record can reach 262,144
+    encoded bytes (open item 45), four times the response bound.
+  - Ruling: the second, by the spec lane at the coordinator's request
+    (2026-12-11), in effect unless the owner decides otherwise. Inspection
+    answers with the fields that always fit and `controller.status` `too_large`;
+    series step 6 adds `FindAccountController` for the full record (section
+    6.3).
+  - Blocks: nothing under the ruling.
+  - Meanwhile: the ruling's response shape (section 6.3).
 - **Item 24, `T`'s digest and format.**
   - Options: the digest named through the authorizing governance record, or a
     new `AdoptionRecordV1` field; `T`'s serialization with it.
@@ -4353,8 +5034,13 @@ list hold the evidence.
   - Options: retire it with the fresh genesis, or keep it as history no test
     executes.
   - Recommended: none recorded.
+  - Measured: the Taira selection pins already fail from series step 4, which
+    moves the baseline selection (sections 9.1 and 9.2).
+  - Coordinator ruling for those pins (2026-12-11), in effect unless the owner
+    decides otherwise: expected reds from step 4, re-derived from the fresh
+    genesis in phase 4 or retired there under this item.
   - Blocks: phase 4's deletions.
-  - Meanwhile: the series.
+  - Meanwhile: the series, with the selection pins red from step 4.
 - **Item 27, code-default accounts with no recorded derivation.**
   - Options: they stay single-key IDs, or become protocol or profile accounts;
     and the sponsor-vault key's provenance.
@@ -4365,9 +5051,9 @@ list hold the evidence.
 - **Item 28, large canonical-request witnesses.**
   - Options: specify a body form, or require deployments to size proxies and
     Torii's head budget for the largest witness they admit.
-  - Recommended: none recorded. Without a body form a multisig account whose
-    policy exceeds 256 KiB cannot use canonical requests, although the account
-    class admits it.
+  - Recommended: none recorded. Every stored policy fits the policy bound
+    (open item 45); without a body form a witness above about 48 KB needs a
+    raised head budget and proxies sized for it.
   - Blocks: canonical requests of large multisig accounts at step 6.
   - Meanwhile: the header form.
 - **Item 29, signalling the wire change to SDKs.**
@@ -4463,6 +5149,95 @@ list hold the evidence.
     exact canonical hex form read.
   - Blocks: nothing in the series or the flip; phase 4's SNS fixtures and the
     SDK SNS models.
+- **Item 40, an expired exact replay on `POST /v1/assets/transfer`.**
+  - Question: whether the detached-transfer route may look up an exact replay of
+    a known transaction whose TTL has passed, which needs the transaction's
+    identity, although section 5.3 derives no identity before the checks.
+  - Options: (a) all checks first, so an expired exact replay reports
+    `TransactionExpired` as an unknown one does; (b) when the envelope checks
+    refuse for the time window alone, run L, W1 to W4, bundle presence and A,
+    and only if all pass derive the identity and look up the replay; an unknown
+    transaction, or any of those checks refusing, reports the envelope checks'
+    refusal.
+  - Ruling: (b), by the coordinator (2026-12-11), in effect unless the owner
+    decides otherwise: a client whose applied transfer lost its response and
+    retries after the TTL must hear that it was applied, since "expired" invites
+    a second payment.
+  - Blocks: `1b-torii-handler-work`.
+  - Meanwhile: the route hashes before the checks, as at the base commit, until
+    that unit lands.
+- **Item 41, re-pinning baseline instruction layout rows.**
+  - Question: `baseline_instruction_layouts_stay_frozen` re-pins a row only for
+    "a change the owner accepts into the baseline"; series steps 3 and 4 and the
+    flip move rows (section 9.1).
+  - Ruling: by the coordinator (2026-12-11), in effect unless the owner decides
+    otherwise: the owner's decision for the commitment account ID and the
+    brief's instruction to complete the section 9.1 regeneration cover every row
+    of `specs/runtime_baseline_instruction_layouts.tsv`, and of any other pin
+    whose test admits "a change the owner accepts into the baseline", that moves
+    solely because of the cutover (series steps 2 to 6 and the flip). The
+    regeneration commit lists each such row with its step and cause; a row that
+    moves for any other reason is not covered and stops the regeneration.
+  - Blocks: phase 4's regeneration of
+    `specs/runtime_baseline_instruction_layouts.tsv`.
+  - Meanwhile: each row is expected red from the step that moves it.
+- **Item 42, telling the changed KAGEMUSHA exports apart before step 6.**
+  - Question: during series steps 3 to 5 old and new bridge builds both report
+    ABI 33 and wallet revision 1, so a caller built against the old header or
+    JNI declarations that loads a library from those steps, or a stale local
+    library, writes through a garbage pointer or reads past its struct
+    (independent review of step 3, F1).
+  - Options: (a) wallet revision 2 at step 3; (b) new names, with no alias, for
+    every C export whose signature or argument struct changes at step 3, the two
+    structs and the JNI methods; (c) only the procedural guarantee.
+  - Ruling: (b), by the coordinator (2026-12-11), in effect unless the owner
+    decides otherwise; the bridge ABI still moves once, to 34, at step 6, and
+    the wallet revision stays 1. Section 6.7 states the general rule.
+  - Blocks: series step 3.
+  - Meanwhile: nothing has landed; the names are in section 6.7.
+- **Item 43, SCCP refunds to a sender without an account row.**
+  - Question: from series step 4 an unregistered multisig ID cannot be
+    registered without its controller, so `refund` would strand a voided
+    transfer whose multisig sender was unregistered, or rekeyed without an
+    alias, after sending; the base commit re-registered it (independent review
+    of step 4, F5).
+  - Options: (a) follow `AccountRekeyRecord` to the live ID; (b) re-register the
+    sender from its kept record; (c) accept stranding.
+  - Ruling: (b), by the spec lane at the coordinator's request (2026-12-11), in
+    effect unless the owner decides otherwise: it returns all the value the base
+    commit returned and needs no new stored state (section 7.3).
+  - Blocks: series step 4.
+  - Meanwhile: nothing has landed.
+- **Item 44, the baseline storage layouts already drifting on main.**
+  - Question: `baseline_storage_layouts_stay_frozen` is red on main (135 rows)
+    before series step 4 and the flip move it again, and its own text forbids
+    regenerating it to conceal drift, so item 41's ruling does not reach it.
+  - Options: accept the drift already on main into the baseline; or preserve
+    each drifting row's codec, or publish a governed storage successor and
+    migration for it.
+  - Ruling: for the local candidate only, by the coordinator (2026-12-11): the
+    regeneration phase re-derives the baseline from source and lists moved rows
+    in two tables; the second table, the drift already on main, is the owner's
+    decision.
+  - Blocks: adoption by any network that keeps State (Minamoto's checkpoint
+    State inventory); not a fresh genesis.
+  - Meanwhile: the test stays red; a lane is writing the printer, and the
+    contracts lane supplies the originating commits.
+- **Item 45, the stored multisig policy bound.**
+  - Question: a policy built from State (`AddSignatory`,
+    `FinalizeAccountRecovery`) had no byte bound below 65,535 members (about 170
+    MB of ML-DSA-87 keys), and after the flip a policy larger than a transaction
+    can never be carried as a witness (the above-Core lane's finding).
+  - Options: a fixed constant on the policy's encoded bytes, equal to the
+    canonical-request policy bound; a larger stored constant, with large
+    accounts kept off header-authenticated routes; a bound derived from
+    `max_tx_bytes` at the write.
+  - Ruling: the first, 262,144 bytes, with a 1 MiB floor on `max_tx_bytes`, by
+    the spec lane at the coordinator's request (2026-12-11), in effect unless
+    the owner decides otherwise (section 7.1).
+  - Blocks: series step 4, which must land with it.
+  - Meanwhile: nothing has landed; the largest multisig falls from 65,535
+    members to about 3,318 for Ed25519 and 50 for ML-DSA-87.
 
 Open work and evidence that need no owner decision: items 7 (SCCP workstream),
 10 (Norito frame vectors), 13 (access to the claim application, adoption
@@ -4731,51 +5506,74 @@ The open items in detail:
 21. Write-4 gas for instructions that compute the new controller from State:
     `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` (from the record)
     and `FinalizeAccountRecovery` (from the stored proposal). Section 7.1's
-    per-byte record gas would make their instruction gas depend on State,
-    which `gas.rs` excludes for instruction gas. Decision needed: a
+    per-byte record gas would make their instruction gas depend on State, which
+    `gas.rs` excludes for instruction gas. Decision needed: a
     payload-independent bound for these instructions, or a transaction-level
     charge like write 3's. The same question covers write 2 inside
     `MultisigRegister`, whose write depends on State (section 7.1), and whether
     record gas counts toward `gas_limit_per_block`. Codex's recommendation
-    (2026-12-11), beyond option (b): extend the quote to price registration
-    from the supplied policy and a rekey from the source record or the
-    generation-bound recovery proposal (a record inserted in between only
-    lowers the charge, because records persist); quote a conservative bound
-    where a write depends on earlier or nested execution; in
+    (2026-12-11), beyond option (b): extend the quote to price registration from
+    the supplied policy and a rekey from the source record or the
+    generation-bound recovery proposal (a record inserted in between only lowers
+    the charge, because records persist); quote a conservative bound where a
+    write depends on earlier or nested execution; in
     `enforce_transaction_gas_fits_block`, keep the existing base check first
-    with its error and total, then check prior block usage, the caller's gas
-    and outstanding record gas as separate components with
+    with its error and total, then check prior block usage, the caller's gas and
+    outstanding record gas as separate components with
     `gas_components_fit_block_limit` (a `u128` total, zero still unlimited);
     reserve each charge before the record is inserted and deduct it from later
-    execution budgets; and carry the reservation once into the completed
-    output for success and accountable rejection, independent of fee
-    exemption. The coordinator's provisional ruling adopts that form, and the
-    step 4 draft implements it. Owner question found while drafting: record
-    writes outside a signed fee meter (a data or time trigger running
-    `AddSignatory`) reserve nothing and pay nothing for record gas, as they pay
-    nothing today. Is that intended?
+    execution budgets; and carry the reservation once into the completed output
+    for success and accountable rejection, independent of fee exemption. The
+    coordinator's provisional ruling adopts that form, and the step 4 draft
+    implements it. The quote and charge, including that bound, are stated in
+    section 7.1 (spec lane ruling at the coordinator's request, 2026-12-11): for
+    contract code the declared gas limit bounds the work and the nested record
+    writes together, and native instructions are quoted exactly. Owner question
+    found while drafting: record writes outside a signed fee meter (a data or
+    time trigger running `AddSignatory`) reserve nothing and pay nothing for
+    record gas, as they pay nothing today. Is that intended?
 22. DA ingest by an off-chain signing key for a multisig owner (section 6.3):
     `da/ingest.rs` `authenticate_da_ingest_request` checks that every DA
     authorization signer is a member of the owner's controller
     (`is_controller_member`), which it reads from the ID today; after the
     cutover the request carries no policy. Facts that bear on the decision: the
-    off-chain signing key signs only the canonical HTTP request, which
-    canonical auth has verified before this function runs; each DA
-    authorization entry is signed by a controller member and carries its
-    signer's key, and `request.verify_signatures()` checks each entry against
-    its own key; so the membership check authorizes entries of an already
-    authenticated request rather than authenticating it. The handler
-    (`handler_post_da_ingest`) holds `app.state`. Options: Torii reads the
-    owner's record from the committed State view for this membership check,
-    with no wire change, a missing or non-multisig record giving the existing
-    403 (the coordinator's recommendation, for owner review, not decided); the
-    request carries the owner's policy, bound with `bind_signer_policy`; or
-    off-chain-key ingest is refused for multisig owners.
-23. Account inspection response size (section 6.3): a multisig controller has
-    up to 65,535 members, so its `AccountController` JSON can exceed
-    `MAX_RESPONSE_BYTES` (64 KiB). Decision needed: a bound that fits the
-    largest record, or a response that returns a large controller only through
-    `FindAccountController`.
+    off-chain signing key signs only the canonical HTTP request, which canonical
+    auth has verified before this function runs; each DA authorization entry is
+    signed by a controller member and carries its signer's key, and
+    `request.verify_signatures()` checks each entry against its own key; so the
+    membership check authorizes entries of an already authenticated request
+    rather than authenticating it. The handler (`handler_post_da_ingest`) holds
+    `app.state`. Options: Torii reads the owner's record from the committed
+    State view for this membership check, with no wire change, a missing or
+    non-multisig record giving the existing 403; the request carries the owner's
+    policy, bound with `bind_signer_policy`; or off-chain-key ingest is refused
+    for multisig owners. Ruling (spec lane at the coordinator's request,
+    2026-12-11; the coordinator recommended it), in effect unless the owner
+    decides otherwise: the first, from series step 4, when the record enters
+    committed State. In that step's Torii part (the above-Core lane)
+    `handler_post_da_ingest` reads `account_controller(owner)` from the
+    committed State view; a missing or non-multisig record gives the existing
+    403, and each signer's membership is a lookup in the policy's canonical
+    member order instead of a linear scan over up to 65,535 members. The request
+    carries nothing new, so the flip needs nothing for this route. Not the
+    second: it adds a wire field that only repeats committed State. Not the
+    third: it removes a capability the record already supports. Owner decision:
+    confirm, or choose another option.
+23. Account inspection response size (section 6.3): a multisig controller's
+    `AccountController` JSON can exceed `MAX_RESPONSE_BYTES` (64 KiB). Decision
+    needed: a bound that fits the largest record, or a response that returns a
+    large controller only through `FindAccountController`. A record is at most
+    262,144 encoded bytes, about 330 KB of JSON (open item 45), far above 64
+    KiB: a multisig of about twelve ML-DSA-87 members already exceeds the
+    response bound. The step 6 lane weighed refusing the whole inspection
+    through the bounded response against answering with the fields that always
+    fit and an explicit indication. Ruling (spec lane, at the coordinator's
+    request, 2026-12-11), in effect unless the owner decides otherwise: the
+    second option, with the indication. The response reports `controller.status`
+    `too_large`, distinct from `absent`, and never writes the controller as
+    `null`, which would read as no record; `FindAccountController`, added in
+    series step 6, returns the record (section 6.3).
+ Account reads carry the same object (section 7.1).
 24. Where Minamoto's adoption names `T`'s digest (section 9.3.1): through the
     governance record that `AdoptionRecordV1.authorization` names, or a new
     `AdoptionRecordV1` field. Either way `adoption_record` and `attest_anchor`
@@ -4832,9 +5630,21 @@ The open items in detail:
     `fc56984b-2be7-431d-840e-21514d1883f0` (section 9.2 inventory); and
     whether the BOI lab network is a root that blocks deleting the baseline
     engine (`live_runtime_upgrades.md` §7.4).
-26. Retiring the code, tests and fixtures that exist only for the current
-    Taira chain (section 9.2 inventory): retire them with the fresh genesis, or
-    keep them as history that no test executes. Owner decision.
+26. Retiring the code, tests and fixtures that exist only for the current Taira
+    chain (section 9.2 inventory): retire them with the fresh genesis, or keep
+    them as history that no test executes. Owner decision. Measured in box `s4`
+    (2026-12-11): the selection pins, the `taira_read_scope` constants and the
+    live-selection reconstruction tests (10 CLI and 12 Core tests), fail from
+    series step 4, not first at the fresh genesis as this record assumed,
+    because step 4's storage table and instruction layouts move the baseline
+    selection from `56c23286…` to `edd6e546…`. Coordinator ruling, in effect
+    unless the owner decides otherwise: (a) they are expected reds from step 4
+    with a section 9.1 row, and phase 4 re-derives them from the fresh genesis
+    once it is qualified locally, or retires them there if the owner decides
+    this item that way. Not (b), retiring them at step 4, which pre-empts this
+    decision, and not (c), shipping step 4's table and layout changes as release
+    additions so that the selection does not move, which is a compatibility path
+    for a chain the owner has decided to restart.
 27. Owner question, not a defect report: code-default accounts with no
     recorded protocol derivation. `GAS_TECH_ACCOUNT_ID`
     (`iroha_config/src/parameters/defaults.rs` `pipeline`), which
@@ -4855,17 +5665,15 @@ The open items in detail:
     (open item 19).
 28. The body form of the canonical-request witness (section 6.3) is not
     specified, and Torii has none: `app_auth.rs` reads the witness only from
-    `X-Iroha-Witness`, and the canonical request hash covers the body. A
-    witness above about 6.1 KB reaches Torii only through proxies whose header
-    buffers are raised (section 9.2), and one above about 48 KB only with a
-    raised `max_header_bytes`. The policy bound
-    `CANONICAL_REQUEST_WITNESS_MAX_POLICY_BYTES_V1` (256 KiB) also refuses
-    policies that the multisig class admits (up to 65,535 members), so without
-    a body form such an account cannot use canonical requests at all.
-    Decision needed: specify a body form, or drop it
-    and require every deployment to size its proxies and Torii head budget for
-    the largest witness it admits, with or without a smaller limit at the
-    public edge.
+    `X-Iroha-Witness`, and the canonical request hash covers the body. A witness
+    above about 6.1 KB reaches Torii only through proxies whose header buffers
+    are raised (section 9.2), and one above about 48 KB only with a raised
+    `max_header_bytes`. The policy bound is the stored-policy bound (open item
+    45), so it refuses no stored policy, and a full bundle of the largest one
+    fits the 64-entry and 768 KiB caps; what a large witness lacks is head
+    budget. Decision needed: specify a body form, or drop it and require every
+    deployment to size its proxies and Torii head budget for the largest witness
+    it admits, with or without a smaller limit at the public edge.
 29. Nothing signals the wire change to SDKs. `DATA_MODEL_VERSION`
     (`iroha_data_model/src/lib.rs`) stays 4. Torii advertises it in
     `GET /v1/node/capabilities` (`runtime.rs` `NodeCapabilitiesResponse`) and
@@ -5138,6 +5946,171 @@ The open items in detail:
     review): (b). In effect meanwhile: the flip draft's form, which is today's
     minus its lenient hex spellings (a bare or `0X` prefix). Neither option
     changes a series step or the flip's ID layout.
+40. An expired exact replay on `POST /v1/assets/transfer` (found by the
+    above-Core lane's trace of Torii routes for the unit 1b review, F8). In its
+    Submit state the route builds the transaction from the server's quoted
+    payload and the client's detached signature and key, then takes
+    `transaction.hash()`, `HashOf::new(payload)` and `hash_as_entrypoint()`
+    before `submission_pre_signature_checks`, so that it can reconcile an exact
+    replay of a known transaction without live policy.
+    `exact_applied_replay_survives_expiry_but_unknown_expired_transaction_fails`
+    pins that an expired exact replay reconciles as applied. Every other Torii
+    route that holds client-supplied bytes runs the checks before its first
+    hash, the two submission handlers from unit 1b (section 5.3). Options: (a)
+    all checks first, so an expired exact replay reports `TransactionExpired` as
+    an unknown one does; (b) when the envelope checks refuse for the time window
+    alone, run L, W1 to W4, bundle presence and A, and only if all pass derive
+    the identity and look up the exact replay; an unknown transaction, or any of
+    those checks refusing, reports the envelope checks' refusal. Under (a) the
+    test's applied case becomes a refusal; under (b) it stands, and cases are
+    added for a replay that L, a witness check or A refuses. Ruling
+    (coordinator, 2026-12-11), in effect unless the owner decides otherwise:
+    (b). A client whose applied transfer lost its response and retries after the
+    TTL must hear that it was applied; "expired" invites a second payment.
+    Section 5.3 states the exception and its limits, and it lands in
+    `1b-torii-handler-work` (section 9.4).
+41. Re-pinning baseline instruction layout rows (section 9.1).
+    `specs/runtime_baseline_instruction_layouts.tsv` pins each baseline
+    instruction's whole schema closure, and its test re-pins a row only for "a
+    change the owner accepts into the baseline"; any other change ships under
+    new wire IDs. Today it is the only test with that wording; the storage
+    layout pin, whose test forbids regeneration, is open item 44. The cutover
+    moves rows at three points, each listed in section 9.1: series step 3 (the
+    oracle and VPN rows of 3a, the three Musubi rows of 3b and the stream-token
+    gateway row, whose objects gain their witnesses); series step 4
+    (`iroha.register`, whose payload reaches `NewAccount`, and
+    `RegisterSmartContractCode`, whose manifest's trigger filters reach the
+    transaction status and its rejection reason, and through them the appended
+    `AccountAdmissionError` variants and `FindError::AccountController`, which
+    change no existing encoding); and the flip (every row whose layout contains
+    `AccountId`). Coordinator ruling (2026-12-11), in effect unless the owner
+    decides otherwise: the owner's decision for the commitment account ID and
+    the brief's instruction to complete the section 9.1 regeneration cover the
+    re-pin of every row of this file, and of any other pin whose test admits "a
+    change the owner accepts into the baseline", that moves solely because of
+    the cutover, in series steps 2 to 6 or the flip. The regeneration commit
+    lists each such row with the step and the cause, so that the owner sees
+    exactly what entered the baseline. A row that moves for any other reason is
+    not covered and stops the regeneration. Owner decision: confirm, or require
+    new wire IDs.
+42. Telling the changed KAGEMUSHA exports apart before step 6 (independent
+    review of series step 3, F1). Step 3 changes five C exports, two of their
+    argument structs and five JNI methods (sections 6.5 and 6.7), while the
+    bridge ABI stays 33 until step 6 and the wallet revision stays 1, so the
+    handshakes pass for old and new builds alike, and the header check proves
+    only that Rust and the header agree within one commit. A caller built
+    against the old declarations that loads a library from steps 3 to 5 calls
+    open finish and Spartan authorize with four arguments where the callee reads
+    six, and the callee writes its result through a garbage register; open begin
+    and Spartan begin read the caller's eight-word struct as ten words, past its
+    end; enrollment reads its certificate pointer and count from beyond the
+    struct; and an old Kotlin enrollment call passes eight JNI arguments where
+    the method reads nine. Releases are not exposed, but local builds pair a
+    library with sources from another commit (`target/norito-bridge-local`, a
+    host-native library under `IROHA_NATIVE_LIBRARY_PATH`), which is how the
+    lanes run host-native tests. Options: (a) move the wallet revision to 2 at
+    step 3, with every SDK check; (b) rename every C export whose signature or
+    argument struct changes at step 3, the two structs and the changed JNI
+    methods, with no alias, so a mismatched pairing fails at link time or symbol
+    resolution; (c) keep only the procedural guarantee and land steps 3 to 6 in
+    one push. Coordinator ruling (2026-12-11), in effect unless the owner
+    decides otherwise: (b); the bridge ABI still moves once, to 34, at step 6,
+    and the wallet revision stays 1. Not (a), which reverses the section 11
+    ruling that the revision stays 1 and puts a second revision into a first
+    release, and not (c), which accepts undefined behaviour in a monetary
+    wallet's FFI to save a rename. Section 6.7 lists the names and states the
+    general rule: a commit that changes the signature or argument layout of an
+    existing C export, or a JNI method's parameters, either moves the ABI number
+    in the same commit or renames the export. Step 6's changes satisfy it by
+    moving the ABI: the Connect approval encoder's signature changes in the
+    commit that moves the ABI to 34. The same rule renames step 2's
+    committed-query finalize export and its JNI method (section 6.7). Owner
+    decision: confirm, or choose (a) or (c).
+43. SCCP refunds to a sender without an account row (independent review of
+    series step 4, F5). SCCP refunds a voided outbound transfer to the record's
+    sender, registering it if it is absent (`specs/sccp.md` section 4.16, with
+    settlement steps 3, 5 and 6); a sender that can never be credited strands
+    the amount until Parliament's `ReleaseStranded`. From step 4 registering an
+    unregistered multisig ID needs its controller (section 7.3), so `refund`
+    (`isi/sccp/settle.rs`), which classifies the sender as an inbound recipient,
+    would strand the refund of a multisig sender that was unregistered, or
+    rekeyed without an alias, after sending, where the base commit re-registered
+    it from its embedded controller. Options: (a) follow `AccountRekeyRecord` to
+    the live ID; (b) re-register the sender from its kept controller record; (c)
+    accept stranding. Ruling (spec lane at the coordinator's request,
+    2026-12-11), in effect unless the owner decides otherwise: (b). Records are
+    never removed (section 7.1), so every multisig sender keeps the record of
+    the controller it sent under, and (b) returns exactly what the base commit
+    returned with no new stored state. Not (a): a rekey record exists only for
+    an aliased account, it would credit an account other than the sender, and it
+    changes SCCP's refund rule rather than the cutover's; not (c), which strands
+    value the protocol can return. Section 7.3 states what `refund` does in each
+    sender state. What still strands: a sender whose identity is a retired rekey
+    predecessor (an aliased or retail rekey), of any class, which
+    `specs/sccp.md` names a permanent identity refusal, and a sender whose
+    controller uses an algorithm the committed policy no longer admits, both as
+    at the base commit; an unregistered protocol account, which only the initial
+    genesis registers; and the escrow of a voided bounce, by SCCP's design. Each
+    is recoverable through `ReleaseStranded`, which can pay the live ID a rekey
+    record names. Inbound recipients keep their bounce, which returns the value
+    to the source chain. Series step 4's commit adds the matching sentence to
+    `specs/sccp.md` section 4.16, its only change to that file, because it
+    changes what `refund` does. Owner decision: confirm, or choose (a) or (c).
+44. The baseline storage layouts (section 9.1):
+    `specs/runtime_baseline_storage_layouts.tsv`, pinned by `iroha_core`
+    `baseline_storage_layouts_stay_frozen`. Unlike item 41's pins, it is already
+    red on main: 135 rows drift, the layouts that reach `Algorithm` among them,
+    for reasons that predate the cutover (measured in box `sbx` at `fa03c3bd69`,
+    with the message main gives). Series step 4 moves it again
+    (`world.account_controllers`, the `NewAccount` controller), and so does the
+    flip (every row whose layout holds `AccountId`). Its message asks to
+    preserve the codec or publish a governed storage successor and migration,
+    and says the fixture "must not be regenerated to conceal drift". The only
+    source that writes the file, the ignored
+    `capture_runtime_baseline_storage_layouts`, creates it only when it is
+    absent and reports no moved rows, so it cannot give the tables below. Ruling
+    by the coordinator (2026-12-11), in effect for the local candidate only: the
+    regeneration phase re-derives the baseline with a printer that exists as
+    source (a lane is writing it), and the regeneration commit lists every moved
+    row in two separate tables: rows that the cutover alone moved, each with its
+    step and cause, and rows that were already drifting at main, each with the
+    commit that moved it (the contracts lane supplies these). No ruling accepts
+    the second table. It is an owner decision, and an adoption blocker for any
+    network that keeps State (Minamoto's checkpoint State inventory, item 19),
+    not for a fresh genesis. Owner decision: accept the second table into the
+    baseline, or require each of its rows to keep its codec or move to a
+    governed storage successor with a migration.
+45. The stored multisig policy bound (section 7.1; the above-Core lane's finding
+    on series step 4). Creation carries the controller in the transaction, so
+    `max_tx_bytes` (committed, 10 MiB by default) bounds it, but `AddSignatory`
+    adds one member per instruction and `FinalizeAccountRecovery` rekeys from
+    State, `ensure_controller_policy` checks only algorithms, record gas prices
+    a record without capping it, and `MultisigPolicy::new` stops only at 65,535
+    members: about 170 MB of ML-DSA-87 keys per record and about 340 MB of JSON
+    on `/v1/multisig/spec`. Every rekey keeps the old record, so single
+    additions store about n²/2 member entries, and after the flip a policy
+    larger than a transaction can never be carried as a witness again, which
+    ends direct signing and header-authenticated routes for that account.
+    Options: (a) a fixed constant on the canonical encoding of the policy, equal
+    to the canonical-request policy bound, so that every stored policy works on
+    every surface, with a floor on `max_tx_bytes` in parameter validation; (b) a
+    larger stored constant, with such accounts able to transact but not to use
+    header-authenticated routes; (c) a bound derived from `max_tx_bytes` at the
+    time of the write. Ruling (spec lane at the coordinator's request,
+    2026-12-11), in effect unless the owner decides otherwise: (a),
+    `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` = 262,144 and `MAX_TX_BYTES_FLOOR_V1`
+    = 1,048,576, with the arithmetic, the member counts per algorithm and the
+    check sites in section 7.1. Not (c): governance can lower `max_tx_bytes`
+    later and strand records that were valid when written. Not (b): one constant
+    keeps every stored account on every route, and a larger one would only admit
+    policies that still fit no header. The single constant stands: an exhaustive
+    check over every account algorithm, with the policy at exactly 262,144 bytes
+    and up to 64 entries each naming its own member, gives a largest header
+    witness frame of 733,586 of 786,432 bytes (36 ML-DSA-87 and 28
+    Aigis-Sig2-SM3 signers, entries 471,024; section 6.3). The bound is a
+    product limit: the largest multisig falls from 65,535 members to about 3,318
+    for Ed25519, 66 for ML-DSA-65 and 50 for ML-DSA-87. It must land with series
+    step 4. Owner decision: confirm, or choose (b) with its stored constant.
 
 ## Appendix A. Reference algorithm
 
