@@ -25,7 +25,7 @@ use iroha_private_settlement::{
 };
 use std::sync::{Arc, Mutex, mpsc};
 
-/// Interval of the Prepare audit wait in every measured call (proposed value, under review).
+/// Interval of the Prepare audit wait in every measured call.
 ///
 /// The independent auditors in `observe_leg` poll for the promotion every 10 ms and then
 /// approve, so the wallet's wait passes run at the same cadence. Left unset, the wait would run
