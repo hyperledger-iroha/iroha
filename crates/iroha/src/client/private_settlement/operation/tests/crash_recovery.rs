@@ -13,6 +13,7 @@
 //! system clock, so that a Commit wait's schedule is exact whatever the host's load.
 
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
 use std::sync::{OnceLock, atomic::AtomicU64};
 
@@ -877,6 +878,7 @@ async fn assert_resume_settles(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_resumes_a_crash_between_round_intent_and_promotion() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     // Zero members: the stop follows the durable round intent before any promotion arrives.
     // Two members: promotion reached fewer than three members of each committee.
     for promoted in [0, 2] {
@@ -907,6 +909,7 @@ async fn private_settlement_prepare_resumes_a_crash_between_round_intent_and_pro
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_resume_redistributes_a_prepare_certificate_held_below_quorum() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     // Every member staged and voted; the coordinator stopped after one QC handoff per leg.
     for read_only_first in [false, true] {
         let (open, transport, sidecars, _) = sidecar_fixture();
@@ -945,6 +948,7 @@ async fn private_settlement_resume_redistributes_a_prepare_certificate_held_belo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custody() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, sidecars, _) = sidecar_fixture();
     sidecars.cut("promotion", 0..4);
     assert!(open().run(&interrupted_options()).await.is_err());
@@ -971,6 +975,7 @@ async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_resumes_while_one_member_keeps_refusing_admission() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     // Typed admission (429, and 503 overloaded after its retries) and a 503 service error alike.
     for refusing in [
         Refusing::AccountBusy,
@@ -1037,6 +1042,7 @@ async fn private_settlement_prepare_resumes_while_one_member_keeps_refusing_admi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_resumes_while_one_member_answers_503() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     for refusing in [Refusing::Overloaded, Refusing::ServiceUnavailable] {
         let (open, transport, sidecars, _) = sidecar_fixture();
         // Every Commit QC handoff is lost, so Commit is pending on both legs.
@@ -1096,6 +1102,7 @@ fn lag_options(budget: Duration) -> PrivateSettlementRunOptions {
 /// its first two Commit votes with the uniform phase rejection, then votes. One call settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_waits_for_two_voters_that_do_not_yet_see_the_registration() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, sidecars, _) = sidecar_fixture();
     sidecars.lag(0, 2..4, 2);
     let settled = match open().run(&lag_options(Duration::from_secs(20))).await {
@@ -1367,6 +1374,7 @@ fn assert_commit_votes(sidecars: &Sidecars, leg0: usize, leg1: usize) {
 /// quorum error; a later call resumes the journaled round and settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_ends_with_the_typed_shortfall_and_a_later_call_resumes() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.lag(0, 2..4, usize::MAX);
@@ -1414,6 +1422,7 @@ async fn private_settlement_commit_wait_ends_with_the_typed_shortfall_and_a_late
 /// quorum error. It sends no QC handoff or other write for that leg, no Finalize and no Abort.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_never_outlasts_its_budget_for_an_invalid_leg() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.closed.lock().unwrap().insert(("commit-vote", 0));
@@ -1440,6 +1449,7 @@ async fn private_settlement_commit_wait_never_outlasts_its_budget_for_an_invalid
 /// A timer that wakes late moves every later start. A wake past the budget starts nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_starts_no_collection_after_a_late_wake() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     for (late, starts) in [
         // The tenth sleep, due to end at exactly 5 s, wakes 1 ms late: nothing starts then.
         ((9, 1), every(500, 4_500)),
@@ -1468,6 +1478,7 @@ async fn private_settlement_commit_wait_starts_no_collection_after_a_late_wake()
 /// the budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_counts_the_first_collection_against_its_budget() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     for (took, starts) in [(4_501, vec![0]), (4_500, vec![0, 5_000])] {
         let scripted = ScriptedCommit::new(&[(0, took)], &[], None);
         let (open, transport, sidecars) = scripted.fixture();
@@ -1484,6 +1495,7 @@ async fn private_settlement_commit_wait_counts_the_first_collection_against_its_
 /// exactly 5 s, forms the QC and returns 3 s later, and the call settles with its result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_keeps_a_last_collection_that_ends_after_the_budget() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::new(&[(10, 3_000)], &[], None);
     let (open, transport, sidecars) = scripted.fixture();
     // Members 2 and 3 of leg 0 refuse the votes of the first ten collections, then vote.
@@ -1517,6 +1529,7 @@ async fn private_settlement_commit_wait_keeps_a_last_collection_that_ends_after_
 /// However long the budget, one call starts at most 64 repeats of its Commit collection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_starts_at_most_sixty_four_repeats() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::instantaneous();
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.lag(0, 2..4, usize::MAX);
@@ -1538,6 +1551,7 @@ async fn private_settlement_commit_wait_starts_at_most_sixty_four_repeats() {
 /// context during the first delay, which fails the check's binding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_returns_a_failed_local_height_check() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let scripted = ScriptedCommit::new(&[], &[], Some(0));
     let (open, transport, sidecars) = scripted.fixture();
     sidecars.lag(0, 2..4, usize::MAX);
@@ -1557,6 +1571,7 @@ async fn private_settlement_commit_wait_returns_a_failed_local_height_check() {
 /// admissible.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_wait_takes_a_commit_qc_that_one_member_reports_late() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, sidecars, _) = sidecar_fixture();
     sidecars.closed.lock().unwrap().insert(("commit-vote", 0));
     *sidecars.late_commit.lock().unwrap() = Some((0, 0));
@@ -1599,6 +1614,7 @@ async fn private_settlement_commit_wait_takes_a_commit_qc_that_one_member_report
 /// Commit votes of leg 0 never arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_a_shortfall_of_lost_votes() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, sidecars, _) = sidecar_fixture();
     sidecars.cut_leg("commit-vote", 0, 2..4);
     let (verified, rejected) =
@@ -1618,6 +1634,7 @@ async fn private_settlement_commit_does_not_repeat_a_shortfall_of_lost_votes() {
 /// a phase rejection that the votes and refusals together could have outweighed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_a_typed_admission_refusal() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, sidecars, _) = sidecar_fixture();
     // Availability completes first; every promotion is lost.
     sidecars.cut("promotion", 0..4);
@@ -1702,11 +1719,13 @@ async fn assert_sibling_failure_vetoes_the_repeat(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_a_later_busy_leg() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Busy).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_an_earlier_busy_leg() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     assert_sibling_failure_vetoes_the_repeat(1, 0, SiblingFailure::Busy).await;
 }
 
@@ -1714,12 +1733,14 @@ async fn private_settlement_commit_does_not_repeat_beside_an_earlier_busy_leg() 
 /// still veto the repeat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_a_later_leg_with_lost_votes() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Lost).await;
 }
 
 /// A control: the earlier leg's lost votes decide, and that error never qualified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_an_earlier_leg_with_lost_votes() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     assert_sibling_failure_vetoes_the_repeat(1, 0, SiblingFailure::Lost).await;
 }
 
@@ -1728,11 +1749,13 @@ async fn private_settlement_commit_does_not_repeat_beside_an_earlier_leg_with_lo
 /// resumes its panic instead, as the leg fan-out's own tests show.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_does_not_repeat_beside_a_later_panicked_leg_worker() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Panicked).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_prepare_resume_reuses_a_completed_leg_after_its_window_closed() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, sidecars, _) = sidecar_fixture();
     // Leg 0 completes Prepare on all four members; the coordinator stops before any leg-1
     // QC handoff arrives.
@@ -1802,6 +1825,7 @@ async fn private_settlement_prepare_resume_reuses_a_completed_leg_after_its_wind
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_cold_reopen_before_prepare_finds_a_peer_settlement() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, open_peer, transport, sidecars, _) = sidecar_fixture_with_peer();
     // This coordinator stops after durable availability, before any promotion arrives.
     sidecars.cut("promotion", 0..4);
@@ -1844,6 +1868,7 @@ async fn private_settlement_cold_reopen_before_prepare_finds_a_peer_settlement()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_repairs_a_missed_prepare_handoff_after_prepare_completed() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     for past_prepare_deadline in [false, true] {
         let (open, transport, sidecars, _) = sidecar_fixture();
         // Member 3 of each committee staged and voted but missed the Prepare QC handoff, and
@@ -1906,6 +1931,7 @@ async fn private_settlement_commit_repairs_a_missed_prepare_handoff_after_prepar
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_commit_resume_reuses_a_completed_leg_after_its_window_closed() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     // Leg 0's Commit QC reaches all four members, or only two, before the coordinator stops;
     // no leg-1 Commit QC handoff arrives. The read-only probe accepts leg 0 either way.
     for holders in [4_usize, 2] {
@@ -2102,6 +2128,7 @@ fn assert_withheld_leg_settled(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_resume_keeps_a_leg_its_probe_verified_after_a_reporter_withholds() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     for phase in [
         PrivateSettlementPhaseV1::Prepare,
         PrivateSettlementPhaseV1::Commit,
@@ -2163,11 +2190,13 @@ async fn recover_then_run_on_one_handle(phase: PrivateSettlementPhaseV1) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_recover_then_run_on_one_handle_keeps_a_prepare_leg_it_verified() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     recover_then_run_on_one_handle(PrivateSettlementPhaseV1::Prepare).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_recover_then_run_on_one_handle_keeps_a_commit_leg_it_verified() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     recover_then_run_on_one_handle(PrivateSettlementPhaseV1::Commit).await;
 }
 
@@ -2203,27 +2232,32 @@ async fn retry_after_a_sibling_failed(phase: PrivateSettlementPhaseV1, failing: 
 // restart-safe read before its vote fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_retry_keeps_a_prepare_leg_verified_before_its_sibling_read_failed() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Prepare, "recover").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_retry_keeps_a_prepare_leg_verified_before_its_sibling_vote_failed() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Prepare, "prepare-vote").await;
 }
 
 // Every read of leg 1 fails: the Commit probe itself fails beside leg 0's accepted read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_retry_keeps_a_commit_leg_verified_before_its_sibling_read_failed() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Commit, "recover").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_retry_keeps_a_commit_leg_verified_before_its_sibling_vote_failed() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Commit, "commit-vote").await;
 }
 
 #[test]
 fn private_settlement_fresh_commit_collectors_repair_a_missed_prepare_handoff() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     // The public fresh leg collector and the fresh bundle collector, before and past the
     // Prepare deadline.
     for (bundle, past_prepare_deadline) in
@@ -2357,6 +2391,7 @@ fn private_settlement_prepare_recovery_reports_a_certificate_only_with_quorum_cu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_carried_prepare_leg_still_meets_the_register_window_at_signing() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     // Admission's continuation reservation for this fixture's Register, read from a settlement
     // of the same request over an independent fixture: carrier sizes do not depend on the run.
     let reserved = {

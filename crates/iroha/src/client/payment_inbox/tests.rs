@@ -1,5 +1,6 @@
 //! Durable credit, uncertain publication and idempotent notification controls.
 
+use crate::workflow::file_test::FILE_TESTS;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::*;
@@ -66,6 +67,7 @@ impl WorkflowStorage for InterruptedStorage {
 
 #[test]
 fn customer_credit_and_outbox_survive_restart_without_a_second_credit() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let proof = receipt();
     let bucket = destination(&proof);
@@ -136,6 +138,7 @@ fn customer_credit_and_outbox_survive_restart_without_a_second_credit() {
 
 #[test]
 fn customer_credit_reconciles_uncertain_write_and_notification_acknowledgement() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     for failure in [1, 2] {
         let root = tempfile::tempdir().unwrap();
         let storage = Arc::new(InterruptedStorage {
@@ -184,6 +187,7 @@ fn customer_credit_reconciles_uncertain_write_and_notification_acknowledgement()
 
 #[test]
 fn customer_credit_rejects_changed_mapping_wrong_bucket_and_corrupt_storage() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     assert!(matches!(
         PaymentInbox::new(Arc::new(MemoryWorkflowStorage::default())),
         Err(PaymentInboxError::NonDurableStorage)
@@ -257,6 +261,7 @@ fn customer_credit_rejects_changed_mapping_wrong_bucket_and_corrupt_storage() {
 
 #[test]
 fn independent_inbox_instances_publish_one_credit_under_concurrent_delivery() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let proof = Arc::new(receipt());
     let barrier = Arc::new(std::sync::Barrier::new(8));

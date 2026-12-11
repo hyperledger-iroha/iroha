@@ -119,6 +119,9 @@ tempfile = { workspace = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 rustls = { workspace = true, features = ["tls12"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1.4", features = ["process"] }
+
 [[example]]
 name = "parliament_ballot_wallet"
 test = true

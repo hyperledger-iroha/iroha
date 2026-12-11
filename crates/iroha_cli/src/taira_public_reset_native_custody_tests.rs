@@ -2,6 +2,10 @@
 
 use super::*;
 use clap::Parser as _;
+#[cfg(unix)]
+use std::sync::LazyLock;
+#[cfg(unix)]
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 #[test]
 fn initializer_requires_both_independent_pins_and_has_no_custody_or_image_override() {
@@ -40,16 +44,29 @@ fn initializer_requires_both_independent_pins_and_has_no_custody_or_image_overri
 }
 
 #[cfg(unix)]
+static FIXTURE_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+    // Each fixture pins two independent inputs and the custody tree. Allow 64
+    // descriptors per fixture and leave half the process limit for other tests.
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(usize::MAX);
+    Semaphore::new((limit / 2 / 64).max(1))
+});
+
+#[cfg(unix)]
 struct Fixture {
     temporary: tempfile::TempDir,
     account: NativeAccount,
     image: PathBuf,
     args: InitializeNativeEdgeCustody,
+    _slot: SemaphorePermit<'static>,
 }
 
 #[cfg(unix)]
 impl Fixture {
     fn new() -> Self {
+        let slot = FIXTURE_SLOTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().unwrap();
         let base = temporary.path().canonicalize().unwrap();
         let home = base.join("home");
@@ -109,6 +126,7 @@ impl Fixture {
             account,
             image,
             args,
+            _slot: slot,
         }
     }
 
@@ -242,6 +260,48 @@ fn dispatcher_copy_refuses_existing_empty_or_nonempty_child_without_append_or_ch
         );
         assert!(!fixture.root().exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn bootstrap_and_replay_fit_64_descriptors() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    // Change the process limit only in an isolated copy of this test, after loading.
+    const CHILD: &str = "IROHA_NATIVE_CUSTODY_LIMIT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "taira_public_reset::host::native_edge::native_custody::tests::bootstrap_and_replay_fit_64_descriptors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = Some(limit.current.unwrap_or(64).min(64));
+    setrlimit(Resource::Nofile, limit).unwrap();
+    assert_eq!(getrlimit(Resource::Nofile).current, limit.current);
+
+    // Exercise a deep custody tree even on hosts with a short temporary path.
+    let mut fixture = Fixture::new();
+    fixture.account.home.push("nested/operator/fixture/home");
+    let first = fixture.initialize().unwrap();
+    let replay = fixture.initialize().unwrap();
+    assert_eq!(first.outcome, "initialized");
+    assert_eq!(replay.outcome, "already_initialized");
+    assert_eq!(first.dispatcher, replay.dispatcher);
+    assert_eq!(first.guard, replay.guard);
+    assert_eq!(first.trusted_public_key, replay.trusted_public_key);
 }
 
 #[cfg(unix)]

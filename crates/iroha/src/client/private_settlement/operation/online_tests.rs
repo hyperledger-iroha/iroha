@@ -1,6 +1,7 @@
 //! Full journal restart with real signatures/QCs and synthetic execution over owned transports.
 
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use crate::{
     http::{HttpTransport, Response, StatusCode, TransportFuture, TransportRequest},
     http_default::DefaultHttpTransport,
@@ -53,6 +54,7 @@ impl SettlementPhases for FailingPhases {
 
 #[tokio::test]
 async fn private_settlement_phase_preserves_original_typed_error_without_journaling_it() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let native = NativeFinalityFixture::start("private-settlement-original-phase-error");
     let mut client = client_with_base_url(base_url());
     client.network_id = native.network_id();
@@ -593,11 +595,13 @@ async fn restart_operation(defer_registration_observation: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_operation_restarts_exact_checkpoint_and_recovers_lost_response_at_final_tip()
  {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     restart_operation(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_unresolved_signed_register_reopens_from_original_file_journal() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     restart_operation(true).await;
 }
 
@@ -610,6 +614,7 @@ fn interrupted_options() -> PrivateSettlementRunOptions {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_abort_reopens_lost_register_and_abort_responses_once() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, phases) = restart_fixture(4, true, false);
     let options = interrupted_options();
     let reason = PrivateSettlementAbortReasonV1::ParticipantRejected;
@@ -688,6 +693,7 @@ async fn private_settlement_abort_reopens_lost_register_and_abort_responses_once
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_an_outstanding_finalize_excludes_abort_until_verified_expiry() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let expiry = 3;
     let (open, transport, _) = restart_fixture(expiry, false, false);
     transport.0.lock().unwrap().hold_finalize = true;
@@ -765,6 +771,7 @@ fn advance_tip(transport: &Transport, height: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_expiry_walk_resumes_after_each_read_budget_before_prepare_quorum() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let expiry = 4;
     let (open, transport, _) = restart_fixture(expiry, false, true);
     let options = interrupted_options();
@@ -805,6 +812,7 @@ async fn private_settlement_expiry_walk_resumes_after_each_read_budget_before_pr
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_never_registered_expiry_requires_finality_strictly_past_expiry() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let expiry = 4;
     let ordinary = PrivateSettlementAbortReasonV1::ParticipantRejected;
     let expired = PrivateSettlementAbortReasonV1::Expired;
@@ -862,6 +870,7 @@ async fn private_settlement_never_registered_expiry_requires_finality_strictly_p
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_register_resumed_one_height_before_expiry_keeps_expired_close_out() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let expiry = 4;
     let expired = PrivateSettlementAbortReasonV1::Expired;
     let options = interrupted_options();
@@ -921,6 +930,7 @@ async fn private_settlement_register_resumed_one_height_before_expiry_keeps_expi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_register_signing_applies_the_admission_carrier_reservation() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, phases) = restart_fixture(100, false, false);
     let operation = open();
     let binding = AccountWorkflowContext::new(operation.driver.account.clone())
@@ -987,6 +997,7 @@ async fn private_settlement_register_signing_applies_the_admission_carrier_reser
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_journaled_register_payload_rechecks_the_window_before_signing() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let expiry = 4;
     let expired = PrivateSettlementAbortReasonV1::Expired;
     let options = interrupted_options();
@@ -1068,6 +1079,7 @@ async fn private_settlement_journaled_register_payload_rechecks_the_window_befor
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_expired_close_out_is_bounded_by_cleanup_not_the_register_limit() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let expiry = 4;
     let expired = PrivateSettlementAbortReasonV1::Expired;
     let options = interrupted_options();
@@ -1145,6 +1157,7 @@ async fn private_settlement_expired_close_out_is_bounded_by_cleanup_not_the_regi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_ambiguous_register_cannot_authorize_expired_abort() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, _) = restart_fixture(3, true, false);
     let options = interrupted_options();
     assert!(open().run(&options).await.is_err());
@@ -1162,6 +1175,7 @@ async fn private_settlement_ambiguous_register_cannot_authorize_expired_abort() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_ordinary_abort_after_verified_finalize_rejection_checks_known_boundary()
 {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let expiry = 5;
     let reason = PrivateSettlementAbortReasonV1::ParticipantRejected;
     let options = interrupted_options();
@@ -1196,6 +1210,7 @@ async fn private_settlement_ordinary_abort_after_verified_finalize_rejection_che
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_rejected_ordinary_abort_recovers_only_the_lost_expired_child() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let expiry = 3;
     let (open, transport, _) = restart_fixture(expiry, true, false);
     let options = interrupted_options();
@@ -1243,6 +1258,7 @@ async fn private_settlement_rejected_ordinary_abort_recovers_only_the_lost_expir
 
 #[tokio::test]
 async fn private_settlement_prepared_admission_is_typed_and_bounds_freshly_signed_retries() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     use crate::client::evidence_http_tests::{
         SnapshotStore, mark_data_model_compatible, respond_with, with_mock_http,
     };
@@ -1340,6 +1356,7 @@ async fn private_settlement_prepared_admission_is_typed_and_bounds_freshly_signe
 
 #[tokio::test]
 async fn private_settlement_ingress_refusal_cannot_replay_or_disown_a_forwarded_register() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (open, transport, _) = restart_fixture(100, true, false);
     transport.0.lock().unwrap().shed_forwarded_register = true;
     let operation = open();

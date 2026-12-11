@@ -511,6 +511,7 @@ impl WorkflowStorage for FileWorkflowStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflow::file_test::FILE_TESTS;
 
     fn id(byte: u8) -> WorkflowId {
         WorkflowId::from_bytes([byte; 32])
@@ -582,6 +583,7 @@ mod tests {
 
     #[test]
     fn file_storage_is_durable_private_and_survives_reopening() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().expect("temporary directory");
         let path = temporary.path().join("journals");
         let storage = FileWorkflowStorage::open_or_create(&path).expect("open");
@@ -650,6 +652,7 @@ mod tests {
 
     #[test]
     fn private_fixture_preserves_native_policy_and_refuses_existing_original() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().expect("temporary directory");
         let directory = PrivateDirectory::open_or_create(temporary.path().join("fixtures"))
             .expect("create private fixture parent");
@@ -671,6 +674,7 @@ mod tests {
 
     #[test]
     fn a_journal_file_above_the_record_bound_is_oversized_not_unreadable() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().expect("temporary directory");
         let path = temporary.path().join("journals");
         let storage = FileWorkflowStorage::open_or_create(&path).expect("open");
@@ -716,6 +720,7 @@ mod tests {
 
     #[test]
     fn staging_files_of_an_interrupted_publish_are_removed_before_the_next_store() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().expect("temporary directory");
         let path = temporary.path().join("journals");
         let storage = FileWorkflowStorage::open_or_create(&path).expect("open");
@@ -771,6 +776,7 @@ mod tests {
 
     #[test]
     fn a_file_the_store_did_not_create_is_refused_and_nothing_is_removed() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().expect("temporary directory");
         let path = temporary.path().join("journals");
         let storage = FileWorkflowStorage::open_or_create(&path).expect("open");
@@ -809,6 +815,7 @@ mod tests {
 
     #[test]
     fn file_runner_lease_excludes_a_second_store_on_the_same_directory() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().expect("temporary directory");
         let path = temporary.path().join("journals");
         let first = FileWorkflowStorage::open_or_create(&path).expect("open");
@@ -835,6 +842,7 @@ mod tests {
 
     #[test]
     fn original_journal_read_distinguishes_initial_absence_from_late_io_failure() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let (_temporary, directory) = journal_reader_fixture();
         assert_eq!(
             FileWorkflowStorage::read_journal(
@@ -885,6 +893,7 @@ mod tests {
 
     #[test]
     fn original_journal_read_refuses_extent_changes_before_and_after_read() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         for after_read in [false, true] {
             let (_temporary, directory) = journal_reader_fixture();
             directory
@@ -924,6 +933,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn original_journal_read_refuses_late_absence_and_equal_byte_substitution() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         for after_read in [false, true] {
             for substitute in [false, true] {
                 let (_temporary, directory) = journal_reader_fixture();
@@ -977,6 +987,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn missing_workflow_under_displaced_root_is_unavailable_not_absent() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().expect("temporary directory");
         let path = temporary.path().join("journals");
         let saved = temporary.path().join("original-journals");
@@ -992,6 +1003,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn original_journal_read_pins_native_name_through_both_read_boundaries() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         for after_read in [false, true] {
             let (_temporary, directory) = journal_reader_fixture();
             directory
@@ -1030,6 +1042,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn file_runner_lease_retains_native_ancestry_after_all_stores_drop() {
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
         let temporary = tempfile::tempdir().expect("temporary directory");
         let path = temporary.path().join("journals");
         let saved_root = temporary.path().join("saved-root");

@@ -1100,6 +1100,21 @@ impl PrivateDirectory {
         })
     }
 
+    /// Retain a regular child for reading under this directory's private ancestry.
+    ///
+    /// The child may be readable or executable by others. Only the file uses regular
+    /// source permissions. Every shared directory handle keeps its original policy.
+    ///
+    /// # Errors
+    /// Refuses invalid names, links, unsafe ownership or writes, changed custody and I/O errors.
+    pub fn open_retained_regular(&self, name: impl AsRef<OsStr>) -> io::Result<RetainedFile> {
+        Ok(RetainedFile {
+            inner: self
+                .inner
+                .open_retained(checked_name(name.as_ref())?, false, false)?,
+        })
+    }
+
     /// Publish this exact completed directory under an absent sibling name.
     ///
     /// Callers must validate and sync the complete tree first and drop all retained descendants.

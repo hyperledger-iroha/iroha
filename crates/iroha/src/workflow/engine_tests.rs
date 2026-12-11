@@ -1,5 +1,6 @@
 //! Engine tests that need more than the shared scenarios: durable files, custody, observers.
 
+use crate::workflow::file_test::FILE_TESTS;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -247,6 +248,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[test]
 fn a_secret_held_by_the_driver_never_reaches_the_durable_journal() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let temporary = tempfile::tempdir().expect("temporary directory");
     let directory = temporary.path().join("journals");
     let storage: Arc<dyn WorkflowStorage> =
@@ -314,6 +316,7 @@ fn a_secret_held_by_the_driver_never_reaches_the_durable_journal() {
 
 #[test]
 fn a_file_backed_workflow_resumes_in_a_new_process_without_resubmitting() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let temporary = tempfile::tempdir().expect("temporary directory");
     let directory = temporary.path().join("journals");
     let driver = CustodyDriver {

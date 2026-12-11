@@ -1,6 +1,7 @@
 //! Actual private-file custody over native-certified synthetic execution fixtures.
 //! These tests grant no monetary outcome; the observer must verify exact effects before pinning.
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
 
 fn binding(
@@ -37,6 +38,7 @@ fn prefix(native: &NativeFinalityFixture, target: u64) -> PendingFinalityRecord 
 
 #[test]
 fn pending_finality_fixed_slots_reopen_atomically_and_refuse_stale_cas() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("finality");
     let mut native = NativeFinalityFixture::new();
@@ -102,6 +104,7 @@ fn pending_finality_fixed_slots_reopen_atomically_and_refuse_stale_cas() {
 
 #[test]
 fn pending_finality_custody_binds_key_workflow_request_and_independent_root() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("finality");
     let native = NativeFinalityFixture::new();
@@ -179,6 +182,7 @@ fn pending_finality_custody_binds_key_workflow_request_and_independent_root() {
 
 #[test]
 fn pending_finality_aggregate_cap_refuses_before_publication_without_deleting_originals() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("finality");
     let native = NativeFinalityFixture::new();
@@ -224,6 +228,7 @@ fn pending_finality_aggregate_cap_refuses_before_publication_without_deleting_or
 
 #[test]
 fn pending_finality_lookup_shape_and_original_interprocess_lock_are_enforced() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let native = NativeFinalityFixture::new();
     let owner = Arc::new(
@@ -270,6 +275,7 @@ fn pending_finality_lookup_shape_and_original_interprocess_lock_are_enforced() {
 
 #[test]
 fn pending_finality_prefix_retains_authenticated_genesis_without_granting_a_phase_pin() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let native = NativeFinalityFixture::start("pending-finality-genesis");
     let owner = Arc::new(

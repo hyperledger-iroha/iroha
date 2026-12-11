@@ -7,6 +7,9 @@ network policy, process signalling or persistent PID authority.
 - `PrivateDirectory` requires current-user private custody. `OwnerDirectory`
   admits reader-shared project directories while refusing foreign mutation.
   Both retain ancestor authority and create private files/directories.
+  `PrivateDirectory::open_retained_regular` shares that private ancestry when
+  reading a regular file such as a mode `0755` executable. Private files use
+  `open_retained_private` to enforce owner-only access on the file too.
   `OwnerDirectory::open_private_child` and its optional form share the original
   ancestor handles while enforcing private child custody. Optional admission
   accepts absence only at the first native child open.

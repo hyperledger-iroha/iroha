@@ -2,6 +2,7 @@
 //! Execution outputs are synthetic; live monetary qualification remains in integration tests.
 
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     block::{
@@ -148,6 +149,7 @@ fn next_payment(
 
 #[tokio::test]
 async fn cold_pending_payment_beyond_one_read_allowance_resumes_without_a_new_carrier() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (mut native, mut request, mut transaction, mut source) = fixture(false);
     for _ in 3..=70 {
         (request, transaction, source) = next_payment(&mut native, &request, &source);
@@ -216,6 +218,7 @@ async fn cold_pending_payment_beyond_one_read_allowance_resumes_without_a_new_ca
 
 #[tokio::test]
 async fn sequential_payments_share_original_prefix_and_retire_only_local_history() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (mut native, first_request, first_tx, first_source) = fixture(false);
     let session = session(&native, 3);
     assert!(
@@ -373,6 +376,7 @@ impl PaymentSource for GatedSource {
 
 #[tokio::test]
 async fn concurrent_operations_serialize_original_catch_up_and_keep_separate_read_budgets() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (mut native, request, transaction, source) = fixture(false);
     let (next_request, next_tx, next_source) = next_payment(&mut native, &request, &source);
     let session = session(&native, 3);
@@ -425,6 +429,7 @@ async fn concurrent_operations_serialize_original_catch_up_and_keep_separate_rea
 
 #[tokio::test]
 async fn cancelled_observation_keeps_authenticated_prefix_and_resumes_original_carrier() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     let session = session(&native, 3);
     let root = tempfile::tempdir().unwrap();
@@ -494,6 +499,7 @@ impl WorkflowStorage for UnusedStorage {
 
 #[test]
 fn session_rejects_invalid_capacity_and_foreign_root_network_chain_or_payer_before_storage() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let (native, request, transaction, _) = fixture(false);
     for capacity in 1..3 {
         assert!(matches!(
@@ -558,6 +564,7 @@ fn session_rejects_invalid_capacity_and_foreign_root_network_chain_or_payer_befo
 
 #[tokio::test]
 async fn unresolved_payment_keeps_original_durable_progress_after_shared_cache_pruning() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (mut native, request, transaction, source) = fixture(false);
     let session = session(&native, 3);
     let root = tempfile::tempdir().unwrap();
@@ -678,6 +685,7 @@ impl PaymentSource for ChangedLocatorSource {
 
 #[tokio::test]
 async fn corrected_lower_payment_locator_replays_original_genesis_after_cold_restart() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (mut native, request, transaction, original) = fixture(false);
     let original_locator = original.locator;
     let mut latest_request = request.clone();
@@ -732,6 +740,7 @@ async fn corrected_lower_payment_locator_replays_original_genesis_after_cold_res
 
 #[tokio::test]
 async fn refused_pending_publication_does_not_advance_shared_cache_and_same_original_retries() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     let selected = session(&native, 3);
     let refusing = Arc::new(ChangedLocatorSource {
@@ -771,6 +780,7 @@ async fn refused_pending_publication_does_not_advance_shared_cache_and_same_orig
 
 #[tokio::test]
 async fn unrelated_authenticated_carrier_pin_refuses_even_with_original_success_pin() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     use super::super::finality_custody::{
         PendingBusinessPin, PendingCarrierPin, PendingFinalityRecord,
     };

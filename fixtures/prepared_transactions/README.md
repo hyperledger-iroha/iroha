@@ -14,6 +14,13 @@ the decoded 32 bytes of `receipt.plan_hash`, encoded as lowercase hexadecimal
 (the JSON hash literal itself is not the binding value); its deadline cannot exceed `receipt.body.valid_until_ms`.
 The faucet semantic hash uses the existing domain-separated canonical claim hash.
 Signed creation time plus positive TTL cannot exceed the binding deadline.
+
+Both prepared transactions use the complete fixed-V1 `SignedTransaction` wire.
+The fourth field is the required
+[authority witness](../../specs/account_id_commitment.md#52-transactions).
+The wire SHA-256 and signed server transcript cover the witness. The
+transaction identifier depends only on the payload.
+
 Current onboarding and faucet transactions bind `Ordinary` admission. Preparation
 requires one authoritative route, and submission revalidates that route before
 durable queue custody. A pending receipt never claims committed execution.

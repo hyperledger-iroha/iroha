@@ -2,6 +2,7 @@
 
 use super::super::super::tests::{bundle, checkpoint, prepared};
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use crate::{
     client::evidence_http_tests::{base_url, client_with_base_url, with_mock_http},
     http::Response,
@@ -253,6 +254,7 @@ async fn found(
 
 #[tokio::test]
 async fn cold_prefix_exceeds_one_call_budget_and_keeps_register_beyond_retention() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = Fixture::new(70);
     let ledger = fixture.reopen();
     ledger.begin_call(64).unwrap();
@@ -312,6 +314,7 @@ async fn cold_prefix_exceeds_one_call_budget_and_keeps_register_beyond_retention
 
 #[tokio::test]
 async fn corrected_earlier_locator_resets_pending_prefix_under_original_genesis() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = Fixture::new(7);
     let ledger = fixture.reopen();
     ledger.begin_call(8).unwrap();
@@ -358,6 +361,7 @@ async fn corrected_earlier_locator_resets_pending_prefix_under_original_genesis(
 
 #[tokio::test]
 async fn rejected_later_or_same_block_carrier_preserves_original_success() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     for rejected_first in [false, true] {
         let fixture = Fixture::new(3);
         let ledger = fixture.reopen();
@@ -430,6 +434,7 @@ async fn rejected_later_or_same_block_carrier_preserves_original_success() {
 
 #[tokio::test]
 async fn substituted_saved_phase_pin_refuses_even_when_other_slot_answers() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = Fixture::new(3);
     let ledger = fixture.reopen();
     ledger.begin_call(3).unwrap();
@@ -454,6 +459,7 @@ async fn substituted_saved_phase_pin_refuses_even_when_other_slot_answers() {
 
 #[tokio::test]
 async fn ordinary_fee_guard_cannot_authorize_expiry_without_finality() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = Fixture::new(3);
     let ledger = fixture.reopen();
     let mut saved = ledger.finality.load().unwrap();
@@ -478,6 +484,7 @@ async fn ordinary_fee_guard_cannot_authorize_expiry_without_finality() {
 
 #[tokio::test]
 async fn publication_capacity_refusal_does_not_install_unpublished_progress() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = Fixture::new(3);
     let ledger = fixture.ledger(1);
     ledger.begin_call(3).unwrap();
@@ -505,6 +512,7 @@ async fn publication_capacity_refusal_does_not_install_unpublished_progress() {
 
 #[tokio::test]
 async fn recovered_success_retains_valid_alternate_prepare_quorum_across_restart() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = Fixture::with_prepare_quorum(3, true);
     let ledger = fixture.reopen();
     ledger.begin_call(3).unwrap();
@@ -535,6 +543,7 @@ async fn recovered_success_retains_valid_alternate_prepare_quorum_across_restart
 
 #[tokio::test]
 async fn prepared_local_carrier_limit_preserves_original_custody_and_phase_lease() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = Fixture::new(3);
     let restricted = PrivateSettlementRequest::new(
         fixture.request.0.materials.clone(),
@@ -788,6 +797,7 @@ impl AbortFixture {
 #[tokio::test]
 async fn aborted_final_tip_before_prepare_recovers_after_cold_reopen_without_phase_or_new_traffic()
 {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let mut fixture = AbortFixture::new(false, None);
     fixture.journal.sequence = 1;
     let storage = fixture.storage();
@@ -857,6 +867,7 @@ async fn aborted_final_tip_before_prepare_recovers_after_cold_reopen_without_pha
 
 #[tokio::test]
 async fn forged_abort_height_and_included_rejection_never_create_abort_authority() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let rejected = AbortFixture::new(true, None);
     let ledger = rejected.ledger(false);
     ledger.begin_call(4).unwrap();
@@ -894,6 +905,7 @@ async fn forged_abort_height_and_included_rejection_never_create_abort_authority
 
 #[tokio::test]
 async fn abort_terminal_is_immutable_while_exact_later_rejected_finalize_survives_restart() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = AbortFixture::new(false, Some(true));
     let ledger = fixture.ledger(true);
     ledger.begin_call(3).unwrap();
@@ -945,6 +957,7 @@ async fn abort_terminal_is_immutable_while_exact_later_rejected_finalize_survive
 
 #[tokio::test]
 async fn conflicting_applied_terminal_or_substituted_terminal_kind_is_refused() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = AbortFixture::new(false, Some(false));
     let ledger = fixture.ledger(true);
     ledger.begin_call(3).unwrap();

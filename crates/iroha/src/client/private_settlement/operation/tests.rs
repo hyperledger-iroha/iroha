@@ -2,6 +2,7 @@
 //! These fixtures do not claim proof generation, World execution or live-network qualification.
 
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use crate::{
     client::evidence_http_tests::{base_url, client_with_base_url},
     workflow::{FileWorkflowStorage, RoundInputV1},
@@ -337,6 +338,7 @@ fn certified_instructions(
 #[test]
 fn private_settlement_certificate_checkpoint_is_exact_durable_and_contains_no_restricted_artifact()
 {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let client = client_with_base_url(base_url());
     let (request, certificates) = prepared(&client);
     request.plan().validate().unwrap();
@@ -508,6 +510,7 @@ fn private_settlement_verified_receipt_requires_successful_exact_final_tip_execu
 
 #[tokio::test]
 async fn private_settlement_receipt_locator_recovers_only_successful_matching_finalization() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     use crate::{client::evidence_http_tests::with_mock_http, http::Response};
 
     for rejected in [false, true] {
@@ -667,6 +670,7 @@ fn guarded_signer(
 }
 #[tokio::test]
 async fn private_settlement_restored_unsigned_substitution_never_reaches_signer() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let native = NativeFinalityFixture::start("private-settlement-restored-unsigned");
     let mut client = client_with_base_url(base_url());
     client.network_id = native.network_id();
@@ -1076,6 +1080,7 @@ fn private_settlement_returned_replica_rehydrates_exact_original_material_withou
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_cancelled_phase_retains_shared_dispatch_capacity() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     use crate::client::evidence_http_tests::with_mock_http;
     let native = NativeFinalityFixture::start("private-settlement-cancelled-phase");
     let mut client = client_with_base_url(base_url());

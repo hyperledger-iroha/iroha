@@ -1,6 +1,7 @@
 //! Genuine finality QCs over explicit synthetic outcomes; no World execution claim.
 
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 
 #[test]
 fn verified_abort_requires_successful_original_execution_at_the_final_tip() {
@@ -107,6 +108,7 @@ fn verified_abort_rejects_composite_success_and_a_finalize_receipt() {
 
 #[tokio::test]
 async fn private_settlement_abort_signer_binds_the_durable_reason_and_original_manifest() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let native = NativeFinalityFixture::start("private-settlement-abort-signer");
     let mut client = client_with_base_url(base_url());
     client.network_id = native.network_id();

@@ -4202,6 +4202,7 @@ dependencies = [
  "rand 0.10.3",
  "rcgen",
  "reqwest",
+ "rustix 1.1.6",
  "rustls",
  "sha2 0.11.1",
  "sorafs_manifest",

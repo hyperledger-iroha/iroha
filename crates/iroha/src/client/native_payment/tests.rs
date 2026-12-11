@@ -3,6 +3,7 @@
 
 use super::observation::{CarrierLocation, PaymentLocator, PaymentProof};
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use crate::workflow::{
     CommittedOutcome, DispatchOutcome, FileWorkflowStorage, SignedStepTransaction,
     TransactionIdentityV1, WorkflowBindingV1, WorkflowLedger, WorkflowRunnerLease,
@@ -307,6 +308,7 @@ fn store_carrier_journal(
 
 #[test]
 fn native_payment_canonical_journal_substitution_never_reaches_the_signer() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     use iroha_data_model::{
         isi::{InstructionBox, Log},
         level::Level,
@@ -398,6 +400,7 @@ fn native_payment_canonical_journal_substitution_never_reaches_the_signer() {
 
 #[test]
 fn native_payment_canonical_signed_substitution_never_reaches_transport() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::isi::InstructionBox;
 
@@ -539,6 +542,7 @@ fn native_payment_request_requires_one_global_movement_from_its_namespace_owner(
 
 #[tokio::test]
 async fn native_payment_final_tip_receipt_survives_restart_without_dispatch() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     let root = tempfile::tempdir().unwrap();
     let storage =
@@ -609,6 +613,7 @@ fn only_the_exact_parallel_query_refusal_is_retryable() {
 
 #[tokio::test]
 async fn business_lookup_waits_out_parallel_query_refusals_within_its_deadline() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     source.visible.store(true, Ordering::Relaxed);
     source.capacity_refusals.store(2, Ordering::Relaxed);
@@ -637,6 +642,7 @@ async fn business_lookup_waits_out_parallel_query_refusals_within_its_deadline()
 
 #[tokio::test]
 async fn business_lookup_returns_the_refusal_when_its_deadline_cannot_wait() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     source.visible.store(true, Ordering::Relaxed);
     source.capacity_refusals.store(2, Ordering::Relaxed);
@@ -666,6 +672,7 @@ fn operation_for_restart(
 
 #[tokio::test]
 async fn native_payment_rejected_inclusion_and_status_only_expiry_never_complete_business() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(true);
     let root = tempfile::tempdir().unwrap();
     let (operation, _) = operation(
@@ -716,6 +723,7 @@ async fn native_payment_rejected_inclusion_and_status_only_expiry_never_complete
 
 #[tokio::test]
 async fn native_payment_preserves_resource_error_and_resumes_exact_carrier() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     source.fail_read.store(true, Ordering::Relaxed);
     let root = tempfile::tempdir().unwrap();
@@ -750,6 +758,7 @@ async fn native_payment_preserves_resource_error_and_resumes_exact_carrier() {
 
 #[tokio::test]
 async fn native_payment_original_recovery_binds_intent_fees_and_stored_completion() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     source.visible.store(true, Ordering::Relaxed);
     let root = tempfile::tempdir().unwrap();
@@ -887,6 +896,7 @@ impl WorkflowStorage for CompletionInterruptedStorage {
 
 #[tokio::test]
 async fn native_payment_recovers_uncertain_completion_write_without_second_dispatch() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(CompletionInterruptedStorage {
@@ -925,6 +935,7 @@ async fn native_payment_recovers_uncertain_completion_write_without_second_dispa
 
 #[tokio::test]
 async fn native_payment_rejected_retry_recovers_original_without_relabeling_carrier() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
         block::{BlockSignatures, builder::BlockBuilder},
@@ -1009,6 +1020,7 @@ async fn native_payment_rejected_retry_recovers_original_without_relabeling_carr
 
 #[tokio::test]
 async fn native_payment_changed_terms_never_dispatch() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     source.visible.store(true, Ordering::Relaxed);
     let mut changed = request.intent.clone();
@@ -1036,11 +1048,13 @@ async fn native_payment_changed_terms_never_dispatch() {
 
 #[tokio::test]
 async fn native_payment_fresh_gateway_unknown_resume_requires_submission_authorization() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     assert_fresh_gateway_requires_submission_authorization(false).await;
 }
 
 #[tokio::test]
 async fn native_payment_fresh_gateway_rejected_resume_requires_submission_authorization() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     assert_fresh_gateway_requires_submission_authorization(true).await;
 }
 
@@ -1083,6 +1097,7 @@ async fn assert_fresh_gateway_requires_submission_authorization(rejected: bool) 
 
 #[tokio::test]
 async fn native_payment_unsigned_resume_preserves_journal_without_signing_or_building() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     let root = tempfile::tempdir().unwrap();
     let storage =
@@ -1145,6 +1160,7 @@ async fn native_payment_unsigned_resume_preserves_journal_without_signing_or_bui
 
 #[tokio::test]
 async fn native_payment_signed_resume_dispatches_only_original_bytes_without_signing() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     let root = tempfile::tempdir().unwrap();
     let storage =
@@ -1176,6 +1192,7 @@ async fn native_payment_signed_resume_dispatches_only_original_bytes_without_sig
 
 #[tokio::test]
 async fn native_payment_unknown_resume_reconciles_before_exact_byte_retransmission() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(false);
     let mut source = Arc::try_unwrap(source).ok().unwrap();
     source.carrier_height = None;
@@ -1232,6 +1249,7 @@ async fn native_payment_unknown_resume_reconciles_before_exact_byte_retransmissi
 
 #[tokio::test]
 async fn native_payment_rejected_resume_ignores_new_identity_authorization_options() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     let (native, request, transaction, source) = fixture(true);
     let root = tempfile::tempdir().unwrap();
     let storage =

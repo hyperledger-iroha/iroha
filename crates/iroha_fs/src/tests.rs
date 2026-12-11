@@ -1255,11 +1255,12 @@ fn retained_child_readers_fit_native_descriptor_limit() {
     }
     let mut retained = Vec::new();
     for index in 0..32 {
-        retained.push(
-            nested
-                .open_retained_private(format!("journal-{index}"))
-                .unwrap(),
-        );
+        let name = format!("journal-{index}");
+        retained.push(if index % 2 == 0 {
+            nested.open_retained_private(name).unwrap()
+        } else {
+            nested.open_retained_regular(name).unwrap()
+        });
     }
     let path = nested.path().to_path_buf();
     drop(nested);
@@ -1305,11 +1306,13 @@ fn retained_child_readers_refuse_replaced_ancestor_and_foreign_child() {
     let reader = ReaderDirectory::open(child.path()).unwrap();
     let files = [
         child.open_retained_private("record").unwrap(),
+        child.open_retained_regular("record").unwrap(),
         reader.open_retained_private("record").unwrap(),
         reader.open_retained_regular("record").unwrap(),
     ];
     for bad in ["../record", "a/record", "", ".", ".."] {
         assert!(child.open_retained_private(bad).is_err());
+        assert!(child.open_retained_regular(bad).is_err());
         assert!(reader.open_retained_private(bad).is_err());
         assert!(reader.open_retained_regular(bad).is_err());
     }
@@ -1332,7 +1335,27 @@ fn retained_child_readers_refuse_replaced_ancestor_and_foreign_child() {
     assert!(reader.open_retained_regular("record").is_err());
     assert!(reader.open_retained_private("record").is_err());
     assert!(child.open_retained_private("record").is_err());
+    assert!(child.open_retained_regular("record").is_err());
     assert_eq!(fs::read(child.path().join("record")).unwrap(), b"foreign");
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_regular_child_keeps_private_directory_policy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_temporary, store) = store();
+    let directory = store.create_child("dispatcher").unwrap();
+    directory
+        .write_atomic("program", b"original", PublishMode::CreateNew)
+        .unwrap();
+    let path = directory.path().join("program");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(directory.open_retained_private("program").is_err());
+    let program = directory.open_retained_regular("program").unwrap();
+    program.revalidate().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(program.revalidate().is_err());
+    assert!(directory.open_retained_regular("program").is_err());
 }
 
 #[test]

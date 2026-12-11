@@ -2,6 +2,7 @@
 //! Slot identities here exercise storage, not the observer's separate monetary verification.
 
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
 
 const TEST_CAP: usize = 4 * 1024 * 1024;
@@ -45,6 +46,7 @@ fn stored_bytes(owner: &FileNativePaymentFinality) -> Vec<u8> {
 
 #[test]
 fn original_pending_owner_opens_without_files_and_refuses_unbounded_or_zero_key() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("pending");
     let original = owner(&path);
@@ -67,6 +69,7 @@ fn original_pending_owner_opens_without_files_and_refuses_unbounded_or_zero_key(
 
 #[test]
 fn three_slots_reopen_exactly_with_replay_locator_and_preserve_original_success() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("pending");
     let original = owner(&path);
@@ -138,6 +141,7 @@ fn three_slots_reopen_exactly_with_replay_locator_and_preserve_original_success(
 
 #[test]
 fn ciphertext_binds_original_key_workflow_request_root_and_initial_epoch() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("pending");
     let original = owner(&path);
@@ -189,6 +193,7 @@ fn ciphertext_binds_original_key_workflow_request_root_and_initial_epoch() {
 
 #[test]
 fn every_present_native_frame_decodes_even_when_another_pin_could_answer() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let original = owner(&root.path().join("pending"));
     let native = NativeFinalityFixture::new();
@@ -236,6 +241,7 @@ fn every_present_native_frame_decodes_even_when_another_pin_could_answer() {
 
 #[test]
 fn cap_and_original_lock_refuse_before_replacement_and_keep_cas_resumable() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("pending");
     let native = NativeFinalityFixture::new();
@@ -294,6 +300,7 @@ fn cap_and_original_lock_refuse_before_replacement_and_keep_cas_resumable() {
 
 #[test]
 fn original_writer_reconciles_only_one_bounded_native_staging_envelope() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let original = owner(&root.path().join("pending"));
     let native = NativeFinalityFixture::new();
@@ -351,6 +358,7 @@ fn original_writer_reconciles_only_one_bounded_native_staging_envelope() {
 
 #[test]
 fn pending_prefix_accepts_genesis_only_as_progress_and_refuses_invalid_pin_shapes() {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let root = tempfile::tempdir().unwrap();
     let original = owner(&root.path().join("pending"));
     let genesis = NativeFinalityFixture::start("pending original genesis");

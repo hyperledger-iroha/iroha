@@ -66,6 +66,8 @@ pub use storage::{
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]
+pub(crate) mod file_test;
+#[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
 mod scenario_tests;

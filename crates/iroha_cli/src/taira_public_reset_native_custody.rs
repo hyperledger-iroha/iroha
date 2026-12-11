@@ -151,10 +151,9 @@ fn copy_dispatcher_new(
     directory: &PrivateDirectory,
     account: &NativeAccount,
     image: &mut PublicPin,
-) -> Result<(File, NativePublicFileV1)> {
+) -> Result<(File, host_pair::NativeFileIdentityV1)> {
     require_directory(directory, account)?;
-    let path = directory.path().join("iroha");
-    let mut copied = RetainedFile::create_new_private(&path)?;
+    let mut copied = directory.create_custody_writer("iroha")?;
     image.retained.file_mut().rewind()?;
     let copied_len = io::copy(
         &mut image
@@ -174,18 +173,11 @@ fn copy_dispatcher_new(
     let created = copied.file().try_clone()?;
     created.set_permissions(fs::Permissions::from_mode(0o755))?;
     created.sync_all()?;
+    // The complete stage is admitted once below. Bind its dispatcher to this
+    // exact post-chmod inode as well as the independently selected image digest.
     let identity = protocol::native_file_identity(&created.metadata()?)?;
-    drop(copied);
-    let mut observed = PublicPin::open(&path, MAX_IMAGE, false)?;
-    require_file(&observed, account, 0o755)?;
-    rehash(&mut observed)?;
-    if observed.reference.file.identity != identity
-        || observed.reference.sha256 != image.reference.sha256
-    {
-        return Err(eyre!("native bootstrap created dispatcher lineage changed"));
-    }
     require_directory(directory, account)?;
-    Ok((created, observed.reference))
+    Ok((created, identity))
 }
 
 #[cfg(unix)]
@@ -216,6 +208,22 @@ impl ObservedCustody {
         require_names(root, &["dispatcher", "taira-edge"])?;
         require_names(&self.dispatcher_directory, &["iroha"])?;
         require_names(&self.edge_directory, &["guard.json", TRUSTED_NAME])
+    }
+
+    // Release all stage-relative handles before renaming the root. Keep the
+    // three original inodes pinned for comparison with the published names.
+    fn into_publication_files(
+        self,
+        created_dispatcher: File,
+    ) -> Result<[(File, NativePublicFileV1); 3]> {
+        Ok([
+            (created_dispatcher, self.dispatcher.reference),
+            (
+                self.guard.retained.file().try_clone()?,
+                self.guard.reference,
+            ),
+            (self.key.retained.file().try_clone()?, self.key.reference),
+        ])
     }
 
     fn receipt(
@@ -255,17 +263,13 @@ fn observe_custody(
     let edge_directory = root.open_child("taira-edge")?;
     require_directory(&dispatcher_directory, account)?;
     require_directory(&edge_directory, account)?;
-    let dispatcher = PublicPin::open(&dispatcher_directory.path().join("iroha"), MAX_IMAGE, false)?;
-    let mut guard = PublicPin::open(
-        &edge_directory.path().join("guard.json"),
-        MAX_KEY as u64,
-        true,
+    let dispatcher = PublicPin::from_retained(
+        &dispatcher_directory.path().join("iroha"),
+        dispatcher_directory.open_retained_regular("iroha")?,
+        MAX_IMAGE,
     )?;
-    let mut key = PublicPin::open(
-        &edge_directory.path().join(TRUSTED_NAME),
-        MAX_KEY as u64,
-        true,
-    )?;
+    let mut guard = PublicPin::private_child(&edge_directory, "guard.json", MAX_KEY as u64)?;
+    let mut key = PublicPin::private_child(&edge_directory, TRUSTED_NAME, MAX_KEY as u64)?;
     if dispatcher.reference.sha256 != image_sha256 || key.reference.sha256 != key_sha256 {
         return Err(eyre!(
             "initialized native custodian differs from the independent bootstrap digests"
@@ -360,27 +364,22 @@ fn initialize_bound(
     rehash(&mut key)?;
     let parent = PrivateDirectory::open_or_create(parent_path)?;
     require_directory(&parent, account)?;
-    match fs::symlink_metadata(&custody_path) {
-        Ok(_) => {
-            let root = parent.open_child(ROOT_NAME)?;
-            let mut observed = observe_custody(
-                &root,
-                account,
-                &image.reference.sha256,
-                &key.reference.sha256,
-                &guard_body,
-                &key_body,
-            )?;
-            rehash(&mut image)?;
-            rehash(&mut key)?;
-            // Replay inspects only the three independent bootstrap anchors.
-            // Extra operational children receive no interpretation or authority.
-            observed.revalidate(&root, account)?;
-            parent.revalidate()?;
-            return Ok(observed.receipt(account, commit, "already_initialized"));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if let Some(root) = parent.open_child_optional(ROOT_NAME)? {
+        let mut observed = observe_custody(
+            &root,
+            account,
+            &image.reference.sha256,
+            &key.reference.sha256,
+            &guard_body,
+            &key_body,
+        )?;
+        rehash(&mut image)?;
+        rehash(&mut key)?;
+        // Replay inspects only the three independent bootstrap anchors.
+        // Extra operational children receive no interpretation or authority.
+        observed.revalidate(&root, account)?;
+        parent.revalidate()?;
+        return Ok(observed.receipt(account, commit, "already_initialized"));
     }
     if parent
         .entries(4096)?
@@ -397,7 +396,9 @@ fn initialize_bound(
     ))?;
     let dispatcher_directory = stage.create_child("dispatcher")?;
     let edge_directory = stage.create_child("taira-edge")?;
-    let (created_dispatcher, dispatcher_reference) =
+    let dispatcher_identity = dispatcher_directory.identity()?;
+    let edge_identity = edge_directory.identity()?;
+    let (created_dispatcher, created_identity) =
         copy_dispatcher_new(&dispatcher_directory, account, &mut image)?;
     edge_directory.write_atomic("guard.json", &guard_body, PublishMode::CreateNew)?;
     edge_directory.write_atomic(TRUSTED_NAME, &key_body, PublishMode::CreateNew)?;
@@ -413,9 +414,7 @@ fn initialize_bound(
         &guard_body,
         &key_body,
     )?;
-    let dispatcher_identity = observed.dispatcher_directory.identity()?;
-    let edge_identity = observed.edge_directory.identity()?;
-    if observed.dispatcher.reference != dispatcher_reference {
+    if observed.dispatcher.reference.file.identity != created_identity {
         return Err(eyre!("native bootstrap staged dispatcher lineage changed"));
     }
     observed.require_fresh_layout(&stage)?;
@@ -427,16 +426,7 @@ fn initialize_bound(
     {
         return Err(eyre!("native bootstrap staged directory lineage changed"));
     }
-    // The created public file FDs remain open across the root rename. Their full
-    // snapshots must match the new canonical paths, not merely equivalent bytes.
-    let mut created = vec![(created_dispatcher, dispatcher_reference)];
-    created.extend(
-        [&observed.guard, &observed.key]
-            .into_iter()
-            .map(|pin| Ok((pin.retained.file().try_clone()?, pin.reference.clone())))
-            .collect::<Result<Vec<_>>>()?,
-    );
-    drop(observed);
+    let created = observed.into_publication_files(created_dispatcher)?;
     stage.sync()?;
     rehash(&mut image)?;
     rehash(&mut key)?;
