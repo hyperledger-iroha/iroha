@@ -186,9 +186,11 @@ keeps `ERR_UNSUPPORTED_ADDRESS_FORMAT` and `AccountId::parse_encoded` keeps
 `ERR_UNKNOWN_CONTROLLER_TAG`, `ERR_INVALID_PUBLIC_KEY`,
 `ERR_KEY_PAYLOAD_TOO_LONG`, `ERR_MULTISIG_MEMBER_OVERFLOW`,
 `ERR_INVALID_MULTISIG_POLICY` and `ERR_UNEXPECTED_TRAILING_BYTES` leave the ID
-parser. The controller-payload encoder that builds preimages (section 3.2) keeps
-the key and policy errors it needs; a malformed witness is reported as in
-section 5.3.
+parser. Section 3.2's preimages are built in `account/commitment.rs`
+(`single_key_preimage`, `multisig_preimage`), which reports a key or policy that
+breaks a shape rule as `CommitmentInputError`; the address-side
+controller-payload codec is deleted at the flip (section 4). A malformed witness
+is reported as in section 5.3.
 
 Because an unassigned curve parses, reading the algorithm is fallible:
 `AccountId::single_key_algorithm()` returns `Result<Algorithm,
@@ -228,11 +230,30 @@ the minor-0 layouts, a varint in the dense one). A complete frame of an
 by the bare payload, with no padding between them, since 40 is a multiple of the
 type's alignment. The header's schema hash is that of the declared frame name,
 today `iroha_data_model::account::model::AccountId`; whether the flip changes
-that name is section 11 item 29. The JSON form, as a value and as an object key,
-stays the I105 literal (`canonical_i105`). Every other byte carrier (Torii hex
-headers, off-chain envelopes, SCCP codec 3, IVM pointer-ABI payloads) uses the
-50 bytes alone, with no count. The vectors of section 10 do not pin these frames
-yet (section 11 item 10).
+that name is section 11 item 29. Its flags byte is `0x00`, not `0x02`: Norito
+sets `COMPACT_LEN` in a header only when the payload wrote a per-value length
+prefix (`norito` `finalized_encode_flags`), and a bare `AccountId` writes none,
+so its complete frame is the same 98 bytes in both minor-0 layouts. A value that
+holds an ID writes the ID's prefix and keeps `COMPACT_LEN`. SDKs must not assume
+`0x02`. For V1, under today's frame name (measured by the flip lane's codec test
+in box `flp`; the checksum recomputed independently):
+
+| Field | V1 bytes |
+| --- | --- |
+| Magic | `4e 52 54 30` (`NRT0`) |
+| Major, minor | `00 00` |
+| Schema hash | `60e81473aed0a1276f1c5776d0f69c38` |
+| Compression | `00` (none) |
+| Payload length | `3a 00 00 00 00 00 00 00` (58) |
+| CRC64-XZ of the payload | `c1 a9 f4 0e cf 42 a4 99` |
+| Flags | `00` |
+| Payload | `32 00 00 00 00 00 00 00` ID |
+
+The JSON form, as a value and as an object key, stays the I105 literal
+(`canonical_i105`). Every other byte carrier (Torii hex headers, off-chain
+envelopes, SCCP codec 3, IVM pointer-ABI payloads) uses the 50 bytes alone, with
+no count. The vectors of section 10 do not pin these frames yet (section 11 item
+10).
 
 A `PublicKey` is framed differently, and its bytes depend on the frame around
 it. Its bare payload (`iroha_crypto` `PublicKeyCompact`) is a `ConstVec<u8>` of
@@ -439,7 +460,12 @@ same function.
 - `AccountController` stays the controller type (`Single(PublicKey)`,
   `Multisig(MultisigPolicy)`) for fully validated controllers: the controller
   record (section 7.1) and the section 6.2 witnesses whose verifiers check a
-  signature as soon as they decode them. It gains `account_id()`.
+  signature as soon as they decode them. It gains
+  `account_id() -> Result<AccountId, CommitmentInputError>`, the ID of
+  `commitment_id_bytes()`. The accessor is fallible and has no panicking form: a
+  key wiped by `zeroize_for_confidential_discard` has no commitment, and no
+  accessor reachable from decoded input may panic (section 2.3).
+  `AccountId::is_bound_to` answers `false` for such a controller.
 - `AuthorityWitness` (owned) and `AuthorityWitnessRef<'_>` (borrowed) are new:
   the transaction witness of section 5.2, a controller as algorithm-tagged key
   bytes that decoding never turns into keys. Its `Single` variant is also the
@@ -476,6 +502,18 @@ same function.
 - `AccountId` gains `class()`, `curve_id() -> Option<u8>` (the clear byte of a
   single-key ID), the fallible `single_key_algorithm()` of section 2.3 and
   `is_bound_to(&AccountController) -> bool`.
+- `AccountId` holds its 50 bytes inline (`size_of::<AccountId>() == 50`) and,
+  like `AccountAddress`, derives `Clone` but not `Copy` at the flip: `Copy`
+  would turn every existing `.clone()` of an ID into a `clippy::clone_on_copy`
+  finding, so both allow `missing_copy_implementations` with that reason, and a
+  later commit may derive `Copy` together with the clone sweep. An enum whose
+  variant holds an inline ID outgrows its siblings; it allows
+  `variant_size_differences` with a reason rather than boxing the ID, which
+  would allocate per value for no wire or semantic gain.
+- `AccountAddress` keeps its JSON at the flip: the writer emits the canonical
+  hex of section 2.4, and the reader accepts an I105 literal or that exact hex
+  form and no other hex spelling. `AccountId`'s JSON is I105 alone. Whether
+  `AccountAddress` keeps a JSON form of its own is open item 39.
 - An ID cannot produce a controller, so these are deleted (use counts from the
   2026-12-09 inventory, repository-wide, tests included):
 
@@ -487,8 +525,8 @@ same function.
   | `AccountId::controller()` | account uses among 158 `.controller()` call sites | As for `try_signatory()` |
   | `AccountId::set_signatory()`, `AccountId::signatory_matches()` | 0 callers each | Nothing; `signatory_matches` becomes `AccountId::new(key) == id` |
   | `Account::try_signatory()`, `Account::expect_single_signatory()`, `Account::controller()` | forwarders | As above |
-  | `AccountAddress::to_account_controller()`, `ControllerPayload::to_account_controller()` (`account/address.rs`) | 6 uses in 1 file | Nothing: the address decoder yields only the ID; the controller-payload encoder remains for preimages (section 3.2) |
-  | Module `account::prepared_decode` (`ChargedAccount`, `AccountDestination`, `ControllerCustody`, its JSON decoder) | 33, 25 and 32 uses; 68 production uses in 8 to 9 files | Plain bounded `AccountId` decoding: the module exists to charge embedded keys during decode, and an ID is now 50 bytes |
+  | `AccountAddress::to_account_controller()`, `ControllerPayload::to_account_controller()` (`account/address.rs`) | 6 uses in 1 file | Nothing: the address decoder yields only the ID. The address-side controller-payload codec (`account/address/decode.rs` and its encoder) is deleted at the flip: section 3.2's preimages are built in `account/commitment.rs`, which never used it, and the adoption import crate carries its own `predecessor_…` copies (section 9.3.6) |
+  | Module `account::prepared_decode` (`ChargedAccount`, `AccountDestination`, `ControllerCustody`, its JSON decoder) | 33, 25 and 32 uses; 68 production uses in 8 to 9 files | Plain bounded `AccountId` decoding. The flip commit deletes the whole module, with no reduced form kept for its consumers: they decode an ID with `AccountId`'s own Norito decoder under the active decode limits, its JSON decoder or `AccountId::parse_encoded`, and drop their account custody and allocation terms rather than report zero. The module exists to charge embedded keys during decode, and an ID is now 50 bytes |
 
 - The admission-clone helpers shrink: `AccountId::for_each_admission_clone_layout`
   (`account.rs`) reports one fixed-size layout instead of walking keys, the
@@ -1059,7 +1097,8 @@ and bills the draft's canonical frame length plus that length. A draft carries
 no witness, so a quote without it would set charge limits below the signed
 transaction's charge, and fee admission would refuse the signed transaction.
 Torii's public quote route must therefore learn from the client which witness it
-will attach (open item 37).
+will attach: from the flip, `FeeQuoteRequest` carries a required
+`authority_witness` (open item 37, option (a), in effect).
 
 ## 6. Other surfaces
 
@@ -1660,8 +1699,9 @@ payload to the witness.
 - Goldens that move: the baseline ABI hash `7531b45d…` (to
   `9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623`, computed
   by re-encoding the baseline descriptor with the new argument string, a method
-  that reproduces `7531b45d…` from the unchanged descriptor) and the C10 profile
-  hashes, pinned in `ivm_abi/src/syscalls.rs`,
+  that reproduces `7531b45d…` from the unchanged descriptor, and confirmed by a
+  build of step 5 in box `s3`) and the C10 profile hashes, pinned in
+  `ivm_abi/src/syscalls.rs`,
   `baseline.rs`, `profile.rs`, `ivm_abi/tests/fixtures/axt_golden.rs`,
   `ivm/src/prebuilt_fixtures.rs`, `ivm/tests/baseline_v1_fixtures.rs`,
   `ivm/tests/baseline_v1_differential.rs`, `ivm/tests/fixtures/baseline_v1/`
@@ -1687,20 +1727,31 @@ payload to the witness.
   with `syscalls.toml`. The admission test that names the retired hash
   `7531b45d…` as a literal stays: it proves no alias for a former hash
   survives (section 11, decided during implementation).
-- C10 carriers. The C10 ABI V1 hash `bdd5188f…` and
-  `iroha.ivm.runtime_lifecycle.v1` `76f057f2…` are computed over the full ABI
-  V1 syscall list, so they move too:
-  `ivm_abi/tests/runtime_upgrade_abi_fixture.rs` `C10_ABI_V1_HASH_GOLDEN`,
-  `first_release_history_cutover.json` `declared_profile_abi_hashes`, the five
-  emission captures `fixtures/kotodama/{compact_emission,frame_emission,local_emission,numeric_zero,private_single_use}/native_v1.tsv`,
+- C10 carriers. The C10 ABI V1 hash (`iroha.ivm.c10.v1`) and
+  `iroha.ivm.runtime_lifecycle.v1` are computed over the full ABI V1 syscall
+  list, and the generic carrier `iroha.ivm.generic_carrier.v1` embeds that
+  list's descriptor whole: `ivm_abi/src/syscalls/generic_carrier.rs`
+  `descriptor()` appends `build_abi_surface_descriptor(AbiV1)`, so it binds the
+  signature of 0x010210 although its own five syscalls exclude it. All three
+  move. A build of step 5 in box `s3` (base `17ab820444`) measured the C10 ABI
+  V1 hash `bdd5188f…` to
+  `53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`,
+  `runtime_lifecycle` `76f057f2…` to
+  `cc25d2003769746ef7968ac4456a8953cc65473077be378b08daf45d97fd696d` and the
+  generic carrier `38889ce9…` to
+  `1f351d6530e7ae18c79f000a677539d081b365d9d733122b1283f89f657f8f47`. Their
+  carriers: `ivm_abi/tests/runtime_upgrade_abi_fixture.rs`
+  `C10_ABI_V1_HASH_GOLDEN`, `first_release_history_cutover.json`
+  `declared_profile_abi_hashes` and the same hash in
+  `first_release_history_cutover.md`, the five emission captures
+  `fixtures/kotodama/{compact_emission,frame_emission,local_emission,numeric_zero,private_single_use}/native_v1.tsv`,
   the predecoder artifacts `ivm/tests/fixtures/predecoder/mixed/artifacts/*.to`,
-  and the `runtime_lifecycle` row of `specs/ivm_header.md`.
-  `iroha.ivm.generic_carrier.v1` `38889ce9…` does not move: its nine syscalls
-  exclude 0x010210 (`gen_abi_hash_doc --check` confirms it). Two readers check
-  moved bytes: `ivm/tests/repository_ivm_artifacts.rs`, which compares every
-  artifact header in `scripts/ivm_artifacts.tsv` with the profile hash, and
-  `iroha_core` `runtime/sorafs_repair/tests.rs`, which reads the baseline
-  catalog pin.
+  and the `runtime_lifecycle` and `generic_carrier` rows of
+  `specs/ivm_header.md`, which `gen_abi_hash_doc --write` renders and which is
+  the only pin of the generic carrier hash. Two readers check moved bytes:
+  `ivm/tests/repository_ivm_artifacts.rs`, which compares every artifact header
+  in `scripts/ivm_artifacts.tsv` with the profile hash, and `iroha_core`
+  `runtime/sorafs_repair/tests.rs`, which reads the baseline catalog pin.
 - The hash also sits, by class, in:
   - the generator input `crates/ivm/spec/syscalls.toml`, which
     `gen_syscalls_doc` renders into `syscalls_doc_gen.rs` and
@@ -1721,10 +1772,11 @@ payload to the witness.
     `scripts/ivm_artifacts.tsv` (generated by
     `scripts/regenerate_kotodama_goldens.py`, with the manifests above).
 
-  The HostProfile id `d50c38a8…` moves with the hash, and the baseline
-  selection `56c23286…` moves with the hash and the account layout. Core pins
-  them in `runtime/catalog/tests.rs`, `smartcontracts/ivm/profile.rs`,
-  `runtime/catalog/ivm_c10/tests.rs` and
+  The HostProfile id `d50c38a8…` moves with the hash, and the baseline selection
+  `56c23286…` moves with the hash and the account layout. Both depend on the
+  whole tree, so they are re-derived when step 5 is integrated, not pinned from
+  a lane box (section 9.4). Core pins them in `runtime/catalog/tests.rs`,
+  `smartcontracts/ivm/profile.rs`, `runtime/catalog/ivm_c10/tests.rs` and
   `runtime/catalog/parliament_runtime_enactment.rs`. The fixture readers
   `kotodama_lang/tests/baseline_v1_corpus.rs` and `ivm_artifact_admission`
   (`baseline_profile_tests`) read moved bytes.
@@ -1841,7 +1893,9 @@ Result<PublicKey, AccountAddressError>` (`iroha_data_model/src/account/curve.rs`
 admits a key for a curve without building an account: the curve's algorithm
 must implement public-key parsing, then the key decodes canonically, at most
 `MAX_PUBLIC_KEY_PAYLOAD_BYTES`, as the account codec's private
-`decode_public_key` does. It landed in preparation (`91d5d0841d`). Its exports
+`decode_public_key` does. From the flip its tests compare admission with
+`AccountId::new(key)`, since no ID carries a key. It landed in preparation
+(`91d5d0841d`). Its exports
 are C `connect_norito_account_public_key_admit_v1(curve_id, key)` (0 when
 admitted, `-1` for a null key, otherwise `ERR_ACCOUNT_ADDRESS`, `-200`, with
 the address error JSON), JNI `nativeAdmitAccountPublicKey` and the JavaScript
@@ -2003,18 +2057,22 @@ for Ed25519), the bytes a witness carries.
 
 ### 6.8 SCCP
 
-Codec 3 carries the 50-byte ID, so every account fits.
-`MAX_TAIRA_ACCOUNT_BYTES` (1,024), its Solidity and Tolk mirrors and the TON fee
-budgets do **not** change in this cutover; the SCCP workstream owns them. Only
-vectors that embed account bytes regenerate: `fixtures/sccp/payload_v1.json`
-(codec-3 recipients embed the retired single-key encoding `020120‖key`) and the
-other SCCP fixtures that contain it (`evm_calldata_v1.json`,
-`native_transfer_event_v1.json`, `ton_stateinit_v1.json`,
-`commitment_tree_v1.json`), with their mirrors under
-`contracts/evm/sccp/test/`. Core recipient classification follows section 7.3.
-The CLI burn guard (`iroha_cli/src/sccp/transfers/burn_guard.rs`) checks a
-single-key recipient's clear curve and, for a multisig recipient, refuses one
-for which Torii reports no controller record, because the chain would bounce it.
+Codec 3 carries the 50-byte ID, so every account fits. `MAX_TAIRA_ACCOUNT_BYTES`
+(1,024), its Solidity and Tolk mirrors and the TON fee budgets do **not** change
+in this cutover; the SCCP workstream owns them. Only vectors that embed account
+bytes regenerate: `fixtures/sccp/payload_v1.json` (codec-3 recipients embed the
+retired single-key encoding `020120‖key`) and the other SCCP fixtures that
+contain it (`evm_calldata_v1.json`, `native_transfer_event_v1.json`,
+`ton_stateinit_v1.json`, `commitment_tree_v1.json`), with their mirrors under
+`contracts/evm/sccp/test/`. The SCCP route-escrow IDs
+(`sccp_route_escrow_account_id_v1`) and contract subjects
+(`ContractAddress::subject_id`, section 6.10) are protocol commitments from the
+flip, whose tests compare each with an independently computed commitment; phase
+4 pins their bytes with these vectors. Core recipient classification follows
+section 7.3. The CLI burn guard (`iroha_cli/src/sccp/transfers/burn_guard.rs`)
+checks a single-key recipient's clear curve and, for a multisig recipient,
+refuses one for which Torii reports no controller record, because the chain
+would bounce it.
 
 Follow-up for the SCCP owner: tighten codec 3 to exactly 50 bytes with the
 section 2.3 header and curve-byte validation, and adjust the mirrors and fee
@@ -2088,7 +2146,13 @@ regenerates.
   (with `references/multisig_policy_schema.md`) are deleted: their only
   consumers are `iroha multisig inspect` and the compliance-vector generator.
   SDK mirrors (JavaScript `encodeMultisigPolicyCbor`, Swift
-  `encodeMultisigPolicyCTAP2`) go with them.
+  `encodeMultisigPolicyCTAP2`) go with them. The flip deletes the
+  compliance-vector generator (section 9.4). The encoding does not depend on the
+  ID representation, so the flip leaves it, and phase 4 deletes it in one
+  commit: `MultisigPolicy::encode_ctap2`, `try_encode_ctap2`,
+  `digest_blake2b256` and `try_digest_blake2b256` with their CBOR helpers and
+  tests (`account/controller.rs`), the CTAP2 fields of `iroha multisig inspect`,
+  the reference and both SDK mirrors.
 
 ## 7. State
 
@@ -2520,7 +2584,7 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | `iroha_data_model/tests/fixtures/query_generic_full_identity_frames.json` and its SHA-256 in `query_generic_identity_frames.md` | `query/generic_identity_tests.rs` `complete_query_frames_match_current_canonical_fixtures` | series step 1 | the ignored `capture_query_identity_frames_for_first_release_migration` in the same file |
 | `iroha_data_model/tests/fixtures/model_concrete_identity_frames.json` and `block_message_send_identity_frame.json`, with their SHA-256 in `model_concrete_identity_frames.md` | `concrete_identity_tests.rs` with `--features http`: `concrete_identity_frames_match_capture`, `concrete_stream_block_header_and_signature_match_capture` and `block_message_send_identity_projection_matches_capture` | series step 1 | the ignored `capture_current_concrete_identity_frames` (`--features http`), which prints both |
 | `fixtures/core/first_release_history/` (its block frames hold `SignedTransaction`), with the manifest's `history_sha256` | `iroha_core` `sumeragi/node/tests/history_cutover_tests.rs` `pinned_history_of_an_earlier_build_replays_to_its_pinned_state`; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire`. Not run at step 1: `iroha_data_model/examples/block_archive.rs` `verifies_historical_records_and_rejects_gaps` (needs `--examples` and `norito/compression`) | series step 1; series step 4 moves it again: replay writes controller records, charges record gas and the World gains a table (drafted, not yet measured) | the ignored `capture_pinned_first_release_history` in the same file; the regeneration commit records the new `history_sha256` (the section 9.1 declaration) |
-| The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`), series step 2 again (block roots contain `SealedCommitment` entrypoints), and series step 4 again if `NewAccount` is reachable from the block root's schema through `InstructionBox`, which the printed value shows (drafted, not yet measured) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase (section 9.4) and again in phase 4 |
+| The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`), series step 2 again (block roots contain `SealedCommitment` entrypoints), and series step 4 again if `NewAccount` is reachable from the block root's schema through `InstructionBox`, which the printed value shows (drafted, not yet measured) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase, re-derived at integration because it depends on the whole tree (section 9.4), and again in phase 4 |
 | `iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json` (I105 account literals in its alias, manifest and order records, and finalized block hashes) | `iroha_core` `iroha_core_group_04` `pin_registry::pin_registry_snapshot_matches_fixture` | already red before the series, independently of this cutover: the test chain's genesis signs `default_genesis_confidential_policy_hash`, whose SCCP input gained `ton_testnet` in f3bebe5cdd. Its account literals move again at the flip, so it is regenerated once, in phase 4 | the same test with `UPDATE_FIXTURES=1` (`--features iroha-core-tests`), which writes the file and then fails |
 | `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` (historical signed bytes, never rewritten) | `iroha_core` `state/world_state_accumulator_tests.rs` `retired_schema_genesis_does_not_bind_the_current_empty_world`, which now fails at decode, before the property it tests; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire` | series step 1 | none: the bytes are history and are not regenerated. Phase 4 resolves the readers (open item 34; provisional ruling: delete the test) |
 | `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1; series step 2 moves it again (`SignedQuery` and `SignedSealedTransactionCommitment` gain a field), series step 3 again (the section 6.2 types that gain a key or policy, which its drafts edit by hand and only the generator confirms), and series step 4 again (`NewAccount`, `MultisigSpec`, `MultisigAccountState`, eight new `AccountAdmissionError` variants and `FindError::AccountController`) (steps 3 and 4 drafted, not yet measured) | `kagami advanced schema` |
@@ -2539,7 +2603,15 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | `fixtures/kagemusha/wallet_v1_vectors.json`, `wallet_enrollment_worker_configuration_v1.json` and `wallet_account_check_code_v1.json`, and the retained hundred-payer run (`output/merchant-hundred-payers-20261024`, outside the tree) | `iroha_data_model` `kagemusha_wallet_v1/vectors_tests.rs` `kagemusha_wallet_v1_vectors_file_matches_the_generated_vectors` and the vectors' other Rust, Swift and Kotlin readers; `iroha_core_zk` `issuer_worker_configuration_tests.rs` `private_configuration_shared_data_vectors_match_native_projection` and Python `test_native_wallet_worker_configuration.py`; Kotlin `KagemushaWalletAccountCheckCodeV1Test` and Swift `KagemushaWalletAccountCheckCodeV1Tests`; `iroha_core_zk` `tests/kagemusha_suffix_corpus.rs` | the flip; series step 3 leaves them unchanged (drafted, not yet measured). `ordinary_load_receipt_v1.json` and `ordinary_first_load_receipt_v1.json`, which step 3 also leaves unchanged, are red from step 1 (measured; their row above) | `IROHA_UPDATE_KAGEMUSHA_WALLET_VECTORS=1` for the wallet vectors (`vectors_tests.rs`); the ignored `regenerate_private_configuration_shared_data_vectors` for the configuration; none in the tree for the check codes, whose account frames come from `multisig_wire_v1.json`, or for the retained run |
 
 Series step 5 regenerates every carrier of the ABI hash in its own commit, so
-none of them is on this list (section 9.4, step 5). Among them is the
+none of them is on this list (section 9.4, step 5). A build of step 5 in box
+`s3` (base `17ab820444`) measured the moved profile hashes, which are the same
+on any tree that holds step 5: the ABI hash `9efc1799…` (as predicted), the C10
+ABI V1 hash `53704f53…`, `runtime_lifecycle` `cc25d200…` and the generic carrier
+`1f351d65…` (section 6.6). The values that depend on the whole tree are
+re-derived at integration rather than taken from a lane box: the release wire
+identity, the HostProfile id, the baseline selection,
+`specs/runtime_baseline_catalog.json` and the JavaScript contract artifact
+fixture's `source_provenance` closure hash. Among the carriers is the
 `ivm/tests/abi_hash_versions.rs` golden, which reads `ABI_V1_HASH_GOLDEN` from
 `iroha_data_model/tests/fixtures/abi_v1_hash.rs`. No gas golden moves at step 5:
 the IVM schedule hashes bind no argument string and no metering record changes
@@ -3391,6 +3463,11 @@ The cutover lands in four phases.
    qualification (section 11). The encode-refusal unit (B5) and step 2 both edit
    `transaction/signed.rs`, so step 2 is prepared on top of B5.
 
+   Main also gained `c5c1d6b55e`, a Sumeragi mutation registration that is not a
+   cutover unit. A rehearsal stack in box `flp`, on main `c5c1d6b55e`, applied
+   every lane export for B5, B3 and steps 2 to 5 in landing order with no
+   textual conflict; unit 1b was not yet exported.
+
    In series step 2, `SignedQuery::authority_key()` and
    `SignedSealedTransactionCommitment::authority_key()` bind the carried field
    with `bind_signer_witness`. The crate-private
@@ -3427,10 +3504,18 @@ The cutover lands in four phases.
    carriers (section 6.6; the `native_pairs` capture tests,
    `ivm_fixture_export -- --write`, `gen_abi_hash_doc -- --write`), and the
    values that only a build computes, which the compile phase re-pins from
-   printed output: the C10 hash `bdd5188f…`, `runtime_lifecycle` `76f057f2…`,
-   the HostProfile id `d50c38a8…`, the baseline selection `56c23286…` and the
-   release wire identity `6dd75f60…`. `gen_abi_hash_doc --check` confirms the
-   generic carrier's `38889ce9…` unchanged. The baseline_v1 evidence alone
+   printed output. Three are the same on any tree that holds step 5, and a build
+   of step 5 in box `s3` (base `17ab820444`) measured them, with the ABI hash
+   `9efc1799…` confirmed: the C10 hash `bdd5188f…` to `53704f53…`,
+   `runtime_lifecycle` `76f057f2…` to `cc25d200…` and the generic carrier
+   `38889ce9…` to `1f351d65…` (section 6.6). The compile phase re-confirms them
+   on steps 2 to 4; they move again only if those steps change a descriptor
+   input, and none is known to. The others depend on the whole tree, so they are
+   re-derived at integration and never pinned from a lane box: the HostProfile
+   id `d50c38a8…`, the baseline selection `56c23286…`, the release wire identity
+   `6dd75f60…`, the rows of `specs/runtime_baseline_catalog.json`, and the
+   `source_provenance` closure hash and file count of the JavaScript contract
+   artifact fixture, which hash the worktree. The baseline_v1 evidence alone
    stays red from step 5 (section 9.1) until open item 25 is decided, which it
    must be before phase 4.
 
@@ -3455,13 +3540,25 @@ The cutover lands in four phases.
    `first_release_history_cutover.md` and `first_release_history_cutover.json`.
    No series commit is deployable to Taira's current chain.
 3. **Flip.** One change swaps the `AccountId` representation for the 50-byte
-   commitment (section 2), switches the accessors that derive a controller
-   from the ID to the carried witness or the controller record, and deletes the
+   commitment (section 2), switches the accessors that derive a controller from
+   the ID to the carried witness or the controller record, and deletes the
    embedded layout. In the same change `fee_metered_bytes` adds the witness term
    (section 5.8), `build_with_signature(signature)`,
    `try_sign_multisig(signers)` and `sign_multisig(signers)` are deleted
    (section 4), and the data model's adoption code moves into the adoption
-   import crate (section 9.3.6).
+   import crate (section 9.3.6). It also deletes `account::prepared_decode`
+   whole (section 4), and `xtask address-vectors` with `compliance_vectors`, the
+   format-1 generator of `address_vectors.json`, which stays committed as it is
+   until phase 4 (section 9.1). It deletes the crate-private
+   `embedded_signer_key` and `embedded_signer_policy`: steps 2 and 3 have given
+   every section 6.2 object its carried field, so neither has a caller left, and
+   a caller that remains is a step 3 gap to close before the flip, never a
+   stand-in. A flip draft made on an earlier base (box `flp` on step 1 content)
+   refuses where a later step brings the carried field, for example the
+   stream-token gateway's key disjointness of step 3c; such stand-ins do not
+   reach the flip commit. `fee_metered_draft_bytes` takes the witness as a
+   required argument, and Torii's public quote route takes it from a required
+   `FeeQuoteRequest.authority_witness` (open item 37).
 4. **Regeneration and deletion.** The fixtures, goldens and pinned values of
    section 9.1 regenerate, the deleted APIs and the retired-layout code are
    removed, except the adoption import crate, which stays until Minamoto's
@@ -3471,6 +3568,24 @@ The cutover lands in four phases.
    account literals, the baseline selection and the release wire identity,
    which move again with the account layout); the others stay as step 5 left
    them.
+
+   Phase 4 also removes what the flip leaves vacuous or needlessly fallible,
+   none of which can go earlier, because before the flip an ID still embeds its
+   controller: the `Result` of the ID encoders that can no longer fail
+   (`AccountId::to_account_address`, `canonical_i105`,
+   `to_i105_for_discriminant` and `to_canonical_hex`;
+   `AccountAddress::{to_i105, canonical_bytes, canonical_hex, to_account_id}`);
+   the retired parser's JSON literal reservation of 18 times the literal's
+   length (`reserve_account_literal_json_decode`), re-derived with the JSON
+   budget tests; and the account checks that every 50-byte ID now passes
+   (`validate_musubi_account_id_v1`,
+   `validation_fee_rewards::validate_reward_identity` with
+   `MAX_REWARD_IDENTITY_BYTES`, and the AMX permission matcher's scratch
+   accounting). `MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1` stays: it also bounds
+   the Musubi binding's controller fields, which still vary in size (section
+   6.2). Phase 4 deletes the multisig CTAP2 encoding (section 6.10) and adds a
+   format-2 generator for `address_vectors.json` over the commitment codec
+   (section 11 item 10).
 
 ## 10. Test vectors
 
@@ -3637,6 +3752,10 @@ means V1's bytes from offset `k`.
 | N19 | Transaction with authority V5, V5's policy as witness and no bundle | W2b (`MissingMultisigSignatures`) |
 | N20 | Transaction with authority V1, the RFC 8032 TEST 2 key as witness and no bundle | W4 (`AuthorityWitnessMismatch`) before any signature check |
 | N21 | V1's canonical hex with uppercase digits, `0x0401E8E885793CF8F8C9B48B2C06414CCADC8CA9490ABE2FAD797C796E0104E177536156D6A62D923013882C2307BC486E10` | `ERR_INVALID_HEX_ADDRESS` |
+
+No public builder assembles a transaction whose witness does not bind (section
+4), and none is added for tests: `tests/account_id_commitment_vectors.rs` builds
+the transactions of N13 to N20 by editing a signed transaction's JSON.
 
 ## 11. Open items
 
@@ -4054,6 +4173,37 @@ was asked:
   the common ones, the generic carrier's L and policy, fixed rejection text,
   lane deferral).
 
+The spec lane's rulings on the flip draft's open points (2026-12-11,
+`flip-open-points.md` section A), for owner review; open item 39 holds the one
+that needs the owner:
+
+- `account::prepared_decode` goes whole in the flip commit, not reduced. The
+  reduced module the flip draft kept (a unit `ControllerCustody` that always
+  belongs, budget parameters it ignores, an error variant nothing raises) is a
+  compatibility shim over the plain decoder, which `AGENTS.md` excludes, and the
+  flip already edits every consumer crate (section 4).
+- `AccountController::account_id()` returns
+  `Result<AccountId, CommitmentInputError>`; the draft's `expect` for a wiped
+  key was a panic in a data-model accessor (section 4).
+- Confirmed from the draft: `AccountId` and `AccountAddress` are not `Copy` at
+  the flip, and enums that hold an ID allow `variant_size_differences` (section
+  4); section 3.2's preimages need no address-side controller codec, so it is
+  deleted at the flip (sections 2.3 and 4); a bare `AccountId` frame carries
+  flags `0x00` (section 2.3); the encoders that can no longer fail, the JSON
+  literal reservation, the account checks every ID passes and the CTAP2 encoding
+  go in phase 4 (sections 6.10 and 9.4); the flip commit contains no signer
+  stand-in (section 9.4); key-admission tests compare with `AccountId::new(key)`
+  (section 6.7); phase 4 pins the contract-subject and route-escrow bytes
+  (section 6.8); tests forge a non-binding witness through JSON (section 10).
+- Corrected from the draft's recommendation: the Musubi account bound cannot go
+  in step 3b, because before the flip a Musubi identity still embeds its
+  controller, and `MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1` stays as the bound
+  of the binding's controller fields (section 9.4, phase 4).
+- Corrected from a build of step 5 in box `s3`: the generic carrier hash moves
+  at step 5, because its descriptor embeds the ABI V1 surface descriptor whole;
+  sections 6.6 and 9.4 said it did not, from a count of the carrier's own
+  syscalls.
+
 Owner decisions still needed. One entry each; the numbered items after this
 list hold the evidence.
 
@@ -4289,8 +4439,10 @@ list hold the evidence.
     key or policy that authenticated the canonical request.
   - Recommended: (a), by the spec lane: it serves every account class,
     off-chain signing keys and large policies included.
+  - Ruling: (a), by the coordinator (2026-12-11), in effect unless the owner
+    decides otherwise; the flip lane implements it.
   - Blocks: the flip's quote route and the SDKs that send `FeeQuoteRequest`.
-  - Meanwhile: the series; before the flip a quote bills no witness.
+  - Meanwhile: before the flip a quote bills no witness.
 - **Item 38, where the adoption code lives from the flip to adoption.**
   - Options: (a) the flip commit moves it into the fenced adoption import
     crate; (b) the flip deletes it and the adoption release recreates it from
@@ -4299,6 +4451,18 @@ list hold the evidence.
     decides otherwise.
   - Blocks: the flip commit's data-model deletions.
   - Meanwhile: the code stays in the data model until the flip.
+- **Item 39, `AccountAddress` after the flip.**
+  - Question: whether `AccountAddress` keeps a JSON form of its own, canonical
+    hex, now that it and `AccountId` hold the same 50 bytes with the same Norito
+    payload.
+  - Options: (a) keep canonical hex, written and read alone; (b) I105, written
+    and read as `AccountId`'s, leaving phase 4 to decide whether the type stays.
+  - Recommended: (b), by the spec lane: one JSON form for account bytes, as
+    section 2.4 intends.
+  - In effect: the flip draft's, canonical hex written, an I105 literal or the
+    exact canonical hex form read.
+  - Blocks: nothing in the series or the flip; phase 4's SNS fixtures and the
+    SDK SNS models.
 
 Open work and evidence that need no owner decision: items 7 (SCCP workstream),
 10 (Norito frame vectors), 13 (access to the claim application, adoption
@@ -4930,7 +5094,9 @@ The open items in detail:
     only one controller binds an ID, the body witness and an authenticating
     controller cannot differ. The field enters the wire at the flip, with the
     basis it serves; SDKs that send `FeeQuoteRequest` add it then (no SDK was
-    found to estimate the bytes itself).
+    found to estimate the bytes itself). Ruling (coordinator, 2026-12-11), in
+    effect unless the owner decides otherwise: (a); the flip lane implements it,
+    with the client and SDK lanes for their senders.
 38. Where the adoption code lives from the flip to Minamoto's adoption (found by
     the flip lane). The flip deletes the data model's `account/adoption_rekey`
     module (with `sora2_claim`, its `remark_v1` parser, and `stores`), the
@@ -4953,6 +5119,25 @@ The open items in detail:
     claim path's version 1 parser, which the claim path needs until the version
     1 issuance end, then lives outside this repository unless the owner amends
     `AGENTS.md` (section 9.3.6).
+39. `AccountAddress` after the flip (found by the flip lane). The flip makes
+    `AccountAddress` a wrapper of the same `AccountIdBytes` as `AccountId`, with
+    the same Norito payload (`Vec<u8>` of the 50 bytes), but the two keep
+    different JSON: `AccountId` writes and reads I105 (section 2.4), while
+    `AccountAddress` writes the canonical hex and reads an I105 literal or that
+    hex (`account/address.rs` `account_address_from_json_str`, which tries I105
+    first). Its JSON reaches on-chain records through SNS
+    `NameControllerV1.account_address`; its other uses (Torii, the native
+    bridges, the JavaScript codec, configuration) are encoding helpers. Section
+    2.4 calls canonical hex the transport form for `X-Iroha-Account` and
+    diagnostics, and says no parser that takes I105 accepts it, which this
+    reader does. Options: (a) keep canonical hex as the type's JSON, written and
+    read alone; (b) write and read I105, as `AccountId` does, so account bytes
+    have one JSON form, and let phase 4 decide whether the type then stays apart
+    from `AccountId`. Under (b) the SNS JSON and its fixtures change from hex to
+    I105, and so do the SDK SNS models. Recommendation (spec lane, for owner
+    review): (b). In effect meanwhile: the flip draft's form, which is today's
+    minus its lenient hex spellings (a bare or `0X` prefix). Neither option
+    changes a series step or the flip's ID layout.
 
 ## Appendix A. Reference algorithm
 
