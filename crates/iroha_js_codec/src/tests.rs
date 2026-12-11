@@ -112,6 +112,23 @@ fn account_admission_preserves_discriminants_and_rejects_malformed_controllers()
 }
 
 #[test]
+fn account_public_key_admission_reports_the_address_error_codes() {
+    let key_pair = KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Ed25519).expect("seed");
+    let (_, key) = key_pair.public_key().to_bytes();
+    account_public_key_admit(0x01, &key).expect("an Ed25519 key is admitted");
+    for (curve_id, bytes, code) in [
+        (0xFF, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+        (0x01, vec![0_u8; 32], "ERR_INVALID_PUBLIC_KEY: "),
+    ] {
+        let error = account_public_key_admit(curve_id, &bytes).unwrap_err();
+        assert_eq!(error.kind(), CodecErrorKind::InvalidArgument);
+        assert!(error.to_string().starts_with(code), "{error}");
+    }
+    assert!(account_public_key_admit(0x01, &key[..31]).is_err());
+    assert!(account_public_key_admit(0x01, &[]).is_err());
+}
+
+#[test]
 fn instruction_frames_and_archives_preserve_existing_golden_bytes() {
     let _network = ChainDiscriminantGuard::enter(FIXTURE_NETWORK_PREFIX);
     for source in [

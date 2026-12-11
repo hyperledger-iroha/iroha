@@ -992,6 +992,24 @@ pub fn account_address_render(
         i105: rendered.i105,
     })
 }
+/// Admit one account controller key without building an account.
+///
+/// `curve_id` is the account curve identifier and `key` the algorithm's
+/// canonical public-key bytes. A refusal carries the account-address error code
+/// as its message prefix, as the address parser's refusals do. This replaces
+/// validating a key by wrapping it in an account address
+/// (`specs/account_id_commitment.md` section 6.7).
+#[allow(clippy::needless_pass_by_value)] // napi binding prefers owned typed arrays
+#[napi]
+pub fn account_public_key_admit(curve_id: u32, key: Uint8Array) -> napi::Result<()> {
+    let curve_id = u8::try_from(curve_id).map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("ERR_UNKNOWN_CURVE: curve identifier {curve_id} is outside 0..=255"),
+        )
+    })?;
+    iroha_js_codec::account_public_key_admit(curve_id, key.as_ref()).map_err(codec_to_napi)
+}
 fn parse_account_id(input: &str, label: &str) -> napi::Result<AccountId> {
     iroha_js_codec::parse_account_id(input, label).map_err(codec_to_napi)
 }
@@ -14044,6 +14062,21 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         assert_eq!(i105_discriminant_hint("n"), None);
         assert_eq!(i105_discriminant_hint("nabc"), None);
         assert_eq!(i105_discriminant_hint("n65536payload"), None);
+    }
+    #[test]
+    fn account_public_key_admit_keeps_the_address_error_prefix() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let (_, key) = keypair.public_key().to_bytes();
+        account_public_key_admit(1, Uint8Array::from(key.to_vec())).expect("admitted key");
+        for (curve_id, bytes, code) in [
+            (255, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+            (256, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+            (1, vec![0_u8; 32], "ERR_INVALID_PUBLIC_KEY: "),
+        ] {
+            let error = account_public_key_admit(curve_id, Uint8Array::from(bytes)).unwrap_err();
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.starts_with(code), "{}", error.reason);
+        }
     }
     #[test]
     fn account_address_parse_encoded_reports_embedded_numeric_prefix() {

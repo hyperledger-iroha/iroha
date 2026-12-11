@@ -42,6 +42,7 @@ use iroha_data_model::account::NewAccount;
 use iroha_data_model::account::address::AccountAddress;
 use iroha_data_model::account::address::AccountAddressError;
 use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+use iroha_data_model::account::curve::CurveId;
 use iroha_data_model::{
     asset::{
         AssetDefinitionAlias, AssetTransferAvailability, AssetTransferControlWindow,
@@ -198,6 +199,25 @@ pub fn account_address_render(
         canonical_hex,
         i105,
     })
+}
+
+/// Admit one account controller key without building an account.
+///
+/// `curve_id` is the account curve identifier and `key` the algorithm's
+/// canonical public-key bytes. The check is [`CurveId::admit_public_key`], the
+/// one account construction performs on its key
+/// (`specs/account_id_commitment.md` section 6.7).
+///
+/// # Errors
+///
+/// Returns the account-address error code and diagnostic for an unassigned or
+/// unimplemented curve or bytes that are not a valid key of its algorithm.
+pub fn account_public_key_admit(curve_id: u8, key: &[u8]) -> CodecResult<()> {
+    CurveId::try_from(curve_id)
+        .map_err(AccountAddressError::from)
+        .and_then(|curve| curve.admit_public_key(key))
+        .map(|_| ())
+        .map_err(|error| account_address_err(&error))
 }
 
 /// Admit a JavaScript numeric network prefix without truncation or integer wrapping.
