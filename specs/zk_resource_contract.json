@@ -3999,7 +3999,7 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
-          "contains": "&& age > ZK_X509_MAX_CRL_AGE_SECONDS_V1"
+          "contains": "if PrivacyZkX509PresentationBoundsV1::from_crl(record.update_interval()) .is_ok_and(|bounds| bounds.contains_unix_seconds(block_unix_seconds)) { return Ok(()); }"
         },
         {
           "stage": "follower",
@@ -11806,6 +11806,357 @@
           "name": "policy_key_roundtrip_is_bounded_and_canonical"
         }
       ]
+    },
+    {
+      "id": "work.game_unit_step_gas",
+      "group": "work_budget",
+      "what": "Gas available to the fixed direct-IVM game movement artifact; this is not the general transaction gas limit.",
+      "unit": "gas",
+      "value": 128,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/ivm/src/game_unit_step.rs",
+        "symbol": "GAS_LIMIT",
+        "kind": "const",
+        "expr": "128"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "vm",
+          "path": "crates/ivm/src/game_unit_step.rs",
+          "contains": "let mut vm = IVM::new(GAS_LIMIT);"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "work.game_unit_step_cycles",
+      "group": "work_budget",
+      "what": "Cycle ceiling embedded in the fixed game movement artifact metadata; the kernel hash binds that metadata.",
+      "unit": "cycles",
+      "value": 16,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/ivm/src/game_unit_step.rs",
+        "symbol": "CYCLE_LIMIT",
+        "kind": "const",
+        "expr": "16"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "vm",
+          "path": "crates/ivm/src/game_unit_step.rs",
+          "contains": "let mut bytes = ProgramMetadata { max_cycles: CYCLE_LIMIT, ..ProgramMetadata::default() } .encode();"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "storage.game_partition_worlds",
+      "group": "storage",
+      "what": "Maximum installed independent-root game worlds in the finite native transport prototype.",
+      "unit": "count",
+      "value": 16,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/game_partition.rs",
+        "symbol": "GAME_PARTITION_MAX_WORLDS",
+        "kind": "const",
+        "expr": "16"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "state.world.game_partitions.iter().count() >= GAME_PARTITION_MAX_WORLDS"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "storage.game_partition_peers",
+      "group": "storage",
+      "what": "Registered foreign roots per game world; acceptance is consensus validity, not a node-local resource setting.",
+      "unit": "count",
+      "value": 2,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/game_partition.rs",
+        "symbol": "GAME_PARTITION_MAX_PEERS",
+        "kind": "const",
+        "expr": "2"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "storage",
+          "path": "crates/iroha_data_model/src/game_partition.rs",
+          "contains": "self.peers.len() > GAME_PARTITION_MAX_PEERS"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "p.peers.len() >= GAME_PARTITION_MAX_PEERS"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "storage.game_partition_units",
+      "group": "storage",
+      "what": "Simultaneously active units per game world, checked at seed, import and retained-state validation.",
+      "unit": "count",
+      "value": 64,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/game_partition.rs",
+        "symbol": "GAME_PARTITION_MAX_UNITS",
+        "kind": "const",
+        "expr": "64"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "storage",
+          "path": "crates/iroha_data_model/src/game_partition.rs",
+          "contains": "self.units.len() > GAME_PARTITION_MAX_UNITS"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "p.units.len() >= GAME_PARTITION_MAX_UNITS",
+          "count": 2
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "storage.game_partition_receipts",
+      "group": "storage",
+      "what": "Per-world permanent export, import and unit-identity retention cap. Exhaustion rejects before acquiring another record.",
+      "unit": "count",
+      "value": 256,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/game_partition.rs",
+        "symbol": "GAME_PARTITION_MAX_RECEIPTS",
+        "kind": "const",
+        "expr": "256"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "storage",
+          "path": "crates/iroha_data_model/src/game_partition.rs",
+          "contains": "self.exports.len() > GAME_PARTITION_MAX_RECEIPTS"
+        },
+        {
+          "stage": "storage",
+          "path": "crates/iroha_data_model/src/game_partition.rs",
+          "contains": "self.imported.len() > GAME_PARTITION_MAX_RECEIPTS"
+        },
+        {
+          "stage": "storage",
+          "path": "crates/iroha_data_model/src/game_partition.rs",
+          "contains": "self.known_units.len() > GAME_PARTITION_MAX_RECEIPTS"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "p.exports.len() >= GAME_PARTITION_MAX_RECEIPTS"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "p.imported.len() >= GAME_PARTITION_MAX_RECEIPTS"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "p.known_units.len() >= GAME_PARTITION_MAX_RECEIPTS"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "partition.known_units.len() >= GAME_PARTITION_MAX_RECEIPTS"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "work.game_partition_unit_advances",
+      "group": "work_budget",
+      "what": "Finite direct-IVM advance allowance originally granted to a game unit and retained across transfer; not replenished on import.",
+      "unit": "count",
+      "value": 4096,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/game_partition.rs",
+        "symbol": "GAME_PARTITION_MAX_WORK",
+        "kind": "const",
+        "expr": "4096"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "storage",
+          "path": "crates/iroha_data_model/src/game_partition.rs",
+          "contains": "if unit.work_remaining > GAME_PARTITION_MAX_WORK"
+        },
+        {
+          "stage": "storage",
+          "path": "crates/iroha_data_model/src/game_partition.rs",
+          "contains": "receipt.unit.work_remaining > GAME_PARTITION_MAX_WORK"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "self.work_remaining > GAME_PARTITION_MAX_WORK"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "record.unit.work_remaining > GAME_PARTITION_MAX_WORK"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "proof.game_partition_import_bytes",
+      "group": "proof",
+      "what": "Canonical encoded certified import graph for the game transport prototype; separate from generic proof and transport frame limits.",
+      "unit": "bytes",
+      "value": 1048576,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/game_partition.rs",
+        "symbol": "GAME_PARTITION_MAX_PROOF_BYTES",
+        "kind": "const",
+        "expr": "1024 * 1024"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "proof.block.result_preimage.len() > GAME_PARTITION_MAX_PROOF_BYTES - 140 * 1024"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+          "contains": "if norito::core::classify_decode_attempt(|| norito::canonical_frame_len(proof)) .map_err(proof_encoding_error)? > GAME_PARTITION_MAX_PROOF_BYTES {"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "work.time_trigger_progress_attempts",
+      "group": "work_budget",
+      "what": "Autonomous native Time-carrier attempts one registration can acquire. The bounded counter cannot be replenished by a rejected business callback and does not escrow native gas.",
+      "unit": "count",
+      "value": 1024,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_core/src/smartcontracts/isi/triggers/progress.rs",
+        "symbol": "MAX_ATTEMPTS",
+        "kind": "const",
+        "expr": "1_024"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/triggers/progress.rs",
+          "contains": "if !(1..=MAX_ATTEMPTS).contains(&count) {"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/triggers/progress.rs",
+          "contains": ".filter(|count| *count <= MAX_ATTEMPTS)"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
+    },
+    {
+      "id": "storage.time_triggers_total",
+      "group": "storage",
+      "what": "Retained Time actions, including disabled and PreCommit actions; registration refuses excess before acquiring a progress obligation.",
+      "unit": "count",
+      "value": 4096,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs",
+        "symbol": "MAX_TIME_TRIGGERS_TOTAL",
+        "kind": "const",
+        "expr": "4_096"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "storage",
+          "path": "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs",
+          "contains": "history.current().len() > MAX_TIME_TRIGGERS_TOTAL"
+        },
+        {
+          "stage": "storage",
+          "path": "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs",
+          "contains": ".take(MAX_TIME_TRIGGERS_TOTAL + 1) .count() > MAX_TIME_TRIGGERS_TOTAL"
+        },
+        {
+          "stage": "storage",
+          "path": "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs",
+          "contains": "if self.time_triggers().len() > MAX_TIME_TRIGGERS_TOTAL {"
+        },
+        {
+          "stage": "vm",
+          "path": "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs",
+          "contains": "if self.time_triggers.len() >= MAX_TIME_TRIGGERS_TOTAL && self.ids.get(&trigger.id).is_none() {"
+        }
+      ],
+      "test_gap": {
+        "owner": "F.2",
+        "summary": "Current-source inventory records this validity-affecting application or lifecycle bound. Complete exact-bound and one-over consumer qualification has not been established by this inventory repair; F.2 retains that obligation. Textual inventory regression tests are not native boundary evidence."
+      }
     }
   ],
   "relations": [
@@ -13701,7 +14052,7 @@
       "function": "execution_policy_digest_v1",
       "field_form": "policy_push",
       "source": "committed",
-      "what": "The typed catalog behind the execution-policy digest committed with State, outside [zk] and [nexus]: the function hashes each field. The code is authoritative; this view records which of its fields are resource bounds of the transaction and proof path and why every other field is not. The listed bounds are the execution limits of the pipeline. Their values come from the committed custom parameter pipeline_validity_policy_v1 (iroha_data_model::pipeline_validity_policy::PipelineValidityPolicyV1, applied by iroha_core::pipeline_validity_policy), set by an authorized SetParameter in genesis or later and effective from the next block, or from the protocol default when a chain commits none; the node configuration schema has no key for them. Gas fees have a separate validated committed projection in iroha_core::pipeline_gas_policy. The excluded fields of [gov], oracle, content and the settlement router are still read from node configuration (census entries cfg.*, owner F.4). The retired crypto.default_hash, crypto.allowed_signing, crypto.sm2_distid_default and crypto.allowed_curve_ids entries are not fields of this digest. Ordinary signing and account-controller admission has the separately authenticated committed CryptoAdmissionPolicyV1 owner; this catalog removal does not qualify its consumers. Fraud admission is the exact committed FraudAdmissionPolicyV1 value, classified separately by fraud_admission_policy_v1; node endpoints and deadlines are excluded from the commitment. Two fields are digests of the other two policy catalogs (`digests`), whose fields are classified there. The checker reads the ordinary runtime field list from the function, including names a loop takes from a literal table, and fails on a field that is neither or on a field it cannot name. The separate push_frozen_runtime_provenance_v1 helper emits five immutable V1 signing slots (mode, require_sbom, require_slsa, trusted_signers, signature_threshold under governance.runtime_upgrade_provenance); they are not current runtime settings or resource bounds. Their original names, order, types and baseline values are pinned by the independent literal golden frozen_runtime_provenance_v1_matches_original_commitment_bytes; this textual scanner does not follow that helper.",
+      "what": "The typed catalog behind the execution-policy digest committed with State, outside [zk] and [nexus]: the function hashes each field. The code is authoritative; this view records which of its fields are resource bounds of the transaction and proof path and why every other field is not. The listed bounds are the execution limits of the pipeline. Their values come from the committed custom parameter pipeline_validity_policy_v1 (iroha_data_model::pipeline_validity_policy::PipelineValidityPolicyV1, applied by iroha_core::pipeline_validity_policy), set by an authorized SetParameter in genesis or later and effective from the next block, or from the protocol default when a chain commits none; the node configuration schema has no key for them. Gas fees have a separate validated committed projection in iroha_core::pipeline_gas_policy. The excluded fields of [gov], oracle, content and the settlement router are still read from node configuration (census entries cfg.*, owner F.4). The retired crypto.default_hash, crypto.allowed_signing, crypto.sm2_distid_default and crypto.allowed_curve_ids entries are not fields of this digest. Ordinary signing and account-controller admission has the separately authenticated committed CryptoAdmissionPolicyV1 owner; this catalog removal does not qualify its consumers. Fraud admission is the exact committed FraudAdmissionPolicyV1 value, classified separately by fraud_admission_policy_v1; node endpoints and deadlines are excluded from the commitment. Two fields are digests of the other two policy catalogs (`digests`), whose fields are classified there. The checker reads the ordinary runtime field list from the function, including names a loop takes from a literal table, and fails on a field that is neither or on a field it cannot name. The separate push_frozen_runtime_provenance_v1 helper emits five immutable V1 signing slots (mode, require_sbom, require_slsa, trusted_signers, signature_threshold under governance.runtime_upgrade_provenance); they are not current runtime settings or resource bounds. Their original names, order, types and baseline values are pinned by the independent literal golden frozen_runtime_provenance_v1_matches_original_commitment_bytes; the textual scanner follows the explicitly recorded helper at its original call site, includes all five slots in the 157-field census, and rejects unsupported or unrecorded helper calls.",
       "fields": {
         "pipeline.overlay_max_instructions": "queued_effects.config_overlay_max_instructions",
         "pipeline.overlay_max_bytes": "queued_effects.config_overlay_max_bytes",
@@ -13889,11 +14240,24 @@
           "fields": [
             "fraud.policy"
           ]
+        },
+        {
+          "reason": "Five signed V1 baseline provenance slots remain in the preimage with frozen values after removal of their former node-local authority. The explicitly scanned builder helper emits mode 1, false SBOM and SLSA flags, an empty signer vector and threshold zero. Current release provenance is governed by the committed runtime provenance policy; these retained signed-identity fields are not resource limits or configurable provenance authority.",
+          "fields": [
+            "governance.runtime_upgrade_provenance.mode",
+            "governance.runtime_upgrade_provenance.require_sbom",
+            "governance.runtime_upgrade_provenance.require_slsa",
+            "governance.runtime_upgrade_provenance.trusted_signers",
+            "governance.runtime_upgrade_provenance.signature_threshold"
+          ]
         }
       ],
       "digests": {
         "nexus.policy_digest": "nexus_consensus_policy_v1",
         "zk.policy_digest": "zk_consensus_policy_hash"
+      },
+      "policy_helpers": {
+        "push_frozen_runtime_provenance_v1": "ExecutionPolicyFieldsV1"
       }
     },
     {
@@ -16762,7 +17126,7 @@
               "RESERVED_TRIGGER_METADATA_KEYS"
             ],
             "exprs": {
-              "RESERVED_TRIGGER_METADATA_KEYS": "[ TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY, \"__registered_at_ms\", DATA_TRIGGER_SCOPE_AUTHORIZATION_METADATA_KEY, DATA_TRIGGER_SCOPE_AUTHORIZATION_GRANTEE_METADATA_KEY, TRIGGER_RUNTIME_EXPECTATION_METADATA_KEY, ]"
+              "RESERVED_TRIGGER_METADATA_KEYS": "[ TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY, \"__registered_at_ms\", DATA_TRIGGER_SCOPE_AUTHORIZATION_METADATA_KEY, DATA_TRIGGER_SCOPE_AUTHORIZATION_GRANTEE_METADATA_KEY, progress::REMAINING_KEY, ]"
             }
           },
           {
@@ -25651,7 +26015,7 @@
         }
       },
       {
-        "reason": "Shapes of the runtime governance records of the live-upgrade foundation (specs/live_runtime_upgrades.md): the JSON ceiling of the committed notice policy (runtime_upgrade_policy_v1), provenance policy (runtime_provenance_policy_v1) and emergency panel (runtime_emergency_panel_v1) parameters, checked before decoding; the text length, reference count, carrier-schema nodes, depth, members and declared length bound, and initial storage bytes a runtime definition descriptor may hold; and the lifetime of an emergency containment endorsement. Change-set admission and containment check them on governance records, and a proposal carries at most one endorsement per trusted release signer the committed provenance policy lists; an instruction or proof is judged by the definitions a selection activates, so they bound no transaction, block or proof. The one exception is the wire-ID length of an instruction envelope (§5.2): it is the definition text limit by construction, so every wire ID an interface can declare fits, and it is a structural decode rule of an envelope that travels inside transaction.max_tx_bytes, not a separate resource bound.",
+        "reason": "Shapes of the runtime governance records of the live-upgrade foundation (specs/live_runtime_upgrades.md): the JSON ceiling of the committed notice policy (runtime_upgrade_policy_v1), provenance policy (runtime_provenance_policy_v1) and emergency panel (runtime_emergency_panel_v1) parameters, checked before decoding; the text length, reference count, carrier-schema nodes, depth, members and declared length bound, and initial storage bytes a runtime definition descriptor may hold; and the lifetime of an emergency containment endorsement. Change-set admission and containment check them on governance records, and a proposal carries at most one endorsement per trusted release signer the committed provenance policy lists; an instruction or proof is judged by the definitions a selection activates, so they bound no transaction, block or proof. The one exception is the wire-ID length of an instruction envelope (\u00a75.2): it is the definition text limit by construction, so every wire ID an interface can declare fits, and it is a structural decode rule of an envelope that travels inside transaction.max_tx_bytes, not a separate resource bound.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/parameter/runtime_upgrade_policy.rs",
@@ -29318,6 +29682,30 @@
               "path": "crates/iroha_data_model/src/runtime/definition.rs",
               "sites": {
                 "(0x20..=0x7e).contains(&byte)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Fixed field-shape checks of the game-partition prototype: at most four public endpoints of 512 bytes, two registration genesis/evidence carriers of 4 MiB each, an 8192-byte certified header, 128 KiB CommitQC and 256 siblings per write path. These checks affect that application instruction and retained peer record, and are not local tuning. The complete encoded import-graph ceiling is separately listed as proof.game_partition_import_bytes; the residual preimage check remains its enforcement site. None raises or replaces the global transaction, block, proof or frame limits. Inventory coverage does not qualify this prototype for release.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/game_partition.rs",
+              "sites": {
+                "peer.endpoints.len() > 4": 1,
+                "s.len() > 512": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/game_partition.rs",
+              "sites": {
+                "self.endpoints.len() > 4": 1,
+                "s.len() > 512": 1,
+                "self.genesis.len() > 4 * 1024 * 1024": 1,
+                "self.successor.len() > 4 * 1024 * 1024": 1,
+                "proof.block.consensus_header.len() > 8192": 1,
+                "proof.block.commit_qc.len() > 128 * 1024": 1,
+                "proof.path.siblings.len() > 256": 1
               }
             }
           ]

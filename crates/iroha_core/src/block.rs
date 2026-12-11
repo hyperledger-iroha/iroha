@@ -10459,21 +10459,8 @@ pub(crate) mod tests {
         )
         .expect("test pipeline-trigger action satisfies its authority invariant");
         // The negative matching fixtures deliberately include a filter that public
-        // registration rejects. Author their consent from this founded State's
-        // actual runtime before inserting them below the registration boundary.
-        let expectation =
-            crate::runtime::expectation::capture_executable(&action.executable, &transaction.world)
-                .expect("fixture executable runtime closure");
-        crate::runtime::expectation::check(&expectation, &transaction.world, height)
-            .expect("fixture runtime closure is executable at its parent height");
-        let digest = crate::runtime::expectation::digest_owned(&expectation, &transaction.world)
-            .expect("fixture execution-consent digest");
-        action.metadata.insert(
-            crate::smartcontracts::isi::triggers::TRIGGER_RUNTIME_EXPECTATION_METADATA_KEY
-                .parse()
-                .expect("valid runtime expectation metadata key"),
-            Json::new(digest),
-        );
+        // registration rejects. Insert them with the current lifecycle metadata;
+        // callback dispatch still uses this founded State's selected runtime.
         action.metadata.insert(
             crate::smartcontracts::isi::triggers::TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY
                 .parse()
@@ -10495,6 +10482,7 @@ pub(crate) mod tests {
             .commit_world_overlay_for_testing()
             .expect("retain fixture triggers without replacing signed history");
     }
+    include!("block/pipeline_metadata_fixture_tests.rs");
     pub(super) fn previous_block_at_height(height: u64) -> SignedBlock {
         let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
         let (_leader_public, leader_private) = leader.into_parts();

@@ -21,6 +21,7 @@ mod canonical_history;
 mod certified_originals_auth;
 mod finality_interval;
 mod game;
+mod game_partitions;
 mod history_producer;
 #[cfg(feature = "app_api")]
 mod identifier_resolution;
@@ -41,7 +42,6 @@ mod operator_auth;
 mod operator_signatures;
 pub mod privacy_issuance_api;
 mod private_dataspaces;
-mod game_partitions;
 mod private_root_export;
 #[doc(hidden)]
 pub mod profile_stats;

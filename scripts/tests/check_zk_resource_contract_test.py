@@ -1986,25 +1986,27 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
     assert len(catalogs["execution_policy_digest_v1"]["fields"]) == 15
     assert len(catalogs["zk_consensus_policy_hash"]["fields"]) == 45
     assert len(catalogs["nexus_consensus_policy_v1"]["fields"]) == 4
-    # The execution-policy digest binds 152 fields: fraud is one exact typed policy,
+    # The execution-policy digest binds 157 fields: fraud is one exact typed policy,
     # and ten committee sizes come from a loop. Ordinary signing admission now has
     # the separate committed CryptoAdmissionPolicyV1 owner, so the four retired
-    # node-local crypto fields are absent from this digest, and the runtime-upgrade
-    # provenance policy left with the manifest records it admitted.
+    # node-local crypto fields are absent from this digest. The five frozen
+    # runtime-provenance baseline slots remain signed through their builder helper.
     execution_source = (ROOT / catalogs["execution_policy_digest_v1"]["path"]).read_text(encoding="utf-8")
     execution_fields = CHECKER["catalog_fields"](execution_source, catalogs["execution_policy_digest_v1"], "t")
-    assert len(execution_fields) == 152
+    assert len(execution_fields) == 157
     assert {
         "crypto.default_hash",
         "crypto.allowed_signing",
         "crypto.sm2_distid_default",
         "crypto.allowed_curve_ids",
+    }.isdisjoint(execution_fields)
+    assert [field for field in execution_fields if field.startswith("governance.runtime_upgrade_provenance.")] == [
         "governance.runtime_upgrade_provenance.mode",
         "governance.runtime_upgrade_provenance.require_sbom",
         "governance.runtime_upgrade_provenance.require_slsa",
-        "governance.runtime_upgrade_provenance.signature_threshold",
         "governance.runtime_upgrade_provenance.trusted_signers",
-    }.isdisjoint(execution_fields)
+        "governance.runtime_upgrade_provenance.signature_threshold",
+    ]
     assert "governance.fma_committee_size" in execution_fields
     # The Nexus digest is not a catalog of identities only: it is the third catalog.
     assert catalogs["execution_policy_digest_v1"]["digests"] == {
@@ -2210,7 +2212,8 @@ def test_catalog_field_reader(tmp_path: Path) -> None:
         ] {
             policy.push(name, &usize_field(size));
         }
-        policy.finish()
+        let encoded = Preimage { fields: policy.fields }.encode();
+        hash(encoded)
     }
 
     pub fn compute_zk_consensus_policy_hash(zk: &Zk) -> [u8; 32] {
@@ -3050,8 +3053,8 @@ def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> Non
         for site in proposer["enforcement"]
         if site["path"] == "crates/iroha_core/src/sumeragi/payload.rs"
     )
-    # Thirteen committed-policy sites and one global-packing site are mutated below.
-    assert len(cases) == 14
+    # Fourteen committed-policy sites and one global-packing site are mutated below.
+    assert len(cases) == 15
     assert len(
         {(owner, site["path"], CHECKER["normalize"](site["contains"])) for owner, site in cases}
     ) == len(cases)
@@ -4835,6 +4838,25 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     ]
     # A constant the compared code names directly is imported and listed, not a term.
     assert "MAX_JSON_BYTES" in imported["crates/iroha_primitives/src/json.rs"]
+    json_path = "crates/iroha_primitives/src/json.rs"
+    assert "MAX_JSON_BYTES" in imported[json_path]
+    assert "MAX_JSON_BYTES" not in terms.get(json_path, {})
+    json_owner = bound(CONTRACT, "transaction.json_document_max_bytes")
+    assert json_owner["owner"] == {
+        "path": json_path, "symbol": "MAX_JSON_BYTES", "kind": "const", "expr": "1_048_576"
+    }
+    assert json_owner["class"] == "consensus" and json_owner["value"] == 1_048_576
+    consumer_paths = {
+        "crates/iroha_core/src/compliance/mod.rs",
+        "crates/iroha_data_model/src/nexus/runtime_catalog.rs",
+    }
+    consumer_scopes = [scope for scope in scopes if scope.get("path") in consumer_paths]
+    assert {scope["path"] for scope in consumer_scopes} == consumer_paths
+    json_terms = CHECKER["limit_terms"](ROOT, consumer_scopes)
+    assert json_terms[json_path]["MAX_JSON_BYTES"] == [
+        "crates/iroha_core/src/compliance/mod.rs: LANE_COMPLIANCE_POLICY_MAX_FIELD_BYTES",
+        "crates/iroha_data_model/src/nexus/runtime_catalog.rs: MAX_NEXUS_RUNTIME_CATALOG_BYTES",
+    ]
     assert bound(CONTRACT, "transaction.json_document_max_bytes")["owner"]["symbol"] == "MAX_JSON_BYTES"
     # This imported term has a dedicated fixed-geometry classification. Pin its
     # exact owner, expressions, consumer and reason instead of relabelling it.
@@ -4878,6 +4900,12 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.
     for path, old, new, symbol in (
+        (
+            "crates/iroha_crypto/src/signature/bls/consensus.rs",
+            "PUBLIC_KEY_LEN: usize = 48;",
+            "PUBLIC_KEY_LEN: usize = 1;",
+            "PUBLIC_KEY_LEN",
+        ),
         (
             "crates/iroha_data_model/src/soranet/vpn.rs",
             "const VPN_HEADER_LEN: usize = 42;",
@@ -6858,3 +6886,223 @@ def test_fastpq_producer_census_preserves_original_genesis_successor() -> None:
         assert len(found) == 2, found
         assert any("`self.height.max(3)`" in item and "neither a site" in item for item in found), found
         assert any(f"`{site}` occurs 1 time(s)" in item and "records 2" in item for item in found), found
+
+
+@pytest.mark.parametrize(
+    "site,changed_site",
+    (
+        ("length <= 32 * 1024 * 1024", "length <= 33 * 1024 * 1024"),
+        ("store.as_os_str().encode_wide().count() <= 4096", "store.as_os_str().encode_wide().count() <= 4097"),
+        ("components <= 63", "components <= 64"),
+    ),
+)
+def test_windows_evidence_reader_local_limits_remain_pinned(site: str, changed_site: str) -> None:
+    """Changing either path geometry or a read allocation ceiling must fail the census."""
+    path = "crates/iroha_core/src/kura/read_only_evidence_windows.rs"
+    matches = [
+        (holder, group["reason"])
+        for group in CONTRACT["completeness"]["literals"]["groups"]
+        for holder in group["files"]
+        if holder["path"] == path and site in holder["sites"]
+    ]
+    assert len(matches) == 1, matches
+    holder, reason = matches[0]
+    assert holder["sites"][site] == 1
+    assert "read-only evidence reader (its Unix and Windows store readers)" in reason
+    assert "None is a transaction, block, frame or generic proof byte ceiling." in reason
+    source = CHECKER["_read"](ROOT, path, "test")
+    assert source.count(site) == 1
+    found = _with_override(path, source.replace(site, changed_site))
+    assert len(found) == 2, found
+    assert any(f"`{site}` matches no literal comparison" in problem for problem in found), found
+    assert any(f"`{changed_site}` (1 time(s)) is neither" in problem for problem in found), found
+
+
+def test_crl_age_inventory_tracks_the_canonical_acceptance_gate() -> None:
+    """A post-rejection diagnostic cannot substitute for the actual CRL admission gate."""
+    item = bound(CONTRACT, "x509.max_crl_age_seconds")
+    path = "crates/iroha_core/src/smartcontracts/isi/privacy.rs"
+    site = next(x for x in item["enforcement"] if x["path"] == path)
+    assert site["stage"] == "follower"
+    assert site["contains"] == (
+        "if PrivacyZkX509PresentationBoundsV1::from_crl(record.update_interval()) "
+        ".is_ok_and(|bounds| bounds.contains_unix_seconds(block_unix_seconds)) "
+        "{ return Ok(()); }"
+    )
+    source = CHECKER["_read"](ROOT, path, "test")
+    predicate = ".is_ok_and(|bounds| bounds.contains_unix_seconds(block_unix_seconds))"
+    assert source.count(predicate) == 1
+    key = path
+    assert key not in CHECKER["_OVERRIDES"]
+    CHECKER["_OVERRIDES"][key] = source.replace(predicate, ".is_ok_and(|_bounds| true)")
+    try:
+        found = []
+        CHECKER["_check_sites"](ROOT, item, item["id"], found, item["owner"])
+        assert len(found) == 1 and path in found[0] and "no longer contains" in found[0], found
+    finally:
+        CHECKER["_OVERRIDES"].pop(key)
+
+
+def test_policy_helper_fields_are_explicit_ordered_and_source_scanned() -> None:
+    """A helper's fields participate in source order and in unlisted-field rejection."""
+    source = '''
+    struct Fields { fields: Vec<Field> }
+    impl Fields {
+        fn frozen(&mut self) {
+            self.push("frozen.mode", &1_u8);
+            self.push("frozen.signers", &Vec::<Vec<u8>>::new());
+        }
+    }
+    fn digest() {
+        let mut policy = Fields::default();
+        policy.push("before", &1);
+        policy.frozen();
+        policy.push("after", &2);
+    }
+    '''
+    catalog = {"path": "a.rs", "function": "digest", "field_form": "policy_push",
+               "policy_helpers": {"frozen": "Fields"}}
+    fields = CHECKER["catalog_fields"]
+    expected = ["before", "frozen.mode", "frozen.signers", "after"]
+    assert fields(source, catalog, "test") == expected
+    grown = source.replace('self.push("frozen.mode", &1_u8);',
+                           'self.push("frozen.mode", &1_u8); self.push("frozen.new", &false);')
+    assert fields(grown, catalog, "test") == ["before", "frozen.mode", "frozen.new", "frozen.signers", "after"]
+    removed = source.replace('self.push("frozen.mode", &1_u8);', '')
+    assert fields(removed, catalog, "test") == ["before", "frozen.signers", "after"]
+    # Reader metadata participates in the cache key: a successful earlier read
+    # cannot make a subsequently unrecorded or misowned helper acceptable.
+    for helpers in ({}, {"frozen": "Other"}, {"frozen": "Fields", "unused": "Fields"}):
+        with pytest.raises(CHECKER["ContractError"]):
+            fields(source, {**catalog, "policy_helpers": helpers}, "test")
+    assert fields(source, catalog, "test") == expected
+
+
+@pytest.mark.parametrize(
+    "old,new,diagnostic",
+    (
+        ("policy.frozen();", "policy.frozen(1);", "takes no arguments"),
+        ("policy.frozen();", "policy.frozen(); policy.frozen();", "called exactly once"),
+        ("policy.frozen();", "", "called exactly once"),
+        ("policy.frozen();", "policy.unknown();", "unrecorded policy helper"),
+        ("policy.frozen();", "policy.finish();", "unrecorded policy helper"),
+        ("policy.frozen();", "policy.frozen::<u8>();", "generic policy method"),
+        ("Fields::default()", "Other::default()", "requires one `Fields` builder"),
+        ("impl Fields {", "impl Fields {} impl Fields {", "one plain impl"),
+        ("impl Fields {", "#[cfg(any())] impl Fields {", "unsupported attributes"),
+        ("fn frozen(&mut self)", "fn changed(&mut self)", "one definition"),
+        ("fn frozen(&mut self)", "fn frozen(&mut self) {} fn frozen(&mut self)", "one definition"),
+        ("fn frozen(&mut self)", "#[cfg(any())] fn frozen(&mut self)", "unsupported attributes"),
+        ("fn frozen(&mut self)", "fn frozen(&mut self, value: u8)", "take only `&mut self`"),
+        ("fn frozen(&mut self)", "#[cfg(any())] pub(crate) fn frozen(&mut self)", "unsupported declaration modifiers"),
+        ("fn frozen(&mut self)", "async fn frozen(&mut self)", "unsupported declaration modifiers"),
+        ('self.push("frozen.mode", &1_u8);', '', "cannot be empty"),
+        ('self.push("frozen.mode", &1_u8);', 'self.push(FIELD, &1_u8);', "name the checker cannot read"),
+        ('self.push("frozen.mode", &1_u8);', 'if true { self.push("frozen.mode", &1_u8); }', "only `self.push` statements"),
+        ('self.push("frozen.mode", &1_u8);', 'self.frozen();', "only `self.push` statements"),
+        ('self.push("frozen.mode", &1_u8);', 'self.push("frozen.mode", &{ self.frozen(); 1_u8 });', "receiver in field values"),
+        ('self.push("frozen.mode", &1_u8);', 'self.push("frozen.mode", &1_u8)', "needs a semicolon"),
+    ),
+)
+def test_policy_helper_reader_fails_closed(old: str, new: str, diagnostic: str) -> None:
+    """Unsupported helper syntax or lost ownership must never hide signed fields."""
+    source = '''
+    impl Fields {
+        fn frozen(&mut self) { self.push("frozen.mode", &1_u8); }
+    }
+    fn digest() { let mut policy = Fields::default(); policy.frozen(); }
+    '''
+    catalog = {"path": "a.rs", "function": "digest", "field_form": "policy_push",
+               "policy_helpers": {"frozen": "Fields"}}
+    assert source.count(old) == 1
+    assert CHECKER["catalog_fields"](source, catalog, "test") == ["frozen.mode"]
+    with pytest.raises(CHECKER["ContractError"], match=re.escape(diagnostic)):
+        CHECKER["catalog_fields"](source.replace(old, new), catalog, "test")
+
+
+@pytest.mark.parametrize("helpers", ([], None, {"push": "Fields"}, {"bad.name": "Fields"}, {"frozen": []}))
+def test_policy_helper_metadata_rejects_invalid_declarations(helpers: object) -> None:
+    """Helper declarations are exact method-to-builder mappings, not permissive hints."""
+    source = 'fn digest() { let mut policy = Fields::default(); policy.push("a", &1); }'
+    catalog = {"path": "a.rs", "function": "digest", "field_form": "policy_push",
+               "policy_helpers": helpers}
+    with pytest.raises(CHECKER["ContractError"], match="policy_helpers maps"):
+        CHECKER["catalog_fields"](source, catalog, "test")
+
+
+def test_resource_contract_render_preserves_canonical_escaped_text() -> None:
+    """The current inventory's ASCII-escaped canonical form roundtrips Unicode."""
+    value = {"reason": "§6 signed policy — current source", "line": "a\nb", "quote": '"'}
+    rendered = CHECKER["render"](value)
+    assert rendered == json.dumps(value, indent=2, ensure_ascii=True) + "\n"
+    assert json.loads(rendered) == value
+    assert "§6" not in rendered and "\\u00a7" in rendered
+
+
+
+
+def test_an_imported_term_becomes_a_direct_limit_without_losing_coverage(tmp_path: Path) -> None:
+    """Direct comparison changes term attribution while preserving imported coverage."""
+    contract = _imports_demo(tmp_path)
+    scopes = CHECKER["expand_scopes"](tmp_path, contract["completeness"], [])
+    user = "crates/user/src/lib.rs"
+    shape = "crates/shape/src/lib.rs"
+    original_imports = CHECKER["imported_constants"](tmp_path, scopes)
+    original_terms = CHECKER["limit_terms"](tmp_path, scopes)
+    assert original_terms[shape]["BASE_ROWS"] == [f"{user}: MAX_USER_ROWS"]
+    source = (tmp_path / user).read_text(encoding="utf-8")
+    CHECKER["_OVERRIDES"][user] = source + "\npub fn directly_bounded(n: usize) -> bool { n <= shape::BASE_ROWS }\n"
+    try:
+        assert CHECKER["imported_constants"](tmp_path, scopes) == original_imports
+        terms = CHECKER["limit_terms"](tmp_path, scopes)
+        expected = copy.deepcopy(original_terms)
+        del expected[shape]["BASE_ROWS"]
+        assert terms == expected
+        found = []
+        CHECKER["check_completeness"](tmp_path, contract, found)
+        assert f"completeness {shape}: `BASE_ROWS` is neither a listed bound nor excluded with a reason" in found
+    finally:
+        del CHECKER["_OVERRIDES"][user]
+    assert CHECKER["limit_terms"](tmp_path, scopes) == original_terms
+
+
+
+def test_integrated_game_and_time_limits_keep_consensus_owners_and_enforcement() -> None:
+    """Inventory drift controls retain values, source sites and open native gaps."""
+    expected = {
+        "work.game_unit_step_gas": ("GAS_LIMIT", "128", 128),
+        "work.game_unit_step_cycles": ("CYCLE_LIMIT", "16", 16),
+        "storage.game_partition_worlds": ("GAME_PARTITION_MAX_WORLDS", "16", 16),
+        "storage.game_partition_peers": ("GAME_PARTITION_MAX_PEERS", "2", 2),
+        "storage.game_partition_units": ("GAME_PARTITION_MAX_UNITS", "64", 64),
+        "storage.game_partition_receipts": ("GAME_PARTITION_MAX_RECEIPTS", "256", 256),
+        "work.game_partition_unit_advances": ("GAME_PARTITION_MAX_WORK", "4096", 4096),
+        "proof.game_partition_import_bytes": ("GAME_PARTITION_MAX_PROOF_BYTES", "1024 * 1024", 1048576),
+        "work.time_trigger_progress_attempts": ("MAX_ATTEMPTS", "1_024", 1024),
+        "storage.time_triggers_total": ("MAX_TIME_TRIGGERS_TOTAL", "4_096", 4096),
+    }
+    for identifier, (symbol, expression, value) in expected.items():
+        item = bound(CONTRACT, identifier)
+        assert item["class"] == "consensus" and item["source"] == "constant"
+        assert (item["owner"]["symbol"], item["owner"]["expr"], item["value"]) == (symbol, expression, value)
+        assert item["test_gap"]["owner"] == "F.2"
+        assert not item.get("tests"), "inventory controls are not native boundary tests"
+        found = []
+        CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
+        assert found == [], (identifier, found)
+        # Each retained site must detect removal, including both consumers of a
+        # shared predicate; the test never replaces source files on disk.
+        for site in item["enforcement"]:
+            path = site["path"]
+            source = CHECKER["_read"](ROOT, path, "test")
+            pattern = r"\s*".join(re.escape(piece) for piece in site["contains"].split())
+            changed, count = re.subn(pattern, "/* removed integrated limit */", source)
+            assert count == site.get("count", 1), (identifier, site, count)
+            assert path not in CHECKER["_OVERRIDES"]
+            CHECKER["_OVERRIDES"][path] = changed
+            try:
+                found = []
+                CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
+                assert any("no longer contains" in problem for problem in found), (identifier, found)
+            finally:
+                CHECKER["_OVERRIDES"].pop(path)

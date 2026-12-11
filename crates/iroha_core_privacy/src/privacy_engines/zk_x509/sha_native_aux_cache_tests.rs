@@ -155,7 +155,8 @@ fn native_aux_cache_late_invalid_column_clears_the_entire_batch() {
     assert!(columns.iter().flatten().all(|value| *value == F::ZERO));
     for (first, count, rows) in [
         (ZK_X509_SHA_BATCH_AUX_WIDTH_V1, 1, 3),
-        (77, 2, 3),
+        // Cross the current auxiliary width by exactly one column.
+        (ZK_X509_SHA_BATCH_AUX_WIDTH_V1 - 1, 2, 3),
         (usize::MAX, 1, 3),
         (0, 9, 3),
         (0, 1, 2),
