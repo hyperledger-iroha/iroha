@@ -65288,6 +65288,40 @@
                 }
               }
             }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -65416,6 +65450,40 @@
                 "required": true,
                 "schema": {
                   "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
                   "type": "string"
                 }
               }
@@ -65552,6 +65620,40 @@
                 }
               }
             }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -65684,6 +65786,40 @@
                 }
               }
             }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -65812,6 +65948,40 @@
                 "required": true,
                 "schema": {
                   "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
                   "type": "string"
                 }
               }
@@ -74058,6 +74228,40 @@
                 }
               }
             }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -74166,6 +74370,40 @@
                 "required": true,
                 "schema": {
                   "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
                   "type": "string"
                 }
               }
@@ -95256,6 +95494,40 @@
                 }
               }
             }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -95364,6 +95636,40 @@
                 "required": true,
                 "schema": {
                   "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
                   "type": "string"
                 }
               }
@@ -95995,6 +96301,40 @@
                 "required": true,
                 "schema": {
                   "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
                   "type": "string"
                 }
               }
@@ -104002,6 +104342,37 @@
           },
           "429": {
             "description": "Request preauthentication capacity rejected before dispatch."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "summary": "Submit a batch of versioned signed transactions.",
@@ -129795,6 +130166,37 @@
               }
             },
             "description": "Unsupported request content type."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Transaction admission is deferred, or this route is locally unavailable. ErrorEnvelope.code transaction_admission_deferred means this node cannot complete admission yet, for example because it cannot read a committed crypto admission policy or measure the transaction: nothing was queued and no x-iroha-reject-code is sent; retry the unchanged signed request after Retry-After. Any other 503 names its availability code in ErrorEnvelope.code and, when Torii produced it, in x-iroha-reject-code.",
+            "headers": {
+              "Retry-After": {
+                "description": "Whole-second retry delay; present for transaction_admission_deferred.",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Availability code of a 503 other than transaction_admission_deferred, which sends none; intermediary failures may omit the header.",
+                "schema": {
+                  "example": "route_unavailable",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "summary": "Register paid pin manifest.",

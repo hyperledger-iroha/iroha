@@ -894,6 +894,37 @@ mod committed_crypto_policy_admission {
         }
     }
 
+    #[tokio::test]
+    async fn pre_signature_checks_defer_the_pin_multisig_and_recovery_routes() {
+        // Review round 3B, F3: these handlers start with `submission_pre_signature_checks`
+        // and pass its error out with `?`; OpenAPI documents the resulting 503.
+        let (state, transaction) = fixture(None);
+        let error = routing::submission_pre_signature_checks(&state, &transaction)
+            .expect_err("no committed crypto policy");
+        assert!(
+            matches!(&error, Error::TransactionAdmissionDeferred(original)
+            if original.reason() == ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable)
+        );
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+        assert!(response.headers().get("x-iroha-reject-code").is_none());
+        let is_json = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"));
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("deferral body");
+        let envelope: iroha_torii_shared::ErrorEnvelope = if is_json {
+            norito::json::from_slice(&bytes).expect("JSON error envelope")
+        } else {
+            norito::decode_from_bytes(&bytes).expect("Norito error envelope")
+        };
+        assert_eq!(envelope.code, "transaction_admission_deferred");
+    }
+
     #[test]
     fn explicit_committed_policy_controls_every_ingress_signature_path() {
         let (allowed, transaction) = fixture(Some(

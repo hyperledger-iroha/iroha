@@ -3379,6 +3379,59 @@ fn musubi_provider_bundle_attestation_and_exact_release_contract_is_static() {
         Some("#/components/schemas/RegisterMusubiProviderBundleAttestationV1")
     );
 }
+#[test]
+fn transaction_admission_deferral_is_documented_on_admitting_routes() {
+    // Review round 3B, F3: these operations run Core admission before their own checks and
+    // answer 503 `transaction_admission_deferred` with `Retry-After` when it cannot complete.
+    let document = canonical_document();
+    for path in [
+        "/v1/pipeline/transactions/batch",
+        "/v1/sorafs/pin/register",
+        "/v1/multisig/propose",
+        "/v1/multisig/approve",
+        "/v1/multisig/cancel",
+        "/v1/contracts/call/multisig/propose",
+        "/v1/contracts/call/multisig/approve",
+        "/v1/accounts/recovery/propose",
+        "/v1/accounts/recovery/approve",
+        "/v1/accounts/recovery/cancel",
+        "/v1/accounts/recovery/finalize",
+        "/v1/accounts/recovery/policy/set",
+    ] {
+        let responses = openapi_operation(&document, path, "post")
+            .get("responses")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("POST {path} responses"));
+        let deferred = responses
+            .get("503")
+            .unwrap_or_else(|| panic!("POST {path} documents 503"));
+        assert!(
+            deferred["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("transaction_admission_deferred")),
+            "POST {path} names the deferral code"
+        );
+        assert_eq!(
+            deferred["headers"]["Retry-After"]["schema"]["type"].as_str(),
+            Some("integer"),
+            "POST {path} Retry-After"
+        );
+        assert_eq!(
+            deferred["content"]["application/json"]["schema"]["$ref"].as_str(),
+            Some("#/components/schemas/ErrorEnvelope"),
+            "POST {path} envelope"
+        );
+        // The deferral sends no reject code; the header names only the route's other
+        // unavailability, so it publishes no closed list that could include the deferral.
+        assert!(
+            response_documents_reject_code(responses, "503")
+                && deferred["headers"]["x-iroha-reject-code"]["schema"]
+                    .get("enum")
+                    .is_none(),
+            "POST {path} reject code is open and excludes the deferral"
+        );
+    }
+}
 // The shared typed contract macros must precede every lexical consumer.
 include!("tests/sorafs_contracts.rs");
 include!("tests/sorafs_publication_contracts.rs");
