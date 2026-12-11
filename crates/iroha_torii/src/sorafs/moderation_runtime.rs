@@ -824,15 +824,12 @@ impl ModerationStrictTransactionIngressV1 for ToriiModerationStrictTransactionIn
             transaction,
             &self.telemetry,
         )
-        .map_err(|error| match error {
-            crate::Error::AcceptTransaction(
-                iroha_core::tx::AcceptTransactionFail::NetworkTimeUnhealthy { .. }
-                | iroha_core::tx::AcceptTransactionFail::TransactionInTheFuture { .. },
-            ) => ModerationStrictIngressFailureV1::Unavailable,
-            crate::Error::AcceptTransaction(_) => {
+        .map_err(|error| {
+            if super::forwarded_refusal_is_final(&error) {
                 ModerationStrictIngressFailureV1::PermanentRejection
+            } else {
+                ModerationStrictIngressFailureV1::Unavailable
             }
-            _ => ModerationStrictIngressFailureV1::Unavailable,
         })?;
         let routing_plan = self
             .queue

@@ -1528,34 +1528,36 @@ async fn submit_sorafs_reserve_transaction(
     if transaction.network_id() != Some(state.state.network_id_ref()) {
         return ReserveTransactionSubmissionResultV1::Deferred;
     }
-    let accepted = if let Ok(accepted) = crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        accepted
-    } else {
-        let exact = state
-            .sorafs_node
-            .begin_reserve_transaction_submission(operation_id);
-        if !exact
-            .as_ref()
-            .is_ok_and(|bytes| bytes == &transaction_bytes)
-        {
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => {
             return ReserveTransactionSubmissionResultV1::Deferred;
         }
-        let Some(finalized_cursor) = current_reserve_finalized_cursor(state) else {
-            return ReserveTransactionSubmissionResultV1::Deferred;
-        };
-        return if state
-            .sorafs_node
-            .mark_reserve_transaction_rejected(operation_id, finalized_cursor)
-            .is_ok()
-        {
-            ReserveTransactionSubmissionResultV1::Rejected
-        } else {
-            ReserveTransactionSubmissionResultV1::Deferred
-        };
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
+            let exact = state
+                .sorafs_node
+                .begin_reserve_transaction_submission(operation_id);
+            if !exact
+                .as_ref()
+                .is_ok_and(|bytes| bytes == &transaction_bytes)
+            {
+                return ReserveTransactionSubmissionResultV1::Deferred;
+            }
+            let Some(finalized_cursor) = current_reserve_finalized_cursor(state) else {
+                return ReserveTransactionSubmissionResultV1::Deferred;
+            };
+            return if state
+                .sorafs_node
+                .mark_reserve_transaction_rejected(operation_id, finalized_cursor)
+                .is_ok()
+            {
+                ReserveTransactionSubmissionResultV1::Rejected
+            } else {
+                ReserveTransactionSubmissionResultV1::Deferred
+            };
+        }
     };
     let routing_plan = match state
         .queue
@@ -2366,5 +2368,37 @@ mod tests {
             classify_local_reserve_transaction_submission(&iroha_core::queue::Error::Expired),
             ReserveTransactionSubmissionDispositionV1::Rejected
         );
+    }
+    #[tokio::test]
+    async fn submission_marks_nothing_rejected_while_admission_is_deferred() {
+        // Review round 3B, F1: only Core's completed verdict reaches the rejection branch.
+        let fixture = crate::sorafs::ForwardedAdmissionFixture::new(0xB2);
+        let operation_id = [0xB2; 32];
+        let deferred = submit_sorafs_reserve_transaction(
+            &fixture.pristine,
+            operation_id,
+            norito::to_bytes(&fixture.deferred).unwrap(),
+            fixture.deferred.clone(),
+        )
+        .await;
+        assert!(matches!(
+            deferred,
+            ReserveTransactionSubmissionResultV1::Deferred
+        ));
+        assert!(!crate::sorafs::forwarded_rejection_noted_for_test(
+            &fixture.pristine,
+            operation_id
+        ));
+        let _ = submit_sorafs_reserve_transaction(
+            &fixture.ready,
+            operation_id,
+            norito::to_bytes(&fixture.refused).unwrap(),
+            fixture.refused.clone(),
+        )
+        .await;
+        assert!(crate::sorafs::forwarded_rejection_noted_for_test(
+            &fixture.ready,
+            operation_id
+        ));
     }
 }

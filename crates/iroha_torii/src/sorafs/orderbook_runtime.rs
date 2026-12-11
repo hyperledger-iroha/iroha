@@ -1707,34 +1707,36 @@ async fn submit_sorafs_orderbook_transaction(
     if transaction.network_id() != Some(state.state.network_id_ref()) {
         return OrderbookTransactionSubmissionResultV1::Deferred;
     }
-    let accepted = if let Ok(accepted) = crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        accepted
-    } else {
-        let exact = state
-            .sorafs_node
-            .begin_orderbook_transaction_submission(operation_id);
-        if !exact
-            .as_ref()
-            .is_ok_and(|bytes| bytes == &transaction_bytes)
-        {
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => {
             return OrderbookTransactionSubmissionResultV1::Deferred;
         }
-        let Some(finalized_cursor) = current_orderbook_finalized_cursor(state) else {
-            return OrderbookTransactionSubmissionResultV1::Deferred;
-        };
-        return if state
-            .sorafs_node
-            .mark_orderbook_transaction_rejected(operation_id, finalized_cursor)
-            .is_ok()
-        {
-            OrderbookTransactionSubmissionResultV1::Rejected
-        } else {
-            OrderbookTransactionSubmissionResultV1::Deferred
-        };
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
+            let exact = state
+                .sorafs_node
+                .begin_orderbook_transaction_submission(operation_id);
+            if !exact
+                .as_ref()
+                .is_ok_and(|bytes| bytes == &transaction_bytes)
+            {
+                return OrderbookTransactionSubmissionResultV1::Deferred;
+            }
+            let Some(finalized_cursor) = current_orderbook_finalized_cursor(state) else {
+                return OrderbookTransactionSubmissionResultV1::Deferred;
+            };
+            return if state
+                .sorafs_node
+                .mark_orderbook_transaction_rejected(operation_id, finalized_cursor)
+                .is_ok()
+            {
+                OrderbookTransactionSubmissionResultV1::Rejected
+            } else {
+                OrderbookTransactionSubmissionResultV1::Deferred
+            };
+        }
     };
     let routing_plan = match state
         .queue
@@ -2338,5 +2340,37 @@ mod tests {
             OrderbookAuthoritativeTransactionOutcomeV1::Applied
         );
         assert_eq!(app.query_fanout_inflight.available_bytes(), available);
+    }
+    #[tokio::test]
+    async fn submission_marks_nothing_rejected_while_admission_is_deferred() {
+        // Review round 3B, F1: only Core's completed verdict reaches the rejection branch.
+        let fixture = crate::sorafs::ForwardedAdmissionFixture::new(0xB1);
+        let operation_id = [0xB1; 32];
+        let deferred = submit_sorafs_orderbook_transaction(
+            &fixture.pristine,
+            operation_id,
+            norito::to_bytes(&fixture.deferred).unwrap(),
+            fixture.deferred.clone(),
+        )
+        .await;
+        assert!(matches!(
+            deferred,
+            OrderbookTransactionSubmissionResultV1::Deferred
+        ));
+        assert!(!crate::sorafs::forwarded_rejection_noted_for_test(
+            &fixture.pristine,
+            operation_id
+        ));
+        let _ = submit_sorafs_orderbook_transaction(
+            &fixture.ready,
+            operation_id,
+            norito::to_bytes(&fixture.refused).unwrap(),
+            fixture.refused.clone(),
+        )
+        .await;
+        assert!(crate::sorafs::forwarded_rejection_noted_for_test(
+            &fixture.ready,
+            operation_id
+        ));
     }
 }

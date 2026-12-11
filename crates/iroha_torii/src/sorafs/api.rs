@@ -15635,13 +15635,14 @@ async fn submit_sorafs_appeal_finance_delivery(
     else {
         return AppealFinanceDeliverySubmitOutcomeV1::Deferred;
     };
-    let accepted = match crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        Ok(accepted) => accepted,
-        Err(_) => {
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => {
+            return AppealFinanceDeliverySubmitOutcomeV1::Deferred;
+        }
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
             return match mark_appeal_finance_transaction_rejected(
                 submitter,
                 operation_id,
@@ -16513,30 +16514,30 @@ async fn submit_sorafs_proof_outcome_delivery(
     operation_id: [u8; 32],
     transaction: SignedTransaction,
 ) -> bool {
-    let accepted = if let Ok(accepted) = crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        accepted
-    } else {
-        let finalized_cursor = {
-            let view = state.state.query_view();
-            u64::try_from(view.block_hashes.len())
-                .ok()
-                .zip(view.block_hashes.last())
-                .map(|(height, hash)| ProofOutcomeFinalizedCursorV1 {
-                    height,
-                    block_hash: *hash.as_ref(),
-                })
-                .filter(|cursor| cursor.height != 0 && cursor.block_hash != [0; 32])
-        };
-        if let Some(finalized_cursor) = finalized_cursor {
-            let _ = state
-                .sorafs_node
-                .mark_proof_outcome_transaction_rejected(operation_id, finalized_cursor);
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => return false,
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
+            let finalized_cursor = {
+                let view = state.state.query_view();
+                u64::try_from(view.block_hashes.len())
+                    .ok()
+                    .zip(view.block_hashes.last())
+                    .map(|(height, hash)| ProofOutcomeFinalizedCursorV1 {
+                        height,
+                        block_hash: *hash.as_ref(),
+                    })
+                    .filter(|cursor| cursor.height != 0 && cursor.block_hash != [0; 32])
+            };
+            if let Some(finalized_cursor) = finalized_cursor {
+                let _ = state
+                    .sorafs_node
+                    .mark_proof_outcome_transaction_rejected(operation_id, finalized_cursor);
+            }
+            return false;
         }
-        return false;
     };
     let routing_plan = match state
         .queue
@@ -18300,31 +18301,31 @@ async fn submit_sorafs_repair_transaction(
     if transaction.network_id() != Some(state.state.network_id_ref()) {
         return false;
     }
-    let accepted = if let Ok(accepted) = crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        accepted
-    } else {
-        let exact_transaction_bytes = state
-            .sorafs_node
-            .begin_repair_transaction_submission(operation_id);
-        if exact_transaction_bytes
-            .as_ref()
-            .is_ok_and(|exact| exact == &transaction_bytes)
-        {
-            if let Some(finalized_cursor) = current_sorafs_repair_finalized_cursor(state) {
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => return false,
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
+            let exact_transaction_bytes = state
+                .sorafs_node
+                .begin_repair_transaction_submission(operation_id);
+            if exact_transaction_bytes
+                .as_ref()
+                .is_ok_and(|exact| exact == &transaction_bytes)
+            {
+                if let Some(finalized_cursor) = current_sorafs_repair_finalized_cursor(state) {
+                    let _ = state
+                        .sorafs_node
+                        .mark_repair_transaction_rejected(operation_id, finalized_cursor);
+                }
+            } else if exact_transaction_bytes.is_ok() {
                 let _ = state
                     .sorafs_node
-                    .mark_repair_transaction_rejected(operation_id, finalized_cursor);
+                    .mark_repair_transaction_not_submitted(operation_id);
             }
-        } else if exact_transaction_bytes.is_ok() {
-            let _ = state
-                .sorafs_node
-                .mark_repair_transaction_not_submitted(operation_id);
+            return false;
         }
-        return false;
     };
     let routing_plan = match state
         .queue
@@ -34929,6 +34930,65 @@ mod advert_tests {
         )
         .expect_err("metadata variation must fail the exact signed-envelope policy");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    #[tokio::test]
+    async fn api_forwarders_mark_nothing_rejected_while_admission_is_deferred() {
+        // Review round 3B, F1: the appeal-finance, proof-outcome and repair forwarders reach
+        // their rejection branch only on Core's completed verdict.
+        let mut fixture = crate::sorafs::ForwardedAdmissionFixture::new(0xB3);
+        let noted = crate::sorafs::forwarded_rejection_noted_for_test;
+        let roots = tempfile::tempdir().expect("appeal forwarder roots");
+        let signer = orderbook_account(0xB4);
+        for (app, root) in [
+            (&mut fixture.pristine, roots.path().join("pristine")),
+            (&mut fixture.ready, roots.path().join("ready")),
+        ] {
+            std::fs::create_dir_all(&root).expect("appeal forwarder root");
+            configure_appeal_finance_settlement_submitter(app, &signer, &root);
+        }
+        let cursor =
+            sorafs_node::appeal_finance_transaction_forwarder::AppealFinanceFinalizedCursorV1 {
+                height: 1,
+                block_hash: [0xB3; 32],
+            };
+        let cases = [
+            (&fixture.pristine, &fixture.deferred, false),
+            (&fixture.ready, &fixture.refused, true),
+        ];
+        for (index, (app, transaction, rejected)) in cases.into_iter().enumerate() {
+            let family = |tag: u8| {
+                let mut operation_id = [tag; 32];
+                operation_id[0] = u8::try_from(index).expect("two cases");
+                operation_id
+            };
+            let bytes = norito::to_bytes(transaction).expect("encode forwarded transaction");
+            let appeal = submit_sorafs_appeal_finance_delivery(
+                app,
+                app.sorafs_appeal_settlement_submitter
+                    .as_ref()
+                    .expect("appeal submitter"),
+                family(0xA3),
+                &bytes,
+                app.state.network_id_ref(),
+                cursor,
+            )
+            .await;
+            let proof =
+                submit_sorafs_proof_outcome_delivery(app, family(0xA4), transaction.clone()).await;
+            let repair =
+                submit_sorafs_repair_transaction(app, family(0xA5), bytes, transaction.clone())
+                    .await;
+            assert!(!proof && !repair);
+            if !rejected {
+                assert!(matches!(
+                    appeal,
+                    AppealFinanceDeliverySubmitOutcomeV1::Deferred
+                ));
+            }
+            for tag in [0xA3, 0xA4, 0xA5] {
+                assert_eq!(noted(app, family(tag)), rejected, "forwarder {tag:#x}");
+            }
+        }
     }
     #[tokio::test]
     async fn moderation_http_route_refuses_a_forged_witness_before_local_custody() {
