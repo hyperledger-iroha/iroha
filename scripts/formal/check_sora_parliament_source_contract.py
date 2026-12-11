@@ -3134,10 +3134,10 @@ def require_parliament_commit_publication(state: str) -> None:
     """))
     custody = commit.find(prepared_custody)
     authority = commit.find("letnative_execution=NativeExecutionAuthorization{")
-    visibility = commit.find("matchpublish(overlay){")
+    visibility = commit.find("matchpublish(overlay,fees){")
     if (commit.count(prepared_custody) != 1
             or commit.count("letnative_execution=NativeExecutionAuthorization{") != 1
-            or commit.count("matchpublish(overlay){") != 1
+            or commit.count("matchpublish(overlay,fees){") != 1
             or not 0 <= custody < authority < visibility):
         raise RuntimeError(
             f"{executor_path}: original prepared certificate must retain pool custody "
