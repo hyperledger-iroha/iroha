@@ -771,6 +771,174 @@ fn retained_multisig_signing_refuses_at_construction() {
     );
 }
 
+/// `specs/account_id_commitment.md` sections 5.1 and 6.2 (Musubi compact
+/// release envelope): the carried-witness builder binds the witness and runs
+/// the bundle checks as admission does, and builds what the key- and
+/// policy-taking builders build.
+///
+/// TODO(account-id cutover): from the flip a commitment ID can name a policy
+/// with a member this build cannot decode; then add the case that such a
+/// member is refused only when the bundle names it, at verification. Before
+/// the flip every member of a bound policy is a decoded key.
+#[test]
+fn try_build_with_carried_witness_binds_as_admission_binds() {
+    let witness_of = |key: &KeyPair| {
+        AuthorityWitness::try_from_controller(&AccountController::Single(key.public_key().clone()))
+            .unwrap()
+    };
+    // A single-key authority.
+    let key = checked_random_keypair();
+    let other = checked_random_keypair();
+    let single = TransactionBuilder::new(
+        test_network_id(0x6D),
+        AccountId::new(key.public_key().clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "carried witness".into())]);
+    let signature = checked_transaction_payload_signature(key.private_key(), single.payload());
+    let primary = || iroha_crypto::Signature::from(signature.clone());
+    let built = single
+        .clone()
+        .try_build_with_carried_witness(primary(), witness_of(&key))
+        .expect("the authority's own key builds");
+    built.verify_signature().unwrap();
+    assert_eq!(
+        built,
+        single
+            .clone()
+            .try_build_with_signature(primary(), key.public_key())
+            .unwrap()
+    );
+    let members: Vec<MultisigMember> = [&key, &other]
+        .iter()
+        .map(|signer| MultisigMember::new(signer.public_key().clone(), 1).unwrap())
+        .collect();
+    let policy = MultisigPolicy::new(1, members).unwrap();
+    for (witness, error) in [
+        (
+            witness_of(&other),
+            TransactionSignatureError::AuthorityWitnessMismatch,
+        ),
+        (
+            policy_witness(&policy),
+            TransactionSignatureError::AuthorityWitnessMismatch,
+        ),
+    ] {
+        assert_eq!(
+            single
+                .clone()
+                .try_build_with_carried_witness(primary(), witness),
+            Err(error)
+        );
+    }
+    assert_eq!(
+        single
+            .clone()
+            .with_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+                0,
+                signature.clone(),
+            )]))
+            .try_build_with_carried_witness(primary(), witness_of(&key)),
+        Err(TransactionSignatureError::UnexpectedMultisigSignatures)
+    );
+
+    // A multisig authority.
+    let builder = multisig_builder(0x6E, policy.clone());
+    let entry = |member: u16| {
+        let signer = [&key, &other]
+            .into_iter()
+            .find(|signer| policy.member_index(signer.public_key()) == Some(usize::from(member)))
+            .expect("a member");
+        MultisigSignature::new(
+            member,
+            checked_transaction_payload_signature(signer.private_key(), builder.payload()),
+        )
+    };
+    let primary_of =
+        |entry: &MultisigSignature| iroha_crypto::Signature::from(entry.signature.clone());
+    let bundle = MultisigSignatures::new(vec![entry(0), entry(1)]);
+    let built = builder
+        .clone()
+        .with_multisig_signatures(bundle.clone())
+        .try_build_with_carried_witness(primary_of(&bundle.signatures[0]), policy_witness(&policy))
+        .expect("the authority's own policy and bundle build");
+    built.verify_signature().unwrap();
+    assert_eq!(
+        built,
+        builder
+            .clone()
+            .try_build_with_multisig_signatures(&policy, bundle.clone())
+            .unwrap()
+    );
+    let other_policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(key.public_key().clone(), 1).unwrap(),
+            MultisigMember::new(other.public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    for (bundle, primary, witness, error) in [
+        (
+            Some(bundle.clone()),
+            primary_of(&bundle.signatures[0]),
+            policy_witness(&other_policy),
+            TransactionSignatureError::AuthorityWitnessMismatch,
+        ),
+        (
+            Some(bundle.clone()),
+            primary_of(&bundle.signatures[0]),
+            witness_of(&key),
+            TransactionSignatureError::AuthorityWitnessMismatch,
+        ),
+        (
+            None,
+            primary_of(&bundle.signatures[0]),
+            policy_witness(&policy),
+            TransactionSignatureError::MissingMultisigSignatures,
+        ),
+        (
+            Some(MultisigSignatures::new(Vec::new())),
+            primary_of(&bundle.signatures[0]),
+            policy_witness(&policy),
+            TransactionSignatureError::NoSignatures,
+        ),
+        (
+            Some(MultisigSignatures::new(vec![entry(0), entry(0)])),
+            primary_of(&bundle.signatures[0]),
+            policy_witness(&policy),
+            TransactionSignatureError::NonCanonicalMultisigSignatures,
+        ),
+        (
+            Some(bundle.clone()),
+            primary_of(&bundle.signatures[1]),
+            policy_witness(&policy),
+            TransactionSignatureError::NonCanonicalMultisigSignatures,
+        ),
+        (
+            // The bundle's own first entry: the default algorithm (ML-DSA)
+            // signs with fresh randomness, so `entry(0)` would sign anew and
+            // no longer match the primary signature.
+            Some(MultisigSignatures::new(vec![
+                bundle.signatures[0].clone(),
+                MultisigSignature::new(2, bundle.signatures[1].signature.clone()),
+            ])),
+            primary_of(&bundle.signatures[0]),
+            policy_witness(&policy),
+            TransactionSignatureError::UnknownMultisigSigner,
+        ),
+    ] {
+        let builder = match bundle {
+            Some(bundle) => builder.clone().with_multisig_signatures(bundle),
+            None => builder.clone(),
+        };
+        assert_eq!(
+            builder.try_build_with_carried_witness(primary, witness),
+            Err(error)
+        );
+    }
+}
+
 #[test]
 fn try_build_with_multisig_signatures_checks_the_bundle_and_attaches_the_policy() {
     let signers = [checked_random_keypair(), checked_random_keypair()];

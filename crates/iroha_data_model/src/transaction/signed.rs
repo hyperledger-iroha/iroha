@@ -3670,6 +3670,51 @@ impl TransactionBuilder {
         let witness = single_key_witness(signer)?;
         Ok(self.build_with_witness(signature, witness))
     }
+    /// Build a signed transaction from an authorization made elsewhere and the
+    /// authority witness that came with it (`specs/account_id_commitment.md`
+    /// sections 5.1 and 6.2, Musubi compact release envelope): `signature` is
+    /// the primary signature, the bundle is the one attached with
+    /// [`Self::with_multisig_signatures`], if any, and `witness` is attached
+    /// as carried.
+    ///
+    /// The witness is bound as admission binds it, before anything is
+    /// returned: steps W1 to W4 of section 5.3
+    /// ([`SignedTransaction::bound_authority_witness`]) and, for a multisig
+    /// authority, the bundle checks of section 5.4
+    /// ([`BoundAuthorityWitness::authorizing_keys`]). No key is decoded and
+    /// the witness is never converted to a [`MultisigPolicy`], so a member
+    /// whose algorithm this build does not implement is refused only when the
+    /// transaction is verified, and only if the bundle names it, with
+    /// [`TransactionSignatureError::UnsupportedImplementation`] as in
+    /// admission. Signatures are not verified, as in
+    /// [`Self::try_build_with_signature`]; callers that receive them over the
+    /// wire verify the returned transaction with
+    /// [`SignedTransaction::verify_signature`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SignedTransaction::bound_authority_witness`] and then
+    /// of [`BoundAuthorityWitness::authorizing_keys`], in admission's order:
+    /// [`TransactionSignatureError::ProtocolAuthority`],
+    /// [`TransactionSignatureError::AuthorityWitnessMismatch`] for a witness
+    /// of the other class or one that does not bind the authority,
+    /// [`TransactionSignatureError::UnexpectedMultisigSignatures`] and
+    /// [`TransactionSignatureError::MissingMultisigSignatures`] for the
+    /// bundle's presence, [`TransactionSignatureError::MalformedAuthorityWitness`]
+    /// for the witness's structure, and then
+    /// [`TransactionSignatureError::NoSignatures`],
+    /// [`TransactionSignatureError::NonCanonicalMultisigSignatures`] (members
+    /// not strictly increasing, or a primary signature that is not the first
+    /// entry's) and [`TransactionSignatureError::UnknownMultisigSigner`].
+    pub fn try_build_with_carried_witness(
+        self,
+        signature: Signature,
+        witness: AuthorityWitness,
+    ) -> Result<SignedTransaction, TransactionSignatureError> {
+        let signed = self.build_with_witness(signature, witness);
+        signed.bound_authority_witness()?.authorizing_keys()?;
+        Ok(signed)
+    }
 }
 /// The single-key witness of `key`: its algorithm and payload bytes.
 ///
