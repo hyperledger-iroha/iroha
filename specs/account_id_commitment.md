@@ -223,11 +223,16 @@ by the ID bytes (`Ord` below). For V1 of section 10 (ID bytes
 | `Option<AccountId>` field, `None` | `01 00` | `01 00 00 00 00 00 00 00 00` | `01 00` |
 
 A sequence or map adds its count before its elements (8 bytes little-endian in
-the minor-0 layouts, a varint in the dense one). The JSON form, as a value and
-as an object key, stays the I105 literal (`canonical_i105`). Every other byte
-carrier (Torii hex headers, off-chain envelopes, SCCP codec 3, IVM pointer-ABI
-payloads) uses the 50 bytes alone, with no count. The vectors of section 10 do
-not pin these frames yet (section 11 item 10).
+the minor-0 layouts, a varint in the dense one). A complete frame of an
+`AccountId` (`norito::encode_canonical`) is the 40-byte Norito header followed
+by the bare payload, with no padding between them, since 40 is a multiple of the
+type's alignment. The header's schema hash is that of the declared frame name,
+today `iroha_data_model::account::model::AccountId`; whether the flip changes
+that name is section 11 item 29. The JSON form, as a value and as an object key,
+stays the I105 literal (`canonical_i105`). Every other byte carrier (Torii hex
+headers, off-chain envelopes, SCCP codec 3, IVM pointer-ABI payloads) uses the
+50 bytes alone, with no count. The vectors of section 10 do not pin these frames
+yet (section 11 item 10).
 
 `Ord` on `AccountId` is lexicographic order of the ID bytes: single-key IDs sort
 before multisig IDs, which sort before protocol IDs.
