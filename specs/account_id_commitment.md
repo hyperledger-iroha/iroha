@@ -1673,6 +1673,16 @@ checks act on an already canonical `PublicKey`, so no key is decoded before the
 binding, and the stable error codes keep their precedence. Multisig accounts
 cannot approve a session, as today.
 
+The key field makes an ML-DSA-87 approval larger: in Connect's layout the field
+alone is 8 + 9 × (1 + 2,592) = 23,345 bytes, and the approval frame no longer
+fits the relay's default `torii.connect.frame_max_bytes` of 64,000
+(`iroha_config` `defaults::connect::FRAME_MAX_BYTES`), so a default relay would
+refuse ML-DSA-87 wallets. Series step 6 raises the default to 131,072
+(coordinator default, 2026-12-12; the owner may overturn it; open item 51), with
+the SDK mirrors of the bound. Torii's Connect test of large frames relayed after
+a signed approval asserts that the largest single-key approval frame measured
+fits the default. A measured frame above 87,000 bytes reopens the ruling.
+
 Encoders and decoders: Rust `connect.rs`; bridge
 `connect_norito_encode_control_mlkem768_approve_with_alg`, a new
 `connect_norito_decode_control_approve_public_key`,
@@ -2512,9 +2522,15 @@ which would read as no record (the coordinator's ruling, 2026-12-11):
 `GET /v1/explorer/accounts`, `POST /v1/explorer/accounts/query` and
 `GET /v1/explorer/accounts/{account_id}` (`ExplorerAccountDto`), and the trusted
 internal `/v1/internal/accounts/{account_id}` (`InternalAccountReadResponse`),
-which the App API's fan-out merges. A `select` projection that leaves the field
-out omits it, as it omits any field. The MCP account tools forward to these
-routes.
+which the App API's fan-out merges. On `GET /v1/accounts/{account_id}` and the
+internal read the route's bound is node configuration (Torii's proxy response
+bound, set from `torii.max_content_len`), so two peers configured with different
+bounds can answer `recorded` and `too_large` for the same record, and the
+fan-out, which compares the peers' canonical bytes, answers
+`409 route_conflict`, as for any other answer that depends on a bound; a test
+pins it (coordinator default, 2026-12-12; the owner may overturn it; open item
+52). A `select` projection that leaves the field out omits it, as it omits any
+field. The MCP account tools forward to these routes.
 
 **Stored policy bound** (spec lane ruling at the coordinator's request,
 2026-12-11; open item 45). No controller record exists whose policy cannot be
@@ -3024,7 +3040,8 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | The Taira selection pins: `iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR}`, the live chain's certified selections | `iroha_cli` library: three `taira_parliament_bootstrap::tests` and seven `taira_read_scope::tests`; `iroha_core` library: twelve tests in `runtime::taira_activation`, `runtime::taira_keyed_state`, `runtime::catalog::parliament_runtime_enactment`, `runtime::ironwood` and `query::native_receipts::lifecycle`, among them `this_release_reconstructs_the_selection_taira_runs`, which compare the selections this release rebuilds from `release_catalog()` with the ones Taira runs | series step 4, measured in box `s4` on `a85641095e` plus step 4, 10 CLI and 12 Core tests: the baseline selection moves (the catalog and layout rows above), so every rebuilt selection differs (`SCOPED_SUCCESSOR` built as `b63614fc…`, pinned `108d5cfd…`; the reconstruction built as `4def57ab…` against `f4f73c12…`, keyed `eb8182bf…` against `fa2c1273…`). Expected red from step 4 (coordinator ruling, open item 26) | none: the constants name the live chain's selections. Phase 4 re-derives them from Taira's fresh genesis once it is qualified locally, or retires them there if the owner decides open item 26 that way (section 9.2) |
 | `ivm/tests/fixtures/baseline_v1/` (`abi_v1.descriptor.bin`, `host_profile_abi_v1.descriptor.bin`, `frozen_values.json`, `runtime_baseline_catalog.json`, `manifest.json`, README, the 296 artifacts, `oracle/oracle.jsonl`) | `ivm/tests/baseline_v1_fixtures.rs`, `baseline_v1_differential.rs`, `kotodama_lang/tests/baseline_v1_corpus.rs`, `ivm_artifact_admission` `baseline_profile_tests` | series step 5 (drafted, not yet measured), until open item 25 is decided | none that runs at a later commit: `scripts/ivm_baseline_v1/capture.py` targets the anchor (section 6.6); open item 25 decides what replaces it |
 | `fixtures/kagemusha/wallet_v1_vectors.json`, `wallet_enrollment_worker_configuration_v1.json` and `wallet_account_check_code_v1.json`, and the retained hundred-payer run (`output/merchant-hundred-payers-20261024`, outside the tree) | `iroha_data_model` `kagemusha_wallet_v1/vectors_tests.rs` `kagemusha_wallet_v1_vectors_file_matches_the_generated_vectors` and the vectors' other Rust, Swift and Kotlin readers; `iroha_core_zk` `issuer_worker_configuration_tests.rs` `private_configuration_shared_data_vectors_match_native_projection` and Python `test_native_wallet_worker_configuration.py`; Kotlin `KagemushaWalletAccountCheckCodeV1Test` and Swift `KagemushaWalletAccountCheckCodeV1Tests`; `iroha_core_zk` `tests/kagemusha_suffix_corpus.rs` | the flip; series step 3 leaves them unchanged (drafted, not yet measured). `ordinary_load_receipt_v1.json` and `ordinary_first_load_receipt_v1.json`, which step 3 also leaves unchanged, are red from step 1 (measured; their row above) | `IROHA_UPDATE_KAGEMUSHA_WALLET_VECTORS=1` for the wallet vectors (`vectors_tests.rs`); the ignored `regenerate_private_configuration_shared_data_vectors` for the configuration; none in the tree for the check codes, whose account frames come from `multisig_wire_v1.json`, or for the retained run |
-| `fixtures/connect/session_vectors.json` (`approval`: `approve_preimage_hex` and the signature over it) and `fixtures/connect/relay_frames_v1.json` | `iroha_torii_shared` `connect_sdk::approve_preimage_tests::canonical_approval_fixture_verifies_end_to_end` and `tests/connect_relay_frame_layout.rs`; the Swift, JS, Kotlin and Python Connect fixture tests | series step 6, when the Approve preimage gains the account key's canonical frame after `account_id` (section 6.4): the first test measured in box `s6` (its preimage assertion), the relay frames drafted by the sdk-jspy lane, not yet measured | none registered in `generated-files.toml`; the s6 lane names `xtask nexus-connect-fixture`, which writes only `fixtures/sdk/nexus_connect_transfer_v1.json`, so phase 4 must name the writer of these two files |
+| `fixtures/connect/session_vectors.json` (`approval`: `approve_preimage_hex` and the signature over it) and `fixtures/connect/relay_frames_v1.json` | `iroha_torii_shared` `connect_sdk::approve_preimage_tests::canonical_approval_fixture_verifies_end_to_end` and `tests/connect_relay_frame_layout.rs`; the Swift, JS, Kotlin and Python Connect fixture tests | series step 6, when the Approve preimage gains the account key's canonical frame after `account_id` (section 6.4): the first test measured in box `s6` (its preimage assertion), the relay frames drafted by the sdk-jspy lane, not yet measured. Expected red from step 6 (the coordinator's ruling on the s6 lane's Q-S6-6, 2026-12-12) | none registered in `generated-files.toml`; the s6 lane names `xtask nexus-connect-fixture`, which writes only `fixtures/sdk/nexus_connect_transfer_v1.json`, so phase 4 must name the writer of these two files |
+| `crates/iroha_torii/tests/fixtures/bounded_request_witness_frame_identity.v1.json`, a captured `BoundedCanonicalRequestWitnessV1` frame in the entry layout without `policy`, and its sha256 (`8c5690e6…`) in the test and in `scripts/panic_recovery_boundaries.inventory` | `iroha_torii` `app_auth` `bounded_witness_frame_identity_matches_original_observations` | series step 6, when the multisig canonical-request witness gains `policy` (section 6.3): `LengthMismatch`, measured in box `s6`. Expected red from step 6 (Q-S6-6, as above) | none: the frame is captured again, and its sha256 changes in the test and in the inventory with it |
 
 Series step 5 regenerates every carrier of the ABI hash in its own commit, so
 none of them is on this list (section 9.4, step 5). A build of step 5 in box
@@ -3268,10 +3285,15 @@ adoption, and none stands in for another:
    stop at an announced height and load a consumed set, who operates it and
    holds its signing key, Minamoto's live
    `successful_claim_fee_exempt_authorities`, and the claim transactions
-   themselves. Public routes do not expose them; they need operator access,
-   with blocks 1 to `H` read by the archived `00583776df` release to produce
-   the consumed set and reconcile it with the application's store (section
-   9.3.5, plan step 3).
+   themselves. Public routes do not expose them; they need operator access, with
+   blocks 1 to `H` read by the archived `00583776df` release to produce the
+   consumed set and reconcile it with the application's store (section 9.3.5,
+   plan step 3). The application must also durably reserve a burn's normalized
+   hash before it signs the mint that pays it, and reconcile a retried request
+   against that reservation before it issues another mint; the claim path's
+   reference decision decides a request but cannot make paying it atomic (the
+   Codex review of the Minamoto units, F1; coordinator default, 2026-12-12; the
+   owner may overturn it).
 2. **The checkpoint State inventory at `H`** (open items 14 to 17 and 19). A
    read-only State dump at `H`, taken by the adoption owner with operator
    access and Minamoto's build `00583776df`: the account IDs occurring
@@ -3534,7 +3556,7 @@ definition, so no verifier gains a branch.
 
 | Record (State) | Account bytes under a signature or digest | After re-keying | Import |
 | --- | --- | --- | --- |
-| Oracle observations: open windows (`oracle_observations`), history (`oracle_history`), retained reference observations (`smart_contract_state` oracle rows, `ValidationFeeRewardAllocation`) | `ObservationBody.provider_id` under the provider's signature; the oracle row keys hash the account text | Not verifiable. Every conversion attempt and allocation after `H` copies the retained reference observations of its binding's providers (`validation_fee_rewards.rs` `reference_observations`), and `FeeEvidenceWindowProofV1::verify` checks each copy's signature (`fee_evidence.rs` `verify_reference_observation`), so a re-keyed retained observation makes every window that holds such an attempt unprovable. A carried `provider_key` taken from the old single-key ID binds the new ID, but the signature still covers the old body | Drain the open windows: adoption waits until every window has aggregated (`isi/oracle.rs`). Retained allocations become predecessor evidence. Proposed: the retained reference observations (the `Oracle/` rows) are not carried; the import deletes them, and `reference_minimum` yields no minimum until providers resubmit. Window proofs are built from Kura's native-context archive (`query/native_receipts.rs`), and `fee_evidence_window_proof` reads every block from the opening checkpoint, so windows ending at or below `H` are proved only with the archived release, and a window that contains `H` by neither. Open item 16 |
+| Oracle observations: open windows (`oracle_observations`), history (`oracle_history`), retained reference observations (`smart_contract_state` oracle rows, `ValidationFeeRewardAllocation`) | `ObservationBody.provider_id` under the provider's signature; the oracle row keys hash the account text | Not verifiable. Every conversion attempt and allocation after `H` copies the retained reference observations of its binding's providers (`validation_fee_rewards.rs` `reference_observations`), and `FeeEvidenceWindowProofV1::verify` checks each copy's signature (`fee_evidence.rs` `verify_reference_observation`), so a re-keyed retained observation makes every window that holds such an attempt unprovable. A carried `provider_key` taken from the old single-key ID binds the new ID, but the signature still covers the old body | Drain the open windows: adoption waits until every window has aggregated (`isi/oracle.rs`). Retained allocations become predecessor evidence. Proposed: the retained reference observations (the `Oracle/` rows) are not carried; the import deletes them, and `reference_minimum` yields no minimum until providers resubmit. Until the owner authorizes that deletion, a checkpoint that holds such rows refuses the import (the Codex review of the Minamoto units, F8; coordinator default, 2026-12-12; the owner may overturn it); on main the data model's `store_verdict` lists them for deletion and proceeds. Window proofs are built from Kura's native-context archive (`query/native_receipts.rs`), and `fee_evidence_window_proof` reads every block from the opening checkpoint, so windows ending at or below `H` are proved only with the archived release, and a window that contains `H` by neither. Open item 16 |
 | `AliasAttestation` | attester and record | Not in State | Nothing to import: `AliasStorage` (Core `alias/mod.rs`) is in memory, and only tests construct it. Alias bindings follow I4 |
 | Musubi provider-bundle attestations (`musubi_provider_bundle_attestations`, immutable) | the signed binding's `completed_by`, `provider_owner` and `completion_signer` | Not verifiable. Snapshot load recomputes each record's digest (`iroha_data_model` `musubi/archive_validation.rs`), and its live phase (`state/deserialize_world_musubi_live.rs`) verifies the signatures of the attestations at non-retired locations, as the instruction (`isi/musubi.rs`, through `isi/musubi/attestation_records.rs`) and the query (`isi/musubi/query_execution.rs`) do | Cannot be drained: nothing removes the rows. Proposed: predecessor evidence in its own storage definition, with provider owners re-attesting under their new IDs. On Minamoto's build, rows need a provider owner, which only bootstrap configuration (`governance.sorafs_provider_owners`) or a provider-governance proposal sets, because `RegisterProviderOwner` is retired. Open item 16 |
 | Musubi seed-ingress receipts (`musubi_archives`, `staging_receipt`) | `publisher`, `ingress_broker` | Verifiable as used | The signature is checked only at registration. Later checks are on shape and on `publisher == registered_by`, which still hold once both fields are re-keyed by `R`. Carried |
@@ -3658,7 +3680,27 @@ only):
      (2026-12-12, open item 20). Unit `minamoto-claim-properties` adds the
      bound, in the data model's claim path and in
      `scripts/sora2_claim_recipient_table.py`, and the refusal; on main neither
-     path bounds the literal, and `decide_claim` pays a request with no burn.
+     path bounds the literal, and `decide_claim` pays a request with no burn and
+     takes the burn count and the recipient from its caller. The unit does not
+     land as exported; after the Codex Astra 6.2 review it must also contain the
+     review's F1 to F5 and F9 (coordinator default, 2026-12-12; the owner may
+     overturn it), and it gets a second review before it lands:
+     - F1: `decide_claim` derives the burn count, the recipient and the amount
+       from the verified burns, indexed by normalized hash, and from the
+       consumed set;
+     - F2: a burn before SORA 2 block 25,867,650, where the one-for-one
+       reservation starts, is not paid automatically until its eligibility and
+       amount are established;
+     - F3: the Python table publishes no payable version 1 row without the
+       complete derived-account set `D`;
+     - F4: a claim applied after the checkpoint, or a discrepancy with the claim
+       application's store that is not yet resolved, makes the row ineligible
+       for payment, and the historical consumed flag is kept;
+     - F5: reconciliation reads the mint's destination, as the Rust path does,
+       and amounts are written from exact digits, independently of decimal
+       context;
+     - F9: the Rust path, the Python mirror and the import agree on every
+       literal through one shared vector file.
    - A multisig recipient without a controller record is first registered with
      its policy (permissionless, section 7.3). This needs its own transaction,
      because the claim exemption covers exactly one mint.
@@ -3746,11 +3788,21 @@ only):
 - The flip deletes the data model's retired-layout decoder, its adoption module
   (`account/adoption_rekey.rs` with `sora2_claim`, its `remark_v1` parser, and
   `stores`) and `tests/account_rekey_vectors.rs`, and in the same commit moves
-  that code into the adoption import crate (open item 38). The Minamoto lane
-  has drafted that crate as `iroha_adoption_import`
+  that code into the adoption import crate (open item 38). The Minamoto lane has
+  drafted that crate as `iroha_adoption_import`
   (`crates/iroha_adoption_import`); it lands in the flip commit, as the move,
   and never before. The move keeps the tested re-keying and claim code in the
-  repository from the flip to Minamoto's adoption.
+  repository from the flip to Minamoto's adoption, and only one Rust
+  implementation exists at any time: the review of the lane's drafts found the
+  crate and the data model already disagreeing on numeric sentinels (F10;
+  coordinator default, 2026-12-12; the owner may overturn it). The crate's draft
+  for the flip must also contain the review's F6 to F8: the import builds the
+  complete validated account table before it rebuilds any store, refuses
+  collisions across stores and maps nested account fields; it refuses adoption
+  for an existing account whose policy exceeds 262,144 encoded bytes, as section
+  9.3.3 I6 requires, with a test on an actual oversized policy; and it refuses a
+  checkpoint that holds retained `Oracle/` rows until the owner authorizes their
+  deletion (section 9.3.4, open item 16).
 - The crate is self-contained. It carries its own decoder of retired-layout
   bytes, under `predecessor_…` names; the claim path; and the re-keying vectors
   test against `fixtures/account/rekey_vectors.json`
@@ -3894,13 +3946,22 @@ The cutover lands in four phases.
    - D2: block validation runs the per-input gate (the envelope checks, L, W1 to
      W4, the bundle checks and A) over every external input immediately before
      the first operation that reads any input's identity, metadata depths or
-     evidence. Every check that reads no input keeps its position, and no pair
-     of outcomes flips between rejection and deferral relative to the behaviour
-     before unit 1b: the only observable change is the reason a block reports
-     when a refused input coexists with a fault that a check reading inputs
-     finds. Under an active Norito decode-limit or encode-work scope, the gate's
-     L measurement and the metadata depth parse run on the caller's thread under
-     its budget, so B2's inherited decode allowance applies to the parse;
+     evidence. Every check that reads no input keeps its position, and no
+     outcome flips between acceptance and rejection. A rejection before unit 1b
+     becomes a deferral in two cases only, each with a fault on the refused
+     input itself (coordinator default, 2026-12-12; the owner may overturn it):
+     the input's held refusal is itself a local deferral and the same input has
+     its own alignment, history or duplicate fault, where the behaviour before
+     unit 1b rejects the block or, for a length the caller's Norito budget
+     cannot count, panics at the alignment hash; or the refused input has its
+     own alignment fault and a later check that reads no input defers. Each such
+     deferral resolves to the same rejection once the local cause clears, which
+     the review of unit 1b checks. Otherwise the only observable change is the
+     reason a block reports when a refused input coexists with a fault that a
+     check reading inputs finds. Under an active Norito decode-limit or
+     encode-work scope, the gate's L measurement and the metadata depth parse
+     run on the caller's thread under its budget, so B2's inherited decode
+     allowance applies to the parse;
    - D3: gossip keeps byte-identical frame deduplication first and moves the
      entrypoint known-status and intent lookups after the gate. Every entrypoint
      kind (external, sealed commitment, sealed reveal, anonymous ballot) passes
@@ -3927,22 +3988,23 @@ The cutover lands in four phases.
 
    Under D2 a block with a refused input and a fault that a check reading inputs
    finds (for example `DuplicateTransactions`) reports the input's refusal (for
-   example the limit error) where it reported the block-level one. The block is
-   refused either way, and every honest node reports the same error. Regression
-   evidence: per-ingress counters (Torii decode, shared and queue preparation,
-   gossip, block) of identity hashes, metadata depth parses and evidence
-   lookups, each zero for an envelope one byte over governed L and for a
-   correctly bound input with a policy-denied algorithm. Each zero has a
-   positive control on the same path, where the same input within L and the
-   policy counts at least one, and the counters see raw hash calls on the input
-   (`SignedTransaction::hash`, `hash_as_entrypoint`, an entrypoint hash), not
-   only the derivation helpers' sites, so a direct hash added before L fails
-   them. Further evidence: the real Torii single submission handler, in the
-   follow-up unit `1b-torii-handler-work`, which lands after unit 1b and before
-   step 2; warm and cold evidence; blocks with two faults, each reporting the
-   first error D2 chooses; and blocks that pair a refused or locally deferring
-   input with each fault that a check reading no input finds, each keeping the
-   outcome, rejection or deferral, that it had before unit 1b.
+   example the limit error) where it reported the block-level one. Outside the
+   two cases in D2 the block is refused either way, and every honest node
+   reports the same error. Regression evidence: per-ingress counters (Torii
+   decode, shared and queue preparation, gossip, block) of identity hashes,
+   metadata depth parses and evidence lookups, each zero for an envelope one
+   byte over governed L and for a correctly bound input with a policy-denied
+   algorithm. Each zero has a positive control on the same path, where the same
+   input within L and the policy counts at least one, and the counters see raw
+   hash calls on the input (`SignedTransaction::hash`, `hash_as_entrypoint`, an
+   entrypoint hash), not only the derivation helpers' sites, so a direct hash
+   added before L fails them. Further evidence: the real Torii single submission
+   handler, in the follow-up unit `1b-torii-handler-work`, which lands after
+   unit 1b and before step 2; warm and cold evidence; blocks with two faults,
+   each reporting the first error D2 chooses; and blocks that pair a refused or
+   locally deferring input with each fault that a check reading no input finds,
+   each keeping the outcome, rejection or deferral, that it had before unit 1b,
+   except the two cases in D2.
 
    `1b-torii-handler-work` also brings `POST /v1/assets/transfer` under section
    5.3 with its one exception (open item 40). For an input that the envelope
@@ -3953,15 +4015,15 @@ The cutover lands in four phases.
    proof is its own Core unit, `1b-replay-proof`, which lands directly after
    unit 1b and before `1b-torii-handler-work` (the coordinator, 2026-12-11).
 
-   The units that make local refusals defer (B1 to B13 and A8, section 11,
+   The units that make local refusals defer (B1 to B16 and A8, section 11,
    decided during implementation on 2026-12-11 and 2026-12-12) are each their
-   own commit and may land as soon as each compiles after step 1, before or
-   after unit 1b. None of them changes a witness rule. Landed since step 1: the
-   crypto allocation unit B1 (`17603744fb`); the test repairs `23d1676eed`,
-   `ef3dfb8075`, `8a37a888a1`, `87a9f99668`, `0b94af1905` and `17ab820444`; the
-   JavaScript host's `accountPublicKeyAdmit` export (`c02ed690ee`, section 6.7);
-   Minamoto's claim recipient table (`add50b9816`:
-   `sora2_claim::recipient_table` and
+   own commit and may land as soon as each compiles after step 1, in the order
+   their dependencies (below) allow, before or after unit 1b. None of them
+   changes a witness rule. Landed since step 1: the crypto allocation unit B1
+   (`17603744fb`); the test repairs `23d1676eed`, `ef3dfb8075`, `8a37a888a1`,
+   `87a9f99668`, `0b94af1905` and `17ab820444`; the JavaScript host's
+   `accountPublicKeyAdmit` export (`c02ed690ee`, section 6.7); Minamoto's claim
+   recipient table (`add50b9816`: `sora2_claim::recipient_table` and
    `adoption_rekey::commitment_of_controller`, sections 9.3.5 and 9.3.6); the
    carried-witness transaction builder (`eb2868d512`,
    `TransactionBuilder::try_build_with_carried_witness`, which binds the witness
@@ -3978,21 +4040,25 @@ The cutover lands in four phases.
    fix `36ed9c53f6`, neither of which changes behaviour; `3dc591ce9b`, which
    restores the code-point order of the Swift bridge retention table; the
    encode-refusal unit B5 (`152f4721a9`); the test repair `14f8695cbc`, which
-   runs the SoraFS attestation journal tests on paused Tokio time; and
-   `14b2cfbf3f`, which gives the native bridge's ABI artifacts and checks
-   version-free names, so that step 6's ABI move changes only numbers. The
-   owner's merge `561cb12646` and `5e19589ef1` also wrote the step 1 types into
-   `schema.json` and regenerated the prepared-transaction fixture with the step
-   1 wire (section 9.1).
+   runs the SoraFS attestation journal tests on paused Tokio time; `14b2cfbf3f`,
+   which gives the native bridge's ABI artifacts and checks version-free names,
+   so that step 6's ABI move changes only numbers; and the test-only storage
+   layout printer `2dad89d8a1` (open item 44). The owner's merge `561cb12646`
+   and `5e19589ef1` also wrote the step 1 types into `schema.json` and
+   regenerated the prepared-transaction fixture with the step 1 wire (section
+   9.1).
 
    Still to land before step 2: unit 1b, `1b-replay-proof` and
    `1b-torii-handler-work`, in that order; and the local-refusal units B2, B3,
-   B4, B8 to B11, B13 and A8. Their dependencies: B10 before B8; B9 after B3
-   (and after B5, which is on main); B11 after B9; B13 after B8. B12, after B9,
-   is the one local-refusal unit that does not gate step 2. All of them, B12
-   included, land before any network qualification (section 11). Step 2 and B5
-   both edit `transaction/signed.rs`, so step 2 is prepared on top of B5, which
-   is now on main.
+   B4, B8, B9, B10, B13, B15 and A8. Their dependencies: B10 before B8; B15
+   after B8 and before B13; B9 after B3 (and after B5, which is on main). Unit
+   1b lands after B3, on whose block validation it is cut (coordinator default,
+   2026-12-12; the owner may overturn it). Lane ivm's units and series step 5
+   land in the order B10, B8, B15, B13, step 5, B16. Four local-refusal units
+   gate network qualification but not step 2 (section 11): B11 and B12, after
+   B9; B14, after `1b-torii-handler-work`; and B16, after B13 and step 5. Step 2
+   and B5 both edit `transaction/signed.rs`, so step 2 is prepared on top of B5,
+   which is now on main.
 
    B3's Core consumer covers DA as well (independent review of series step 3's
    objects, DA1 and DA2, both required before B3 lands). DA1: Core's DA checks
@@ -4153,7 +4219,12 @@ The cutover lands in four phases.
    stream-token gateway's key disjointness of step 3c; such stand-ins do not
    reach the flip commit. `fee_metered_draft_bytes` takes the witness as a
    required argument, and Torii's public quote route takes it from a required
-   `FeeQuoteRequest.authority_witness` (open item 37).
+   `FeeQuoteRequest.authority_witness` (open item 37). The flip commit also
+   removes the ignores from step 4's two policy-bound tests and restores the
+   ML-DSA-87 test's entry in `specs/zk_resource_contract.json` (section 11,
+   series step 4). The commit directly after the flip moves `DATA_MODEL_VERSION`
+   from 4 to 5 together with every SDK constant and nothing else, so it can be
+   reverted alone (open item 29).
 4. **Regeneration and deletion.** The fixtures, goldens and pinned values of
    section 9.1 regenerate, the deleted APIs and the retired-layout code are
    removed, except the adoption import crate, which stays until Minamoto's
@@ -4759,6 +4830,67 @@ The coordinator's provisional rulings:
     the defect is latent and no committed verdict changes. B10 applies on
     main alone, before or after B3.
 
+  The Codex Astra 6.2 review of B10's export (2026-12-12; three blocking and
+  three should-fix findings and a note) and the coordinator's rulings on it,
+  each a coordinator default of 2026-12-12 that the owner may overturn:
+  - B10 does not land as exported. It must also contain the review's F6 and F7:
+    the AMX initialization test checks a bare `DecodeResourceLimit`, a completed
+    `ForeignGenesis`, apart from a genuine live-budget refusal, which defers;
+    the Sumeragi mutation gate's pytest guard
+    (`pytests/scripts/test_sumeragi_mutation_gate.py`) recognizes the new
+    delegation; each classifier assertion pins the specific limit and its value;
+    a test covers the changed allocator reason; and `queue/router.rs`
+    `account_matches_literal_or_encoded`, which maps every address resource
+    error to `ActiveMemoryCapacity`, goes through the rule.
+  - F1, the configured archive ceiling: Norito's slice decoders check the
+    node-configured archive ceiling (`norito::core::max_archive_len`, which
+    `irohad`'s `apply_norito_config` sets) before they check that the declared
+    payload exists. A short frame that declares a length between two nodes'
+    ceilings therefore completes `ArchiveLengthExceeded` on one node and a
+    length mismatch on the other. B10 keeps that refusal a completed error,
+    because a deferral would let one short forged frame stall every node that
+    runs the same ceiling, the default included. Landing condition: the lane's
+    test with two ceilings shows that the committed verdict is byte-identical
+    under both at each caller B10 edits; where it is not, the JSON rule reports
+    one reason for both refusals. What remains is a genuine nested payload
+    larger than a node's ceiling. A nested frame is smaller than the block that
+    carries it, which the node decoded under the same ceiling, so this needs an
+    operator who lowers the ceiling below a value already in State.
+  - `B16-norito-existence-before-configured-cap` (lane ivm, after B13 and series
+    step 5): the seven slice decoders (`core.rs` `from_bytes`, `from_bytes_view`
+    and `from_compressed_bytes`; `framed_decode.rs` `decode_from_bytes` and
+    `decode_storage_bytes_bounded`; `lib.rs`
+    `checked_frame_payload_with_archive_limit`; `core/fixed_frame.rs`) check
+    that the declared payload exists before they check the configured ceiling;
+    the streaming readers, which cannot know that in advance, return a distinct
+    error; and a ceiling refusal whose payload exists then defers. `norito.md`
+    changes in the same unit. B16 does not gate step 2 and is decided before any
+    network qualification. The alternative, recorded for the owner (open item
+    50): a protocol archive bound for consensus decoding, with the configured
+    ceiling kept for operational readers.
+  - F2 and F4 form `B15-multisig-recognizers-carry-refusals` (lane ivm, after B8
+    and before B13; it lands before step 2). The multisig recognizers
+    (`tx/authority_admission.rs`
+    `instructions_allow_multisig_envelope_authority_with_selection`,
+    `executor.rs` `execute_multisig_custom_instruction_if_present`) bypass the
+    classifier: an allocator refusal during their JSON parse reads as "no
+    multisig envelope", so a valid proposal from an authorized signatory without
+    an account row is refused with `AccountDoesNotExist`, and in a user-provided
+    executor the proposal falls through to ordinary custom-instruction
+    rejection, where a node with the memory recognizes and executes it. The data
+    model's `decode_instruction_envelope` (`iroha_data_model` `isi/mod.rs`)
+    classifies its tolerant inner decode after its observer has closed. B15's
+    recognizers return an attempt result that carries a deferral, under one
+    observer over the whole multisig parse.
+  - F3 goes to B12 (below).
+  - F5 is an instance of open item 48: an instruction frame of length L whose
+    nested sequence count exceeds its own canonical ceiling of 8L defers on a
+    node whose unobserved outer sequence ceiling is also 8L, while a node with a
+    wider ceiling rejects it. B13 fixes it at the source with one shared Norito
+    helper for every base64 form, which observes the nested decode before it
+    installs the limits the input derives, keeps an enclosing refusal matchable
+    and keeps an inner one retired, and with an equal-ceiling control.
+
   B5's export leaves two sites that read a local encode refusal
   (`EncodeRefusal::Allocation` or `EncodeWork`) as a verdict; the spec lane's
   ruling at the coordinator's request (2026-12-11):
@@ -4786,18 +4918,19 @@ The coordinator's provisional rulings:
     `authenticate_genesis_record`, `provider_admission/originals.rs`
     `read_matching_originals`) unchanged; batch 13 placed them in B9. Both map
     every failure into the module's one error, the unit
-    `ProviderAdmissionErrorV1` ("native provider admission unavailable"),
-    into which the module already maps every other local refusal (the
-    allocation reservation, the decode-limit scope, Kura reads), so no caller
-    can tell an invalid record from a read this node could not finish, and
-    typing the cause at the two sites alone changes no answer. Some consumers
-    read that error as a refusal, for every admission read failure: Core's
-    `provider_ingest_source` answers rejected, Torii's storage-token issuance
-    answers 403, and Torii's `AdmissionRegistry::entry` and
-    `retains_identity` answer "not admitted". The fix is a later unit,
-    `B11-provider-admission-typed-refusal`: the module's error tells a
-    completed rejection from a deferral, and those consumers answer the
-    route's deferral for the second. No block verdict depends on it.
+    `ProviderAdmissionErrorV1` ("native provider admission unavailable"), into
+    which the module already maps every other local refusal (the allocation
+    reservation, the decode-limit scope, Kura reads), so no caller can tell an
+    invalid record from a read this node could not finish, and typing the cause
+    at the two sites alone changes no answer. Some consumers read that error as
+    a refusal, for every admission read failure: Core's `provider_ingest_source`
+    answers rejected, Torii's storage-token issuance answers 403, and Torii's
+    `AdmissionRegistry::entry` and `retains_identity` answer "not admitted". The
+    fix is a later unit, `B11-provider-admission-typed-refusal`: the module's
+    error tells a completed rejection from a deferral, and those consumers
+    answer the route's deferral for the second. No block verdict depends on it,
+    so B11 does not gate step 2; it lands before any network qualification
+    (coordinator default, 2026-12-12; the owner may overturn it).
   - Ruling R-b3-2 (the coordinator, 2026-12-12):
     `authenticate_genesis_block_intents` hashes the entrypoint Merkle root and
     the DA proof-policy bundle with `HashOf::new`, which panics on a refused
@@ -4877,6 +5010,13 @@ The coordinator's provisional rulings:
       root and the proof-policy hash, a fallible consensus hash of the block
       header for this caller and fallible DA bundle commitments, with a test
       that sweeps the encode-work allowance.
+    - The B10 review's F3: `sccp/governance.rs` `operator_account` refuses a
+      valid genesis operator whose key parser this build lacks (it returns
+      `UnsupportedFeature`, which the JSON classifier completes as an invalid
+      operator), and `block.rs` `parse_account_literal_with_world` reads
+      `UnsupportedImplementation` as absence. Both keep the typed
+      `CryptoImplementationUnavailable` deferral (coordinator default,
+      2026-12-12; the owner may overturn it).
 
     Every build containing `iroha_core` has every backend (below), so F1 and
     F3 are defence in depth. B12 does not gate series step 2; it lands before
@@ -4890,7 +5030,7 @@ The coordinator's provisional rulings:
     before it is verified.
 
   Lane ivm found a further state-derived scope while re-cutting B8:
-  - `B13-state-derived-scope-refusal-is-a-verdict` (lane ivm, after B8): a
+  - `B13-state-derived-scope-refusal-is-a-verdict` (lane ivm, after B15): a
     decode scope whose ceiling comes from committed State is the same on every
     node, so exceeding it is a verdict, never a deferral. The first site is
     `smartcontracts/isi/asset_fi_context.rs` `within_limits`: it installs a
@@ -4900,16 +5040,23 @@ The coordinator's provisional rulings:
     as an enclosing budget, a local deferral. If an FI assertion can exceed
     the ceiling, which nobody has shown either way, every node would defer it
     forever. That contradicts the rule B8's module states.
-  - Open item 48 (no ruling yet): a parse that no observer watches, under a
-    node-local outer scope whose ceiling equals the inner one, can have a
-    forged inner length absorbed by the outer layer.
-  - Lane ivm's two query notes, outside the consensus path, for a later
-    Torii unit with no name yet: Torii's JSON resource mappers (`lib.rs`,
-    `explorer.rs`, `utils.rs`) answer every JSON `DecodeResource` with
-    `GasBudgetExceeded` (429), also a limit the input decides; and Core's FX
-    corridor registry (`world.rs`) and the ordinary-iterable asset queries map
-    `is_decode_resource_limit()` to `CapacityLimit` after their own scope has
-    closed. Both are query answers, never block verdicts.
+  - Open item 48: a parse that no observer watches, under a node-local outer
+    scope whose ceiling equals the inner one, can have a forged inner length
+    absorbed by the outer layer. It stays open (coordinator default, 2026-12-12;
+    the owner may overturn it): B13 fixes the instance the B10 review found (F5,
+    above); lane ivm then lists every unobserved parse under a node-local outer
+    scope that installs an inner scope derived from its input; and the
+    coordinator decides the rest before any network qualification.
+  - Lane ivm's two query notes, outside the consensus path, form
+    `B14-query-decode-resource-classification` (the above-Core lane, after
+    `1b-torii-handler-work`; it gates network qualification, not step 2;
+    coordinator default, 2026-12-12; the owner may overturn it): Torii's JSON
+    resource mappers (`lib.rs`, `explorer.rs`, `utils.rs`) answer every JSON
+    `DecodeResource` with `GasBudgetExceeded` (429), also a limit the input
+    decides; and Core's FX corridor registry (`world.rs`) and the
+    ordinary-iterable asset queries map `is_decode_resource_limit()` to
+    `CapacityLimit` after their own scope has closed. Both are query answers,
+    never block verdicts.
   - `ParseError::UnsupportedImplementation` depends on the build's algorithm
     set and is no resource refusal, so it is not in B8.
 
@@ -4928,18 +5075,21 @@ The coordinator's provisional rulings:
 
   Ordering, adopted from round 3B: every local-refusal unit and unit 1b land
   before any network qualification (the four-validator proof, Taira's genesis
-  qualification), because three of them can change a block verdict: B2 (a
+  qualification), because four of them can change a block verdict: B2 (a
   node-local JSON parser refusal becomes a committed transaction-limit verdict),
-  B5 (panics under an exhausted encode budget in block preparation) and B8 (a
-  node-local decode refusal becomes a committed IVM trap). B10 and B13 work the
-  other way: each turns a deferral that every node would reach, a block that
-  never commits, into the verdict. A local-refusal unit may land as soon as it
-  compiles after step 1, also before unit 1b; unit 1b and every local-refusal
+  B5 (panics under an exhausted encode budget in block preparation), B8 (a
+  node-local decode refusal becomes a committed IVM trap) and B15 (an allocator
+  refusal in a multisig recognizer becomes a committed refusal). B10 and B13
+  work the other way: each turns a deferral that every node would reach, a block
+  that never commits, into the verdict. A local-refusal unit may land as soon as
+  it compiles after step 1, also before unit 1b; unit 1b and every local-refusal
   unit land before step 2 (the coordinator's provisional ruling; section 9.4
-  gives the reason for B5). The one exception is B12, which does not gate step
-  2 (2026-12-12). No ruling exempts B11, so the standing rule places it before
-  step 2. Dependencies: B9 after B5 and B3; B10 before B8; B11 and B12 after
-  B9; B13 after B8.
+  gives the reason for B5). Four units gate network qualification but not step 2
+  (coordinator defaults, 2026-12-12; the owner may overturn them): B11 and B14,
+  which change route and query answers and no block verdict; B12, defence in
+  depth; and B16, which follows step 5. Dependencies: B9 after B5 and B3; B10
+  before B8; B11 and B12 after B9; B15 after B8; B13 after B15; B14 after
+  `1b-torii-handler-work`; B16 after B13 and series step 5; unit 1b after B3.
 - Series step 1, round 3B: the pre-commit review of the compiled step 1 was
   done by two independent Opus 5.5 reviewers, one for Torii, the daemon, the
   CLI and the clients and one for the Core and data-model delta, not by
@@ -4960,8 +5110,12 @@ The coordinator's provisional rulings:
     deferred where it had been rejected, and one with an unavailable parent
     history and a refused input was rejected where it had been deferred. Ruled:
     the gate runs immediately before the first read of an input's identity,
-    depths or evidence, and no outcome flips between rejection and deferral
-    (D2).
+    depths or evidence; no outcome flips between acceptance and rejection, and a
+    rejection becomes a deferral only in the two cases of D2, each with a fault
+    on the refused input itself, and resolves to the same rejection when the
+    local cause clears (D2). The two cases are a coordinator default of
+    2026-12-12 that the owner may overturn, and the review of unit 1b checks the
+    last claim.
   - F3: under Norito metering the candidate ran the depth parse and the L
     measurement on pool workers, outside the caller's budget. Ruled: on the
     caller's thread (D2).
@@ -5023,6 +5177,36 @@ The coordinator's provisional rulings:
   - DA ingest by an off-chain signing key for a multisig owner reads the owner's
     controller record from committed State from step 4: open item 22, the spec
     lane's ruling at the coordinator's request.
+  - Two of step 4's policy-bound tests (`multisig/tests/policy_bound.rs`, which
+    grow an ML-DSA-87 and an Ed25519 policy to the bound) ran for more than 95
+    minutes in box `s4` without finishing: before the flip a multisig ID embeds
+    its policy, and every rekey renders the ID of about 260 KB as I105 text (the
+    role suffix, the permission JSON and the retail-fee digest). Step 4 ships
+    both with `#[ignore = "TODO(account-id cutover)…"]` (coordinator default,
+    2026-12-12; the owner may overturn it) under four conditions: the flip
+    commit removes both ignores and restores the ML-DSA-87 test's entry in
+    `specs/zk_resource_contract.json`, whose checker refuses an ignored test;
+    the regeneration ledger lists both as ignored at step 4 and restored at the
+    flip; step 4's commit message says so under Testing; and one small Ed25519
+    multisig rekey test in the same file runs at step 4.
+- Series step 6 (the s6 lane's questions Q-S6-5 to Q-S6-7; each a coordinator
+  default of 2026-12-12 that the owner may overturn):
+  1. Q-S6-5: on `GET /v1/accounts/{account_id}` and the internal
+     `/v1/internal/accounts/{account_id}`, the `controller` status is decided
+     against the route's own bound, which is node configuration. Two peers with
+     different bounds can answer `recorded` and `too_large` for the same record,
+     and the App API's fan-out then answers `409 route_conflict`, which a test
+     pins (section 7.1). The alternative is a protocol constant for these two
+     routes (open item 52).
+  2. Q-S6-6: section 9.1 gets the Connect fixture rows, expected red from step
+     6: `fixtures/connect/session_vectors.json`,
+     `fixtures/connect/relay_frames_v1.json` and Torii's captured witness frame
+     `bounded_request_witness_frame_identity.v1.json`.
+  3. Q-S6-7, option (a): step 6 raises the default
+     `torii.connect.frame_max_bytes` from 64,000 to 131,072, so a default relay
+     carries an ML-DSA-87 approval (section 6.4). The alternative, option (b),
+     keeps 64,000 and leaves ML-DSA-87 wallets to an operator-raised bound (open
+     item 51).
 - What step 1 cannot regression-test, and why: "unavailable, then denied, in
   one bundle" and the lane executor's missing-backend case cannot be
   constructed, because every build that contains `iroha_core` has every
@@ -5071,6 +5255,15 @@ was asked:
   release builds with `pqc`, `bls`, `gost` and `sm`; the contract-subject field
   is the address text; the version 1 parser lives in the data model until the
   flip (sections 6.10 and 9.3).
+- Minamoto, from the Codex Astra 6.2 review of the Minamoto lane's two units
+  (2026-12-12, ten findings; neither lands as exported) and the coordinator's
+  rulings on it (coordinator default, 2026-12-12; the owner may overturn it):
+  the adoption import crate lands only in the flip commit, as the move of
+  section 9.3.6, never on main before it; unit `minamoto-claim-properties` must
+  also contain the review's F1 to F5 and F9 and gets a second review before it
+  lands (section 9.3.5); the crate's draft for the flip must contain F6 to F8
+  (sections 9.3.4 and 9.3.6); and the claim application must durably reserve a
+  burn before it pays it (section 9.3.1, blocker 1).
 - Corrections that record behaviour the design already required: section
   6.6's lowering, trap and C10 carrier statements; section 9.1's gas schedule
   wording; section 7.3's signatory index and `Register<Account>` order; and
@@ -5219,8 +5412,11 @@ list hold the evidence.
   - Question: the remedy for every class of section 9.3.4 found non-empty.
   - Options: the remedies section 9.3.4's table proposes per class.
   - Recommended: those proposals, by the spec lane.
-  - Blocks: adoption; the import's `store_verdict` refuses while a remedy is
-    open.
+  - Blocks: adoption. The import refuses while a remedy is open, and it refuses
+    a checkpoint that holds retained `Oracle/` rows until the owner authorizes
+    their deletion (the ruling on the Codex review's F8, section 9.3.4); on main
+    the data model's `store_verdict` refuses the classes whose rule is open and
+    lists the `Oracle/` rows for deletion.
   - Meanwhile: the State inventory.
 - **Item 17, readers of blocks at or below `H`.**
   - Question: what `AdoptionRecordV1` carries for them.
@@ -5303,9 +5499,12 @@ list hold the evidence.
 - **Item 29, signalling the wire change to SDKs.**
   - Options: bump `DATA_MODEL_VERSION` at the flip with every SDK constant, or
     not; change the declared frame names of the changed types, or not.
-  - Recommended: the bump, by the coordinator.
-  - Blocks: the flip's SDK constants.
-  - Meanwhile: the series.
+  - Ruling: the bump from 4 to 5, once, with every SDK constant, as its own
+    commit directly after the flip so that it can be reverted alone; the
+    declared frame names stay (coordinator default, 2026-12-12; the owner may
+    overturn it).
+  - Blocks: the commit after the flip.
+  - Meanwhile: the series and the flip.
 - **Item 30, the key that signs a query for an account with an off-chain
   signing key.**
   - Options: (a) controller only; (b) also the registered signing key.
@@ -5465,10 +5664,12 @@ list hold the evidence.
     decision.
   - Blocks: adoption by any network that keeps State (Minamoto's checkpoint
     State inventory); not a fresh genesis.
-  - Meanwhile: the test stays red. Its 135 drifting rows are exactly the
-    layouts that reach `Algorithm`, which gained `MlDsa87` (`c4fcdb2710`) and
-    `AigisSig2Sm3` (`0c4b976d5e`) after the pin; the printer unit is ready
-    (item 44).
+  - Meanwhile: the test stays red. Its 135 drifting rows are exactly the layouts
+    that reach `Algorithm`, which gained `MlDsa87` (`c4fcdb2710`) and
+    `AigisSig2Sm3` (`0c4b976d5e`) after the pin; one of them, the
+    `world.asset_definitions` value, also reaches `MintabilityTokens`, whose
+    count became a `NonZeroU32` (`51ca3d92fe`). The printer that lists them
+    landed (`2dad89d8a1`, item 44).
 - **Item 45, the stored multisig policy bound.**
   - Question: a policy built from State (`AddSignatory`,
     `FinalizeAccountRecovery`) had no byte bound below 65,535 members (about 170
@@ -5504,11 +5705,58 @@ list hold the evidence.
     blocker under operator decisions (section 9.3.1, blocker 3).
   - Blocks: adoption.
   - Meanwhile: the import crate is drafted (section 9.3.6).
+- **Item 49, downloads for the SDK suites.**
+  - Question: whether this machine may download the .NET SDK 10.0.403 that
+    `csharp/global.json` pins, and the Android SDK with the Maven artifacts that
+    `:client-android` and `:kagemusha-wallet-android` need. Every download needs
+    the owner's yes.
+  - Options: allow either download, both or neither.
+  - Ruling: none; it is the owner's.
+  - Blocks: the C# suites under the pinned SDK and the Android modules' builds
+    and tests, for series steps 2 to 6 and the flip; not the Rust series.
+  - Meanwhile: the installed SDK (10.0.203) runs the C# suites under a scratch
+    `global.json`, and the Kotlin JVM modules run without a native library.
+- **Item 50, the configured archive ceiling in consensus decoding.**
+  - Question: how a refusal at the node-configured Norito archive ceiling is
+    classified, given that two nodes with different ceilings complete different
+    errors for the same short frame (the B10 review's F1, section 11).
+  - Options: (a) B16: every slice decoder checks that the declared payload
+    exists before the configured ceiling, the streaming readers return a
+    distinct error, and a ceiling refusal whose payload exists defers; (b) a
+    protocol archive bound for consensus decoding, with the configured ceiling
+    kept for operational readers.
+  - Ruling: B10 keeps the refusal a completed error, landing only with a
+    committed verdict identical under two ceilings, and B16 implements (a)
+    (coordinator default, 2026-12-12; the owner may overturn it).
+  - Blocks: network qualification, before which B16 is decided; not step 2.
+  - Meanwhile: B10 lands under its landing condition.
+- **Item 51, Connect's default frame bound.**
+  - Question: whether a relay with the default `torii.connect.frame_max_bytes`
+    carries an ML-DSA-87 approval from series step 6 (section 6.4).
+  - Options: (a) raise the default from 64,000 to 131,072 in step 6, with the
+    SDK mirrors of the bound; (b) keep 64,000, so ML-DSA-87 wallets need an
+    operator-raised bound.
+  - Ruling: (a) (coordinator default, 2026-12-12; the owner may overturn it).
+  - Blocks: series step 6.
+  - Meanwhile: nothing has landed.
+- **Item 52, the controller status in the App API's fan-out.**
+  - Question: whether `GET /v1/accounts/{account_id}` and the internal account
+    read decide the controller status against the node-configured route bound
+    (section 7.1).
+  - Options: the node-configured bound, so that differently configured peers
+    answer `409 route_conflict` in the fan-out; or a protocol constant for these
+    two routes.
+  - Ruling: the first, pinned by a test (coordinator default, 2026-12-12; the
+    owner may overturn it).
+  - Blocks: series step 6.
+  - Meanwhile: nothing has landed.
 
 Open work and evidence that need no owner decision: items 7 (SCCP workstream),
-10 (Norito frame vectors), 13 (access to the claim application, adoption
-blocker 1) and 19 (the State inventory at `H`, adoption blocker 2). Item 48 (a
-decode-scope question from lane ivm) awaits a ruling by the coordinator.
+10 (Norito frame vectors), 13 (access to the claim application, adoption blocker
+1) and 19 (the State inventory at `H`, adoption blocker 2). Item 48 (a
+decode-scope question from lane ivm) stays open for the coordinator: B13 fixes
+the instance the B10 review found, lane ivm sizes the rest after B13, and the
+coordinator decides it before any network qualification.
 
 The open items in detail:
 
@@ -5969,16 +6217,17 @@ The open items in detail:
     (`EXPECTED_SIGNED_TRANSACTION_SCHEMA_HASH_HEX`), Swift
     (`expectedSignedTransactionSchemaHashHex`) and C#
     (`ExpectedSignedTransactionSchemaHashHex`, `ToriiNodeCapabilities.cs`) pin
-    its value, so a changed frame name changes those constants too. `norito.md` also says a frame name
-    must not be reused for a different layout. No peer handshake reads either
-    value. The handshake binds the `NetworkId` and the host profiles
-    (`first_release_history_cutover.md`). Taira's fresh genesis changes its
-    `NetworkId`; Minamoto keeps its `NetworkId` through the adoption.
-    Recommendation (coordinator, for owner
-    review): bump `DATA_MODEL_VERSION` once, at the flip, together with every
-    SDK constant, so that an SDK and a node from opposite sides of the flip
-    refuse each other. Decision needed: the bump, and whether the declared
-    frame names of the changed types change as well.
+    its value, so a changed frame name changes those constants too. `norito.md`
+    also says a frame name must not be reused for a different layout. No peer
+    handshake reads either value. The handshake binds the `NetworkId` and the
+    host profiles (`first_release_history_cutover.md`). Taira's fresh genesis
+    changes its `NetworkId`; Minamoto keeps its `NetworkId` through the
+    adoption. Ruling (coordinator default, 2026-12-12; the owner may overturn
+    it): `DATA_MODEL_VERSION` goes from 4 to 5 once, together with every SDK
+    constant, so that an SDK and a node from opposite sides of the flip refuse
+    each other. The bump is its own commit directly after the flip, so that it
+    can be reverted alone, and the declared frame names of the changed types
+    stay. Owner decision: confirm, or choose no bump or new frame names.
 30. Owner question: which key signs a query for an account with an off-chain
     signing key. Today, for such an account and for a multisig account:
     - Signed queries take only the controller key, because the carried witness
@@ -6342,7 +6591,7 @@ The open items in detail:
     absent and reports no moved rows, so it cannot give the tables below. Ruling
     by the coordinator (2026-12-11), in effect for the local candidate only: the
     regeneration phase re-derives the baseline with a printer that exists as
-    source (a lane is writing it), and the regeneration commit lists every moved
+    source (`2dad89d8a1`, below), and the regeneration commit lists every moved
     row in two separate tables: rows that the cutover alone moved, each with its
     step and cause, and rows that were already drifting at main, each with the
     commit that moved it (the contracts lane supplies these). No ruling accepts
@@ -6355,17 +6604,21 @@ The open items in detail:
     The origin of the drift on main is measured (the formal lane, 2026-12-12;
     the decision stays with the owner). The pin, 458 rows, was last written by
     `f3bebe5cdd` (2026-11-27). Since then `iroha_crypto::algorithm::Algorithm`
-    gained two variants: `MlDsa87` (`c4fcdb2710`, 2026-11-30) and
-    `AigisSig2Sm3` (`0c4b976d5e`, 2026-12-02; not `b5344f425c`, the commit the
-    contracts lane named). Exactly the 135 rows whose layout reaches
-    `Algorithm` drift: 112 through `AccountId`, 10 through `PublicKey`, 8
-    through `PeerId`, 4 through `Signature` and 1 directly; 131 under `world.`
-    and 4 under `triggers.`; 26 key layouts and 109 value layouts. The printer
-    with both variants removed reproduces the pin, so no other change on main
-    moved a row. The printer is the test-only unit `prep-storage-layout-printer`
-    (`storage_layout.rs`), ready and not landed; it checks that it reproduces
-    every pinned row outside the types changed since the pin, which it names
-    (`Algorithm`).
+    gained two variants: `MlDsa87` (`c4fcdb2710`, 2026-11-30) and `AigisSig2Sm3`
+    (`0c4b976d5e`, 2026-12-02; not `b5344f425c`, the commit the contracts lane
+    named). Exactly the 135 rows whose layout reaches `Algorithm` drift: 112
+    through `AccountId`, 14 through `PublicKey` without `AccountId` or `PeerId`,
+    8 through `PeerId` and 1 directly; 131 under `world.` and 4 under
+    `triggers.`; 26 key layouts and 109 value layouts. With both variants
+    removed, the printer reproduces the pin for 134 of them. The 135th, the
+    `world.asset_definitions` value, also reaches `MintabilityTokens`, whose
+    count became a `NonZeroU32` (`51ca3d92fe`, 2026-12-09); no other change on
+    main moved a row. The printer landed as `2dad89d8a1` (test-only,
+    `state/authority_registry/storage_layout.rs`): the ignored
+    `print_baseline_storage_layouts` and `print_baseline_storage_layout_types`
+    print the pinned table and the types each row reaches, and a test checks
+    that it reproduces every pinned row outside the types changed since the pin,
+    which it names (`Algorithm` and `MintabilityTokens`).
 45. The stored multisig policy bound (section 7.1; the above-Core lane's finding
     on series step 4). Creation carries the controller in the transaction, so
     `max_tx_bytes` (committed, 10 MiB by default) bounds it, but `AddSignatory`
@@ -6425,8 +6678,56 @@ The open items in detail:
     parse, and a node-local outer scope has the same ceiling as an inner scope
     that the parse derives from its input, the outer layer can absorb a forged
     inner length: the refusal then matches the live outer scope and is
-    classified as local, so that node defers what other nodes reject. No
-    ruling yet.
+    classified as local, so that node defers what other nodes reject. It stays
+    open (coordinator default, 2026-12-12; the owner may overturn it). The B10
+    review found one instance (its F5, section 11): an instruction frame whose
+    nested sequence count exceeds its own canonical ceiling defers on a node
+    whose outer ceiling coincides and is rejected by a node with a wider one.
+    B13 fixes it at the source, with a shared Norito helper that observes the
+    nested decode before installing the limits the input derives, and an
+    equal-ceiling control. Lane ivm then lists every unobserved parse under a
+    node-local outer scope that installs an inner scope derived from its input,
+    and the coordinator decides the rest before any network qualification.
+49. Downloads for the SDK suites (the sdk-ks lane, 2026-12-12).
+    `csharp/global.json` pins the .NET SDK 10.0.403; this machine has 10.0.203,
+    so the lane's C# runs used a scratch `global.json`. The Android modules
+    `:client-android` and `:kagemusha-wallet-android` need the Android SDK and
+    Maven artifacts that are not on this machine. Each download needs the
+    owner's yes. Decision needed: which downloads to allow.
+50. The configured archive ceiling in consensus decoding (the B10 review's F1,
+    section 11). Norito's slice decoders check the node-configured archive
+    ceiling before they check that a declared payload exists, so a short frame
+    that declares a length between two nodes' ceilings completes different
+    errors on the two. Options: (a)
+    `B16-norito-existence-before-configured-cap`: existence first in every slice
+    decoder, a distinct error for the streaming readers, then a deferral for a
+    ceiling refusal whose payload exists; (b) a protocol archive bound for
+    consensus decoding, with the configured ceiling only for operational
+    readers. Ruling (coordinator default, 2026-12-12; the owner may overturn
+    it): B10 keeps the refusal a completed error and lands only when the
+    committed verdict is byte-identical under two ceilings at each caller it
+    edits; B16 implements (a), after B13 and series step 5, and is decided
+    before any network qualification. Owner decision: confirm (a), or choose
+    (b).
+51. Connect's default frame bound (the s6 lane's Q-S6-7, section 6.4). From
+    series step 6 an ML-DSA-87 approval carries a key field of 23,345 bytes and
+    no longer fits the default `torii.connect.frame_max_bytes` of 64,000.
+    Options: (a) raise the default to 131,072 in step 6, with the SDK mirrors of
+    the bound and a test that the largest single-key approval frame measured
+    fits; (b) keep 64,000, so ML-DSA-87 wallets need an operator-raised bound
+    and the default test uses ML-DSA-65. Ruling (coordinator default,
+    2026-12-12; the owner may overturn it): (a); a measured frame above 87,000
+    bytes reopens it. Owner decision: confirm (a), or choose (b).
+52. The controller status in the App API's fan-out (the s6 lane's Q-S6-5,
+    section 7.1). `GET /v1/accounts/{account_id}` and
+    `/v1/internal/accounts/{account_id}` decide the `controller` status against
+    the route's own bound, which is node configuration, so two peers with
+    different bounds can answer `recorded` and `too_large` for the same record,
+    and the fan-out answers `409 route_conflict`. Ruling (coordinator default,
+    2026-12-12; the owner may overturn it): accepted, as for any other answer
+    that depends on a bound, and pinned by a test; identically configured peers
+    agree. The alternative is a protocol constant for these two routes. Owner
+    decision: confirm, or choose the constant.
 
 ## Appendix A. Reference algorithm
 
