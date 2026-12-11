@@ -2585,7 +2585,7 @@ def require_publication_kura_cleanup(publication: str) -> None:
             or "*irreversible=" in before_effects.replace(mutation, "", 1)):
         raise RuntimeError(f"{path}: original effect refusal must precede irreversible geometry")
     engine = compact_rust(strip_rust_comments(rust_item(
-        publication, "    fn try_publish_inner(", path,
+        publication, "    pub(crate) fn try_publish_with_queue_fees(", path,
     )))
     notices = ('self.publication.as_mut().expect("retainedoriginalpublication")'
                '.geometry_cleanup.retire_notices();')
@@ -2838,9 +2838,9 @@ def require_publication_barrier_suspension(publication: str) -> None:
     """
     path = "crates/iroha_core/src/state/publication.rs"
     storage_retry = compact_rust(N14_RETRYABLE_WORLD_STORAGE)
-    engine = compact_rust(strip_rust_comments(rust_item(publication, "    fn try_publish_inner(", path)))
+    engine = compact_rust(strip_rust_comments(rust_item(publication, "    pub(crate) fn try_publish_with_queue_fees(", path)))
     cleanup = compact_rust("""
-        let mut result = self.attempt_original_publication(&mut original);
+        let mut result = self.attempt_original_publication(&mut original, fees);
         if original.world_suspended && !original.irreversible {
             let fields = self.fields.as_mut().expect("original completed tail");
             fields.world.recover_resumption();
@@ -2893,6 +2893,7 @@ def require_publication_barrier_suspension(publication: str) -> None:
         fn attempt_original_publication(
             &mut self,
             original: &mut StatePublication<'state>,
+            fees: Option<(&crate::queue::Queue, &[HashOf<TransactionEntrypoint>])>,
         ) -> Result<(), TransactionsBlockError> {
             self.require_storage_admission()
                 .map_err(TransactionsBlockError::LocalStateStorage)?;
@@ -3262,12 +3263,12 @@ def require_parliament_commit_publication(state: str) -> None:
     publication = read(path)
     source_compact = re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", publication))
     require_all(path, source_compact, (
-        "pub(crate)fntry_publish(&mutself)->StatePublicationOutcome{self.try_publish_inner()}",
-        "pub(super)fncommit_inner(mutself)->Result<(),TransactionsBlockError>{self.try_publish_inner().into_result()}",
+        "pub(crate)fntry_publish(&mutself)->StatePublicationOutcome{self.try_publish_with_queue_fees(None)}",
+        "pub(super)fncommit_inner(mutself)->Result<(),TransactionsBlockError>{self.try_publish().into_result()}",
         "letmutoriginal=self.publication.take().unwrap_or_else(||StatePublication::new(self.state_ref,self.pipeline.state_capture));",
         "iforiginal.published{self.publication=Some(original);returnStatePublicationOutcome::Published;}",
         "iforiginal.poisoned{self.publication=Some(original);returnStatePublicationOutcome::RecoveryRequired(TransactionsBlockError::PublicationRecoveryRequired,);}",
-        "letmutresult=self.attempt_original_publication(&mutoriginal);",
+        "letmutresult=self.attempt_original_publication(&mutoriginal,fees);",
         "iforiginal.fields_frozen&&!original.irreversible{self.recover_original_publication_fields();self.retire_original_publication_notices();"
         "ifmatches!(result,Err(TransactionsBlockError::CheckpointDeferred(_)))&&letSome(checkpoint)=original.runtime_checkpoint.as_ref()"
         "&&letErr(reason)=checkpoint.request(){result=Err(TransactionsBlockError::CheckpointDeferred(reason));}}",
@@ -3427,7 +3428,11 @@ impl<'state> StateBlock<'state> {
         "*tiered_snapshot=Some(",
         "letprepared_geometry=pending_autoscale_lifecycle.as_ref().map(|pending|{",
         "ifprepared_geometry.is_some(){geometry_lease.try_prepare().map_err(|error|matcherror{",
-        "letstate_write_lock_wait_start=Instant::now();let_state_write_lock=write_fence.lock();",
+        # Queue admission takes the lane lifecycle fence before its State view, so the
+        # final writer first retains that fence (unless the autoscale guard already
+        # holds it) and certified fee holds are released inside the visibility interval.
+        "letstate_write_lock_wait_start=Instant::now();let_fee_admission=fees.filter(|(_,hashes)|!hashes.is_empty())"
+        ".and_then(|_|admission_fence.take()).map(|fence|fence.lock());let_state_write_lock=write_fence.lock();",
         "block_hashes.try_prepare_publication().map_err(|error|matcherror{",
         "world.try_prepare_frozen_publication().map_err(original_preparation_error)?;",
         "effect_locks.try_prepare().map_err(|(_,wait)|TransactionsBlockError::PublicationBusy(wait))?;",
@@ -3436,6 +3441,7 @@ impl<'state> StateBlock<'state> {
         "transactions.publish_prepared();",
         "canonical_runtime.publish_prepared();",
         "world.publish_prepared();",
+        "ifletSome((queue,hashes))=fees{queue.release_published_fees(hashes);}",
         "block_hashes.publish_prepared();",
         "world_effects.take().expect(\"originalpreparedWorldeffects\").publish(",
         "drop(autoscale_lifecycle_guard);",
@@ -3445,14 +3451,11 @@ impl<'state> StateBlock<'state> {
         "*published=true;",
     )
     positions = [compact.find(token) for token in ordered]
-    # The same State writer is also acquired once during the earlier preflight.
-    # Bind this occurrence to the one after reversible geometry preparation,
-    # retaining exactly one match for every other stage.
+    # The same State writer is also acquired once during the earlier preflight,
+    # without the fee admission fence; the ordered final writer above retains it.
     writer = "letstate_write_lock_wait_start=Instant::now();let_state_write_lock=write_fence.lock();"
-    writer_index = ordered.index(writer)
-    positions[writer_index] = compact.rfind(writer)
-    if (compact.count(writer) != 2
-            or any(compact.count(token) != 1 for token in ordered if token != writer)
+    if (compact.count(writer) != 1
+            or any(compact.count(token) != 1 for token in ordered)
             or positions != sorted(positions)):
         raise RuntimeError(f"{path}: Parliament telemetry requires ordered prepared State publication")
     # The enclosing final writer block follows the complete Kura preparation
@@ -3538,10 +3541,11 @@ impl<'state> StateBlock<'state> {
         raise RuntimeError(f"{path}: original publication changed its complete live owner")
 
 
-# Complete reviewed attempt owner after the N14 resumable barrier; its new
-# suspension, progress and retry invariants are explicit in
-# `require_publication_barrier_suspension` before this whole-owner pin.
-ORIGINAL_PUBLICATION_OWNER_DIGEST = "35ad3a67d27a542ddfb0ee6b22c7ccee29e07867c74545ec203d8ce6e7606b5d"
+# Complete reviewed attempt owner after the N14 resumable barrier and the
+# certified queue fee release; its new suspension, progress and retry invariants
+# are explicit in `require_publication_barrier_suspension`, and the fee admission
+# fence and release in the ordered publication above, before this whole-owner pin.
+ORIGINAL_PUBLICATION_OWNER_DIGEST = "5ef8cf50106f3b522d7d58d12ec815506f76d586ffecca6bd16fc737871745c9"
 
 
 EPOCH_BEACON_PATH = "crates/iroha_core/src/sumeragi/epoch_beacon.rs"

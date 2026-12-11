@@ -2847,16 +2847,17 @@ def test_retained_world_validation_keeps_each_original_stage_and_success_owner(
 
 
 @pytest.mark.parametrize("original,replacement", (
-    ("        self.try_publish_inner()\n    }", "        self.try_publish_inner().discard()\n    }"),
-    ("self.try_publish_inner().into_result()", "Ok(())"),
+    ("        self.try_publish_with_queue_fees(None)\n    }",
+     "        self.try_publish_with_queue_fees(None).discard()\n    }"),
+    ("self.try_publish().into_result()", "Ok(())"),
     (".unwrap_or_else(|| StatePublication::new(self.state_ref, self.pipeline.state_capture))",
      ".unwrap_or_else(|| StatePublication::new(other_state, self.pipeline.state_capture))"),
     ("            self.publication = Some(original);\n"
      "            return StatePublicationOutcome::RecoveryRequired(",
      "            return StatePublicationOutcome::RecoveryRequired("),
     ("if original.published {", "if false {"),
-    ("self.attempt_original_publication(&mut original)",
-     "self.attempt_original_publication(&mut replacement)"),
+    ("self.attempt_original_publication(&mut original, fees)",
+     "self.attempt_original_publication(&mut replacement, fees)"),
     ("self.recover_original_publication_fields();", ""),
     ("self.retire_original_publication_notices();", ""),
     ("self.publication = Some(original);\n        if terminal {",
@@ -5251,20 +5252,20 @@ def test_kura_claim_cleanup_live_noop_cannot_hide_behind_disabled_copy(
      "                mv::BlockRetirement::release_writers(self);", ""),
     (PUBLICATION_PATH, "            Err(payload) => {",
      ".geometry_cleanup\n                    .retire_notices();", ".geometry_cleanup.release_writers();"),
-    (PUBLICATION_PATH, "    fn try_publish_inner(",
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
      "        let terminal = original.poisoned || original.published;",
      "        original.geometry_cleanup.retire_notices();\n"
      "        let terminal = original.poisoned || original.published;"),
-    (PUBLICATION_PATH, "    fn try_publish_inner(",
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
      "            .geometry_cleanup\n            .retire_notices();",
      "            .geometry_cleanup.release_writers();"),
     # Retired keyed versions drop after the terminal writers, before Kura notices.
-    (PUBLICATION_PATH, "    fn try_publish_inner(", TERMINAL_RELEASE,
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE,
      "        if terminal {\n" + RETIRED_KEYED_DROP
      + "            mv::BlockRetirement::release_writers(self);\n        }\n"),
-    (PUBLICATION_PATH, "    fn try_publish_inner(", TERMINAL_RELEASE,
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE,
      "        if terminal {\n            mv::BlockRetirement::release_writers(self);\n        }\n"),
-    (PUBLICATION_PATH, "    fn try_publish_inner(", TERMINAL_RELEASE + TERMINAL_NOTICES,
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE + TERMINAL_NOTICES,
      "        if terminal {\n            mv::BlockRetirement::release_writers(self);\n        }\n"
      + TERMINAL_NOTICES + RETIRED_KEYED_DROP),
     (KURA_RETAINED_PATH, "impl Drop for Acquisition<'_, '_>",
@@ -6038,7 +6039,7 @@ N14_SCRATCH_PATH = "crates/iroha_core/src/runtime/migration/scratch.rs"
 N14_STORAGE_PATH = "crates/iroha_core/src/runtime/migration/storage.rs"
 N14_FROZEN_PATH = "crates/iroha_core/src/state/block_field/frozen.rs"
 N14_SUSPENDED_PATH = "crates/iroha_core/src/state/block_field/suspended.rs"
-N14_TRY_PUBLISH = "    fn try_publish_inner("
+N14_TRY_PUBLISH = "    pub(crate) fn try_publish_with_queue_fees("
 N14_RESUME = "        if original.world_suspended {"
 N14_CLEANUP = "                        if original.world_suspended && !original.irreversible {"
 N14_BARRIER = "            if let Err(error) =\n                crate::runtime::migration::resume_barrier("
