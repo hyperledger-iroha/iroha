@@ -196,6 +196,9 @@ pub fn complete_atomic_private_settlement_prepared_leg_v1(
         return Err(AtomicPrivateSettlementWalletErrorV1::PublicBinding);
     }
     let delta = PrivateSettlementDeltaV1 {
+        account_batch_digest: statement
+            .account_funding
+            .map(|funding| funding.batch_digest),
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         bundle_id: statement.bundle_id,
         leg_ordinal: statement.leg_ordinal,
@@ -1756,6 +1759,9 @@ pub(super) mod tests {
         super::super::stark::tests::check_quotient_mask_proofs(&intent, &statement, &witness);
     }
 
+    // The full seed-741 proof pin over frozen inputs recorded from this funded case.
+    mod apz1_proof_pin;
+
     #[test]
     fn apz1_quotient_mask_sampling_failure_returns_randomness_without_a_candidate() {
         use crate::privacy_engines::{
@@ -2006,7 +2012,7 @@ pub(super) mod tests {
         // The class: only 256 KiB fits the ML-DSA leg.
         let canonical_plaintext =
             Zeroizing::new(norito::encode_canonical(&plaintext).expect("canonical ML-DSA leg"));
-        assert_eq!(canonical_plaintext.len(), 72_531);
+        assert_eq!(canonical_plaintext.len(), 72_533);
         assert_eq!(capsule.padding, KiB256);
         assert_eq!(capsule.ciphertext.len(), KiB256.ciphertext_bytes());
         assert_eq!(policy.body.capsule_padding, KiB256);

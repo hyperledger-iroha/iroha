@@ -831,14 +831,46 @@ fn note_commitment_fields(
         ),
     ]
 }
+/// How the trace builder fills the cells that the account principal binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrincipalCellsV1 {
+    /// Bind input 0's commitment to the funded constant, output 0's value cells to input 0's,
+    /// output 0's authority to the retired constant and input 0's value to a non-zero check,
+    /// and refuse a witness that differs. Every prover and the verifier use this.
+    Bound,
+    /// Test-only forgery: keep the account layout, but fill those cells from the witness's own
+    /// notes and leave them unchecked, as a prover that skips its native pre-check would.
+    /// `relation` is the profile the witness does satisfy.
+    #[cfg(test)]
+    Forged {
+        relation: PrivateNoteRelationProfileV1,
+    },
+}
+impl PrincipalCellsV1 {
+    const fn bound(self) -> bool {
+        match self {
+            Self::Bound => true,
+            #[cfg(test)]
+            Self::Forged { .. } => false,
+        }
+    }
+    const fn relation(self, layout: PrivateNoteRelationProfileV1) -> PrivateNoteRelationProfileV1 {
+        match self {
+            Self::Bound => layout,
+            #[cfg(test)]
+            Self::Forged { relation } => relation,
+        }
+    }
+}
 fn build_private_note_trace_v1(
     statement: &IrohaIvmPrivateNoteStarkStatementV1,
     witness: Option<&IvmPrivateNoteWitnessV1>,
     profile: PrivateNoteRelationProfileV1,
+    principal: PrincipalCellsV1,
 ) -> Result<PrivateNoteBaseTraceV1, IvmPrivateNoteAirErrorV1> {
     validate_statement_with_profile_v1(statement, profile)
         .map_err(|_| IvmPrivateNoteAirErrorV1::Relation)?;
-    let mut builder = TraceBuilderV1::new(statement, witness, profile)?;
+    let mut builder = TraceBuilderV1::new(statement, witness, principal.relation(profile))?;
     let program_bytes = witness
         .map(|witness| encode_private_program_v1(&witness.program))
         .transpose()
@@ -909,7 +941,10 @@ fn build_private_note_trace_v1(
             Sha256InvocationRoleV1::InputCommitment { input: input_index },
             commitment_message,
             commitment_variables,
-            None,
+            profile
+                .account_principal()
+                .filter(|_| index == 0 && principal.bound())
+                .map(|(funded, _)| funded),
         )?;
         input.commitment = Some(commitment_variables);
         let nullifier_variables = builder.allocate_bytes(*statement.nullifiers[index].as_bytes());
@@ -981,7 +1016,9 @@ fn build_private_note_trace_v1(
         if profile.allows_zero_input_values() {
             builder.push_conditional_membership(input_index, input.note.value, current)?;
         }
-        if !profile.allows_zero_input_values() {
+        if !profile.allows_zero_input_values()
+            || (index == 0 && profile.account_principal().is_some())
+        {
             nonzero_components.push(input.note.value.to_vec());
         }
         nonzero_components.push(input.note.authority.to_vec());
@@ -1010,10 +1047,20 @@ fn build_private_note_trace_v1(
         let output_index = u8::try_from(index).map_err(|_| IvmPrivateNoteAirErrorV1::Resource)?;
         let commitment_variables =
             builder.allocate_bytes(*statement.output_commitments[index].as_bytes());
-        let commitment_message = frame_expressions_v1(
-            NOTE_COMMITMENT_DOMAIN_V1,
-            &note_commitment_fields(&output.note, profile.fixed_output_memo(index)),
-        )?;
+        // The certified external principal must retire in full. The same 16 private
+        // value-byte variables feed the input hash, recipient hash and both sums.
+        // The output hash takes the verifier-selected sink as literal SHA input bytes.
+        if index == 0 && profile.account_principal().is_some() && principal.bound() {
+            output.note.value = input_variables[0].note.value;
+        }
+        let mut fields = note_commitment_fields(&output.note, profile.fixed_output_memo(index));
+        if index == 0
+            && principal.bound()
+            && let Some((_, retired)) = profile.account_principal()
+        {
+            fields[1] = constants_as_expressions(&retired);
+        }
+        let commitment_message = frame_expressions_v1(NOTE_COMMITMENT_DOMAIN_V1, &fields)?;
         builder.push_hash(
             Sha256InvocationRoleV1::OutputCommitment {
                 output: output_index,
@@ -1077,12 +1124,18 @@ fn build_private_note_trace_v1(
                 .ok_or(IvmPrivateNoteAirErrorV1::Resource)?;
         }
     }
+    // A forged trace keeps the non-zero rows but leaves a zero component unrefused.
+    let checked_witness = builder.witness;
+    if !principal.bound() {
+        builder.witness = None;
+    }
     for (component, variables) in nonzero_components.iter().enumerate() {
         builder.push_nonzero(
             u16::try_from(component).map_err(|_| IvmPrivateNoteAirErrorV1::Resource)?,
             variables,
         )?;
     }
+    builder.witness = checked_witness;
     let input_values = input_variables
         .iter()
         .map(|input| input.note.value)
@@ -1147,6 +1200,7 @@ pub(super) fn build_private_note_base_trace_v1(
         statement,
         Some(witness),
         PrivateNoteRelationProfileV1::IVM_PRIVATE_NOTE,
+        PrincipalCellsV1::Bound,
     )
 }
 /// Compile a prover trace under one crate-private relation profile.
@@ -1155,7 +1209,30 @@ pub(super) fn build_private_note_base_trace_with_profile_v1(
     witness: &IvmPrivateNoteWitnessV1,
     profile: PrivateNoteRelationProfileV1,
 ) -> Result<PrivateNoteBaseTraceV1, IvmPrivateNoteAirErrorV1> {
-    build_private_note_trace_v1(statement, Some(witness), profile)
+    build_private_note_trace_v1(statement, Some(witness), profile, PrincipalCellsV1::Bound)
+}
+/// Test-only: the trace a dishonest prover commits to for an account leg.
+///
+/// `witness` satisfies `relation` (the profile without the account principal). The rows follow
+/// `account`'s layout, every row-local gadget is consistent, and the cells the principal binds
+/// hold the witness's own values: output 0's value and authority, input 0's commitment and its
+/// non-zero check. The fixed part is `account`'s, as the verifier derives it. Only the account
+/// principal's copy, constant and non-zero rules can then refuse the trace.
+#[cfg(test)]
+pub(super) fn build_forged_account_base_trace_v1(
+    statement: &IrohaIvmPrivateNoteStarkStatementV1,
+    witness: &IvmPrivateNoteWitnessV1,
+    relation: PrivateNoteRelationProfileV1,
+    account: PrivateNoteRelationProfileV1,
+) -> Result<PrivateNoteBaseTraceV1, IvmPrivateNoteAirErrorV1> {
+    let mut trace = build_private_note_trace_v1(
+        statement,
+        Some(witness),
+        account,
+        PrincipalCellsV1::Forged { relation },
+    )?;
+    trace.fixed = build_private_note_fixed_trace_with_profile_v1(statement, account)?;
+    Ok(trace)
 }
 /// Compile verifier-fixed topology without requiring wallet material.
 #[cfg(test)]
@@ -1172,7 +1249,7 @@ pub(super) fn build_private_note_fixed_trace_with_profile_v1(
     statement: &IrohaIvmPrivateNoteStarkStatementV1,
     profile: PrivateNoteRelationProfileV1,
 ) -> Result<PrivateNoteFixedTraceV1, IvmPrivateNoteAirErrorV1> {
-    Ok(build_private_note_trace_v1(statement, None, profile)?.fixed)
+    Ok(build_private_note_trace_v1(statement, None, profile, PrincipalCellsV1::Bound)?.fixed)
 }
 /// Compile witness-allocation identities into the shared copy-chip policy.
 #[cfg(test)]
@@ -2718,6 +2795,68 @@ mod tests {
                 PrivateNoteRelationProfileV1::IVM_PRIVATE_NOTE,
             )
             .expect("explicit IVM private-note copy schedule")
+        );
+    }
+    #[test]
+    fn account_principal_air_binds_funded_input_and_retires_its_entire_value() {
+        let mut value = three_output_fixture();
+        let funded = super::super::relation::derive_profiled_input_commitment_v1(
+            &value.witness.inputs[0].note,
+            value.profile,
+        )
+        .unwrap();
+        let retired =
+            iroha_data_model::nexus::account_bridge::private_settlement_retired_authority_v1(
+                value.statement.context.network_id,
+                [73; 32],
+            );
+        let profile = value
+            .profile
+            .for_account_principal(*funded.as_bytes(), retired)
+            .expect("three-output profile");
+        value.witness.outputs[0].note.spending_authority = retired;
+        let cm = super::super::relation::derive_profiled_output_commitment_v1(
+            &value.witness.outputs[0].note,
+            0,
+            profile,
+        )
+        .unwrap();
+        value.statement.output_commitments[0] = cm;
+        value.statement.encrypted_outputs[0].commitment = cm;
+        super::super::test_fixtures::redigest(&mut value.statement);
+        let trace = build_private_note_base_trace_with_profile_v1(
+            &value.statement,
+            &value.witness,
+            profile,
+        )
+        .unwrap();
+        validate_private_note_base_trace_with_profile_v1(&value.statement, &trace, profile)
+            .unwrap();
+        let wrong = value
+            .profile
+            .for_account_principal([64; 32], retired)
+            .expect("three-output profile");
+        assert!(
+            validate_private_note_base_trace_with_profile_v1(&value.statement, &trace, wrong)
+                .is_err()
+        );
+        let wrong = value
+            .profile
+            .for_account_principal(*funded.as_bytes(), [64; 32])
+            .expect("three-output profile");
+        assert!(
+            validate_private_note_base_trace_with_profile_v1(&value.statement, &trace, wrong)
+                .is_err()
+        );
+        value.witness.outputs[0].note.value -= 1;
+        value.witness.outputs[1].note.value += 1;
+        assert!(
+            build_private_note_base_trace_with_profile_v1(
+                &value.statement,
+                &value.witness,
+                profile
+            )
+            .is_err()
         );
     }
     #[test]

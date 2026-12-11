@@ -239,6 +239,7 @@ fn measured_delta(manifest: &AtomicPrivateSettlementV1, index: usize) -> Private
         })
         .collect::<Vec<_>>();
     PrivateSettlementDeltaV1 {
+        account_batch_digest: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         bundle_id: manifest.bundle_id,
         leg_ordinal: leg.ordinal,
@@ -547,6 +548,7 @@ fn audit_plaintext_fixture() -> (AtomicPrivateSettlementV1, PrivateSettlementAud
         "cbdc".parse().expect("fixture asset name"),
     );
     let mut plaintext = PrivateSettlementAuditPlaintextV1 {
+        account_batch: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: manifest.network_id,
         bundle_id: manifest.bundle_id,
@@ -626,6 +628,7 @@ fn audit_plaintext_fixture() -> (AtomicPrivateSettlementV1, PrivateSettlementAud
 fn unbound_leg_payload(proof: Vec<u8>) -> PrivateSettlementLegPayloadV1 {
     let (statement, encrypted_outputs) = fixed_output_statement();
     let delta = PrivateSettlementDeltaV1 {
+        account_batch_digest: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         bundle_id: statement.bundle_id,
         leg_ordinal: statement.leg_ordinal,
@@ -2754,6 +2757,7 @@ fn fixed_output_statement() -> (
         })
         .collect::<Vec<_>>();
     let statement = PrivateSettlementProofStatementV1 {
+        account_funding: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),
@@ -2858,6 +2862,7 @@ fn assert_fixed_output_delta(
     substituted_input_commitment: &PrivateSettlementProofStatementV1,
 ) {
     let mut delta = PrivateSettlementDeltaV1 {
+        account_batch_digest: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         bundle_id: statement.bundle_id,
         leg_ordinal: statement.leg_ordinal,
@@ -3468,3 +3473,6 @@ fn audit_authorizations_name_the_policy_of_their_account() {
     assert_eq!(payer.account_policy(), Ok(Some(&policy)));
     assert_eq!(view_key.account_policy(), Ok(Some(&policy)));
 }
+
+#[path = "tests/account_ticket.rs"]
+mod account_ticket;

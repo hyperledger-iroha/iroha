@@ -574,7 +574,7 @@
    "id": "settlement.atomic_private_settlement",
    "family": "native STARK (privacy substrate)",
    "status": "implemented",
-   "guarantee": "Leg proof of an atomic private settlement. Committee validators verify it against a restricted sidecar before they sign a Prepare vote; the global ledger never sees the proof.",
+   "guarantee": "Leg proof of an atomic private settlement. Committee validators verify it against a restricted sidecar before they sign a Prepare vote; the global ledger never sees the proof. An account-bridge leg selects its own relation descriptor (`ATOMIC_PRIVATE_SETTLEMENT_ACCOUNT_RELATION_DESCRIPTOR_V1`, with its own parameter and verifier digests): input 0 is a temporary funded note proved against `funding.root`, the pool frontier extended by exactly that commitment, and its whole value is copied into output 0, whose authority is the retirement authority. Assuming the soundness of the leg AIR and its STARK, funded value therefore never becomes spendable hidden supply.",
    "verifier": {"path": "crates/iroha_core/src/private_settlement/state.rs", "symbol": "pub fn validate_private_settlement_leg_v1("},
    "tests": [
     {
@@ -586,10 +586,42 @@
      "path": "crates/iroha_core/src/private_settlement/committee.rs",
      "test": "stale_pool_head_and_wsv_replays_are_uniformly_rejected",
      "covers": "Replay rejection with the same no-proof validator."
+    },
+    {
+     "path": "crates/iroha_core/src/private_settlement/state.rs",
+     "test": "account_funding_root_extends_the_committed_frontier_by_one_new_commitment",
+     "covers": "The funding-root check that leg validation runs before the proof: the extended frontier is accepted; the committed root, another commitment's root and an already present commitment are refused."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/relation.rs",
+     "test": "account_relation_descriptor_selects_its_own_parameter_and_verifier_digests",
+     "covers": "Known-answer digests of the account descriptor and of the parameter and verifier digests it selects, and the funding root as the statement's input root."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
+     "test": "account_principal_relation_refuses_every_tampered_principal",
+     "covers": "The honest prover's own pre-check: witness compilation under the account profile refuses six tampered principals. No proof is generated and the verifier is not reached."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
+     "test": "forged_account_traces_fail_only_the_account_principal_rules",
+     "covers": "Trace level, no proof. A test-only builder lays out the account trace with the principal's cells holding the witness's own values. Control: on the honest witness it reproduces the honest account trace exactly, and the honest witness laid out without the principal is a different trace. Each of the six forged traces fails the account AIR's native evaluation at its principal rule: a copy cell for output 0's value or authority, or input 0's public-digest or non-zero row."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
+     "test": "account_principal_proof_verifies_and_rejects_every_tampered_principal",
+     "ignored": true,
+     "covers": "Release gate: proves and verifies an honest account leg with the leg AIR's prover and verifier, and refuses that proof under a substituted funded commitment, retirement authority and state root."
+    },
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/stark.rs",
+     "test": "verifier_refuses_proofs_of_forged_account_principals",
+     "ignored": true,
+     "covers": "Release gate, verifier level. A test-only dishonest prover skips the native pre-check, commits to copy products that do not close and truncates the quotient to the admitted degree. It proves each of the six forged account traces under the unmasked (IPS1) and the masked (APZ1) quotient split, and the verifier refuses every proof at the out-of-domain composition check. Control: on the honest trace the same prover emits the honest proof byte for byte, and it verifies. The proofs use the private-note adapter with the account profile (the same AIR, fixed columns and copy schedule), not the settlement adapter's public input."
     }
    ],
    "test_evidence": "none",
-   "test_note": "No test in the tree calls `validate_private_settlement_leg_v1` or `verify_atomic_private_settlement_v1` with a proof. The committee tests inject a validator that skips the proof.",
+   "test_note": "No test in the tree calls `validate_private_settlement_leg_v1` or `verify_atomic_private_settlement_v1` with a proof. The committee tests inject a validator that skips the proof. The account-variant tests check the descriptor and the funding root or prove the leg AIR directly (two only with `--ignored`); none goes through these entry points.",
    "references": [
     {"inventory": "fastpq", "key": "consumers/atomic-private-settlement"}
    ],
@@ -3534,7 +3566,32 @@
     "csharp": []
    },
    "tests": [
-    {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "test": "quorum_and_substitution_fail_closed"}
+    {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "test": "quorum_and_substitution_fail_closed"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+     "test": "finalize_pays_an_account_plan_only_with_a_newly_applied_receipt",
+     "covers": "Account-plan dispatch after the receipt: a newly applied receipt redeems the plan, an idempotent receipt with a plan is a typed error, a bundle without a plan pays nothing, and a foreign-network plan is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_ticket_requires_a_live_native_debit_and_rejects_a_refund",
+     "covers": "Redemption needs a live payer-funded lock bound to the batch evidence and refuses a second redemption."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_ticket_redemption_tolerates_dust_sent_to_public_custody",
+     "covers": "Redemption pays exactly the recorded amount and closes the lock when a stranger has sent dust to the public custody account."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_settlement_movement_requires_the_exact_live_lock_evidence_and_custody",
+     "covers": "The escrow movement capability refuses wrong evidence, an unknown or closed lock, an amount above the remaining or zero, a source outside custody and another asset."
+    },
+    {
+     "path": "crates/iroha_data_model/src/nexus/private_settlement/tests/cleanup_envelope.rs",
+     "test": "account_bridge_finalize_requires_the_plan_its_certified_deltas_authorize",
+     "covers": "Finalize carries exactly the plan its certified deltas bind: no plan, a foreign network, another cohort, a substituted delta digest, a plan on a plain bundle and a short bundle are refused."
+    }
    ],
    "test_evidence": "default",
    "status": {
@@ -3542,10 +3599,10 @@
     "verification": "signature_only",
     "state_effects": "gated",
     "delivery": "not_delivered",
-    "missing": "Migrate remaining node-configured validity limits and profile-policy selection into committed ownership (F.4); validate the current gate-removal candidate; complete settlement flow (P.20); Rust has a prepared-artifact workflow (`AccountClient::private_settlement`, a durable operation over caller-retained leg proofs and capsules that submits Register and Finalize and verifies finality itself); it produces no leg proof and builds no Abort. Kotlin/Java, Swift, JavaScript and Python have route-level clients only, and C# has none; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Migrate remaining node-configured validity limits and profile-policy selection into committed ownership (F.4); validate the current gate-removal candidate; complete settlement flow (P.20); Rust has a prepared-artifact workflow (`AccountClient::private_settlement`, a durable operation over caller-retained leg proofs and capsules that submits Register and Finalize and verifies finality itself); it produces no leg proof and builds no Abort. Kotlin/Java, Swift, JavaScript and Python have route-level clients only, and C# has none; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay; fault-case and repeated network runs, and SDKs other than Rust"
    },
    "owner_tasks": ["P.20"],
-   "note": "Applies the finalized receipt and its phase certificates.",
+   "note": "Applies the finalized receipt and its phase certificates. For an account-bridge bundle it then redeems the authorized ordinary-account plan in the same transaction: each payer-funded native lock pays its whole recorded amount from custody to the matching credit and is closed (`escrow::account_settlement::redeem`). A plan is refused unless the receipt was newly applied.",
    "native_bridges": [],
    "torii": ["crates/iroha_torii/src/private_settlement.rs"]
   },
@@ -10885,6 +10942,15 @@
     },
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "validate_private_settlement_pin_persistence(&world)?;",
+     "what": "Refuse a snapshot whose registered account-bridge bundles pin a funding lock that is not a live Locked native lock."
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "symbol": "crate::private_settlement::global_state::validate_private_settlement_pinned_escrows_v1("
+    },
+    {
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "crate::state::private_swap_execution::validate_private_settlement_and_swap_world_v1("
     },
     {
@@ -11682,6 +11748,20 @@
     },
     {
      "token": "restore_validator",
+     "name": "validate_private_settlement_pin_persistence",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
+     "name": "validate_private_settlement_pinned_escrows_v1",
+     "path": "crates/iroha_core/src/state/deserialize_world.rs",
+     "count": 1,
+     "route": "restore"
+    },
+    {
+     "token": "restore_validator",
      "name": "validate_program_policy",
      "path": "crates/iroha_core/src/state/deserialize_core.rs",
      "count": 1,
@@ -12323,13 +12403,19 @@
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs",
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs"
     ],
-    "census": {"iroha_hash": 2, "poseidon": 1, "sha2_256": 2, "sha3_384": 3, "shake256": 3},
+    "census": {"iroha_hash": 3, "poseidon": 1, "sha2_256": 2, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "carrier and bundle digests",
       "algorithm": "Iroha Blake2b-256 Hash",
       "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
       "symbol": "private_settlement_commit_bundle_digest_v1(&self.commit_bundle)"
+     },
+     {
+      "role": "account-plan binding: each delta's `account_batch_digest` and each funding root's `batch_digest`",
+      "algorithm": "Iroha Blake2b-256 Hash of the plan's 32-byte pool-cohort authorization digest",
+      "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation.rs",
+      "symbol": "batch_digest: Hash::new("
      },
      {
       "role": "leg proof commitments and transcript",
@@ -13479,6 +13565,7 @@
      "private_settlement_bundle_status_v1",
      "private_settlement_cleanup_carrier_limit_v1",
      "private_settlement_committee_proof_v1",
+     "private_settlement_conflict_v1",
      "private_settlement_leg_ordinal_for_payload_v1",
      "private_settlement_leg_status_v1",
      "private_settlement_manifest_with_availability_v1",

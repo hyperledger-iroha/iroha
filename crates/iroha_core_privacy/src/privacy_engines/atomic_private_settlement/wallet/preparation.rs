@@ -280,7 +280,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     )?;
     let AtomicPrivateSettlementAuthorizedWalletLegV1 {
         mut plaintext,
-        inputs,
+        mut inputs,
     } = wallet;
     if plaintext.leg_ordinal != ordinal
         || plaintext.asset_definition_id != governance.body.asset_definition_id
@@ -291,7 +291,45 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     // Private construction state only. The fully bound public statement is validated below
     // after its real nullifiers, encrypted outputs, successor root and capsule exist.
+    let account_funding = if let Some(batch) = &plaintext.account_batch {
+        let opening = plaintext.inputs.first().ok_or(E::Binding)?;
+        let temporary =
+            crate::privacy_engines::proof_managed_accumulator::private_settlement_funding_path_v1(
+                namespace,
+                pool.tree_size,
+                pool.leaf,
+                &pool.ommers,
+                pool.root,
+                opening.commitment,
+            )?;
+        if inputs[0].leaf_position != temporary.position
+            || inputs[0].authentication_path != temporary.path
+        {
+            return Err(E::Binding);
+        }
+        if plaintext.inputs.get(1).is_some_and(|note| note.active) {
+            temporary
+                .update_prior_path(inputs[1].leaf_position, &mut inputs[1].authentication_path)?;
+        }
+        Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1 {
+                batch_digest: Hash::new(
+                    batch
+                        .authorization_for_pools(manifest.legs.iter().map(|leg|(leg.route,leg.pool_id)))
+                        .map_err(|_| E::Binding)?,
+                ),
+                commitment: opening.commitment,
+                retirement_nonce: iroha_data_model::nexus::account_bridge::PrivateSettlementAccountTicketSecretV1::new(
+                    zeroize::Zeroizing::new(plaintext.outputs.first().ok_or(E::Binding)?.note.blinding)
+                ).map_err(|_|E::Binding)?.retirement_nonce(plaintext.network_id),
+                root: temporary.root,
+            },
+        )
+    } else {
+        None
+    };
     let mut statement = PrivateSettlementProofStatementV1 {
+        account_funding,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),

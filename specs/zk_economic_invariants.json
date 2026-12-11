@@ -1264,7 +1264,7 @@
    "pool": {
     "boundary": "closed_hidden_supply",
     "unit": "Notes of a settlement pool on one route, bound to an asset by an opaque commitment.",
-    "supply_source": "The hidden value of the initial commitments governance supplies at pool activation.",
+    "supply_source": "The hidden value of the initial commitments governance supplies at pool activation. An account-bridge leg adds none: its funded input is no pool note, and its whole value goes into an output bound to a retirement authority, so, assuming the soundness of the leg AIR and its STARK, funded value never enters spendable hidden supply.",
     "asset_binding": "An asset-binding commitment per pool; the asset identifier is not in replicated state."
    },
    "lifecycle": {
@@ -1368,6 +1368,7 @@
    },
    "effects": [
     "atomic_settlement.abort",
+    "atomic_settlement.account_redemption",
     "atomic_settlement.finalize",
     "atomic_settlement.pool_activation",
     "atomic_settlement.prepare",
@@ -5134,14 +5135,17 @@
    "protocol": "atomic_settlement",
    "operation": "private_settlement::FinalizeAtomicPrivateSettlementV1",
    "class": "inter_pool_movement",
-   "summary": "The sponsor finalizes a bundle: every certified leg advances its pool, consumes its nullifiers and adds its encrypted outputs in one transaction, across routes.",
+   "summary": "The sponsor finalizes a bundle: every certified leg advances its pool, consumes its nullifiers and adds its encrypted outputs in one transaction, across routes. For an account-bridge bundle the same transaction then redeems its ordinary-account plan (effect `atomic_settlement.account_redemption`).",
    "effect_status": "gated",
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "impl Execute for FinalizeAtomicPrivateSettlementV1"},
    "apply_sites": [
     {"path": "crates/iroha_core/src/state.rs", "symbol": "pub(crate) fn apply_private_settlement_receipt_v1("},
     {"path": "crates/iroha_core/src/private_settlement/global_state.rs", "symbol": "pub fn plan_private_settlement_receipt_v1("}
    ],
-   "authorized_issuance_source": {"kind": "existing_pool_units", "statement": "No unit is issued: a leg spends and creates notes of its pool."},
+   "authorized_issuance_source": {
+    "kind": "existing_pool_units",
+    "statement": "No spendable unit is issued: a leg spends and creates notes of its pool. An account leg's funded input is no pool note and never becomes a leaf; the leg relation copies its whole value into the first output, which is bound to a verifier-derived retirement authority that only a preimage under the note spending-key domain could spend. This rests on the soundness of the leg AIR and its STARK: forged account traces are refused by the verifier in a release gate (`verifier_refuses_proofs_of_forged_account_principals`), which tests that soundness and does not prove it."
+   },
    "proof": {"authorizes": true},
    "invariants": [
     {
@@ -5269,7 +5273,7 @@
     {
      "kind": "no_transparent_boundary",
      "status": "enforced_by_absence",
-     "statement": "Settlement pools have no reserve and no asset balance: the functions that apply a pool bootstrap, a prepare barrier and a receipt name no asset movement.",
+     "statement": "Settlement pools have no reserve and no asset balance: the functions that apply a pool bootstrap, a prepare barrier and a receipt name no asset movement. The Finalize handler itself is not in this scope: for an account-bridge bundle it moves the payer's escrow after the receipt (effect `atomic_settlement.account_redemption`), never pool value.",
      "absence": [
       {
        "path": "crates/iroha_core/src/state.rs",
@@ -5315,21 +5319,6 @@
         "increase_asset_total_amount",
         "decrease_asset_total_amount"
        ]
-      },
-      {
-       "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
-       "within": "impl Execute for FinalizeAtomicPrivateSettlementV1 {",
-       "forbidden": [
-        "execute_verified_",
-        "withdraw_numeric_asset",
-        "deposit_numeric_asset",
-        "Quantity",
-        "Mint",
-        "Burn",
-        "PreparedNumericAssetMovement",
-        "increase_asset_total_amount",
-        "decrease_asset_total_amount"
-       ]
       }
      ],
      "does_not_establish": ["proof_soundness"]
@@ -5340,8 +5329,14 @@
      "possible": "yes",
      "bound": "Inside the settlement pools of the bundle and without a ledger bound: the ledger receives certificates and commitments, never the proofs, so a leg that a wrong committee check admits may create hidden value or move it between assets."
     },
-    "reserve_theft": {"possible": "not_applicable", "bound": "Settlement pools have no reserve and no transparent boundary."},
-    "transparent_minting": {"possible": "no", "bound": "Applying a receipt touches no asset balance."},
+    "reserve_theft": {
+     "possible": "not_applicable",
+     "bound": "Settlement pools have no reserve and no transparent boundary; the escrow an account redemption pays from is bounded in effect `atomic_settlement.account_redemption`."
+    },
+    "transparent_minting": {
+     "possible": "no",
+     "bound": "Applying a receipt touches no asset balance; the account redemption that may follow moves existing escrow units only."
+    },
     "summary": "A wrongly accepted leg is hidden inflation or hidden cross-pool movement confined to settlement pools. Nothing transparent is exposed. The committee certificate stands where the ledger has no proof to check."
    },
    "mutation_tests": [
@@ -5373,6 +5368,229 @@
     }
    ],
    "defects": ["D-SETTLEMENT-CONSERVATION-NOT-ON-LEDGER", "D-SETTLEMENT-POOL-RETIREMENT-NO-EXIT"]
+  },
+  {
+   "id": "atomic_settlement.account_redemption",
+   "protocol": "atomic_settlement",
+   "operation": "private_settlement::FinalizeAtomicPrivateSettlementV1",
+   "class": "settlement",
+   "summary": "After a newly applied receipt, a bridge Finalize pays the ordinary-account plan its certified deltas bind: each payer-funded native lock pays its whole recorded amount from its custody account to the plan's credit of the same asset and is closed. Value changes owner from payer to recipient without entering a pool.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "impl Execute for FinalizeAtomicPrivateSettlementV1"},
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs", "symbol": "pub(in crate::smartcontracts::isi) fn redeem("},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/asset.rs",
+     "symbol": "\"private settlement custody capability mismatch\"",
+     "within": "pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement("
+    }
+   ],
+   "authorized_issuance_source": {
+    "kind": "existing_transparent_balance",
+    "statement": "No unit is issued: the payer's own `OpenAssetLock`, which must exist when Finalize runs, moved existing units into escrow custody, with evidence binding the plan digest on this network, and redemption pays exactly those units. That funding lock is the deposit side; it is an ordinary escrow instruction outside this inventory."
+   },
+   "proof": {"authorizes": true},
+   "invariants": [
+    {
+     "kind": "bounded_custody",
+     "status": "enforced",
+     "statement": "Each payout is exactly one payer-released lock's untouched recorded amount, drawn from that lock's own custody account, which must hold at least that amount. Register verifies the lock live and unexpired and pins it to the bundle; while pinned no escrow path draws it down, cancels, expires or rewrites it, and Finalize redeems exactly the pinned locks in debit order after the same check. The lock is then closed with nothing remaining, and a second redemption is refused.",
+     "sites": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "|| record.remaining_amount != record.amount",
+       "within": "fn funding_locks("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": ".is_some_and(|held| held.as_ref() >= &record.remaining_amount)",
+       "within": "fn funding_locks("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "record.status = AssetEscrowStatus::DrawnDown;",
+       "within": "pub(in crate::smartcontracts::isi) fn redeem("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "if !debits.iter().map(|record| &record.id).eq(released) {",
+       "within": "pub(in crate::smartcontracts::isi) fn redeem("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+       "symbol": "reject_pinned_lock( state_transaction.world(), &instruction.escrow_id, \"cancelled\", )?;",
+       "within": "fn execute_cancel_asset_lock("
+      },
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "symbol": "\"a pinned private-settlement funding lock moves only by its bundle's Finalize\"",
+       "within": "fn insert_asset_escrow_with_capture("
+      }
+     ],
+     "does_not_establish": ["proof_soundness", "hidden_conservation"],
+     "tests": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+       "test": "account_ticket_redemption_tolerates_dust_sent_to_public_custody",
+       "status": "added",
+       "exercises": ["redeem"],
+       "shows": "With dust sent to the public custody account, redemption pays exactly the recorded amount, the dust stays in custody, the lock is closed and a second redemption is refused."
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+       "test": "account_ticket_requires_a_live_native_debit_and_rejects_a_refund",
+       "status": "existing",
+       "exercises": ["redeem"],
+       "shows": "Redemption is refused without the funding locks, after the payer cancels one, and for another digest; a completed redemption pays every credit once."
+      },
+      {
+       "path": "crates/iroha_core/src/private_settlement/global_state/tests/account_pins.rs",
+       "test": "account_bridge_register_pins_the_funding_locks_until_finalize",
+       "status": "added",
+       "exercises": ["private_settlement_lock_pinned_v1"],
+       "shows": "Register pins both funding locks; the payer's cancel and drawdown, an outsider's expiry after the locks' own expiry and a direct escrow row write are refused and change nothing; Finalize then pays the plan and releases the pins."
+      },
+      {
+       "path": "crates/iroha_core/src/private_settlement/global_state/tests/account_pins.rs",
+       "test": "account_bridge_register_refuses_a_lock_it_cannot_pin",
+       "status": "added",
+       "shows": "Register is refused, with State unchanged, for a missing lock, a lock of another amount, a lock bound to other evidence, an expired lock and a lock another bundle already pins."
+      },
+      {
+       "path": "crates/iroha_core/src/private_settlement/global_state/tests/account_pins.rs",
+       "test": "account_bridge_abort_releases_the_pinned_locks",
+       "status": "added",
+       "shows": "Abort removes the pins with the bundle's rows, after which each payer cancels its lock and recovers its balance."
+      },
+      {
+       "path": "crates/iroha_core/src/private_settlement/global_state/tests/account_pins.rs",
+       "test": "account_bridge_expiry_sweep_releases_the_pinned_locks",
+       "status": "added",
+       "shows": "The block-start sweep past the manifest expiry height removes the pins, after which anyone expires the locks and the payers recover their balances."
+      }
+     ]
+    },
+    {
+     "kind": "existing_asset_movement",
+     "status": "enforced",
+     "statement": "Redemption moves existing units from the lock's custody account to an account of the lock's asset through the native escrow movement capability, which refuses another lock state, evidence, source or asset and an amount that is zero or above the remaining; it mints and burns nothing.",
+     "sites": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "transfer_numeric_asset_for_escrow(state, movement)?;",
+       "within": "pub(in crate::smartcontracts::isi) fn redeem("
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/asset.rs",
+       "symbol": "|| record.evidence_hashes.as_slice() != [evidence]",
+       "within": "pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement("
+      }
+     ],
+     "does_not_establish": ["proof_soundness"],
+     "tests": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+       "test": "account_settlement_movement_requires_the_exact_live_lock_evidence_and_custody",
+       "status": "added",
+       "exercises": ["transfer_numeric_asset_for_escrow"],
+       "shows": "The movement capability refuses wrong evidence, an unknown lock, an amount above the remaining or zero, a source outside custody, another asset and a closed lock, and pays the exact movement."
+      }
+     ]
+    },
+    {
+     "kind": "authorized_source",
+     "status": "enforced",
+     "statement": "A plan is redeemed only by the sponsor-signed Finalize, only after a newly applied receipt, only when every certified delta binds the plan's digest over the bundle's pool cohort, and only from locks whose evidence is that digest on this network.",
+     "sites": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+       "symbol": "\"private-settlement account plan needs a newly applied receipt\"",
+       "within": "fn finalize_account_redemption_v1("
+      },
+      {
+       "path": "crates/iroha_data_model/src/isi/private_settlement.rs",
+       "symbol": ".any(|delta| delta.account_batch_digest != digest.map(iroha_crypto::Hash::new))",
+       "within": "fn private_settlement_account_authorization_v1<"
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/escrow/account_settlement.rs",
+       "symbol": "|| record.evidence_hashes.as_slice() != [evidence]",
+       "within": "fn funding_locks("
+      }
+     ],
+     "does_not_establish": ["proof_soundness"],
+     "tests": [
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+       "test": "finalize_pays_an_account_plan_only_with_a_newly_applied_receipt",
+       "status": "added",
+       "exercises": ["finalize_account_redemption_v1"],
+       "shows": "A newly applied receipt redeems the plan, an idempotent receipt with a plan is a typed error, no plan pays nothing, and a foreign-network plan is refused."
+      },
+      {
+       "path": "crates/iroha_data_model/src/nexus/private_settlement/tests/cleanup_envelope.rs",
+       "test": "account_bridge_finalize_requires_the_plan_its_certified_deltas_authorize",
+       "status": "added",
+       "exercises": ["for_accounts"],
+       "shows": "Finalize carries exactly the plan its certified deltas bind: no plan, a foreign network, another cohort, a substituted delta digest, a plan on a plain bundle and a short bundle are refused."
+      }
+     ]
+    },
+    {
+     "kind": "no_transparent_boundary",
+     "status": "enforced_by_absence",
+     "statement": "The pools stay closed: applying the receipt names no asset movement, and the units paid are the payer's escrow, never pool value.",
+     "absence": [
+      {
+       "path": "crates/iroha_core/src/state.rs",
+       "within": "pub(crate) fn apply_private_settlement_receipt_v1(",
+       "forbidden": [
+        "execute_verified_",
+        "withdraw_numeric_asset",
+        "deposit_numeric_asset",
+        "Quantity",
+        "Mint",
+        "Burn",
+        "PreparedNumericAssetMovement",
+        "increase_asset_total_amount",
+        "decrease_asset_total_amount"
+       ]
+      }
+     ],
+     "does_not_establish": ["proof_soundness"]
+    }
+   ],
+   "exposure_after_erroneous_acceptance": {
+    "hidden_inflation": {
+     "possible": "yes",
+     "bound": "Inside the bundle's settlement pools: a wrongly accepted account leg could leave the funded principal spendable in its pool instead of retired while its transparent credit is also paid; the ledger never sees the leg proof."
+    },
+    "reserve_theft": {
+     "possible": "no",
+     "bound": "Redemption pays only from locks the payer opened with evidence binding this plan's digest, exactly each lock's recorded amount, to the plan's credits; a wrongly accepted leg can neither redirect nor enlarge it."
+    },
+    "transparent_minting": {"possible": "no", "bound": "Redemption moves existing escrow units; no asset total changes."},
+    "summary": "A wrongly accepted account leg exposes hidden value inside the bundle's pools, as for any settlement leg. The transparent payout is fixed by the payer's own locks and their evidence, whatever the leg proves."
+   },
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_ticket_redemption_tolerates_dust_sent_to_public_custody",
+     "status": "added",
+     "verifier_fault": true,
+     "exercises": ["redeem"],
+     "shows": "Redemption runs with no receipt or proof check at all and still pays exactly each lock's recorded amount to its credit, closes the lock and refuses a repeat."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/escrow.rs",
+     "test": "account_ticket_requires_a_live_native_debit_and_rejects_a_refund",
+     "status": "existing",
+     "verifier_fault": true,
+     "exercises": ["redeem"],
+     "shows": "Redemption without any proof check is refused when a lock is missing or cancelled or the digest differs."
+    }
+   ],
+   "defects": ["D-SETTLEMENT-CONSERVATION-NOT-ON-LEDGER"]
   },
   {
    "id": "atomic_settlement.abort",
@@ -7475,7 +7693,7 @@
   },
   "private_settlement::RegisterAtomicPrivateSettlementPrepareV1": {"value_bearing": true, "effects": ["atomic_settlement.prepare"]},
   "private_settlement::AbortAtomicPrivateSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.abort"]},
-  "private_settlement::FinalizeAtomicPrivateSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.finalize"]},
+  "private_settlement::FinalizeAtomicPrivateSettlementV1": {"value_bearing": true, "effects": ["atomic_settlement.finalize", "atomic_settlement.account_redemption"]},
   "kaigi::CreateKaigi": {
    "value_bearing": false,
    "reason": "record_without_units",
@@ -7726,7 +7944,7 @@
    "owner": ["P.20", "P.2"],
    "path": "crates/iroha_core/src/private_settlement/state.rs",
    "symbol": ".is_some_and(|retirement| expiry_height >= retirement)",
-   "line": 535,
+   "line": 545,
    "summary": "A settlement pool policy can carry a retirement height. A bundle that expires at or after it is refused, and settlement pools have no transparent boundary, so notes of a retired pool can neither move nor leave.",
    "required": "Define how notes leave a pool whose policy is retired or replaced: a successor pool reachable by a settlement leg, or an explicit withdrawal with its own ledger invariant."
   },
@@ -7800,7 +8018,7 @@
    "owner": ["P.2", "P.20"],
    "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
    "symbol": ".bootstrap_private_settlement_pool_v1(projection, &self.initial_commitments)",
-   "line": 40,
+   "line": 44,
    "summary": "A settlement pool is activated with initial commitments chosen by governance. Their hidden value is bound only by an opaque asset-binding commitment; no public figure or committed allowance bounds it.",
    "required": "State the issuance source of a settlement pool and how its initial commitments are funded."
   },
@@ -7811,7 +8029,7 @@
    "path": "crates/iroha_core/src/private_settlement/global_state.rs",
    "symbol": "verify_private_settlement_receipt_v1(receipt)",
    "within": "pub fn plan_private_settlement_receipt_v1(",
-   "line": 790,
+   "line": 954,
    "summary": "The ledger finalizes a settlement from committee certificates. The leg proofs, and with them conservation inside a leg and across the legs of a bundle, are checked only by the committee validators off the instruction path; the carrier omits the proofs. Nothing on the ledger relates the value leaving one pool to the value entering another.",
    "required": "P.20 puts spend authorization and conservation in a relation the ledger verifies, or P.2 names the public quantity that is conserved across legs."
   },
@@ -7904,20 +8122,20 @@
   "value_bearing_protocols": 12,
   "operations": 100,
   "value_bearing_operations": 23,
-  "effects": 36,
+  "effects": 37,
   "effects_by_class": {
    "deposit": 6,
    "inter_pool_movement": 7,
    "private_issuance": 5,
    "reserve_movement": 4,
-   "settlement": 9,
+   "settlement": 10,
    "transparent_supply_change": 1,
    "withdrawal": 4
   },
-  "effects_by_status": {"absent": 3, "gated": 8, "implemented": 22, "unreachable": 3},
-  "invariants_by_status": {"enforced": 98, "enforced_by_absence": 9, "not_applicable": 2, "not_enforced": 13},
-  "cited_tests": 76,
-  "added_tests": 12,
+  "effects_by_status": {"absent": 3, "gated": 9, "implemented": 22, "unreachable": 3},
+  "invariants_by_status": {"enforced": 101, "enforced_by_absence": 10, "not_applicable": 2, "not_enforced": 13},
+  "cited_tests": 85,
+  "added_tests": 20,
   "defects": 17,
   "suspension_switches": 0
  }

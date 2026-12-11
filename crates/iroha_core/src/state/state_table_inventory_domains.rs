@@ -1704,6 +1704,26 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "Private-settlement account bridge identifier, commitment and evidence domains (specs/private_settlement.md): each hashes one record or message, namely a funding or redemption ticket's note binding, the signed batch authorization evidence of a funding lock, the native funding-lock identifier, the account plan digest, and the cohort group and per-route pool identifiers of a fixed account cohort. None is a digest over a table or cell, and none commits to State content",
+        literals: &[
+            r"iroha.private-settlement.account-batch.authorization.v1",
+            r"iroha.private-settlement.account-batch.plan.v1",
+            r"iroha.private-settlement.account-cohort.pool.v1",
+            r"iroha.private-settlement.account-cohort.v1",
+            r"iroha.private-settlement.account-lock.v1",
+            r"iroha.private-settlement.account-ticket.commit.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Private-settlement account bridge retirement values (specs/private_settlement.md): the shareable retirement nonce a wallet derives from its ticket opening, and the retired spending authority the verifier derives from that nonce. Both are derived identifiers outside the note spending-key domain; neither commits State content or grants signing authority",
+        literals: &[
+            r"iroha.private-settlement.account-ticket.retirement-nonce.v1",
+            r"iroha.private-settlement.account-ticket.retirement.v1",
+        ],
+    },
+    OtherDomains {
         usage: Use::LocalArtifact,
         reason: "In-process key of the sidecar store's provisional-admission verdict memory: one digest of a native verification's exact input (canonical proof intent, statement and proof bytes, genesis hash and authoritative height). It lives only in bounded process memory and is never persisted, signed, carried or committed; it is not a commitment over State and grants no admission by itself",
         literals: &[r"iroha:private-settlement:provisional-proof-verification:v1"],

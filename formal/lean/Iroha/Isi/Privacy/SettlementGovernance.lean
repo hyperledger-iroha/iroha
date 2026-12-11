@@ -126,7 +126,9 @@ structure State where
   origins : PoolKey × Nat × Nat → Option Origin
   /-- Pool-head keys projected from the transaction's staged-lock map. -/
   lockedHeads : List PoolKey
-  /-- For each retained receipt, its final height and every leg's pool key. -/
+  /-- For each retained receipt, its final height and every leg's pool key: the ordinary receipts
+  of `world.private_settlement_receipts` and the completed priced bundles of
+  `world.priced_settlement_bundles` (`Iroha.Isi.PrivateSwap`). -/
   receiptLegs : List (Nat × List PoolKey)
 
 def admittedNow (c : Crypto) (s : State) : Bool :=

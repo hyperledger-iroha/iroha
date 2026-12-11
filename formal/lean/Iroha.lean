@@ -565,6 +565,12 @@ import Iroha.Isi.Privacy.X509Records
 import Iroha.Isi.Privacy.X509Roots
 import Iroha.Isi.Privacy.X509Submission
 import Iroha.Isi.Privacy.X509TrustAnchor
+import Iroha.Isi.PrivateSwap.Catalog
+import Iroha.Isi.PrivateSwap.Commit
+import Iroha.Isi.PrivateSwap.Pool
+import Iroha.Isi.PrivateSwap.Prepare
+import Iroha.Isi.PrivateSwap.Reachable
+import Iroha.Isi.PrivateSwap.Tables
 import Iroha.Isi.Registry.AccountCreation
 import Iroha.Isi.Registry.AccountCreationAlias
 import Iroha.Isi.Registry.AccountCreationCatalog
@@ -1001,6 +1007,7 @@ import Iroha.Isi.Witness.PrivacyWalletPack
 import Iroha.Isi.Witness.PrivacyWalletRegister
 import Iroha.Isi.Witness.PrivacyWorld
 import Iroha.Isi.Witness.PrivacyX509
+import Iroha.Isi.Witness.PrivateSwap
 import Iroha.Isi.Witness.RegistryAccountRegister
 import Iroha.Isi.Witness.RegistryAccountSet
 import Iroha.Isi.Witness.RegistryAccountUnregister

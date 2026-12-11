@@ -52,12 +52,14 @@ def wire : Wire :=
     fun _ => true, fun _ _ => true, fun _ _ _ => true, fun _ _ _ _ => none⟩
 
 def material : Material :=
-  ⟨wire, crypto, ⟨fun _ => none, fun _ => none, fun _ => none⟩, fun _ _ => some 77, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun _ => none, fun _ => 0⟩
+  ⟨wire, crypto, ⟨fun _ => none, fun _ => none, fun _ => none⟩, fun _ _ => some 77, fun _ _ => none,
+    fun _ => none, fun _ _ => none, fun _ => none, fun _ => none, fun _ => 0,
+    fun _ _ => none, fun _ _ => 0, fun _ _ => 0, fun _ _ _ => ⟨0⟩⟩
 
 def carrier : CarrierState :=
   ⟨start, 1, none, policy, some ⟨66, 77, 100, 100, true, false⟩, [], fun _ => none, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun _ => [], fun _ => [], fun _ => none, fun _ => none⟩
+    fun _ => none, fun _ => none, fun _ => none, fun _ => [], fun _ => [], fun _ => none, fun _ => none,
+    fun _ => none, 0⟩
 
 theorem abort_succeeds :
     (abort material gov manifest .expired).succeeds ⟨emptyLedger, govAuthz, carrier⟩ = true := by

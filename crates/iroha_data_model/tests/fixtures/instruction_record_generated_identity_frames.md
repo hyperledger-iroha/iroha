@@ -6,7 +6,7 @@ type rows preserve 397 populated values and 1,588 complete root, vector, option
 and map frames.
 
 The current fixture SHA-256 is
-`783474c981efdedd1e78699d74612793d1c0d81704bd76d0945b4e2c830a6e89`.
+`659ede5b997ceda52bbba2127eb0c9d36404e1a419d1fe540465f36605e66ce8`.
 The 2026-10-23 native escrow-scope and FI-context maintenance producers add
 `InitializeAssetEscrowReadScopeV1`, `AssertAssetFiContextV1` and
 `AssertAssetFiTransferReceiptV1` from executable canonical encodings. The other
@@ -261,3 +261,15 @@ its typed constructor. The 2026-10-31 frames carried an eleventh, 80-byte
 `runtime_baseline_instruction_layouts.tsv` freezes) does not have, so they no longer
 decoded. A complete `print_native_record_capture_v1` run re-encoded the other 352
 rows byte for byte.
+
+On 2026-12-10 the three private-settlement rows `AbortAtomicPrivateSettlementV1`,
+`FinalizeAtomicPrivateSettlementV1` and `RegisterAtomicPrivateSettlementPrepareV1`
+were recaptured by `print_native_record_capture_v1` from their typed producers in
+`isi/private_settlement/generated_identity_values.rs`. The ordinary-account bridge
+adds an optional account-plan digest to `PrivateSettlementDeltaV1` and a leading
+optional account plan to Register and Finalize (both absent in these values). Register
+and Finalize therefore change layout; Abort keeps its layout but its manifest commits
+to each leg's delta digest, which now covers the new field. All four frame forms of
+each row changed; the nominal and directional identities and the other 350 rows are
+byte-identical. The previous fixture SHA-256 was
+`783474c981efdedd1e78699d74612793d1c0d81704bd76d0945b4e2c830a6e89`.
