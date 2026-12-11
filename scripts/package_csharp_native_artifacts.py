@@ -33,7 +33,7 @@ import check_native_sdk_artifact as artifact_checker  # noqa: E402
 
 SCHEMA = "iroha.csharp-native-package.v1"
 PACKAGE_MANIFEST_NAME = "native-package-manifest.json"
-EVIDENCE_MANIFEST_NAME = "native-sdk-abi33.json"
+EVIDENCE_MANIFEST_NAME = "native-sdk-abi.json"
 MAX_TREE_ENTRIES = 128
 MAX_PACKAGE_BYTES = 1024 * 1024 * 1024
 SHA256_RE = re.compile(r"[0-9a-f]{64}")

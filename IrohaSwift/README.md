@@ -193,7 +193,7 @@ The expectation is mandatory: `.fresh` or `.originalUnstarted(exactProjection)`.
 A continuation retains the original request ID, full original projection and every
 exact action/companion original, and needs a newly issued Native review plus fresh
 confirmation. Native authenticates current source and definite absence; a generic
-Unknown status or a hash-only old marker grants no continuation. ABI33 has no
+Unknown status or a hash-only old marker grants no continuation. The bridge ABI has no
 old review overload or request-ID-at-execute fallback.
 
 Execution returns `executed`, `existing`, or `retainedReview`. Only typed Native65
@@ -1792,7 +1792,7 @@ stale native bridge fail closed. The signed fetch bypasses local cached response
 and sends `Cache-Control: no-cache, no-store` for current committed state.
 `PrivacyExact12CapabilityAdmissionV1` issues
 an opaque per-protocol token only when the committed row is available and
-byte-identical to the ABI33 native-validated compiled catalog. The generic
+byte-identical to the native-validated compiled catalog. The generic
 transaction-frame initializer rejects both privacy submission wires, and the admitted
 factory revalidates the native catalog, manifest, consensus action ceiling, and
 protocol-specific request or envelope profile tuple at construction and final encoding.
@@ -1804,7 +1804,7 @@ Final batch encoding also compares the token and statement against the batch's
 exact `networkId`; an admission from another network cannot be reused. Managed
 fixture projection and standalone native validation do not mint network authority.
 
-ABI33 requires exactly seven privacy C exports, including
+The bridge ABI requires exactly seven privacy C exports, including
 `iroha_privacy_validate_exact12_capability_manifest_v1` and
 `iroha_privacy_validate_exact12_submit_proof_construction_v1`. Swift passes the exact
 Torii archive to the canonical Rust validator before projecting its fields.
@@ -3004,7 +3004,7 @@ account ordering, establish rekey authority or verify an authorization proof.
 all five private actions and a complex private create to Rust-owned model
 bytes. Its synthetic proofs are wire fixtures. Proof generation, native bridge
 qualification and four-validator execution require separate evidence. The
-canonical Swift package always requires the real ABI33 NoritoBridge artifact.
+canonical Swift package always requires the real exact-ABI NoritoBridge artifact.
 
 `ValidatorStakingNoritoV1` decodes first-release authority generations, epoch
 authorizations, signed all-edge beacon DKG records, committee transitions,
