@@ -339,9 +339,9 @@ RAW_ROWS = {
     },
     # `on_verified_tc(tc, _)` hands `tc.high_pqc` to `on_qc` and computes from `tc.view`.
     ("timeout.rs", "on_verified_tc", "_1: &mut Core, _2: TimeoutCert, _3: bool"): {
-        "bb7": ("_13 = &(_2.6: std::option::Option<message::Qc>);",),
-        "bb10": ("_20 = copy (_2.3: u64);",),
-        "bb12": ("_23 = copy (_2.3: u64);",),
+        "bb0": ("_6 = copy (_2.3: u64);",),
+        "bb10": ("_17 = &(_2.6: std::option::Option<message::Qc>);",),
+        "bb13": ("_23 = copy (_2.3: u64);",),
     },
 }
 # Parameters never assigned or mutably borrowed in these functions (normal and cleanup blocks).

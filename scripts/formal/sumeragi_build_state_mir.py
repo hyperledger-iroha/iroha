@@ -249,8 +249,8 @@ MODELED_CALLS = {
     "on_verified_tc": {"advance_to", "commit_height"},
 }
 # Reached through an unmodeled callee after the function's own projected writes:
-# `propose_block` (bb2/bb4, then `send_proposal`), `on_verified_tc` (bb5, then `on_qc` at
-# bb9), `restore_round` (bb19/bb22, then `timeout_insert`, `try_commit`, `pool_insert`).
+# `propose_block` (bb2/bb4, then `send_proposal`), `on_verified_tc` (bb8, then `on_qc` at
+# bb12), `restore_round` (bb19/bb22, then `timeout_insert`, `try_commit`, `pool_insert`).
 LATE = {"propose_block", "on_verified_tc", "restore_round"}
 
 # Modeled functions inlined into their callers' models, with every call site.
@@ -656,8 +656,9 @@ and of the writers of `Core.blocks` (`put_body`, `on_body`, `prune_bodies`,
 crypto)` is the function `hash` (`Core.crypto` is written only by `Core::blank`).
 
 The decisions of `propose`, `try_repropose`, `request_authoring` and
-`on_payload_authored` are `CompiledOwnProposalProgram`'s; `on_verified_tc`'s
-replacement test is `CompiledLearnProgram.newerTc`. Results of other calls
+`on_payload_authored` are `CompiledOwnProposalProgram`'s; `on_verified_tc` writes
+nothing when `tc.view.checked_add(1)` is `None` and its replacement test is
+`CompiledLearnProgram.newerTc`. Results of other calls
 (`leader_eligible()`, `Core.now`, `Core.next_req`, the deadlines, the payload and
 template checks, `record_matches_tip`, `SafetyRecord::resume_view`) are observations.
 
@@ -877,9 +878,12 @@ def restoreRound (r : RestoreIn) (s : St) : St :=
     let s := { s with highTc := r.highTc }
     if decide (r.resume ⟪restoreView⟫ s.view) then { s with view := r.resume } else s
 
-/-- `on_verified_tc(tc, _)` (bb0–bb5): `high_tc = Some(tc)` when `newerTc`. -/
+/-- `on_verified_tc(tc, _)`: no write when `tc.view.checked_add(1)` is `None` (bb0–bb1, bb3);
+otherwise `high_tc = Some(tc)` when `newerTc` (bb2, bb4–bb8). -/
 def storeTc (tc : TcHead) (s : St) : St :=
-  if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s
+  if tc.view.toNat + 1 < 2 ^ 64 then
+    if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s
+  else s
 
 /-! ## The block store -/
 

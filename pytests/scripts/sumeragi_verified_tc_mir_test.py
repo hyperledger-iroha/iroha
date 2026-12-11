@@ -47,18 +47,29 @@ ADVANCE = "::advance_to(_1: &mut Core, _2: u64, _3: bool)"
 ON_TC = "::on_tc(_1: &mut Core, _2: TimeoutCert)"
 LOCAL_FAULT = "::local_fault(_1: &mut Core, _2: LocalFault)"
 
-CHECKED = "switchInt(move _21) -> [1: bb12, 0: bb13, otherwise: bb34];"
-HIGH_TC_STORE = "((*_1).57: std::option::Option<message::TimeoutCert>) = move _9;\n        goto -> bb7;"
+CHECKED = "switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb34];"
+HIGH_TC_STORE = "((*_1).57: std::option::Option<message::TimeoutCert>) = move _13;\n        goto -> bb10;"
 
-# `checked_add` and its `None` return run before `on_qc`: the TC's view is checked first, so an
-# overflowing TC returns without learning its QC.
-SWAPPED = (
-    ("switchInt(move _4) -> [0: bb7, otherwise: bb3];", "switchInt(move _4) -> [0: bb10, otherwise: bb3];"),
-    ("        goto -> bb7;", "        goto -> bb10;"),
-    (CHECKED, "switchInt(move _21) -> [1: bb7, 0: bb13, otherwise: bb34];"),
-    ("switchInt(move _14) -> [1: bb9, 0: bb10, otherwise: bb34];",
-     "switchInt(move _14) -> [1: bb9, 0: bb12, otherwise: bb34];"),
-    ("        goto -> bb10;\n    }\n\n    bb36", "        goto -> bb12;\n    }\n\n    bb36"),
+# The order before the spec §6.7 rule 1 drop: an overflowing TC still runs `on_qc` on its
+# `high_pqc` (bb37-bb39) before it returns at bb3, so its lock step can raise the lock above
+# the view.
+OVERFLOW_LOCK = (
+    (CHECKED, "switchInt(move _7) -> [1: bb2, 0: bb37, otherwise: bb34];"),
+    ("    bb36: {\n        goto -> bb26;\n    }",
+     "    bb36: {\n        goto -> bb26;\n    }\n\n"
+     "    bb37: {\n"
+     "        _17 = &(_2.6: std::option::Option<message::Qc>);\n"
+     "        _16 = <std::option::Option<Qc> as Clone>::clone(move _17) -> [return: bb38, unwind: bb33];\n"
+     "    }\n\n"
+     "    bb38: {\n"
+     "        _18 = discriminant(_16);\n"
+     "        switchInt(move _18) -> [1: bb39, 0: bb3, otherwise: bb34];\n"
+     "    }\n\n"
+     "    bb39: {\n"
+     "        _19 = move ((_16 as Some).0: message::Qc);\n"
+     "        _21 = PqcVia::Tc;\n"
+     "        _20 = votes::<impl Core>::on_qc(copy _1, copy _19, move _21) -> [return: bb3, unwind: bb33];\n"
+     "    }"),
 )
 
 
@@ -84,22 +95,22 @@ def test_inventories(gate, reducer_mir):
     assert 'def forwardWindow : List String := ["member_key", "my_index", "send"]' in lean
 
 
-def test_swapped_order_is_a_different_program(reducer_mir):
-    swapped = replace_all_in_item(reducer_mir, VERIFIED_TC, SWAPPED)
-    assert swapped != reducer_mir
-    assert "_19 = core::num::<impl u64>::checked_add(move _20, const 1_u64) -> [return: bb11" in swapped
+def test_overflow_lock_step_is_a_different_program(reducer_mir):
+    mutated = replace_all_in_item(reducer_mir, VERIFIED_TC, OVERFLOW_LOCK)
+    assert mutated != reducer_mir
+    assert "switchInt(move _18) -> [1: bb39, 0: bb3, otherwise: bb34];" in mutated
 
 
 @pytest.mark.parametrize(("header", "old", "new"), [
     # `checked_add`'s `None` no longer returns: the call goes on to the advance guard.
-    (VERIFIED_TC, CHECKED, "switchInt(move _21) -> [1: bb12, 0: bb12, otherwise: bb34];"),
+    (VERIFIED_TC, CHECKED, "switchInt(move _7) -> [1: bb2, 0: bb2, otherwise: bb34];"),
     # `on_qc` learns the Core's own lock instead of `tc.high_pqc`.
-    (VERIFIED_TC, "_13 = &(_2.6: std::option::Option<message::Qc>);",
-     "_13 = &((*_1).56: std::option::Option<message::Qc>);"),
+    (VERIFIED_TC, "_17 = &(_2.6: std::option::Option<message::Qc>);",
+     "_17 = &((*_1).56: std::option::Option<message::Qc>);"),
     # `on_qc` on another route.
-    (VERIFIED_TC, "_17 = PqcVia::Tc;", "_17 = PqcVia::Wire;"),
+    (VERIFIED_TC, "_21 = PqcVia::Tc;", "_21 = PqcVia::Wire;"),
     # `checked_add` and the advance guard read the TC's height instead of its view.
-    (VERIFIED_TC, "_20 = copy (_2.3: u64);", "_20 = copy (_2.2: u64);"),
+    (VERIFIED_TC, "_6 = copy (_2.3: u64);", "_6 = copy (_2.2: u64);"),
     (VERIFIED_TC, "_23 = copy (_2.3: u64);", "_23 = copy (_2.2: u64);"),
     # The advance guard against another `Core` field, with another comparison, without the
     # awaiting test.
@@ -108,19 +119,19 @@ def test_swapped_order_is_a_different_program(reducer_mir):
     (VERIFIED_TC, "switchInt(move _25) -> [0: bb15, otherwise: bb26];",
      "switchInt(move _25) -> [0: bb15, otherwise: bb15];"),
     # `advance_to` without the TC flag, or to another view.
-    (VERIFIED_TC, "advance_to(copy _1, copy _18, const true)", "advance_to(copy _1, copy _18, const false)"),
-    (VERIFIED_TC, "advance_to(copy _1, copy _18, const true)", "advance_to(copy _1, copy _20, const true)"),
+    (VERIFIED_TC, "advance_to(copy _1, copy _4, const true)", "advance_to(copy _1, copy _4, const false)"),
+    (VERIFIED_TC, "advance_to(copy _1, copy _4, const true)", "advance_to(copy _1, copy _6, const true)"),
     # `advance_to`'s own guard changed.
     (ADVANCE, "_4 = Le(copy _2, move _5);", "_4 = Lt(copy _2, move _5);"),
     # The high-TC write: the guard reads the TC's height, the store writes the lock field, the
     # newer test accepts a TC of the same view.
-    (VERIFIED_TC, "_8 = &(_2.3: u64);", "_8 = &(_2.2: u64);"),
+    (VERIFIED_TC, "_12 = &(_2.3: u64);", "_12 = &(_2.2: u64);"),
     (VERIFIED_TC, HIGH_TC_STORE,
-     "((*_1).56: std::option::Option<message::TimeoutCert>) = move _9;\n        goto -> bb7;"),
+     "((*_1).56: std::option::Option<message::TimeoutCert>) = move _13;\n        goto -> bb10;"),
     (NEWER, "_0 = Gt(move _3, move _4);", "_0 = Ge(move _3, move _4);"),
     # The TC parameter is written before it is read again.
-    (VERIFIED_TC, "        _18 = copy ((_19 as Some).0: u64);",
-     "        (_2.3: u64) = const 0_u64;\n        _18 = copy ((_19 as Some).0: u64);"),
+    (VERIFIED_TC, "        _4 = copy ((_5 as Some).0: u64);",
+     "        (_2.3: u64) = const 0_u64;\n        _4 = copy ((_5 as Some).0: u64);"),
     # The forward branch: `justify` no longer suppresses it; `send` replaced by another call.
     (VERIFIED_TC, "switchInt(copy _3) -> [0: bb20, otherwise: bb25];",
      "switchInt(copy _3) -> [0: bb20, otherwise: bb20];"),
@@ -142,8 +153,8 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header,
     assert gate.main(["--check"]) == 1
 
 
-def test_check_rejects_swapped_on_qc_and_checked_add(gate, reducer_mir, monkeypatch):
-    mutated = replace_all_in_item(reducer_mir, VERIFIED_TC, SWAPPED)
+def test_check_rejects_a_lock_step_at_overflow(gate, reducer_mir, monkeypatch):
+    mutated = replace_all_in_item(reducer_mir, VERIFIED_TC, OVERFLOW_LOCK)
     with pytest.raises(gate.Unsupported):
         gate.generate(mutated)
     monkeypatch.setattr(gate.reader, "compile_mir", lambda: mutated)
@@ -167,8 +178,8 @@ def test_function_pointer_is_unclassified(gate, reducer_mir):
 
 
 def test_written_parameter_fails(gate, reducer_mir):
-    mutated = replace_in_item(reducer_mir, VERIFIED_TC, "        _18 = copy ((_19 as Some).0: u64);",
-                              "        _42 = &mut _2;\n        _18 = copy ((_19 as Some).0: u64);")
+    mutated = replace_in_item(reducer_mir, VERIFIED_TC, "        _4 = copy ((_5 as Some).0: u64);",
+                              "        _46 = &mut _2;\n        _4 = copy ((_5 as Some).0: u64);")
     with pytest.raises(gate.Unsupported):
         gate.generate(mutated)
     with pytest.raises(gate.Unsupported, match="parameter _2 written"):

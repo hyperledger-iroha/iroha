@@ -81,7 +81,7 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # on_tc enters on_verified_tc whatever verify_tc_cached returned.
     (ON_TC, "switchInt(move _15) -> [0: bb10, otherwise: bb9];", "switchInt(move _15) -> [0: bb9, otherwise: bb9];"),
     # The TC route becomes the formed route.
-    (ON_VERIFIED_TC, "_17 = PqcVia::Tc;", "_17 = PqcVia::Formed;"),
+    (ON_VERIFIED_TC, "_21 = PqcVia::Tc;", "_21 = PqcVia::Formed;"),
     # A status QC is passed as locally formed.
     (ON_STATUS, "_100 = PqcVia::Wire;", "_100 = PqcVia::Formed;"),
     # The promoted constant compared as the wire route changes.

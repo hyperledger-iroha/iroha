@@ -2,25 +2,29 @@ import Sumeragi.CompiledVerifiedTc
 
 /-! # The overflow branch of `on_verified_tc`
 
-`on_verified_tc(tc, _)` stores `high_tc`, runs `on_qc(tc.high_pqc, Tc)`, and only then computes
-`tc.view.checked_add(1)`, returning without an advance on `None`
-(`CompiledVerifiedTc.effects_overflow`). `VStep.verifiedTc` covers only `tc.view + 1 < 2^64`
-(premise `finite`). This module represents the other branch.
+`on_verified_tc(tc, _)` computes `tc.view.checked_add(1)` first and, on `None`
+(`tc.view = u64::MAX`), drops `tc` and returns before any other effect
+(`CompiledVerifiedTc.effects_overflow`; spec §6.7 rule 1). `VStep.verifiedTc` covers only
+`tc.view + 1 < 2^64` (premise `finite`). This module represents the other branch.
 
-* `Step` is the overflow branch as a `VStep`-style relation: the lock step of the TC route and
-  no view change (`Step.shape`). `compiled_overflow`: a compiled call at `tc.view = u64::MAX`
-  is a `Step`.
+* `Step` is the overflow branch as a `VStep`-style relation: a lock step of the TC route, if
+  any, and no view change (`Step.shape`). `compiled_overflow`: a compiled call at
+  `tc.view = u64::MAX` is a `Step`, with no lock step (`CompiledVerifiedTc.lock_overflow`).
 * `Step.inv_iff`: from a state satisfying `Inv`, the step ends in a state satisfying `Inv`
   **exactly when** `NoRaise`: a lock it stores is not above the current view.
 * `Step.vstep`: under `NoRaise` the step is already a `VStep` (of existing constructors), so
   a trace with such overflow steps (`OTrace`) is a `VTrace` (`OTrace.vtrace`, `otrace_inv`,
   `follows_otrace`).
-* `compiled_vstep`: the step of any compiled call, with `TcLink` and the route derived from
-  the program, under `finite ∨ NoRaise` in place of `finite`.
-* `s4_violation`: without `NoRaise` the overflow step breaks `Inv`, and the compiled
+* `compiled_noRaise`: a compiled call at `u64::MAX` stores no lock, so `NoRaise` holds and
+  the call is a `VStep` in every state (`compiled_overflow_vstep`).
+  `compiled_vstep`: the step of any compiled call, with `TcLink` and the route derived from
+  the program, under `finite ∨ NoRaise` in place of `finite`; `compiled_vstep_any` derives
+  that disjunction, so a compiled call needs neither premise.
+* `s4_violation`: without `NoRaise` the abstract overflow step breaks `Inv`, and the compiled
   `sign_timeout` of `on_tick` that the model permits next signs `Timeout(0, hq = 1)`, which no
-  signer record allows (S4: `hq ≤ v`). So `NoRaise` cannot be dropped: it excludes a reachable
-  behaviour of the Rust at `tc.view = u64::MAX`, not a modelling gap. -/
+  signer record allows (S4: `hq ≤ v`). So `NoRaise` cannot be dropped from `Step.vstep`. The
+  Rust before the §6.7 drop rule reached that step from a verifier-accepted TC at
+  `u64::MAX`; the compiled call no longer does (`compiled_noRaise`). -/
 namespace Sumeragi.TcOverflow
 
 open CompiledSigningProgram CompiledSigning CompiledSigningTraceProgram CompiledSigningTrace
@@ -73,7 +77,9 @@ theorem tcNext_awaiting (t view : View) : tcNext t view true = none := by
 
 /-- **The overflow branch of `on_verified_tc(tc, _)`** at `tc.view = u64::MAX`, stated as
 `VStep.verifiedTc` is, without `qcBound`, `awStore` and `finite`: the lock step of
-`on_qc(tc.high_pqc, Tc)` and no advance. The high-TC write is outside `VState`. -/
+`on_qc(tc.high_pqc, Tc)` for an input `q`, and no advance. The compiled call has `q = none`
+(`compiled_overflow`); the relation also admits a lock step so that `s4_violation` can show
+what the §6.7 drop rule excludes. -/
 inductive Step : VState → Option LockInput → List (Event × List Event) → VState → Prop where
   | overflow (s : VState) (t : View) (q : Option LockInput) (aw : Bool)
       (route : ∀ i, q = some i → i.via = .tc)
@@ -259,8 +265,8 @@ theorem follows_otrace {base : Nat → Event} {cut : Nat} {s₀ : VState} {h : N
 /-! ## The compiled call -/
 
 /-- **A compiled call at `tc.view = u64::MAX` is the overflow step**, and it neither
-forwards nor advances. `reads` [obs] fixes the model's `t` and `q`; `high` [obs] is the lock
-`on_qc` reads. -/
+forwards nor advances. `reads` [obs] fixes the model's `t` and `q` (here `q = none`,
+`CompiledVerifiedTc.lock_overflow`); `high` [obs] is the lock `on_qc` reads. -/
 theorem compiled_overflow {c : Call} {t : View} {q : Option LockInput} (reads : Reads c t q)
     (max : c.tc.view.toNat + 1 = 2 ^ 64) (s : VState) (aw : Bool)
     (high : ∀ i, q = some i → i.high = s.sig.high) :
@@ -286,6 +292,14 @@ theorem vstep_of_overflow (s : VState) (t : View) (q : Option LockInput) (aw : B
     VStep s (tcSegs q t s.view aw) ⟨tcSig q t s.view aw s.sig, tcView t s.view aw⟩ :=
   (Step.overflow s t q aw (CompiledVerifiedTc.route reads) high max).vstep noRaise
 
+/-- **A compiled call at `u64::MAX` stores no lock**: it makes no `on_qc` call, so `NoRaise`
+holds in every state. -/
+theorem compiled_noRaise {c : Call} {t : View} {q : Option LockInput} (reads : Reads c t q)
+    (max : c.tc.view.toNat + 1 = 2 ^ 64) (s : VState) : NoRaise s q := by
+  rw [CompiledVerifiedTc.lock_overflow reads max]
+  intro i hi
+  cases hi
+
 /-- **The verified-TC step of a compiled call, `finite` replaced by `finite ∨ NoRaise`.**
 `TcLink` and the route come from the compiled program (`CompiledVerifiedTc.link`, `route`);
 `den`/`sound` are as in `TcRouteBound.verifiedTc_sound`. -/
@@ -302,6 +316,30 @@ theorem compiled_vstep {C : Committee} {H : History C} (s : VState) {c : Call} {
   · have ov : Overflows t := by have := t.isLt; omega
     have noRaise : NoRaise s q := safe.resolve_left finite
     exact (Step.overflow s t q aw (CompiledVerifiedTc.route reads) high ov).vstep noRaise
+
+/-- **The `VStep` of a compiled call at `u64::MAX`**, with no premise on the state or the TC
+beyond its reads: the call stores no lock (`compiled_noRaise`). -/
+theorem compiled_overflow_vstep (s : VState) {c : Call} {t : View} {q : Option LockInput} (aw : Bool)
+    (reads : Reads c t q) (max : c.tc.view.toNat + 1 = 2 ^ 64)
+    (high : ∀ i, q = some i → i.high = s.sig.high) :
+    VStep s (tcSegs q t s.view aw) ⟨tcSig q t s.view aw s.sig, tcView t s.view aw⟩ :=
+  vstep_of_overflow s t q aw reads high (by rw [reads.view]; exact max) (compiled_noRaise reads max s)
+
+/-- **The verified-TC step of every compiled call**, with neither `finite` nor `NoRaise`:
+below `u64::MAX` it is `VStep.verifiedTc`; at `u64::MAX` the call stores no lock
+(`compiled_noRaise`). -/
+theorem compiled_vstep_any {C : Committee} {H : History C} (s : VState) {c : Call} {t : View}
+    {q : Option LockInput} (aw : Bool) (reads : Reads c t q) {tc : CompiledJustify.Tc}
+    (den : CompiledTcVerifier.Denotes C.members c.tc tc) (sound : CompiledJustify.TcSound H tc)
+    (high : ∀ i, q = some i → i.high = s.sig.high)
+    (awStore : ∀ i, q = some i → lockExit i = .store → aw = i.awaiting) :
+    VStep s (tcSegs q t s.view aw) ⟨tcSig q t s.view aw s.sig, tcView t s.view aw⟩ := by
+  refine compiled_vstep s aw reads den sound high awStore ?_
+  by_cases finite : t.val + 1 < 2 ^ 64
+  · exact Or.inl finite
+  · have tv : t.val = c.tc.view.toNat := by rw [reads.view]; rfl
+    have := t.isLt
+    exact Or.inr (compiled_noRaise reads (by omega) s)
 
 /-! ## Without `NoRaise`: a signing-rule violation -/
 

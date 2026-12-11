@@ -113,7 +113,7 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (BLANK, "from_elem::<std::option::Option<TimeoutVote>>(move _113, copy _49)",
      "from_elem::<std::option::Option<TimeoutVote>>(move _113, const 0_usize)"),
     # `on_verified_tc` advances from the TC's height instead of its view.
-    (VERIFIED_TC, "_20 = copy (_2.3: u64);", "_20 = copy (_2.2: u64);"),
+    (VERIFIED_TC, "_6 = copy (_2.3: u64);", "_6 = copy (_2.2: u64);"),
     # A new caller of `on_verified_tc` (from `on_tc`, entered as a justify TC).
     (ON_TC, "on_verified_tc(copy _1, move _18, const false)", "on_verified_tc(copy _1, move _18, const true)"),
     # The own insertion pools a different value (reviewed by `sumeragi_signing_mir.py`).

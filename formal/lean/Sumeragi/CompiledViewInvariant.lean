@@ -47,7 +47,10 @@ stretch is `Neutral` and changes neither.
   `on_verified_tc` calls `advance_to(tc.view + 1, true)` if `tc.view ≥ view` and
   `!awaiting`. The invariant is restored if `high_pqc.view ≤ tc.view` (the TC
   verifier's `HqAboveView` check, premise `qcBound`) and `tc.view + 1` does not overflow
-  (premise `finite`). Without `finite` the invariant fails (`tc_overflow`).
+  (premise `finite`). Without `finite` a lock step without an advance can break the
+  invariant (`tc_overflow`). The compiled `on_verified_tc` drops a TC of view `u64::MAX`
+  before its lock step (spec §6.7 rule 1), so for compiled calls the premise is discharged
+  (`TcOverflow.compiled_vstep_any`).
 -/
 
 namespace Sumeragi.CompiledViewInvariant
@@ -472,12 +475,12 @@ theorem fresh_follows (i : CompiledEnter.Inputs) (c : AppliedNotice.Config) (t :
 
 /-! ## The overflow counterexample -/
 
-/-- **`finite` is needed.** A verified TC at view `u64::MAX` whose high PrepareQC is above
-the current view: `on_qc(_, Tc)` stores the lock, `checked_add(tc.view, 1)` fails, so
-`on_verified_tc` returns without an advance. The invariant is then false, and a later
-`sign_timeout` from `on_tick` (argument `view`) would sign at a view below the lock, so its
-`bounded` premise fails. Every other premise of `VStep.verifiedTc` holds. This needs a TC
-at view `2^64 - 1`. -/
+/-- **`finite` is needed by `VStep.verifiedTc`.** A TC at view `u64::MAX` whose high
+PrepareQC is above the current view: a lock step that stores it without an advance leaves the
+invariant false, and a later `sign_timeout` from `on_tick` (argument `view`) would sign at a
+view below the lock, so its `bounded` premise fails. Every other premise of
+`VStep.verifiedTc` holds. The compiled `on_verified_tc` no longer takes this step: it drops
+such a TC before `on_qc` (`TcOverflow.compiled_overflow`, `compiled_noRaise`). -/
 theorem tc_overflow :
     ∃ (s : VState) (t : View) (i : LockInput),
       Inv s ∧ t.val + 1 = 2 ^ 64 ∧ i.via = .tc ∧ i.high = s.sig.high ∧ i.candidate.view ≤ t ∧

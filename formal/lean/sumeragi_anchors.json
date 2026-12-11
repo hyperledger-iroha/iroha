@@ -527,7 +527,7 @@
     "crates/iroha_sumeragi/src/machine/sync.rs::fn on_body(": "b635ad590fedc1847dc035dc793e14beca23812a0931cb0d89b302080321b69e",
     "crates/iroha_sumeragi/src/machine/sync.rs::fn wanted_body_hash(": "33e107d4c6b17f098a9eff7e2fac3ac65850a4a62d01a5a0256a55da6853d020",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn advance_to(": "6f07851df71a4bcbd5555bbe0ab33f979445945acc37e1f6b719f10190f58038",
-    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "4e6e25675ac3d36b6bbd64803ac4b15081bb8530e1fa908af7deb9caac267a42"
+    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "1c04d94d0b74bdac78fb7f72942a523c7028a714b23ff3ea2fa0560c7af0dab2"
   },
   "Sumeragi.CompiledCacheWriters": {
     "crates/iroha_sumeragi/src/machine/mod.rs::fn cache_cert_qc(": "7e804c445fd50a83ffdccb86fbd6e6eceb93cf9e7c488369700412660c8c59f3",
@@ -614,7 +614,7 @@
     "crates/iroha_sumeragi/src/machine/sync.rs::fn next_height(": "87e6fe1ea709795644580c255ba6ceef8b3bb501aba70be134e87de86cc23b02",
     "crates/iroha_sumeragi/src/machine/sync.rs::fn process_sync_buffer(": "b28b44cb7ea71c274d4083358ab798b761045abf2515a5b5ef182e59e630d50d",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_timeout(": "8469df24a7d7db369f648abed318557b01c28d7c54b445adb1bcd676a1c6d8d8",
-    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "4e6e25675ac3d36b6bbd64803ac4b15081bb8530e1fa908af7deb9caac267a42",
+    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "1c04d94d0b74bdac78fb7f72942a523c7028a714b23ff3ea2fa0560c7af0dab2",
     "crates/iroha_sumeragi/src/machine/votes.rs::fn on_qc(": "c10e5f99e8cc7beb870a3f511c090b9665c3b59a8ce19a05bbbf4d65ca1af895",
     "crates/iroha_sumeragi/src/machine/votes.rs::fn try_form_qc(": "38ec8c3195384a98e7c65aecef33af5c7f948e809c7338af1909932929c9d372",
     "crates/iroha_sumeragi/src/safety.rs::fn check_recommit<": "de7a937db7fe2a1258e12222af80e8a0bed4cb67d166e9357ff21b43d810de1e",
@@ -664,7 +664,7 @@
     "crates/iroha_sumeragi/src/machine/intake.rs::pub(super) fn on_status(&mut self, from: &PublicKey, s: Status) {": "3f30da4ff2c9e21116c4035dfd44566d3126644403ea2d46aa8ea93c0611350c",
     "crates/iroha_sumeragi/src/machine/timeout.rs::pub(super) fn on_tc(&mut self, tc: TimeoutCert) {": "ec40e33fe46378fce8da3b52423d91b318aedd94969b062d81005f10748875e4",
     "crates/iroha_sumeragi/src/machine/timeout.rs::pub(super) fn on_timeout(&mut self, t: TimeoutVote) {": "8469df24a7d7db369f648abed318557b01c28d7c54b445adb1bcd676a1c6d8d8",
-    "crates/iroha_sumeragi/src/machine/timeout.rs::pub(super) fn on_verified_tc(&mut self, tc: TimeoutCert, justify: bool) {": "4e6e25675ac3d36b6bbd64803ac4b15081bb8530e1fa908af7deb9caac267a42",
+    "crates/iroha_sumeragi/src/machine/timeout.rs::pub(super) fn on_verified_tc(&mut self, tc: TimeoutCert, justify: bool) {": "1c04d94d0b74bdac78fb7f72942a523c7028a714b23ff3ea2fa0560c7af0dab2",
     "crates/iroha_sumeragi/src/machine/votes.rs::pub(super) fn on_qc(&mut self, c: Qc, via: PqcVia) {": "c10e5f99e8cc7beb870a3f511c090b9665c3b59a8ce19a05bbbf4d65ca1af895"
   },
   "Sumeragi.CompiledOnVote": {
@@ -852,7 +852,7 @@
     "crates/iroha_sumeragi/src/machine/round.rs::fn enter_height(": "219877f7dec748b08f0676816bdc7c1e10bc8db8d0d4d3c63fbfe665ec6511fc",
     "crates/iroha_sumeragi/src/machine/round.rs::fn select_keys(": "823d9876d31af68c7c9a4c4abf8dea188a826da24305613ff0ad82a4384220fb",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn advance_to(": "6f07851df71a4bcbd5555bbe0ab33f979445945acc37e1f6b719f10190f58038",
-    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "4e6e25675ac3d36b6bbd64803ac4b15081bb8530e1fa908af7deb9caac267a42",
+    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "1c04d94d0b74bdac78fb7f72942a523c7028a714b23ff3ea2fa0560c7af0dab2",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn sign_timeout(": "bcc2a3277d73f739b72f55f5e60692f2f509149fffcf64574932f1bbf44d5308",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn timeout_insert(": "1f44952e3f9031d160273cfedcb921124adc11719af08e9efdf888e329c13422",
     "crates/iroha_sumeragi/src/machine/timers.rs::fn on_tick(": "587ea531f295d9c778eafaec3d3ee04beffee30851a7076c1092ffd3bba93a72",
@@ -1127,7 +1127,7 @@
     "crates/iroha_sumeragi/src/machine/propose.rs::fn propose(": "d2ed37def728d8d5edd5c9393f254d4e71404e32f30853446a91a840cd1e9d47",
     "crates/iroha_sumeragi/src/machine/propose.rs::fn try_repropose(": "3bd10f7149d77da6df3720d5d5dcc50a5b2450e768660c07bfb8c7f47e6b5f46",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn advance_to(": "6f07851df71a4bcbd5555bbe0ab33f979445945acc37e1f6b719f10190f58038",
-    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "4e6e25675ac3d36b6bbd64803ac4b15081bb8530e1fa908af7deb9caac267a42",
+    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "1c04d94d0b74bdac78fb7f72942a523c7028a714b23ff3ea2fa0560c7af0dab2",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn sign_timeout(": "bcc2a3277d73f739b72f55f5e60692f2f509149fffcf64574932f1bbf44d5308",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn timeout_insert(": "1f44952e3f9031d160273cfedcb921124adc11719af08e9efdf888e329c13422",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn try_form_tc(": "0395284e3071d36405e79e05d38f8d87f1237e5b141dba969748b5de5b2233cf",
@@ -1189,7 +1189,7 @@
     "crates/iroha_sumeragi/src/machine/restart.rs::fn restore_round(": "1ed86f992da8d3293931a16d1ac6f29d6384b8599262a3f2db7db58d1ccc411d",
     "crates/iroha_sumeragi/src/machine/round.rs::fn enter_height(": "219877f7dec748b08f0676816bdc7c1e10bc8db8d0d4d3c63fbfe665ec6511fc",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_tc(": "ec40e33fe46378fce8da3b52423d91b318aedd94969b062d81005f10748875e4",
-    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "4e6e25675ac3d36b6bbd64803ac4b15081bb8530e1fa908af7deb9caac267a42",
+    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "1c04d94d0b74bdac78fb7f72942a523c7028a714b23ff3ea2fa0560c7af0dab2",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn try_form_tc(": "0395284e3071d36405e79e05d38f8d87f1237e5b141dba969748b5de5b2233cf"
   },
   "Sumeragi.Pacemaker": {
@@ -1289,7 +1289,7 @@
     "crates/iroha_sumeragi/src/machine/restart.rs::fn restore_round(": "1ed86f992da8d3293931a16d1ac6f29d6384b8599262a3f2db7db58d1ccc411d",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn advance_to(": "6f07851df71a4bcbd5555bbe0ab33f979445945acc37e1f6b719f10190f58038",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_timeout(": "8469df24a7d7db369f648abed318557b01c28d7c54b445adb1bcd676a1c6d8d8",
-    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "4e6e25675ac3d36b6bbd64803ac4b15081bb8530e1fa908af7deb9caac267a42",
+    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "1c04d94d0b74bdac78fb7f72942a523c7028a714b23ff3ea2fa0560c7af0dab2",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn sign_timeout(": "bcc2a3277d73f739b72f55f5e60692f2f509149fffcf64574932f1bbf44d5308",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn timeout_insert(": "1f44952e3f9031d160273cfedcb921124adc11719af08e9efdf888e329c13422",
     "crates/iroha_sumeragi/src/machine/timers.rs::fn broadcast_status(": "2acbddf2a792afe7c4f2918432fa2bfdca1c629dc688951523f831f5aaa50a9b",
@@ -1301,7 +1301,7 @@
   "Sumeragi.TcRouteBound": {
     "crates/iroha_sumeragi/src/machine/proposal.rs::fn check_justify(": "cc4d283762694017e6ce2f1046aade251ab2ac4432217dfbd8540f18f3ff72b5",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_tc(": "ec40e33fe46378fce8da3b52423d91b318aedd94969b062d81005f10748875e4",
-    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "4e6e25675ac3d36b6bbd64803ac4b15081bb8530e1fa908af7deb9caac267a42",
+    "crates/iroha_sumeragi/src/machine/timeout.rs::fn on_verified_tc(": "1c04d94d0b74bdac78fb7f72942a523c7028a714b23ff3ea2fa0560c7af0dab2",
     "crates/iroha_sumeragi/src/machine/timeout.rs::fn try_form_tc(": "0395284e3071d36405e79e05d38f8d87f1237e5b141dba969748b5de5b2233cf"
   },
   "Sumeragi.TmoEncoder": {

@@ -16,8 +16,9 @@ from the unoptimized dev-profile MIR of `iroha_sumeragi`:
   passes: a fresh read of `Core.view` in the calling block, or a local whose
   comparison with a fresh read of `Core.view` guards the call;
 * the view write of `advance_to` (bb0-bb2), the advance test that follows the
-  lock step of `on_qc` (bb37-bb42), and the advance of `on_verified_tc` after its
-  `on_qc(tc.high_pqc, Tc)` call (bb9-bb25), with their comparisons;
+  lock step of `on_qc` (bb37-bb42), and the advance of `on_verified_tc` (its
+  `checked_add` overflow exit, bb0-bb3, and from its `on_qc(tc.high_pqc, Tc)` call,
+  bb10-bb25), with their comparisons;
 * the windows in which the invariant can be broken (between the lock store and
   the advance): every `Core` call in them reaches no `sign_timeout`, no writer
   of the view, the lock or `awaiting`, and no `on_qc`/`on_verified_tc`;
@@ -330,17 +331,20 @@ LEARN = """
 95 goto -> bb47;
 """
 
-# on_verified_tc from the on_qc call on the TC's high_pqc to advance_to(tc.view + 1, true).
+# on_verified_tc: the overflow exit of checked_add(tc.view, 1) (bb0-bb3), then from the on_qc call
+# on the TC's high_pqc to advance_to(tc.view + 1, true) (bb10-bb36). The high-TC write
+# (bb4-bb8) is pinned by sumeragi_verified_tc_mir.py and the learn template.
 VERIFIED_TC = """
-7 _13 = &(_2.6: std::option::Option<message::Qc>); | _12 = <std::option::Option<Qc> as Clone>::clone(move _13) -> [return: bb8, unwind: bb33];
-8 _14 = discriminant(_12); | switchInt(move _14) -> [1: bb9, 0: bb10, otherwise: bb34];
-9 _15 = move ((_12 as Some).0: message::Qc); | _17 = PqcVia::Tc; | _16 = votes::<impl Core>::on_qc(copy _1, copy _15, move _17) -> [return: bb35, unwind: bb33];
-10 _20 = copy (_2.3: u64); | _19 = core::num::<impl u64>::checked_add(move _20, const 1_u64) -> [return: bb11, unwind: bb33];
-11 _21 = discriminant(_19); | switchInt(move _21) -> [1: bb12, 0: bb13, otherwise: bb34];
-12 _18 = copy ((_19 as Some).0: u64); | _23 = copy (_2.3: u64); | _24 = copy ((*_1).21: u64); | _22 = REL(move _23, move _24); | switchInt(move _22) -> [0: bb26, otherwise: bb14];
-13 drop(_2) -> [return: bb27, unwind continue];
+0 _44 = const false; | _45 = const false; | _44 = const true; | _6 = copy (_2.3: u64); | _5 = core::num::<impl u64>::checked_add(move _6, const 1_u64) -> [return: bb1, unwind: bb33];
+1 _7 = discriminant(_5); | switchInt(move _7) -> [1: bb2, 0: bb3, otherwise: bb34];
+2 _4 = copy ((_5 as Some).0: u64); | _10 = &((*_1).57: std::option::Option<message::TimeoutCert>); | _9 = std::option::Option::<TimeoutCert>::as_ref(move _10) -> [return: bb4, unwind: bb33];
+3 drop(_2) -> [return: bb27, unwind continue];
+10 _17 = &(_2.6: std::option::Option<message::Qc>); | _16 = <std::option::Option<Qc> as Clone>::clone(move _17) -> [return: bb11, unwind: bb33];
+11 _18 = discriminant(_16); | switchInt(move _18) -> [1: bb12, 0: bb13, otherwise: bb34];
+12 _19 = move ((_16 as Some).0: message::Qc); | _21 = PqcVia::Tc; | _20 = votes::<impl Core>::on_qc(copy _1, copy _19, move _21) -> [return: bb35, unwind: bb33];
+13 _23 = copy (_2.3: u64); | _24 = copy ((*_1).21: u64); | _22 = REL(move _23, move _24); | switchInt(move _22) -> [0: bb26, otherwise: bb14];
 14 _25 = copy ((*_1).19: bool); | switchInt(move _25) -> [0: bb15, otherwise: bb26];
-15 _27 = &((*_1).23: topology::Topology); | _26 = Topology::leader(move _27, copy _18) -> [return: bb16, unwind: bb33];
+15 _27 = &((*_1).23: topology::Topology); | _26 = Topology::leader(move _27, copy _4) -> [return: bb16, unwind: bb33];
 16 _30 = std::option::Option::<u32>::Some(copy _26); | _29 = &_30; | _33 = &(*_1); | _32 = Core::my_index(move _33) -> [return: bb17, unwind: bb33];
 17 _31 = &_32; | _28 = <std::option::Option<u32> as PartialEq>::ne(move _29, move _31) -> [return: bb18, unwind: bb33];
 18 switchInt(move _28) -> [0: bb25, otherwise: bb19];
@@ -350,11 +354,11 @@ VERIFIED_TC = """
 22 _37 = move ((_34 as Some).0: types::PublicKey); | _45 = const true; | _39 = move _37; | _44 = const false; | _42 = move _2; | _41 = Box::<TimeoutCert>::new(move _42) -> [return: bb23, unwind: bb31];
 23 _40 = WireMessage::Tc(move _41); | _45 = const false; | _38 = Core::send(copy _1, move _39, move _40) -> [return: bb24, unwind: bb31];
 24 _45 = const false; | goto -> bb25;
-25 _43 = timeout::<impl Core>::advance_to(copy _1, copy _18, const true) -> [return: bb36, unwind: bb33];
+25 _43 = timeout::<impl Core>::advance_to(copy _1, copy _4, const true) -> [return: bb36, unwind: bb33];
 26 switchInt(copy _44) -> [0: bb27, otherwise: bb29];
 27 return;
 29 drop(_2) -> [return: bb27, unwind continue];
-35 goto -> bb10;
+35 goto -> bb13;
 36 goto -> bb26;
 """
 
@@ -423,7 +427,7 @@ def windows(mir):
 
     tc = _blocks(mir, "on_verified_tc")
     require(sorted(b for b, (clean, _) in tc.items() if not clean)
-            == [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            == [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
                 25, 26, 27, 29, 34, 35, 36], "on_verified_tc normal blocks")
     tc_rel = _match("on_verified_tc", tc, VERIFIED_TC)
     for f in TC_WINDOW:
@@ -431,7 +435,7 @@ def windows(mir):
 
     advance = _blocks(mir, "advance_to")
     adv_rel = _match("advance_to", advance, ADVANCE)
-    return {"advance": adv_rel[0], "learn": learn[41], "tc": tc_rel[12],
+    return {"advance": adv_rel[0], "learn": learn[41], "tc": tc_rel[13],
             "lockGuard": relations}
 
 
@@ -458,7 +462,7 @@ def routes(mir):
     require(found == ROUTES, f"on_qc routes {found}")
     tc = [(f, bb) for f, (_, blocks, _) in graph(mir).items() for bb, (clean, rows) in blocks.items()
           for r in rows if re.search(r"\bPqcVia::Tc\b", r)]
-    require(tc == [("on_verified_tc", 9)], f"PqcVia::Tc constructions {tc}")
+    require(tc == [("on_verified_tc", 12)], f"PqcVia::Tc constructions {tc}")
     return found
 
 
@@ -733,8 +737,9 @@ Both the store (bb33–bb35, then `prune_bodies`) and the keep exit (bb32) reach
 def learnAdvances (exit : LockExit) (via : PqcVia) (c view : View) : Bool :=
   (exit == .store || exit == .keep) && via != .tc && {_cmp(rel['learn'], 'c', 'view')}
 
-/-- `on_verified_tc` after its `on_qc(tc.high_pqc, Tc)` call (bb10–bb25): the view it passes to
-`advance_to(_, true)`, if it calls it. `checked_add(tc.view, 1)` fails at `u64::MAX`. -/
+/-- `on_verified_tc` (bb0–bb3, then after its `on_qc(tc.high_pqc, Tc)` call, bb13–bb25): the view
+it passes to `advance_to(_, true)`, if it calls it. `checked_add(tc.view, 1)` fails at `u64::MAX`,
+where the call returns before any other effect. -/
 def tcNext (t view : View) (awaiting : Bool) : Option View :=
   if h : t.val + 1 < 2 ^ 64 then
     if {_cmp(rel['tc'], 't', 'view')} then (if awaiting then none else some ⟨t.val + 1, h⟩) else none

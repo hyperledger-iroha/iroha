@@ -13,8 +13,9 @@ and of the writers of `Core.blocks` (`put_body`, `on_body`, `prune_bodies`,
 crypto)` is the function `hash` (`Core.crypto` is written only by `Core::blank`).
 
 The decisions of `propose`, `try_repropose`, `request_authoring` and
-`on_payload_authored` are `CompiledOwnProposalProgram`'s; `on_verified_tc`'s
-replacement test is `CompiledLearnProgram.newerTc`. Results of other calls
+`on_payload_authored` are `CompiledOwnProposalProgram`'s; `on_verified_tc` writes
+nothing when `tc.view.checked_add(1)` is `None` and its replacement test is
+`CompiledLearnProgram.newerTc`. Results of other calls
 (`leader_eligible()`, `Core.now`, `Core.next_req`, the deadlines, the payload and
 template checks, `record_matches_tip`, `SafetyRecord::resume_view`) are observations.
 
@@ -234,9 +235,12 @@ def restoreRound (r : RestoreIn) (s : St) : St :=
     let s := { s with highTc := r.highTc }
     if decide (r.resume > s.view) then { s with view := r.resume } else s
 
-/-- `on_verified_tc(tc, _)` (bb0–bb5): `high_tc = Some(tc)` when `newerTc`. -/
+/-- `on_verified_tc(tc, _)`: no write when `tc.view.checked_add(1)` is `None` (bb0–bb1, bb3);
+otherwise `high_tc = Some(tc)` when `newerTc` (bb2, bb4–bb8). -/
 def storeTc (tc : TcHead) (s : St) : St :=
-  if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s
+  if tc.view.toNat + 1 < 2 ^ 64 then
+    if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s
+  else s
 
 /-! ## The block store -/
 

@@ -292,15 +292,17 @@ theorem inv_advanceTo (w : UInt64) (awaiting : Bool) {s : St} (inv : Inv s) : In
 theorem inv_storeTc (tc : TcHead) {s : St} (inv : Inv s) : Inv (storeTc tc s) := by
   unfold storeTc
   split
-  · rename_i newer
-    intro pos busy
-    obtain ⟨old, hold, h⟩ := inv pos busy
-    refine ⟨tc, rfl, Or.inr ?_⟩
-    rw [hold] at newer
-    simp only [CompiledLearnProgram.newerTc, Option.map_some, Option.all_some, decide_eq_true_eq] at newer
-    have lt : old.view.toNat < tc.view.toNat := UInt64.lt_iff_toNat_lt.mp newer
-    show s.view.toNat ≤ tc.view.toNat
-    rcases h with ⟨hv, _⟩ | hv <;> omega
+  · split
+    · rename_i newer
+      intro pos busy
+      obtain ⟨old, hold, h⟩ := inv pos busy
+      refine ⟨tc, rfl, Or.inr ?_⟩
+      rw [hold] at newer
+      simp only [CompiledLearnProgram.newerTc, Option.map_some, Option.all_some, decide_eq_true_eq] at newer
+      have lt : old.view.toNat < tc.view.toNat := UInt64.lt_iff_toNat_lt.mp newer
+      show s.view.toNat ≤ tc.view.toNat
+      rcases h with ⟨hv, _⟩ | hv <;> omega
+    · exact inv
   · exact inv
 
 /-! ## Steps and reachability -/
@@ -432,7 +434,9 @@ theorem busy_created {s s' : St} (step : Step s s') (idle : ¬ Busy s) (busy : B
   | verifiedTc tc =>
     exfalso
     unfold storeTc at busy
-    split at busy <;> exact idle busy
+    split at busy
+    · split at busy <;> exact idle busy
+    · exact idle busy
 
 /-- **`gate` derived.** When `on_control_witness_built` calls `request_authoring` in a
 reachable state `s`, and `request_authoring` reads `s`'s view and `Core.high_tc` (no modeled

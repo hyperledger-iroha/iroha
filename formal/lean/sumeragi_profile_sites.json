@@ -14429,7 +14429,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn topology::<impl at crates/iroha_sumeragi/src/topology.rs>::proxy_tail(_1: &Round) -> u32",
    "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/topology.rs:333",
+   "line": "crates/iroha_sumeragi/src/topology.rs:347",
    "op": "sub",
    "types": [
     "usize",
