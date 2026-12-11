@@ -1098,7 +1098,9 @@ async fn snapshot_read_rejects_malformed_ed25519_signature_r_before_verification
     let tmp_root = tempdir().unwrap();
     let store_dir = tmp_root.path().join("snapshot");
     let state = state_factory();
-    let key_pair = checked_random_snapshot_keypair();
+    // The R checks are Ed25519 rules; the default signing algorithm is ML-DSA.
+    let key_pair = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .expect("snapshot Ed25519 fixture key generation should succeed");
     try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE).expect("snapshot write");
     let signature_hex = std::fs::read_to_string(current_generation_artifact(
         &store_dir,
