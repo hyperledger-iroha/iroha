@@ -16,7 +16,9 @@ Usage:
     account_qr_roundtrip.py --torii URL --account LITERAL
 
 The exit status is 0 when the decoded bytes equal the UTF-8 bytes of the literal, and 1
-otherwise. The standard library is the only dependency.
+otherwise, including when the node answers with an HTTP error, whose status and body are
+reported (for example an account whose literal no QR Code can carry). The standard library is
+the only dependency.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import argparse
 import json
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -418,7 +421,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 if args.account is None:
                     parser.error("--torii needs --account")
-                body = fetch_response(args.torii, args.account, args.timeout)
+                try:
+                    body = fetch_response(args.torii, args.account, args.timeout)
+                except urllib.error.HTTPError as error:
+                    detail = error.read().decode("utf-8", errors="replace").strip()
+                    print(f"FAIL: the node answered HTTP {error.code}: {detail}", file=sys.stderr)
+                    return 1
                 if body.get("literal") != args.account:
                     print(f"FAIL: the node answered for {body.get('literal')!r}", file=sys.stderr)
                     return 1
