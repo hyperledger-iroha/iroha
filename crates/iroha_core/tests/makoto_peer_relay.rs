@@ -1,4 +1,7 @@
 //! Check the Makoto observer's envelope fixtures against the real receive-credit record encoder.
+//!
+//! The records in `tests/fixtures/makoto_peer_relay` mirror the Makoto observer's fixtures in the
+//! iroha-makoto repository (`bins/iroha3_peer/tests/fixtures`). A change here must be mirrored there.
 use iroha_core::{NetworkMessage, sumeragi::net::SumeragiFrame};
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_model_base::peer::PeerId;
@@ -45,7 +48,7 @@ fn direct_request_and_response_match_makoto() {
         link_record_for_test(observer.clone(), Some(validator.clone()), message(row)).unwrap();
     assert_eq!(
         sent_row.as_slice(),
-        include_bytes!("../../../makoto/iroha3_peer/tests/fixtures/relay_row_request.bin")
+        include_bytes!("fixtures/makoto_peer_relay/relay_row_request.bin")
     );
     // The production classifier reads the authenticated frame header and u32 tag.
     // The bytes after this prefix are immaterial to raw transport admission.
@@ -61,10 +64,10 @@ fn direct_request_and_response_match_makoto() {
     let received = link_record_for_test(validator, Some(observer), message(resp)).unwrap();
     assert_eq!(
         sent.as_slice(),
-        include_bytes!("../../../makoto/iroha3_peer/tests/fixtures/relay_request.bin")
+        include_bytes!("fixtures/makoto_peer_relay/relay_request.bin")
     );
     assert_eq!(
         received.as_slice(),
-        include_bytes!("../../../makoto/iroha3_peer/tests/fixtures/relay_response.bin")
+        include_bytes!("fixtures/makoto_peer_relay/relay_response.bin")
     );
 }
