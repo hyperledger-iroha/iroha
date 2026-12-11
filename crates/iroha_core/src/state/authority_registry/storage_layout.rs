@@ -6,7 +6,11 @@
 //! manual forwarding. These hashes do not prove arbitrary manual codec semantics. Creating the
 //! first fixture captures this checkout; it does not retroactively qualify an earlier release.
 
-use std::{collections::BTreeMap, fmt::Write as _, io::Write as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    io::Write as _,
+};
 
 use iroha_data_model::runtime::definition::{DefinitionDescriptorV1, StorageShapeV1};
 use iroha_schema::IntoSchema as _;
@@ -19,6 +23,37 @@ const PINNED: &str = concat!(
 );
 
 mod structure;
+
+const HEADER: &str = "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n";
+
+/// A type whose structure changed after `PINNED` was captured (f3bebe5cdd).
+struct ChangedSincePin {
+    /// The Rust path of the type, for messages.
+    name: &'static str,
+    /// Whether a recursive structure reaches the type. This is decided by the Rust type, not by
+    /// the schema type identity, which can be a bare name such as `Algorithm`.
+    reached_by: fn(&iroha_schema::MetaMap) -> bool,
+}
+
+/// The types whose structure changed after `PINNED` was captured, each with the commits that
+/// changed it. Every pinned row that reaches none of them must print unchanged, which is what
+/// shows that `print_baseline_storage_layouts` reproduces the pinned rows. Listing a type here does
+/// not accept its drift: `baseline_storage_layouts_stay_frozen` still refuses it. A commit that
+/// changes a baseline layout adds its type here; a re-pin of `PINNED` empties the list.
+const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
+    ChangedSincePin {
+        // Variants MlDsa87 (c4fcdb2710) and AigisSig2Sm3 (0c4b976d5e).
+        name: "iroha_crypto::algorithm::Algorithm",
+        reached_by: iroha_schema::MetaMap::contains_key::<iroha_crypto::Algorithm>,
+    },
+    ChangedSincePin {
+        // Its count became a `NonZeroU32` (51ca3d92fe).
+        name: "iroha_data_model::asset::definition::MintabilityTokens",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::asset::definition::MintabilityTokens,
+        >,
+    },
+];
 
 fn semantic_structure(identity: &str) -> iroha_schema::MetaMap {
     use super::world::{
@@ -39,7 +74,7 @@ fn semantic_structure(identity: &str) -> iroha_schema::MetaMap {
     }
 }
 
-fn schema_evidence(field: &'static str, schema: Schema) -> (String, String) {
+fn schema_structure(field: &'static str, schema: Schema) -> (String, iroha_schema::MetaMap) {
     let codec =
         super::keyed_commitment::codec_identity(field, schema).expect("resolved storage codec");
     let structure = match schema {
@@ -49,6 +84,11 @@ fn schema_evidence(field: &'static str, schema: Schema) -> (String, String) {
         Schema::Semantic { identity, .. } => semantic_structure(identity),
         Schema::Required { .. } => panic!("{field} has no canonical storage codec"),
     };
+    (codec, structure)
+}
+
+fn schema_evidence(field: &'static str, schema: Schema) -> (String, String) {
+    let (codec, structure) = schema_structure(field, schema);
     (codec, structure::digest(structure))
 }
 
@@ -64,7 +104,9 @@ fn flatten(fields: &'static [Field], out: &mut BTreeMap<&'static str, &'static F
     }
 }
 
-fn baseline_storage_layouts() -> String {
+/// Every installed baseline storage position with its declared codec and recursive structure.
+fn baseline_storage_rows() -> BTreeMap<(&'static str, &'static str), (String, iroha_schema::MetaMap)>
+{
     let catalog = crate::runtime::release_catalog().expect("release catalog");
     let mut fields = BTreeMap::new();
     flatten(WORLD_FIELDS, &mut fields);
@@ -92,18 +134,39 @@ fn baseline_storage_layouts() -> String {
             .into_iter()
             .chain([("value", value)])
         {
-            let (codec, digest) = schema_evidence(field.id, schema);
-            assert!(rows.insert((field.id, position), (codec, digest)).is_none());
+            let evidence = schema_structure(field.id, schema);
+            assert!(rows.insert((field.id, position), evidence).is_none());
         }
     }
     assert!(!rows.is_empty());
-    let mut output = String::from(
-        "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n",
-    );
-    for ((namespace, position), (codec, digest)) in rows {
-        writeln!(output, "{namespace}\t{position}\t{codec}\t{digest}").unwrap();
+    rows
+}
+
+fn layout_row(namespace: &str, position: &str, codec: &str, digest: &str) -> String {
+    format!("{namespace}\t{position}\t{codec}\t{digest}")
+}
+
+fn baseline_storage_layouts() -> String {
+    let mut output = String::from(HEADER);
+    for ((namespace, position), (codec, structure)) in baseline_storage_rows() {
+        let digest = structure::digest(structure);
+        writeln!(
+            output,
+            "{}",
+            layout_row(namespace, position, &codec, &digest)
+        )
+        .unwrap();
     }
     output
+}
+
+/// The schema type identity of every type a recursive structure reaches. An identity can be a
+/// bare name (`Algorithm`), so attribution in tests goes by the Rust type (`ChangedSincePin`).
+fn reached_types(structure: &iroha_schema::MetaMap) -> BTreeSet<&str> {
+    structure
+        .iter()
+        .map(|(_, entry)| entry.type_id.as_str())
+        .collect()
 }
 
 #[test]
@@ -155,6 +218,74 @@ fn every_canonical_world_schema_has_closed_structural_evidence() {
             _ => {}
         }
     }
+}
+
+#[test]
+#[ignore = "prints the layout table that specs/runtime_baseline_storage_layouts.tsv pins"]
+fn print_baseline_storage_layouts() {
+    print!("{}", baseline_storage_layouts());
+}
+
+#[test]
+#[ignore = "prints the types each baseline storage layout reaches, to attribute layout drift"]
+fn print_baseline_storage_layout_types() {
+    // `namespace<TAB>position<TAB>type<TAB>type...`: type identities can contain spaces.
+    let mut output = String::new();
+    for ((namespace, position), (_, structure)) in baseline_storage_rows() {
+        let types: Vec<_> = reached_types(&structure).into_iter().collect();
+        writeln!(output, "{namespace}\t{position}\t{}", types.join("\t")).unwrap();
+    }
+    print!("{output}");
+}
+
+#[test]
+fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin() {
+    let pinned =
+        std::fs::read_to_string(PINNED).expect("baseline storage structural evidence fixture");
+    assert!(
+        pinned.starts_with(HEADER),
+        "the printer writes the pinned header"
+    );
+    let pinned_rows: BTreeMap<_, _> = pinned
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let mut columns = line.splitn(3, '\t');
+            ((columns.next().unwrap(), columns.next().unwrap()), line)
+        })
+        .collect();
+    let rows = baseline_storage_rows();
+    assert!(
+        rows.keys().eq(pinned_rows.keys()),
+        "the printer lists exactly the pinned positions in the pinned order"
+    );
+    let mut unchanged = 0;
+    let mut reached_changes = BTreeSet::<&str>::new();
+    for ((namespace, position), (codec, structure)) in rows {
+        let changes: Vec<&str> = CHANGED_SINCE_PIN
+            .iter()
+            .filter(|changed| (changed.reached_by)(&structure))
+            .map(|changed| changed.name)
+            .collect();
+        if changes.is_empty() {
+            let digest = structure::digest(structure);
+            assert_eq!(
+                layout_row(namespace, position, &codec, &digest),
+                pinned_rows[&(namespace, position)],
+                "{namespace} {position} reaches no type changed since the pin, so it prints its pinned row"
+            );
+            unchanged += 1;
+        }
+        reached_changes.extend(changes);
+    }
+    assert!(
+        unchanged > 0,
+        "the pin keeps rows that the printer reproduces"
+    );
+    assert!(
+        reached_changes.len() == CHANGED_SINCE_PIN.len(),
+        "every type listed as changed since the pin is reached by a baseline row"
+    );
 }
 
 #[test]
