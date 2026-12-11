@@ -6145,6 +6145,15 @@ mod world_through_selection_tests {
         test_catalog,
     };
 
+    /// The World member of the profile-owned generic carrier backing. It belongs to no native
+    /// addition, and every baseline leaves it uninstalled until a change set installs the
+    /// generic profile.
+    fn generic_backing() -> &'static str {
+        crate::runtime::catalog::generic_carriers::STORAGE_OWNER
+            .strip_prefix("world.")
+            .expect("the generic backing is a World field")
+    }
+
     #[test]
     fn a_snapshot_leaves_out_the_world_members_its_selection_does_not_install() {
         let names = |json: &str| -> Vec<String> {
@@ -6164,13 +6173,14 @@ mod world_through_selection_tests {
             &mut written,
         )
         .expect("write the baseline World");
-        let release_added: Vec<String> = crate::runtime::release_catalog()
+        let mut release_added: Vec<String> = crate::runtime::release_catalog()
             .expect("release catalog")
             .additions
             .iter()
             .flat_map(|addition| addition.storage.keys())
             .map(|field| field.trim_start_matches("world.").to_owned())
             .collect();
+        release_added.push(generic_backing().to_owned());
         assert_eq!(
             names(&written),
             names(&full)
@@ -6197,7 +6207,7 @@ mod world_through_selection_tests {
                 .collect();
             let expected: Vec<String> = names(&full)
                 .into_iter()
-                .filter(|key| !added.contains(&key.as_str()))
+                .filter(|key| !added.contains(&key.as_str()) && key != generic_backing())
                 .collect();
             assert_eq!(
                 names(&written),
@@ -6228,11 +6238,16 @@ mod world_through_selection_tests {
                 &mut written,
             )
             .expect("write a World before its nested addition activates");
-            let (full, written) = (members(&full), members(&written));
+            // The uninstalled generic carrier backing stays out at the top level as well.
+            let full: Vec<(String, String)> = members(&full)
+                .into_iter()
+                .filter(|(key, _)| key != generic_backing())
+                .collect();
+            let written = members(&written);
             assert_eq!(
                 written.iter().map(|(key, _)| key).collect::<Vec<_>>(),
                 full.iter().map(|(key, _)| key).collect::<Vec<_>>(),
-                "every top-level member stays, in canonical order"
+                "every other top-level member stays, in canonical order"
             );
             for ((key, before), (_, after)) in full.iter().zip(&written) {
                 if key != "triggers" {

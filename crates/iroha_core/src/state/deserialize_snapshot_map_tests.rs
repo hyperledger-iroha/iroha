@@ -558,7 +558,13 @@ fn a_world_without_its_uninstalled_members_restores_them_empty() {
                 .expect("uninstalled members")
                 .members;
         uninstalled.sort_unstable();
-        let mut added = [TABLE, CELL].map(|field| field.strip_prefix("world.").unwrap());
+        // The profile-owned generic carrier backing stays uninstalled beside the addition's.
+        let mut added = [
+            TABLE,
+            CELL,
+            crate::runtime::catalog::generic_carriers::STORAGE_OWNER,
+        ]
+        .map(|field| field.strip_prefix("world.").unwrap());
         added.sort_unstable();
         assert_eq!(
             uninstalled, added,
@@ -624,12 +630,17 @@ fn a_world_without_an_uninstalled_nested_member_restores_it_empty() {
         let uninstalled =
             crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
                 .expect("uninstalled members");
-        assert!(uninstalled.members.is_empty());
+        // Only the profile-owned generic carrier backing stays out at the top level.
+        let backing = crate::runtime::catalog::generic_carriers::STORAGE_OWNER
+            .strip_prefix("world.")
+            .unwrap();
+        assert_eq!(uninstalled.members, [backing]);
         assert_eq!(uninstalled.nested, [("triggers", vec![NESTED_MEMBER])]);
         // What the writer leaves: the trigger set without the uninstalled member.
         let members = json_object_members(&encoded).unwrap();
         let written: Vec<String> = members
             .iter()
+            .filter(|(key, _)| *key != backing)
             .map(|(key, raw)| {
                 if *key != "triggers" {
                     return format!("\"{key}\":{raw}");
@@ -670,7 +681,13 @@ fn a_world_without_an_uninstalled_nested_member_restores_it_empty() {
         );
 
         // The writer leaves the nested member out, so a snapshot carrying it is refused.
-        let mut map = SnapshotJsonMap::parse_world_fixture(&encoded).unwrap();
+        let carrying: Vec<String> = members
+            .iter()
+            .filter(|(key, _)| *key != backing)
+            .map(|(key, raw)| format!("\"{key}\":{raw}"))
+            .collect();
+        let carrying = format!("{{{}}}", carrying.join(","));
+        let mut map = SnapshotJsonMap::parse_world_fixture(&carrying).unwrap();
         map.omit_uninstalled_world_members().unwrap();
         let Err(error) = parse_world(&budget, map, &seed) else {
             panic!("an uninstalled nested member in the snapshot is refused");
