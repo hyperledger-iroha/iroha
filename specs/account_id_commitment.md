@@ -234,6 +234,23 @@ headers, off-chain envelopes, SCCP codec 3, IVM pointer-ABI payloads) uses the
 50 bytes alone, with no count. The vectors of section 10 do not pin these frames
 yet (section 11 item 10).
 
+A `PublicKey` is framed differently. Its bare payload (`iroha_crypto`
+`PublicKeyCompact`) is a `ConstVec<u8>` of the algorithm tag followed by the key
+bytes, and `ConstVec` frames every element (`iroha_primitives` `const_vec.rs`,
+through `write_element_slice`). In the minor-0 layouts that is the 8-byte count,
+then each byte as `[len = 1][byte]`, whose prefix is `01` under `COMPACT_LEN`
+and 8 bytes under flags `0x00`; only the dense layout writes the bytes raw after
+a varint count. An Ed25519 key (tag `0x00`, 33 elements) therefore has a 74-byte
+default-layout payload, `21 00 00 00 00 00 00 00 01 00 01 d7 01 5a …` for V1's
+key, and a 114-byte complete frame (40 + 8 + 33 × 2) whose schema hash is
+`b6b01d0a3d2b9cfe06ff97af6ba0f622` (frame name `iroha_crypto::PublicKey`). The
+Connect approval preimage carries that complete frame as `account_public_key`
+(section 6.4). The Approve control frame and the oracle `Observation`'s
+`provider_key` (section 6.2) carry the payload as a record field, inside the
+field prefix (`4a` and the 74 bytes in the default layout). The witness's `key`
+(section 5.2) is a `Vec<u8>` and an `AccountId` a byte string, so both write
+their bytes raw after the count.
+
 `Ord` on `AccountId` is lexicographic order of the ID bytes: single-key IDs sort
 before multisig IDs, which sort before protocol IDs.
 
@@ -1017,12 +1034,13 @@ the flip (section 9.4), when the payload stops containing the controller.
 Before the flip `payload.authority` embeds the controller, so billing the
 carried witness as well would bill the key twice. Step L's envelope bound
 (section 5.3) does count the controller twice from series step 1 until the
-flip: once in the payload and once in the witness field. The three measurement
-sites in `crates/iroha_core/src/executor.rs` (the fee-admission precheck that computes
-`tx_bytes_len`, the settlement path and the execution path that opens
-`begin_execution_fee_meter`) bill one function,
-`fee_metered_bytes(&SignedTransaction)`, so admission, the meter and settlement
-bill the same number. The primary signature and the multisig bundle stay
+flip: once in the payload and once in the witness field. Every billing site (fee
+admission and the generic carrier's fee bound, settlement, the execution fee
+meter and the Nexus fee receipt check) bills one function, the data model's
+`fee_metered_bytes(&SignedTransaction)` (`iroha_data_model::transaction`, the
+single owner since `a85641095e`), and a draft quote bills
+`fee_metered_draft_bytes`, so admission, the meter and settlement bill the same
+number. The primary signature and the multisig bundle stay
 unbilled per byte, as today. Without this the witness, up to 8,258 bytes for a
 single key and up to `max_tx_bytes` for a policy, would travel free while the
 payload shrinks. The controller-record write is metered as gas (section 7.1).
@@ -1454,10 +1472,11 @@ later only together with that contract.
 `push_tagged(b"account_public_key", <the key's canonical Norito frame>)`
 immediately after the `account_id` field, so the key is inside the signed
 preimage. The frame is `norito::encode_canonical(&account_public_key)`, the
-40-byte Norito header followed by the bare `PublicKey` payload, the same bytes
-the native bridge takes (below); `push_tagged` writes the tag's length as a
-little-endian `u16`, the tag, the value's length as a little-endian `u64`
-and the value. Verification (relay `connect.rs`, then
+40-byte Norito header followed by the bare `PublicKey` payload, which frames
+every byte as an element (section 2.3; 114 bytes for an Ed25519 key). It is the
+same byte string the native bridge takes (below). `push_tagged` writes the tag's
+length as a little-endian `u16`, the tag, the value's length as a little-endian
+`u64` and the value. Verification (relay `connect.rs`, then
 `connect_sdk::verify_wallet_approval_signature`) checks, in order: the account
 literal parses and is single key; the key is canonical (it is decoded with the
 frame); the app key and the wallet ciphertext are valid; the `sig_wallet`
@@ -1791,7 +1810,7 @@ The JavaScript host (`crates/iroha_js_host`) gains two inputs:
 `authority_public_key`, which `verify_account_faucet_prepared_transaction_v1`
 (`iroha/src/client.rs`) binds to `policy_authority` before it verifies the
 envelope (section 6.2, series step 3); and `accountPublicKeyAdmit`, the
-key-admission export below (series step 6). Its transaction finalizers gain
+key-admission export below (`c02ed690ee`). Its transaction finalizers gain
 nothing: `finalize_signed_transaction` already receives the signer's
 `publicKey`, which becomes the witness, and it and
 `build_transfer_asset_payload` and `transaction_signing_algorithm` take the
@@ -1807,13 +1826,14 @@ Result<PublicKey, AccountAddressError>` (`iroha_data_model/src/account/curve.rs`
 admits a key for a curve without building an account: the curve's algorithm
 must implement public-key parsing, then the key decodes canonically, at most
 `MAX_PUBLIC_KEY_PAYLOAD_BYTES`, as the account codec's private
-`decode_public_key` does. It lands in preparation. The exports over it land at
-series step 6: C `connect_norito_account_public_key_admit_v1(curve_id, key)`
-(0 when admitted, `-1` for a null key, otherwise `ERR_ACCOUNT_ADDRESS`, `-200`,
-with the address error JSON), JNI `nativeAdmitAccountPublicKey` and the
-JavaScript host's `accountPublicKeyAdmit`, whose refusals keep the `CODE: `
-prefix that `address.js` parses. They replace every SDK use of account
-construction as a key validator:
+`decode_public_key` does. It landed in preparation (`91d5d0841d`). Its exports
+are C `connect_norito_account_public_key_admit_v1(curve_id, key)` (0 when
+admitted, `-1` for a null key, otherwise `ERR_ACCOUNT_ADDRESS`, `-200`, with
+the address error JSON), JNI `nativeAdmitAccountPublicKey` and the JavaScript
+host's `accountPublicKeyAdmit`, whose refusals keep the `CODE: ` prefix that
+`address.js` parses. The JavaScript export landed additively in `c02ed690ee`;
+the C and JNI exports land at series step 6, when the SDKs start calling
+them. They replace every SDK use of account construction as a key validator:
 - Swift `ValidatorStakingNoritoV1`, `ToriiSumeragiModels`,
   `TransactionFeePaymentValidation`;
 - Kotlin `AccountAddressNative.validateSingle`;
@@ -2468,7 +2488,7 @@ tests measured red at step 1 (the data-model, Core, Torii and client lanes'
 runs), then, after "Not run at step 1", readers that no lane ran then; more reds
 are expected there. Rows and moves for steps 3 to 5 and the flip come from the
 lanes' drafts and say "drafted, not yet measured" until the lane has run the
-checker on its drafted step:
+checker on its drafted step; a measured row names the box and base it ran on:
 
 | Artifact | Checked by | Fails from | Generator |
 | --- | --- | --- | --- |
@@ -2491,9 +2511,10 @@ checker on its drafted step:
 | `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1; series step 2 moves it again (`SignedQuery` and `SignedSealedTransactionCommitment` gain a field), series step 3 again (the section 6.2 types that gain a key or policy, which its drafts edit by hand and only the generator confirms), and series step 4 again (`NewAccount`, `MultisigSpec`, `MultisigAccountState`, eight new `AccountAdmissionError` variants and `FindError::AccountController`) (steps 3 and 4 drafted, not yet measured) | `kagami advanced schema` |
 | `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` (which no test checks) | `tests/manual_frame_identity/query_time.rs` `public_query_and_time_frames_match_capture` | series step 2 | the ignored `capture_current_query_and_time_identity_frames` |
 | `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs`, its only checker, which compares it with C#'s own codec | series step 6 (the C# codec change); the file is stale from series step 2, which no test detects | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
-| `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`, first its `SubmitOracleObservation` and `OpenVpnLeaseEscrow` rows and its `AbortAtomicPrivateSettlementV1`, `FinalizeAtomicPrivateSettlementV1` and `RegisterAtomicPrivateSettlementPrepareV1` rows (the settlement manifest gains `sponsor_policy`; later section 6.2 objects and the flip change more), and its SHA-256 in the fixture's `.md` | `iroha_data_model/src/isi/generated_record_identity_tests.rs`, which pins the SHA-256 and decodes every captured frame in the per-record tests | series step 3 (drafted, not yet measured) | the ignored `print_native_record_capture_v1` (`isi/generated_record_inventory.rs`), through `native_capture::print_all`, which first needs `current_constructors()` entries for both records |
+| `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`: its oracle observation and VPN lease escrow rows (step 3a), its Musubi archive registration and provider bundle attestation registration rows (3b), and its `AbortAtomicPrivateSettlementV1`, `FinalizeAtomicPrivateSettlementV1` and `RegisterAtomicPrivateSettlementPrepareV1` rows (the settlement manifest gains `sponsor_policy`); later section 6.2 objects and the flip change more; and its SHA-256 in the fixture's `.md` | `iroha_data_model/src/isi/generated_record_identity_tests.rs`, which pins the SHA-256 and decodes every captured frame in the per-record tests. Red at 3a and 3b: the inventory tests `oracle_submit_oracle_observation`, `vpn_open_vpn_lease_escrow`, `musubi_register_musubi_archive_v1` and `musubi_register_musubi_provider_bundle_attestation_v1`; `native_capture::sorafs_values::current_completion_records_keep_full_governed_and_signed_canonical_frames` (its provider bundle attestation row); and `populated_record_values_preserve_the_original_capture` | series step 3: 3a and 3b measured in box `low` on step 2 plus 3a and 3b; the private settlement rows drafted, not yet measured | the ignored `print_native_record_capture_v1` (`isi/generated_record_inventory.rs`), through `native_capture::print_all`, which first needs `current_constructors()` entries for the oracle and VPN records |
 | `fixtures/kagemusha/wallet_enrollment_worker_exchange_v1.json` (the E5 account signatures and `request_sha256`, which the account key changes); `fixtures/kagemusha/wallet_v1_vectors.json` stays green until the flip | `iroha_core_zk` `kagemusha_wallet_enrollment_v1/issuer_worker_protocol_tests.rs` `private_prepared_exchange_shared_vectors_match_native_packets` | series step 3 (drafted, not yet measured); the only KAGEMUSHA fixture that step 3 turns red | the ignored `regenerate_private_prepared_exchange_shared_vectors` in the same file |
-| `specs/runtime_baseline_instruction_layouts.tsv`, row `iroha.instruction.v1::sorafs::MutateSorafsStreamTokenGateway` (the gateway policy's maps, section 6.2); the flip changes every row whose layout contains `AccountId` | `iroha_data_model` `isi/registry.rs` `baseline_instruction_layouts_stay_frozen` | series step 3 (drafted, not yet measured) | the ignored `print_baseline_instruction_layouts` in the same module, which prints to stdout (section 9.2 inventory) |
+| `specs/runtime_baseline_instruction_layouts.tsv`, rows `iroha.instruction.v1::oracle::SubmitOracleObservation` and `iroha.instruction.v1::vpn::OpenVpnLeaseEscrow` (3a), `iroha.musubi.v1.archive.register`, `iroha.musubi.v1.provider_bundle_attestation.register` and `iroha.musubi.v1.release.publish` (3b), and `iroha.instruction.v1::sorafs::MutateSorafsStreamTokenGateway` (the gateway policy's maps, section 6.2); the flip changes every row whose layout contains `AccountId` | `iroha_data_model` `isi/registry.rs` `baseline_instruction_layouts_stay_frozen` | series step 3: the 3a and 3b rows measured in box `low` on step 2 plus 3a and 3b; the gateway row drafted, not yet measured | the ignored `print_baseline_instruction_layouts` in the same module, which prints to stdout (section 9.2 inventory) |
+| `fixtures/musubi/instructions_v1.json` (case 13) and `fixtures/musubi/sdk_v1.json` (`/routes/2/response/attestation` lacks `signer_policy`) | `iroha_data_model` grouped target `iroha_data_model_group_02`: `musubi_instruction_fixture` `shared_musubi_instruction_fixture_matches_its_typed_owner` and `musubi_sdk_fixture` `shared_musubi_sdk_fixture_matches_its_typed_owner` | series step 3b, measured in box `low` on step 2 plus 3a and 3b | `iroha_data_model` `src/bin/musubi_fixtures.rs`, which renders both files |
 | `iroha_musubi_service/tests/fixtures/musubi_publication_frames.json`, its `SeedIngress.authorization` and `optional_authorization` frames (the publisher authorization carries its signer policy, section 6.2) | `iroha_musubi_service` `src/tests/wire_fixtures.rs` `publication_wire_frames_match_v1_goldens` | series step 3 (drafted, not yet measured) | the ignored `regenerate_publication_wire_frames_v1` in the same file |
 | `iroha_data_model/tests/fixtures/instruction_box_generated_identity_frames.json`, its `RegisterBox` `Account` case (the `NewAccount` frame gains `controller`), and its SHA-256 in the fixture's `.md` | `isi/generated_box_identity_tests.rs` `register_box_preserves_captured_variants`, which decodes the captured root frame | series step 4 (drafted, not yet measured) | none maintained: the `.md` records one-time captures, and the 2026-10-13 recapture used a temporary capture test, so the case is recaptured the same way |
 | `iroha_kagami/samples/codec/account.json` and `account.bin` (`NewAccount`) | `iroha_kagami` `src/codec.rs` `successful_json_conversion_replaces_output_after_conversion`, `json_norito_roundtrip` and `norito_to_rust_decodes_checked_in_framed_sample`; `tests/codec.rs` `account_roundtrip` and `base64_samples_cannot_bypass_typed_roundtrip` | series step 4 (drafted, not yet measured): the JSON lacks the required `controller` and the binary lacks the field | `"controller": null` added to the JSON by hand, then the ignored `tests/codec.rs` `regenerate_codec_samples`, which writes the `.bin` |
@@ -2676,7 +2697,7 @@ The amendment needs three code changes beyond the mapping:
 
 - The import decodes every table that holds an account with the predecessor's
   types, and proves the World under the predecessor's root rule, both
-  reproduced in the adoption import module (section 9.3.6).
+  reproduced in the adoption import crate (section 9.3.6).
 - `AdoptionRecordV1.authorization` (`iroha_data_model/src/runtime/lifecycle.rs`)
   names the governance record that authorizes Minamoto's adoption.
   `adoption_record` (`iroha_core/src/runtime/checkpoint.rs`) sets it to zero
@@ -2735,8 +2756,8 @@ adoption, and none stands in for another:
    anywhere in State, the rows of each `D` domain, the native
    `smart_contract_state` keys, the untyped account values of I11 and I12, and
    whether each store of section 9.3.4 is empty. The import's reference code
-   (`iroha_data_model` `account/adoption_rekey.rs`) consumes exactly these
-   inputs.
+   (`iroha_data_model` `account/adoption_rekey.rs`, in the adoption import
+   crate from the flip, section 9.3.6) consumes exactly these inputs.
 3. **Unresolved owner and operator decisions** (open items 14, 17, 20, 24 and
    27, and `T`'s format, section 9.3.2): the claim pause height and the
    version 1 issuance end; where adoption names `T`'s digest; the derived
@@ -3172,16 +3193,25 @@ only):
 
 #### 9.3.6 Policy fit
 
-- The cutover deletes the data model's retired-layout decoder. The adoption
-  release recreates it inside the adoption import module, under
-  `predecessor_…` names, which the retired-name pattern `COMPATIBILITY_NAME`
-  of `scripts/check_first_release_history.py` does not match, and tests it
-  against the re-keying vectors `fixtures/account/rekey_vectors.json`
-  (`scripts/account_rekey_vectors.py`), generated before the cutover. That decoder, the import's old derivation
-  functions (for example `protocol_key.rs` and the contract-subject
-  hash-to-point) and the predecessor types exist only in the adoption release.
-  They are deleted after adoption, as `AGENTS.md` requires of every bridge or
-  import used up to and including adoption.
+- The flip deletes the data model's retired-layout decoder, its adoption module
+  (`account/adoption_rekey.rs` with `sora2_claim`, its `remark_v1` parser, and
+  `stores`) and `tests/account_rekey_vectors.rs`, and in the same commit moves
+  that code into the adoption import crate (open item 38). The Minamoto lane
+  creates the crate and names it; this record calls it the adoption import crate
+  until it exists. The move keeps the tested re-keying and claim code in the
+  repository from the flip to Minamoto's adoption.
+- The crate is self-contained. It carries its own decoder of retired-layout
+  bytes, under `predecessor_…` names; the claim path; and the re-keying vectors
+  test against `fixtures/account/rekey_vectors.json`
+  (`scripts/account_rekey_vectors.py`), generated before the cutover. The
+  retired-name pattern `COMPATIBILITY_NAME` of
+  `scripts/check_first_release_history.py` does not match the `predecessor_…`
+  names. No node, Torii route, SDK or other workspace crate depends on it. That
+  decoder, the import's old derivation functions (for example `protocol_key.rs`
+  and the contract-subject hash-to-point) and the predecessor types exist only
+  in that crate and the adoption release built with it. They are deleted after
+  adoption, as `AGENTS.md` requires of every bridge or import used up to and
+  including adoption.
 - The version 1 remark parser decodes the retired layout after adoption. The
   rule against fallback decoders (`first_release_history_cutover.md`,
   "Deliberately incompatible change", rule 1, and `AGENTS.md`) is why it is
@@ -3199,13 +3229,14 @@ only):
 - Until the flip the parser's only Rust home is the data model, next to the
   retired-layout decoder it needs: `account/adoption_rekey/sora2_claim/remark_v1.rs`,
   private to the claim module, which is the claim path's reference
-  implementation over the data model's codecs. No node, Torii route or SDK
-  calls it, and `scripts/sora2_claim_recipient_table.py` mirrors it. At the
-  flip it leaves the data model with the retired decoder, for the adoption
-  import module or the claim tool, as the module's `TODO(account-id cutover)`
-  says. Keeping a retired-layout decoder in this
-  repository after adoption needs the owner to amend `AGENTS.md`, whose
-  first-release rule removes retired layouts and fallback decoders.
+  implementation over the data model's codecs. No node, Torii route or SDK calls
+  it, and `scripts/sora2_claim_recipient_table.py` mirrors it. At the flip it
+  moves with the retired decoder into the adoption import crate (first bullet).
+  Keeping a retired-layout decoder in this repository after adoption needs the
+  owner to amend `AGENTS.md`, whose first-release rule removes retired layouts
+  and fallback decoders. The claim path needs the parser until the version 1
+  issuance end (section 9.3.5, plan step 6), so after adoption it lives in the
+  claim tool outside this repository unless the owner amends `AGENTS.md`.
 - The frozen table maps literals that appear in SORA 2 records. It is not an
   account alias, and no Minamoto component reads it.
 
@@ -3301,8 +3332,12 @@ The cutover lands in four phases.
      checks;
    - D3: gossip keeps byte-identical frame deduplication first and moves the
      entrypoint known-status and intent lookups after the gate;
-   - D4: Torii decode returns framing only; Torii reads hashes only from an
-     accepted transaction already, so its change is tests;
+   - D4: Torii decode returns framing only, and unit 1b carries two Torii edits:
+     the ingress handler (`lib.rs`) compares the decoded transaction with the
+     submitted one by value before acceptance, so nothing is hashed before L and
+     A, and keeps its hash comparison after acceptance;
+     `tests/transaction_crypto_decode.rs` takes the hash from the accepted
+     transaction;
    - the evidence lookup: since step 1 an evidence-cache hit
      (`tx/signature_evidence.rs` `get_single`, called from block preparation)
      serializes the whole envelope and hashes its canonical identities before
@@ -3318,17 +3353,28 @@ The cutover lands in four phases.
    gossip, block) of identity hashes, metadata depth parses and evidence
    lookups, each zero for an envelope one byte over governed L and for a
    correctly bound input with a policy-denied algorithm; the real Torii single
-   submission handler; warm and cold evidence; and blocks with two faults,
-   each reporting the first error D2 chooses.
+   submission handler, in the follow-up unit `1b-torii-handler-work`, which
+   lands after unit 1b and before step 2; warm and cold evidence; and blocks
+   with two faults, each reporting the first error D2 chooses.
 
    The units that make local refusals defer (B1 to B7 and A8, section 11,
    decided during implementation on 2026-12-11) are each their own commit and
-   may land as soon as each compiles after step 1, before or after unit 1b.
-   None of them changes a witness rule. Still to land before step 2: unit 1b
-   and every local-refusal unit. All of them land before any network
-   qualification (section 11). The encode-refusal unit (B5) and step 2 both
-   edit `transaction/signed.rs`, so step 2 is prepared on top of B5; the
-   crypto allocation unit (B1) touches no file of either step.
+   may land as soon as each compiles after step 1, before or after unit 1b. None
+   of them changes a witness rule. Landed since step 1: the crypto allocation
+   unit B1 (`17603744fb`); the test repairs `23d1676eed`, `ef3dfb8075`,
+   `8a37a888a1`, `87a9f99668`, `0b94af1905` and `17ab820444`; the JavaScript
+   host's `accountPublicKeyAdmit` export (`c02ed690ee`, section 6.7); Minamoto's
+   claim recipient table (`add50b9816`: `sora2_claim::recipient_table` and
+   `adoption_rekey::commitment_of_controller`, sections 9.3.5 and 9.3.6); the
+   carried-witness transaction builder (`eb2868d512`,
+   `TransactionBuilder::try_build_with_carried_witness`, which binds the witness
+   as steps W1 to W4 and the bundle checks of sections 5.3 and 5.4 do); the
+   single owner of the fee basis (`a85641095e`, section 5.8); the SoraFS
+   forwarders' local-refusal unit B6 (`31c9ed637b`); and the test repair
+   `020a705115`. Still to land before step 2: unit 1b, `1b-torii-handler-work`
+   and the other local-refusal units. All of them land before any network
+   qualification (section 11). The encode-refusal unit (B5) and step 2 both edit
+   `transaction/signed.rs`, so step 2 is prepared on top of B5.
 
    In series step 2, `SignedQuery::authority_key()` and
    `SignedSealedTransactionCommitment::authority_key()` bind the carried field
@@ -3397,12 +3443,14 @@ The cutover lands in four phases.
    commitment (section 2), switches the accessors that derive a controller
    from the ID to the carried witness or the controller record, and deletes the
    embedded layout. In the same change `fee_metered_bytes` adds the witness term
-   (section 5.8), and `build_with_signature(signature)`,
+   (section 5.8), `build_with_signature(signature)`,
    `try_sign_multisig(signers)` and `sign_multisig(signers)` are deleted
-   (section 4).
+   (section 4), and the data model's adoption code moves into the adoption
+   import crate (section 9.3.6).
 4. **Regeneration and deletion.** The fixtures, goldens and pinned values of
    section 9.1 regenerate, the deleted APIs and the retired-layout code are
-   removed (section 9.3.6), and Taira takes its fresh genesis (section 9.2).
+   removed, except the adoption import crate, which stays until Minamoto's
+   adoption (section 9.3.6), and Taira takes its fresh genesis (section 9.2).
    Of the ABI carriers that step 5 regenerated, phase 4 re-runs only the
    generators whose output embeds account bytes (Kotodama artifacts with
    account literals, the baseline selection and the release wire identity,
@@ -3452,8 +3500,8 @@ reasons, and 4 `D` pairs. `pytests/scripts/account_rekey_vectors_test.py`
 recomputes every re-keyed ID from the sentence of section 9.3.2 and from
 Appendix A. `crates/iroha_data_model/tests/account_rekey_vectors.rs` recomputes
 every vector with the Rust codec: today's retired-layout decoder and the
-commitment module. At the flip that test moves with the retired-layout decoder
-into the adoption import module (section 9.3.6).
+commitment module. The flip commit moves that test with the retired-layout
+decoder into the adoption import crate (section 9.3.6).
 
 Before producing these the generator reproduced the 31 retired-layout
 encodings of `fixtures/account/address_vectors.json` and
@@ -3655,8 +3703,9 @@ Decided during implementation (2026-12-10), for owner review:
   `ReplayCheckInputs`, for no gain in what is verified.
 - The claim consumed set is keyed by the normalized SORA 2 hash and records the
   mint destination as the recipient (section 9.3.5).
-- The retired-layout decoder is deleted at the cutover and recreated in the
-  adoption import module under `predecessor_…` names (section 9.3.6).
+- The retired-layout decoder leaves the data model at the flip and, in the
+  same commit, moves into the adoption import crate under `predecessor_…`
+  names (section 9.3.6, open item 38).
 - The witness follows its types as written (section 5.2): `algorithm` is the
   derived `Algorithm` enum, a framed four-byte tag that takes 5 bytes with its
   length prefix, where an unframed one-byte curve identifier would take 1. That
@@ -3763,10 +3812,10 @@ Decided during implementation (2026-12-10), for owner review:
   whose algorithm differs from `alg` before it produces a frame, the verifier
   keeps its own checks, and a new export returns the key of an Approve frame
   (sections 6.4 and 6.7).
-- Key admission is `CurveId::admit_public_key`, which lands in preparation;
-  C `connect_norito_account_public_key_admit_v1`, JNI
-  `nativeAdmitAccountPublicKey` and the JavaScript host's
-  `accountPublicKeyAdmit` call it from series step 6 (section 6.7).
+- Key admission is `CurveId::admit_public_key`, which lands in preparation.
+  The JavaScript host's `accountPublicKeyAdmit` calls it since `c02ed690ee`,
+  and C `connect_norito_account_public_key_admit_v1` and JNI
+  `nativeAdmitAccountPublicKey` call it from series step 6 (section 6.7).
 - The five KAGEMUSHA exports take the 32-byte key, and each runs the section
   6.5 checks itself; open finish and Spartan authorize also refuse a key other
   than the one their pending challenge retained. The section 6.5 objects and
@@ -4227,6 +4276,14 @@ list hold the evidence.
     off-chain signing keys and large policies included.
   - Blocks: the flip's quote route and the SDKs that send `FeeQuoteRequest`.
   - Meanwhile: the series; before the flip a quote bills no witness.
+- **Item 38, where the adoption code lives from the flip to adoption.**
+  - Options: (a) the flip commit moves it into the fenced adoption import
+    crate; (b) the flip deletes it and the adoption release recreates it from
+    the module as of `add50b9816`.
+  - Ruling: (a), by the coordinator (2026-12-11), in effect unless the owner
+    decides otherwise.
+  - Blocks: the flip commit's data-model deletions.
+  - Meanwhile: the code stays in the data model until the flip.
 
 Open work and evidence that need no owner decision: items 7 (SCCP workstream),
 10 (Norito frame vectors), 13 (access to the claim application, adoption
@@ -4859,6 +4916,28 @@ The open items in detail:
     controller cannot differ. The field enters the wire at the flip, with the
     basis it serves; SDKs that send `FeeQuoteRequest` add it then (no SDK was
     found to estimate the bytes itself).
+38. Where the adoption code lives from the flip to Minamoto's adoption (found by
+    the flip lane). The flip deletes the data model's `account/adoption_rekey`
+    module (with `sora2_claim`, its `remark_v1` parser, and `stores`), the
+    retired-layout decoder it uses and `tests/account_rekey_vectors.rs`; until
+    this ruling no file or crate was named to receive them, and none existed.
+    Options: (a) the flip commit moves the code into the adoption import crate,
+    which the Minamoto lane creates and names: self-contained, with its own
+    `predecessor_…` decoder over bytes, the claim path and the re-keying vectors
+    test, and depended on by no node, Torii route, SDK or other workspace crate.
+    The tested code never leaves the repository before adoption. Taira's
+    fresh-genesis candidate then builds from a workspace that carries a crate no
+    Taira binary links, so no Taira component can reach a retired layout through
+    it, and the history guard sees only `predecessor_…` names there. (b) the
+    flip deletes the code, and the adoption release recreates it from the module
+    as of `add50b9816`. Taira's candidate then carries no adoption code, but the
+    code is untested from the flip until it is recreated, and the recreation
+    must be checked against the re-keying vectors again. Ruling (coordinator,
+    2026-12-11), in effect unless the owner decides otherwise: (a). Under either
+    option the code is deleted after adoption, as `AGENTS.md` requires. The
+    claim path's version 1 parser, which the claim path needs until the version
+    1 issuance end, then lives outside this repository unless the owner amends
+    `AGENTS.md` (section 9.3.6).
 
 ## Appendix A. Reference algorithm
 
