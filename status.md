@@ -283,8 +283,10 @@ SoraFS selection; the binary each unit runs awaits the deployment owner's confir
 Units 1-3 keep SoraFS data on `/data`. Stopping one unit takes the others' network time
 unhealthy and blocks writes for about 25 minutes. Idle chains create no empty blocks.
 On 2026-12-09 the owner approved a fresh genesis for Taira at the
-[account ID commitment](specs/account_id_commitment.md) cutover, which is not yet implemented;
-this chain's history will then be kept only as evidence.
+[account ID commitment](specs/account_id_commitment.md) cutover; this chain's history will
+then be kept only as evidence. Series step 1, the transaction witness (`bab0e101d3`), has
+landed. Unit 1b, the local-refusal units, steps 2 to 6, the flip and regeneration remain,
+and no series commit is deployable to this chain.
 
 Its World held 122,025 entries at height 12563. Complete-World reads and proofs carry every
 entry, so `MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1` is now 262,144. Nodes and readers built before
