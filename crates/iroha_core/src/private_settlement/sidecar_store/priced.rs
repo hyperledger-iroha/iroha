@@ -21,18 +21,23 @@
 //! A new shared object must fit the store's new-record envelope
 //! ([`PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1`], 11 MiB): an
 //! APX1 wire of at most `PRIVATE_SWAP_MAX_PROOF_BYTES_V1` (8 MiB) and both
-//! leg statements do. Priced records are charged against the configured
-//! record count and byte total together with the ordinary records.
+//! leg statements do. Ordinary and priced custody share one record count and
+//! byte total: both admission paths apply the store's single capacity check,
+//! which counts the ordinary records, the uploads admitted but not yet
+//! written, the priced records and the growth reserve of every live or
+//! pending ordinary record.
 //!
-//! A priced leg is refused while a live priced leg (not past its expiry) or
-//! a staged ordinary leg holds its parent head, a nullifier or an output
-//! commitment of the same note pool.
+//! Staged legs of both kinds hold their parent head, nullifiers and output
+//! commitments against each other within a note pool. A priced leg is refused
+//! while a live priced leg (not past its expiry) or a staged ordinary leg
+//! holds one of its keys; an ordinary leg is refused while a priced leg that
+//! has not expired at the staging height holds one of its keys. Both indexes
+//! are rebuilt at open, so the checks hold across a restart.
 //!
 //! TODO: an inventory kind for certified priced custody; per-sponsor quota
-//! charging with independent retention pins; ordinary admission and staging
-//! that count priced bytes and consult live priced reservations; prune of
-//! terminal and unreferenced priced objects; the priced Commit vote, Prepare-QC
-//! handoff and peer repair reading these records.
+//! charging with independent retention pins; prune of terminal and
+//! unreferenced priced objects; the priced Commit vote, Prepare-QC handoff and
+//! peer repair reading these records.
 
 use std::collections::BTreeMap;
 
@@ -43,11 +48,15 @@ use super::{
     PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1, PrivateDirectory,
     PrivateSettlementFileSidecarStoreV1, PrivateSettlementReservationKeysV1,
     PrivateSettlementSidecarStoreErrorV1 as Error, PublishMode, SIDECAR_RECORD_EXTENSION_V1,
-    SidecarStoreStateV1, ensure_healthy_v1, ensure_reservations_available_v1,
-    parse_sidecar_file_name_v1, read_private_journal_bytes_v1, sidecar_file_name_v1,
-    validate_sidecar_target_v1, validate_sidecar_writer_v1,
+    SidecarStoreStateV1, SidecarUsageV1, ensure_healthy_v1, ensure_reservations_available_v1,
+    ensure_store_capacity_v1, parse_sidecar_file_name_v1, pending_usage_v1,
+    read_private_journal_bytes_v1, sidecar_file_name_v1, validate_sidecar_target_v1,
+    validate_sidecar_writer_v1,
 };
-use crate::private_swap::committee::{PricedSharedEvidenceV1, PricedVerifiedLegV1};
+use crate::{
+    private_settlement::state::ValidatedPrivateSettlementLegV1,
+    private_swap::committee::{PricedSharedEvidenceV1, PricedVerifiedLegV1},
+};
 
 /// Root child holding every priced record.
 pub(super) const PRICED_DIRECTORY_V1: &str = ".priced";
@@ -99,8 +108,49 @@ pub(super) struct PricedCustodyIndexV1 {
 }
 
 impl PricedCustodyIndexV1 {
-    fn record_count(&self) -> usize {
-        self.staged.len() + self.shared.len()
+    /// Records and canonical bytes of every priced record.
+    pub(super) fn usage(&self) -> SidecarUsageV1 {
+        SidecarUsageV1 {
+            records: self.staged.len() + self.shared.len(),
+            bytes: self.canonical_bytes,
+        }
+    }
+
+    /// Whether a staged priced leg whose Prepare body has not expired at
+    /// `height` holds the parent head, a nullifier or an output commitment of
+    /// the ordinary leg `ordinary` in the same note pool.
+    ///
+    /// One pass over the staged priced legs under the store lock, without
+    /// allocation; an index without staged legs answers at once.
+    pub(super) fn holds_any_live_v1(
+        &self,
+        ordinary: &ValidatedPrivateSettlementLegV1,
+        height: u64,
+    ) -> bool {
+        if self.staged.is_empty() {
+            return false;
+        }
+        let route = ordinary.delta().route;
+        let pool_id = ordinary.pool_id();
+        let parent = ordinary.parent_head();
+        let (nullifiers, output_commitments) =
+            (ordinary.nullifiers(), ordinary.output_commitments());
+        self.staged
+            .values()
+            .filter(|staged| staged.prepare_body().expiry_height >= height)
+            .any(|staged| {
+                let keys = staged.keys();
+                (keys.route, keys.pool_id) == (route, pool_id)
+                    && ((keys.parent_epoch, keys.parent_root) == parent
+                        || keys
+                            .nullifiers
+                            .iter()
+                            .any(|nullifier| nullifiers.contains(nullifier))
+                        || keys
+                            .output_commitments
+                            .iter()
+                            .any(|commitment| output_commitments.contains(commitment)))
+            })
     }
 }
 
@@ -266,9 +316,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ///
     /// Returns [`Error::Conflict`] when another result is staged for the leg
     /// or a live priced leg or a staged ordinary leg holds one of its keys,
-    /// [`Error::CapacityExceeded`] beyond the envelope or the configured
-    /// bounds, [`Error::InvalidSidecar`] for evidence that is not the leg's,
-    /// and a storage error otherwise.
+    /// [`Error::CapacityExceeded`] beyond the envelope or the store's shared
+    /// record count and byte total, [`Error::InvalidSidecar`] for evidence
+    /// that is not the leg's, and a storage error otherwise.
     pub(crate) fn stage_priced_prepare_v1(
         &self,
         shared: &PricedSharedEvidenceV1,
@@ -309,19 +359,13 @@ impl PrivateSettlementFileSidecarStoreV1 {
             } else {
                 0
             };
-        let added_records = 1 + usize::from(new_shared);
-        let total_bytes = state
-            .canonical_bytes
-            .checked_add(state.priced.canonical_bytes)
-            .and_then(|total| total.checked_add(added_bytes))
-            .ok_or(Error::CapacityExceeded)?;
-        let total_records = state.index.len()
-            + state.provisional_index.len()
-            + state.priced.record_count()
-            + added_records;
-        if total_bytes > self.config.max_total_bytes || total_records > self.config.max_records {
-            return Err(Error::CapacityExceeded);
-        }
+        let added = SidecarUsageV1 {
+            records: 1 + usize::from(new_shared),
+            bytes: added_bytes,
+        };
+        // Priced records never grow, so they add no growth reserve; the
+        // ordinary records, pending uploads and their reserves still count.
+        ensure_store_capacity_v1(state, self.config, pending_usage_v1(state)?, added, 0)?;
 
         // Any error from here on requires a fresh scan at the next open.
         state.poisoned = true;
@@ -442,6 +486,13 @@ pub(crate) mod tests {
         })
         .expect("encode the shared record")
         .len()
+    }
+
+    /// The canonical length of the staged record of `verified`.
+    pub(crate) fn priced_staged_record_len_v1(verified: &PricedVerifiedLegV1) -> usize {
+        encode_priced_staged_record_v1(verified)
+            .expect("encode the staged record")
+            .len()
     }
 
     /// Whether the store's envelope admits the shared record of `evidence`.

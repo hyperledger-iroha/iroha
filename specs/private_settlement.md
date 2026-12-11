@@ -2165,6 +2165,17 @@ admitted maximum plus their 1 MiB reserves need exactly 3 GiB, and 32 such
 records fit the 384 MiB sponsor byte quota. Grown live records can lower the
 number of new records that fit (see the growth reserve above).
 
+A member's priced committee records (`specs/private_swap.md`: the shared
+evidence object and the staged result of its own priced leg) count against
+`sidecar_max_records` and `sidecar_max_total_bytes` together with the ordinary
+records. Ordinary admission and priced staging apply the same check, which
+also counts uploads admitted but not yet written and the growth reserve of
+every live ordinary record; a priced record is written once and takes no
+reserve, and is not yet charged to a sponsor quota (TODO). A staged leg of
+either kind holds its parent head, nullifiers and output commitments against
+the other kind in the same note pool; a priced leg holds them only while its
+Prepare body has not expired.
+
 Request load per validator follows from the SDK fan-out: one pass of a phase
 sends at most one request per leg to each of the leg's four committee
 validators and runs at most four legs at once
