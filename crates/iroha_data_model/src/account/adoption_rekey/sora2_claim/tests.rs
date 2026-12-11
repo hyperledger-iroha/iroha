@@ -7,7 +7,7 @@ use super::*;
 use crate::account::{
     AccountController,
     adoption_rekey::{
-        retired_controller, retired_literal,
+        commitment_of_controller, retired_controller, retired_literal,
         tests::{SORA, bytes, list, nested, rekey_with_derived, text, vectors},
     },
 };
@@ -500,7 +500,7 @@ fn multisig_and_protocol_recipients_follow_the_spec_rule() {
             }) => {
                 assert_eq!(id.class(), AccountClass::Multisig, "{case}");
                 assert_eq!(
-                    AccountController::Multisig(policy).commitment_id_bytes(),
+                    commitment_of_controller(&AccountController::Multisig(policy)),
                     Ok(id),
                     "{case}"
                 );
@@ -569,4 +569,204 @@ fn multisig_and_protocol_recipients_follow_the_spec_rule() {
             Err(RecipientReview::ProtocolAccount)
         ));
     }
+}
+
+fn burn(hash: &str, block: u64, version: u64, recipient: &str) -> BurnRemark {
+    BurnRemark {
+        sora2_tx_hash: hash.to_owned(),
+        sora2_block: block,
+        amount: Numeric::from(block),
+        version,
+        recipient: recipient.to_owned(),
+    }
+}
+
+/// A distinct 64-digit hash for burn `index`.
+fn nth_hash(index: usize) -> String {
+    format!("0x{index:064x}")
+}
+
+/// The unpaid version 1 recipients of every vector map, in the recipient
+/// table, to the commitment of the controller their retired literal carries:
+/// the section 3 function, never an `AccountId`.
+#[test]
+fn the_recipient_table_maps_unpaid_version_1_recipients_to_their_commitments() {
+    let root = vectors();
+    let rekey = rekey_with_derived(&root);
+    let positives = list(&root, "positive");
+    let burns: Vec<BurnRemark> = positives
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            burn(
+                &nth_hash(index + 1),
+                1_000 + index as u64,
+                1,
+                nested(entry, "retired_i105", "sora"),
+            )
+        })
+        .collect();
+    let table = recipient_table(&burns, &ConsumedBurns::default(), &rekey);
+    assert_eq!(table.len(), positives.len());
+    for (entry, row) in positives.iter().zip(&table) {
+        let case = text(entry, "case_id");
+        assert!(!row.consumed, "{case}");
+        let paid = row.payable().unwrap_or_else(|| panic!("{case}: {row:?}"));
+        let retired = bytes(entry, "retired_id_hex");
+        assert_eq!(paid.retired.as_deref(), Some(retired.as_slice()), "{case}");
+        let controller = retired_controller(&retired).expect(case);
+        assert_eq!(
+            commitment_of_controller(&controller),
+            Ok(paid.recipient.id()),
+            "{case}"
+        );
+        assert_eq!(
+            hex::encode(paid.recipient.id().as_bytes()),
+            text(entry, "new_id_hex"),
+            "{case}"
+        );
+    }
+    // The order is the table's own, not the input's.
+    let mut reversed = burns.clone();
+    reversed.reverse();
+    let again = recipient_table(&reversed, &ConsumedBurns::default(), &rekey);
+    let ids = |rows: &[RecipientTableEntry]| -> Vec<(u64, Option<AccountIdBytes>)> {
+        rows.iter()
+            .map(|row| {
+                (
+                    row.burn.sora2_block,
+                    row.payable().map(|paid| paid.recipient.id()),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(ids(&again), ids(&table));
+}
+
+/// A consumed burn is marked consumed and never payable, before and after
+/// re-keying, under any spelling of its hash and whatever recipient its
+/// remark or a later claim names.
+#[test]
+fn the_recipient_table_never_pays_a_consumed_burn() {
+    let root = vectors();
+    let rekey = rekey_with_derived(&root);
+    let positives = list(&root, "positive");
+    let first = &positives[0];
+    let other = &positives[3];
+    let consumed = ConsumedBurns::at_checkpoint(
+        &[committed(
+            7,
+            true,
+            &format!("0x{}", HASH_HEX.to_ascii_uppercase()),
+            first,
+        )],
+        10,
+    );
+    let carried = consumed.carry(&rekey).expect("maps");
+    let burns = [
+        burn(HASH_HEX, 5, 1, nested(first, "retired_i105", "sora")),
+        burn(OTHER_HEX, 6, 1, nested(other, "retired_i105", "sora")),
+    ];
+    for set in [&consumed, &carried] {
+        let table = recipient_table(&burns, set, &rekey);
+        let spent = table
+            .iter()
+            .find(|row| row.burn.sora2_tx_hash == HASH_HEX)
+            .expect("the consumed burn is listed");
+        assert!(spent.consumed);
+        assert!(spent.payable().is_none());
+        // Its resolution still shows the account it maps to.
+        assert_eq!(
+            spent
+                .resolution
+                .as_ref()
+                .map(|paid| paid.recipient.id())
+                .ok(),
+            Some(rekey.rekey(&bytes(first, "retired_id_hex")).expect("maps"))
+        );
+        let open = table
+            .iter()
+            .find(|row| row.burn.sora2_tx_hash == OTHER_HEX)
+            .expect("the open burn is listed");
+        assert!(!open.consumed);
+        assert!(open.payable().is_some());
+
+        for recipient in [
+            (
+                ClaimRemarkVersion::V1,
+                nested(first, "retired_i105", "sora"),
+            ),
+            (
+                ClaimRemarkVersion::V1,
+                nested(other, "retired_i105", "sora"),
+            ),
+            (ClaimRemarkVersion::V2, nested(first, "new_i105", "sora")),
+            (ClaimRemarkVersion::V2, nested(other, "new_i105", "sora")),
+        ] {
+            for spelling in [HASH_HEX.to_owned(), format!(" 0x{HASH_HEX}")] {
+                assert!(matches!(
+                    decide_claim(&request(&spelling, recipient.0, recipient.1), set, &rekey),
+                    ClaimDecision::Refuse(ClaimRefusal::AlreadyClaimed)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_recipient_table_lists_what_it_cannot_pay() {
+    let root = vectors();
+    let rekey = rekey_with_derived(&root);
+    let positive = nested(&list(&root, "positive")[0], "retired_i105", "sora");
+    let derived = nested(&list(&root, "derived")[0], "retired_i105", "sora");
+    let burns = [
+        burn(&nth_hash(1), 1, 1, positive),
+        burn(&nth_hash(1), 1, 1, positive),
+        burn(&nth_hash(2), 2, 3, positive),
+        burn(&format!("0X{}", &nth_hash(3)[2..]), 3, 1, positive),
+        burn(&nth_hash(4), 4, 1, derived),
+        burn(&nth_hash(5), 5, 1, "garbage"),
+        burn(&nth_hash(6), 6, 2, positive),
+    ];
+    let table = recipient_table(&burns, &ConsumedBurns::default(), &rekey);
+    assert_eq!(table.len(), burns.len());
+    let reason = |block: u64| -> Vec<String> {
+        table
+            .iter()
+            .filter(|row| row.burn.sora2_block == block)
+            .map(|row| match &row.resolution {
+                Ok(_) => "pay".to_owned(),
+                Err(TableReview::SeveralBurns(count)) => format!("several {count}"),
+                Err(TableReview::UnknownVersion(version)) => format!("version {version}"),
+                Err(TableReview::NotAClaimHash) => "hash".to_owned(),
+                Err(TableReview::Recipient(RecipientReview::DerivedAccount { .. })) => {
+                    "derived".to_owned()
+                }
+                Err(TableReview::Recipient(RecipientReview::RetiredLiteral(_))) => {
+                    "retired literal".to_owned()
+                }
+                Err(TableReview::Recipient(RecipientReview::CommitmentLiteral(_))) => {
+                    "commitment literal".to_owned()
+                }
+                Err(other) => format!("{other}"),
+            })
+            .collect()
+    };
+    assert_eq!(reason(1), ["several 2", "several 2"]);
+    assert_eq!(reason(2), ["version 3"]);
+    assert_eq!(reason(3), ["hash"]);
+    assert_eq!(reason(4), ["derived"]);
+    assert_eq!(reason(5), ["retired literal"]);
+    // A version 2 remark is read with the commitment parser only.
+    assert_eq!(reason(6), ["commitment literal"]);
+    assert!(table.iter().all(|row| row.payable().is_none()));
+    assert!(table[0].sora2_tx_hash.is_some());
+    assert!(
+        table
+            .iter()
+            .find(|row| row.burn.sora2_block == 3)
+            .expect("listed")
+            .sora2_tx_hash
+            .is_none()
+    );
 }

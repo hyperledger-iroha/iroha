@@ -36,7 +36,10 @@ use thiserror::Error;
 
 use super::{
     AccountAddress, AccountAddressError, AccountController,
-    commitment::{ACCOUNT_ID_LEN, AccountClass, AccountIdBytes, commitment_digest},
+    commitment::{
+        ACCOUNT_ID_LEN, AccountClass, AccountIdBytes, CommitmentInputError, CommitmentMember,
+        commitment_digest,
+    },
     curve::CurveId,
     protocol_domains::{self, ProtocolDomain},
 };
@@ -136,8 +139,9 @@ impl RetiredRefusalCategory {
 /// predecessor did; the bytes must be its canonical encoding. The result is
 /// `header · curve · BLAKE2b-384(header · retired[1..])`, which is the
 /// commitment of the decoded controller, because section 3.2's preimages are
-/// the retired controller payloads. Reads no State. An old ID of the derived
-/// table `D` maps through [`AdoptionRekey::rekey`] instead.
+/// the retired controller payloads; it is cross-checked against
+/// [`commitment_of_controller`]. Reads no State. An old ID of the derived table
+/// `D` maps through [`AdoptionRekey::rekey`] instead.
 ///
 /// # Errors
 ///
@@ -166,9 +170,46 @@ pub fn rekey_controller_id(retired: &[u8]) -> Result<AccountIdBytes, AccountAddr
         AccountIdBytes::parse(&id).map_err(|_| AccountAddressError::UnsupportedAddressFormat)?;
     // The canonical encoding above makes the two equal; a difference would mean
     // the retired payload is not the section 3.2 preimage of its controller.
-    match controller.commitment_id_bytes() {
+    match commitment_of_controller(&controller) {
         Ok(committed) if committed == new_id => Ok(new_id),
         _ => Err(AccountAddressError::UnsupportedAddressFormat),
+    }
+}
+
+/// The commitment ID of a controller, computed with the section 2 and 3
+/// constructors themselves: [`AccountIdBytes::single_key`] over the key's
+/// algorithm and payload, or [`AccountIdBytes::multisig`] over the policy's
+/// version, threshold and members in their stored order.
+///
+/// This is the ID that `AccountId::new` and `AccountId::new_multisig` give
+/// after the flip, and the one a wallet computes from the keys it holds. It
+/// never goes through `AccountId`, which embeds its controller until the
+/// flip, so the result is the same before and after it.
+///
+/// # Errors
+///
+/// [`CommitmentInputError`] when the controller breaks a shape rule of section
+/// 3.2 (a key longer than 65,535 bytes, a policy without members or out of
+/// canonical order). A controller the retired decoder accepted never does.
+pub fn commitment_of_controller(
+    controller: &AccountController,
+) -> Result<AccountIdBytes, CommitmentInputError> {
+    match controller {
+        AccountController::Single(key) => {
+            let (algorithm, payload) = key.to_bytes();
+            AccountIdBytes::single_key(algorithm, payload)
+        }
+        AccountController::Multisig(policy) => {
+            let members: Vec<CommitmentMember<'_>> = policy
+                .members()
+                .iter()
+                .map(|member| {
+                    let (algorithm, payload) = member.public_key().to_bytes();
+                    CommitmentMember::new(algorithm, payload, member.weight())
+                })
+                .collect();
+            AccountIdBytes::multisig(policy.version(), policy.threshold(), &members)
+        }
     }
 }
 

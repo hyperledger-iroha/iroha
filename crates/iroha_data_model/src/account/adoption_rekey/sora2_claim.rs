@@ -488,3 +488,129 @@ pub fn decide_claim(
         Err(review) => ClaimDecision::ReviewRecipient(review),
     }
 }
+
+/// One burn as SORA 2's history gives it: its transaction, block and amount,
+/// and its remark's `version` and `recipient` as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BurnRemark {
+    /// The SORA 2 transaction hash as the history spells it.
+    pub sora2_tx_hash: String,
+    /// The SORA 2 block.
+    pub sora2_block: u64,
+    /// The burned amount.
+    pub amount: Numeric,
+    /// The remark's `version` integer.
+    pub version: u64,
+    /// The remark's `recipient`.
+    pub recipient: String,
+}
+
+/// Why a recipient-table entry is not paid automatically.
+#[derive(Clone, Debug, Error)]
+pub enum TableReview {
+    /// The transaction hash is not one the executor accepts as a claim.
+    #[error("the SORA 2 transaction hash is not one the executor accepts")]
+    NotAClaimHash,
+    /// The SORA 2 transaction holds several burns, and a claim names only the
+    /// transaction.
+    #[error("the SORA 2 transaction holds {0} burns")]
+    SeveralBurns(usize),
+    /// No recipient parser exists for the remark's version.
+    #[error("remark version {0} has no recipient parser")]
+    UnknownVersion(u64),
+    /// The recipient goes to review.
+    #[error(transparent)]
+    Recipient(#[from] RecipientReview),
+}
+
+/// One entry of the recipient table (section 9.3.5, plan step 4).
+#[derive(Clone, Debug)]
+pub struct RecipientTableEntry {
+    /// The normalized SORA 2 transaction hash; `None` when the executor would
+    /// not accept the spelling.
+    pub sora2_tx_hash: Option<Sora2TxHash>,
+    /// The burn and its remark, with the old recipient as written.
+    pub burn: BurnRemark,
+    /// The new recipient, or the reason for review.
+    pub resolution: Result<ResolvedRecipient, TableReview>,
+    /// Whether the burn is consumed.
+    pub consumed: bool,
+}
+
+impl RecipientTableEntry {
+    /// The recipient to pay: an unconsumed burn whose recipient resolves.
+    #[must_use]
+    pub fn payable(&self) -> Option<&ResolvedRecipient> {
+        if self.consumed {
+            return None;
+        }
+        self.resolution.as_ref().ok()
+    }
+}
+
+/// The recipient table over every burn remark (section 9.3.5, plan step 4),
+/// in a deterministic order: SORA 2 block, normalized hash, version,
+/// recipient, amount, then the hash as written. The input order does not
+/// matter.
+///
+/// Each entry is resolved as [`decide_claim`] resolves a claim, except that a
+/// consumed burn keeps its resolution and is marked consumed instead of being
+/// refused, so the table shows what a consumed burn was paid to and never
+/// pays it again ([`RecipientTableEntry::payable`]).
+#[must_use]
+pub fn recipient_table(
+    burns: &[BurnRemark],
+    consumed: &ConsumedBurns,
+    rekey: &AdoptionRekey,
+) -> Vec<RecipientTableEntry> {
+    let hashes: Vec<Option<Sora2TxHash>> = burns
+        .iter()
+        .map(|burn| Sora2TxHash::normalize(&burn.sora2_tx_hash))
+        .collect();
+    let mut burns_per_hash: BTreeMap<Sora2TxHash, usize> = BTreeMap::new();
+    for hash in hashes.iter().flatten() {
+        *burns_per_hash.entry(*hash).or_default() += 1;
+    }
+    let mut table: Vec<RecipientTableEntry> = burns
+        .iter()
+        .zip(hashes)
+        .map(|(burn, hash)| {
+            let resolution = match hash {
+                None => Err(TableReview::NotAClaimHash),
+                Some(hash) => match burns_per_hash[&hash] {
+                    1 => match ClaimRemarkVersion::from_number(burn.version) {
+                        None => Err(TableReview::UnknownVersion(burn.version)),
+                        Some(version) => resolve_recipient(version, &burn.recipient, rekey)
+                            .map_err(TableReview::Recipient),
+                    },
+                    several => Err(TableReview::SeveralBurns(several)),
+                },
+            };
+            RecipientTableEntry {
+                consumed: hash.is_some_and(|hash| consumed.contains(&hash)),
+                sora2_tx_hash: hash,
+                burn: burn.clone(),
+                resolution,
+            }
+        })
+        .collect();
+    table.sort_by(|left, right| {
+        (
+            left.burn.sora2_block,
+            left.sora2_tx_hash,
+            left.burn.version,
+            &left.burn.recipient,
+            &left.burn.amount,
+            &left.burn.sora2_tx_hash,
+        )
+            .cmp(&(
+                right.burn.sora2_block,
+                right.sora2_tx_hash,
+                right.burn.version,
+                &right.burn.recipient,
+                &right.burn.amount,
+                &right.burn.sora2_tx_hash,
+            ))
+    });
+    table
+}

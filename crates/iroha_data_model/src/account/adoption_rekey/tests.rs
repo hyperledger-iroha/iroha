@@ -114,7 +114,7 @@ fn r_maps_every_positive_vector() {
         // The retired payload is the section 3.2 preimage: the controller it
         // carries commits to the same ID.
         let controller = retired_controller(&retired).expect(case);
-        assert_eq!(controller.commitment_id_bytes(), Ok(rekeyed), "{case}");
+        assert_eq!(commitment_of_controller(&controller), Ok(rekeyed), "{case}");
         let class = match text(entry, "class") {
             "single" => AccountClass::SingleKey,
             "multisig" => AccountClass::Multisig,
@@ -196,6 +196,9 @@ fn derived_accounts_enter_d_first() {
         assert_eq!(domain.owner(), text(entry, "owner"), "{case}");
 
         // The predecessor's derivation is today's `AccountId::protocol`.
+        // TODO(account-id cutover): delete this pre-flip cross-check at the
+        // flip, when `AccountId::protocol` computes the protocol ID; the
+        // fixture's derived key below pins the predecessor derivation.
         let slices: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
         let today = AccountAddress::from_account_id(&AccountId::protocol(domain, &slices))
             .and_then(|address| address.canonical_bytes())
@@ -296,6 +299,8 @@ fn contract_subjects_derive_from_the_hash_to_point_key() {
     .expect("derives");
     let predecessor = PredecessorDerivation::ContractSubject(address.clone());
     let retired = predecessor.retired_id(protocol_domains::CONTRACT_SUBJECT);
+    // TODO(account-id cutover): delete this pre-flip cross-check at the flip,
+    // when `ContractAddress::subject_id` returns the protocol ID.
     assert_eq!(
         AccountAddress::from_account_id(&address.subject_id())
             .and_then(|address| address.canonical_bytes())
@@ -602,9 +607,7 @@ fn r_maps_the_retired_layout_fixture_inputs() {
         let rekeyed =
             rekey_controller_id(&retired).unwrap_or_else(|error| panic!("{case}: {error}"));
         assert_eq!(
-            retired_controller(&retired)
-                .expect(&case)
-                .commitment_id_bytes(),
+            commitment_of_controller(&retired_controller(&retired).expect(&case)),
             Ok(rekeyed),
             "{case}"
         );
@@ -651,4 +654,65 @@ fn refusals_name_their_inputs() {
     }
     .to_string();
     assert!(controller.starts_with("account 0a "), "{controller}");
+}
+
+/// The commitment function the mapping uses is section 3's: each positive
+/// vector's ID is its header and curve, then the digest of the section 3.2
+/// preimage built from the controller, whose length the vector records (and
+/// its bytes, where the vector prints them), whatever `AccountId` embeds
+/// before the flip.
+#[test]
+fn commitment_of_controller_is_the_section_3_commitment() {
+    use crate::account::commitment::{multisig_preimage, single_key_preimage};
+
+    let root = vectors();
+    let mut printed = 0;
+    for entry in list(&root, "positive") {
+        let case = text(entry, "case_id");
+        let retired = bytes(entry, "retired_id_hex");
+        let controller = retired_controller(&retired).expect(case);
+        let committed = commitment_of_controller(&controller).expect(case);
+        assert_eq!(committed, new_id(entry), "{case}");
+        let preimage = match &controller {
+            AccountController::Single(key) => {
+                let (algorithm, payload) = key.to_bytes();
+                assert_eq!(
+                    AccountIdBytes::single_key(algorithm, payload),
+                    Ok(committed),
+                    "{case}"
+                );
+                assert_eq!(committed.class(), AccountClass::SingleKey, "{case}");
+                single_key_preimage(algorithm, payload).expect(case)
+            }
+            AccountController::Multisig(policy) => {
+                assert_eq!(committed.class(), AccountClass::Multisig, "{case}");
+                assert_eq!(committed.as_bytes()[1], 0, "{case}");
+                let members: Vec<CommitmentMember<'_>> = policy
+                    .members()
+                    .iter()
+                    .map(|member| {
+                        let (algorithm, payload) = member.public_key().to_bytes();
+                        CommitmentMember::new(algorithm, payload, member.weight())
+                    })
+                    .collect();
+                multisig_preimage(policy.version(), policy.threshold(), &members).expect(case)
+            }
+        };
+        assert_eq!(committed.as_bytes()[0], preimage[0], "{case}");
+        assert_eq!(
+            committed.as_bytes()[2..],
+            commitment_digest(&preimage),
+            "{case}"
+        );
+        let recorded_len = entry
+            .get("preimage_len")
+            .and_then(Value::as_u64)
+            .expect("`preimage_len`");
+        assert_eq!(preimage.len() as u64, recorded_len, "{case}");
+        if entry.get("preimage_hex").and_then(Value::as_str).is_some() {
+            assert_eq!(preimage, bytes(entry, "preimage_hex"), "{case}");
+            printed += 1;
+        }
+    }
+    assert_eq!(printed, 18);
 }
