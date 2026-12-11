@@ -43,6 +43,8 @@ export class AtomicPrivateSettlementIdentifierV1 {
 
 /** Native cryptographic verifier required for restricted settlement responses. */
 export interface AtomicPrivateSettlementNativeVerifierV1 {
+  /** Exact purpose-domain bytes that begin every approval signing preimage. */
+  readonly privateSettlementAuditApprovalSignatureDomainV1: () => Uint8Array;
   readonly privateSettlementVerifyCommitteeProofResponseV1: (
     responseJson: Uint8Array,
     expectedNetworkId: Uint8Array,

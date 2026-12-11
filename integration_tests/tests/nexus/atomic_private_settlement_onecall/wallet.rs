@@ -7,12 +7,15 @@
 use super::*;
 use iroha::client::{PrivateSettlementRequest, VerifiedPrivateSettlementOutcome};
 use iroha::workflow::Digest32;
-use iroha_core_privacy::privacy_engines::atomic_private_settlement::AtomicPrivateSettlementAuthorizedWalletLegV1;
+use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
+    AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementReservationInspectionV1,
+};
 use iroha_data_model::nexus::PrivateSettlementProofIntentV1;
 use iroha_private_settlement::{
     FilePrivateSettlementWallet, MAX_PRIVATE_SETTLEMENT_WALLET_BYTES,
     OneCallPrivateSettlementError, PrivateSettlementBusinessTerms,
-    PrivateSettlementRestrictedOpening, PrivateSettlementWallet,
+    PrivateSettlementRestrictedOpening, PrivateSettlementWallet, PrivateSettlementWithdrawal,
+    PrivateSettlementWithdrawalReceipt,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -40,8 +43,12 @@ pub(super) struct OriginalWallet {
     enabled: AtomicBool,
     pub(super) openings: AtomicUsize,
     pub(super) stages: AtomicUsize,
+    pub(super) preflights: AtomicUsize,
     pub(super) reservations_called: AtomicUsize,
     pub(super) reconciliations: AtomicUsize,
+    // Calls into the withdrawal forward, failed ones included (CX1ay section 5). It stays
+    // child-local: no report field, log line or gate input carries it.
+    pub(super) withdrawals: AtomicUsize,
 }
 impl OriginalWallet {
     pub(super) fn open(
@@ -63,8 +70,10 @@ impl OriginalWallet {
             enabled: AtomicBool::new(false),
             openings: AtomicUsize::new(0),
             stages: AtomicUsize::new(0),
+            preflights: AtomicUsize::new(0),
             reservations_called: AtomicUsize::new(0),
             reconciliations: AtomicUsize::new(0),
+            withdrawals: AtomicUsize::new(0),
         })
     }
     pub(super) fn enable_explicit_continuation(&self) {
@@ -140,6 +149,23 @@ impl PrivateSettlementWallet for OriginalWallet {
         self.stages.fetch_add(1, Ordering::SeqCst);
         self.custody.open_policy(intent, ordinal, terms)
     }
+    fn preflight_authorized(
+        &self,
+        round: Digest32,
+        intent: &PrivateSettlementProofIntentV1,
+        ordinal: u8,
+        terms: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        self.preflights.fetch_add(1, Ordering::SeqCst);
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+        self.custody
+            .preflight_authorized(round, intent, ordinal, terms)
+    }
     fn reserve_or_reopen(
         &self,
         round: Digest32,
@@ -166,6 +192,14 @@ impl PrivateSettlementWallet for OriginalWallet {
         PrivateSettlementWallet::reconcile_verified(&self.custody, round, prepared, outcome)?;
         self.reconciliations.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+    fn withdraw_refused(
+        &self,
+        withdrawal: &PrivateSettlementWithdrawal<'_>,
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
+    {
+        self.withdrawals.fetch_add(1, Ordering::SeqCst);
+        PrivateSettlementWallet::withdraw_refused(&self.custody, withdrawal)
     }
 }
 const WALLET_CONTINUATION_INPUT_MAX: usize = 1024 * 1024;
@@ -297,8 +331,10 @@ fn cold_wallet_opening_continuity_child() -> Result<()> {
     ensure!(Hash::new(&material) == input.original_authorization);
     ensure!(wallet.openings.load(Ordering::SeqCst) == 1);
     ensure!(wallet.stages.load(Ordering::SeqCst) == 1);
+    ensure!(wallet.preflights.load(Ordering::SeqCst) == 0);
     ensure!(wallet.reservations_called.load(Ordering::SeqCst) == 1);
     ensure!(wallet.reconciliations.load(Ordering::SeqCst) == 0);
+    ensure!(wallet.withdrawals.load(Ordering::SeqCst) == 0);
     Ok(())
 }
 

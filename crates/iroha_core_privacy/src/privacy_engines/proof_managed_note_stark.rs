@@ -1855,23 +1855,23 @@ fn validate_native_constraints_v1<A: ProofManagedNoteStarkAdapterV1>(
 }
 type NoteLdeColumnsV1<'a> = (&'a [Vec<F>], &'a [Vec<F>], &'a [Vec<F>]);
 
-/// Each candidate uses fresh source bytes whitened by a settlement-specific
+/// Each candidate uses fresh source bytes whitened by a profile-specific
 /// stream from a separate secret draw. Even conditioned on that stream, XOR
 /// preserves independent uniform source draws for canonical rejection sampling.
-struct SettlementQuotientMaskRngV1<'a, R> {
+struct NoteQuotientMaskRngV1<'a, R> {
     source: &'a mut R,
     stream: shake::Shake256Reader,
 }
 
-impl<'a, R: TryRng> SettlementQuotientMaskRngV1<'a, R> {
-    fn new(source: &'a mut R) -> Result<Self, ProofManagedNoteStarkErrorV1> {
+impl<'a, R: TryRng> NoteQuotientMaskRngV1<'a, R> {
+    fn new(source: &'a mut R, domain: &[u8]) -> Result<Self, ProofManagedNoteStarkErrorV1> {
         use shake::{ExtendableOutput, Shake256, Update};
         let mut seed = zeroize::Zeroizing::new([0_u8; 64]);
         source
             .try_fill_bytes(seed.as_mut())
             .map_err(|_| ProofManagedNoteStarkErrorV1::Randomness)?;
         let mut state = Shake256::default();
-        state.update(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
+        state.update(domain);
         state.update(seed.as_slice());
         Ok(Self {
             source,
@@ -1880,7 +1880,7 @@ impl<'a, R: TryRng> SettlementQuotientMaskRngV1<'a, R> {
     }
 }
 
-impl<R: TryRng> TryRng for SettlementQuotientMaskRngV1<'_, R> {
+impl<R: TryRng> TryRng for NoteQuotientMaskRngV1<'_, R> {
     type Error = R::Error;
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         let mut bytes = [0_u8; 4];
@@ -2018,13 +2018,13 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
         .try_reserve_exact(lanes.len())
         .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
     let parameters = prepared.protocol.parameters;
-    if parameters.masked_note_quotient_v1() {
+    if let Some(domain) = parameters.quotient_mask_domain {
         let geometry = super::composition_masking::QuotientChunkGeometryV1::new_v1(
             &prepared.layout,
             parameters,
         )
         .map_err(map_aggregate_error_v1)?;
-        let mut mask_rng = SettlementQuotientMaskRngV1::new(rng)?;
+        let mut mask_rng = NoteQuotientMaskRngV1::new(rng, domain)?;
         for lane in lanes.iter_mut() {
             compositions.push(
                 geometry
@@ -2648,6 +2648,41 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
     }
     result
 }
+/// Class of an opened-row residue failure, as the aggregate callback reports it.
+///
+/// Classification only: every failure stays a failure. `map_aggregate_error_v1`
+/// maps the returned value back, so a failed allocation stays `Resource`, a
+/// broken local invariant `Internal` and a broken profile `InvalidProfile`.
+/// In `all_constraint_residues_v1` and the compiled adapters these three come
+/// from allocation and from the compiled profile, never from opened values.
+/// Every other failure stays a constraint opening that the proof does not
+/// satisfy, as before.
+fn opened_row_residue_error_v1(
+    error: ProofManagedNoteStarkErrorV1,
+) -> aggregate::AggregateStarkErrorV1 {
+    match error {
+        ProofManagedNoteStarkErrorV1::Resource => {
+            aggregate::AggregateStarkErrorV1::AllocationFailure
+        }
+        ProofManagedNoteStarkErrorV1::Internal => {
+            aggregate::AggregateStarkErrorV1::InternalInvariant
+        }
+        ProofManagedNoteStarkErrorV1::InvalidProfile => {
+            aggregate::AggregateStarkErrorV1::InvalidLayout
+        }
+        ProofManagedNoteStarkErrorV1::InvalidTrace
+        | ProofManagedNoteStarkErrorV1::Copy
+        | ProofManagedNoteStarkErrorV1::Constraint
+        | ProofManagedNoteStarkErrorV1::ProofWire
+        | ProofManagedNoteStarkErrorV1::TraceOpening
+        | ProofManagedNoteStarkErrorV1::Composition
+        | ProofManagedNoteStarkErrorV1::Fri
+        | ProofManagedNoteStarkErrorV1::Transcript
+        | ProofManagedNoteStarkErrorV1::Randomness => {
+            aggregate::AggregateStarkErrorV1::ConstraintOpening
+        }
+    }
+}
 struct NoteOpenedRowEvaluatorV1<'a, A: ProofManagedNoteStarkAdapterV1> {
     adapter: &'a A,
     prepared: &'a PreparedNoteProfileV1,
@@ -2689,7 +2724,7 @@ impl<A: ProofManagedNoteStarkAdapterV1> AggregateOpenedRowEvaluatorV1
             self.copy_challenges,
             self.profile_challenges,
         )
-        .map_err(|_| aggregate::AggregateStarkErrorV1::ConstraintOpening)?;
+        .map_err(opened_row_residue_error_v1)?;
         let x = F(GOLDILOCKS_GENERATOR_V1).mul(self.lde_root.pow(query_index as u128));
         let inverse_vanishing = x
             .pow(self.prepared.trace_size as u128)
@@ -2889,6 +2924,20 @@ fn verify_deep_point_relation_v1<A: ProofManagedNoteStarkAdapterV1>(
         }
     }
     Ok(())
+}
+/// Exact canonical wire length of every proof of one adapter's profile.
+///
+/// The encoder pads to this length and the decoder refuses any other length,
+/// so it depends only on the profile parameters and trace layout.
+pub(crate) fn proof_managed_note_stark_wire_bytes_v1<A: ProofManagedNoteStarkAdapterV1>(
+    adapter: &A,
+) -> Result<usize, ProofManagedNoteStarkErrorV1> {
+    let prepared = prepare_note_profile_with_fixed_v1(adapter, false)?;
+    aggregate::maximum_encoded_proof_with_deep_bytes_v1(
+        prepared.protocol.parameters,
+        &prepared.layout,
+    )
+    .map_err(map_aggregate_error_v1)
 }
 /// Verify the exact canonical proof wire against one statement-derived adapter.
 pub fn verify_proof_managed_note_stark_v1<A: ProofManagedNoteStarkAdapterV1>(
@@ -3635,6 +3684,7 @@ mod tests {
     fn mock_parameters_v1() -> aggregate::AggregateStarkParametersV1 {
         aggregate::AggregateStarkParametersV1 {
             proof_magic: *b"PMN1",
+            quotient_mask_domain: None,
             proof_version: 1,
             fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -4170,7 +4220,11 @@ mod tests {
             power = power.mul(inverse);
         }
         let mut source = ChaCha12Rng::from_seed([0x6d; 32]);
-        let mut rng = SettlementQuotientMaskRngV1::new(&mut source).unwrap();
+        let mut rng = NoteQuotientMaskRngV1::new(
+            &mut source,
+            b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+        )
+        .unwrap();
         for boundary in 1..blocks.len() {
             for term in 0..reserve {
                 let mask = random_goldilocks_fp4_v1(&mut rng).unwrap();
@@ -4370,6 +4424,8 @@ mod tests {
         assert_eq!(run(4, &prepared), serial);
         let mut masked = prepared.clone();
         masked.protocol.parameters.proof_magic = *b"APZ1";
+        masked.protocol.parameters.quotient_mask_domain =
+            Some(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
         let expected = vec![reference_masked_quotient_v1(&serial_lanes[0], &masked)];
         assert_eq!(run(1, &masked), expected);
         assert_eq!(run(4, &masked), expected);
@@ -4494,6 +4550,8 @@ mod tests {
         assert_eq!(subgroup, vec![expected]);
         let mut masked = prepared;
         masked.protocol.parameters.proof_magic = *b"APZ1";
+        masked.protocol.parameters.quotient_mask_domain =
+            Some(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
         let subgroup = composition_lanes_v1(
             &adapter,
             &masked,
@@ -4540,7 +4598,11 @@ mod tests {
         // The test source is deterministic so the purpose string and both word
         // encodings are independently pinned.
         let mut source = MaxValueRng;
-        let mut rng = SettlementQuotientMaskRngV1::new(&mut source).unwrap();
+        let domain =
+            crate::privacy_engines::atomic_private_settlement::stark::SETTLEMENT_PARAMETERS_V1
+                .quotient_mask_domain
+                .expect("APZ1 masks the quotient");
+        let mut rng = NoteQuotientMaskRngV1::new(&mut source, domain).unwrap();
         assert_eq!(rng.try_next_u32().unwrap(), 0x87a2_7ec1);
         assert_eq!(rng.try_next_u64().unwrap(), 0x4f80_ceb4_fbb1_aad6);
         let mut tail = [0_u8; 8];
@@ -5750,6 +5812,16 @@ mod tests {
         }
     }
 
+    /// What a probe does to the one residue evaluation it faults.
+    #[derive(Clone, Copy, Debug)]
+    enum ResidueFaultV1 {
+        /// Return this error, as a failed allocation, a broken invariant or a
+        /// broken profile would.
+        Error(ProofManagedNoteStarkErrorV1),
+        /// Add one to the first profile residue, as an opened row that does not
+        /// satisfy the AIR would.
+        Mismatch,
+    }
     /// Fixture adapter that observes, and can change, the first residue evaluations.
     struct ResidueProbeV1<'a> {
         inner: &'a MockAdapterV1,
@@ -5758,6 +5830,8 @@ mod tests {
         changed_calls: usize,
         /// Power of base column one added to a changed residue; zero adds one.
         added_power: u128,
+        /// The evaluation, counted from zero, that is faulted, and how.
+        fault: Option<(usize, ResidueFaultV1)>,
     }
     impl<'a> ResidueProbeV1<'a> {
         fn new(inner: &'a MockAdapterV1, changed_calls: usize, added_power: u128) -> Self {
@@ -5766,7 +5840,12 @@ mod tests {
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 changed_calls,
                 added_power,
+                fault: None,
             }
+        }
+        fn with_fault(mut self, call: usize, fault: ResidueFaultV1) -> Self {
+            self.fault = Some((call, fault));
+            self
         }
     }
     impl ProofManagedNoteStarkAdapterV1 for ResidueProbeV1<'_> {
@@ -5834,6 +5913,13 @@ mod tests {
             profile_challenges: &Self::ProfileChallenges,
         ) -> Result<Vec<F>, ProofManagedNoteStarkErrorV1> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fault = self
+                .fault
+                .filter(|(faulted, _)| *faulted == call)
+                .map(|(_, fault)| fault);
+            if let Some(ResidueFaultV1::Error(error)) = fault {
+                return Err(error);
+            }
             let mut residues = self.inner.profile_constraint_residues_v1(
                 base_rows,
                 current_aux,
@@ -5844,6 +5930,9 @@ mod tests {
             )?;
             if call < self.changed_calls {
                 residues[0] = residues[0].add(base_rows.0[1].pow(self.added_power));
+            }
+            if let Some(ResidueFaultV1::Mismatch) = fault {
+                residues[0] = residues[0].add(F::ONE);
             }
             Ok(residues)
         }
@@ -5885,6 +5974,53 @@ mod tests {
             verify_proof_managed_note_stark_v1(&overdegree, proof),
             Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
         );
+    }
+    /// The opened-row callback keeps a local fault a local fault. Each fault is
+    /// injected into the adapter's residues of the first and of the last opened
+    /// row, after the DEEP-point relation has passed, so it goes through the
+    /// callback's conversion to an aggregate error and back. A failed
+    /// allocation, a broken invariant and a broken profile reach the caller as
+    /// `Resource`, `Internal` and `InvalidProfile`; the settlement facade maps
+    /// them to `ResourceLimit` and `ProverInvariant`, which sidecar admission
+    /// does not remember. An opened row that does not satisfy the AIR, and a
+    /// row of the wrong shape, stay `Composition`: an invalid proof. The
+    /// verifier keeps no state, so the identical proof verifies right after
+    /// every fault.
+    #[test]
+    fn opened_row_faults_keep_their_class_and_the_same_proof_verifies_after_them() {
+        use ProofManagedNoteStarkErrorV1::{
+            Composition, Internal, InvalidProfile, InvalidTrace, Resource,
+        };
+
+        let (adapter, _, proof) = proof_fixture_v1();
+        let first_row = mock_deep_point_evaluations_v1();
+        let last_row = first_row
+            + PROOF_MANAGED_NOTE_QUERY_COUNT_V1 * PROOF_MANAGED_NOTE_SECURITY_LANES_V1
+            - 1;
+        let cases = [
+            (ResidueFaultV1::Error(Resource), Resource),
+            (ResidueFaultV1::Error(Internal), Internal),
+            (ResidueFaultV1::Error(InvalidProfile), InvalidProfile),
+            (ResidueFaultV1::Error(InvalidTrace), Composition),
+            (ResidueFaultV1::Mismatch, Composition),
+        ];
+        for call in [first_row, last_row] {
+            for (fault, expected) in cases {
+                let faulted = ResidueProbeV1::new(adapter, 0, 0).with_fault(call, fault);
+                assert_eq!(
+                    verify_proof_managed_note_stark_v1(&faulted, proof),
+                    Err(expected),
+                    "{fault:?} at residue evaluation {call}"
+                );
+                assert_eq!(
+                    faulted.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    call + 1,
+                    "verification stops at the faulted opened row"
+                );
+                verify_proof_managed_note_stark_v1(&ResidueProbeV1::new(adapter, 0, 0), proof)
+                    .expect("the identical proof verifies once the fault is gone");
+            }
+        }
     }
     #[test]
     fn deep_point_curve_interpolates_base_field_residues_at_extension_values() {
@@ -5941,3 +6077,7 @@ mod tests {
         assert_eq!(highest_finite_difference_v1(&[]), E::ZERO);
     }
 }
+
+#[cfg(test)]
+#[path = "apz1_simulator.rs"]
+pub(in crate::privacy_engines) mod apz1_simulator;

@@ -916,7 +916,7 @@ impl Bench {
             }
             (last - a.wall).as_secs_f64() * 1e6 / 20.0
         };
-        let mut bench = Self {
+        let bench = Self {
             chain,
             pairs,
             ledger: Ledger {
@@ -994,7 +994,10 @@ impl Bench {
             .header()
             .creation_time();
         let block_time = parent_time + Duration::from_millis(CADENCE_MS);
-        let txs = self.sign_block(workload, n, block_time - Duration::from_millis(1));
+        let signed_at = block_time
+            .checked_sub(Duration::from_millis(1))
+            .expect("block time is its parent's plus the block cadence");
+        let txs = self.sign_block(workload, n, signed_at);
         let admitted_inputs = txs.clone();
         let network_id = self.chain.network_id();
         let (max_clock_drift, limits, parent) = {
@@ -1361,15 +1364,8 @@ impl Bench {
             if paging { " PAGING" } else { "" }
         );
         println!(
-            "  {:<24} {:>10} {:>10} {:>11} {:>11} {:>10} {:>7}  {}",
-            "phase",
-            "wall_ms",
-            "thread_ms",
-            "process_ms",
-            "proc_us/tx",
-            "max_thr_ms",
-            "majflt",
-            "busiest thread"
+            "  {:<24} {:>10} {:>10} {:>11} {:>11} {:>10} {:>7}  busiest thread",
+            "phase", "wall_ms", "thread_ms", "process_ms", "proc_us/tx", "max_thr_ms", "majflt",
         );
         for (name, sample) in &record.phases {
             println!(
@@ -1615,7 +1611,7 @@ fn fit(points: &[(f64, f64)]) -> (f64, f64) {
         return (mean_y, f64::NAN);
     }
     let slope = sxy / sxx;
-    (mean_y - slope * mean_x, slope)
+    (slope.mul_add(-mean_x, mean_y), slope)
 }
 
 fn run(options: Options) {

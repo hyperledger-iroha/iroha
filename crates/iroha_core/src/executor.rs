@@ -7892,6 +7892,7 @@ impl Executor {
         root_scope::ensure_executable_scope(state_transaction, transaction.instructions())?;
         state_transaction.bind_privacy_transaction_intent_v1(None);
         state_transaction.bind_private_settlement_carrier_v1(None);
+        state_transaction.bind_private_swap_carrier_v1(None);
         state_transaction.bind_governance_ballot_entrypoint_v1(None);
         if transaction.authority() != authority {
             return Err(ValidationFail::InternalError(
@@ -7910,6 +7911,9 @@ impl Executor {
                 transaction,
             )?;
         state_transaction.bind_private_settlement_carrier_v1(private_settlement_carrier_binding);
+        let private_swap_carrier_binding =
+            crate::private_swap::carrier::signed_private_swap_carrier_binding_v1(transaction)?;
+        state_transaction.bind_private_swap_carrier_v1(private_swap_carrier_binding);
         let governance_ballot_binding =
             crate::state::standalone_governance_ballot_instruction_v1(transaction.instructions())
                 .map_err(|message| ValidationFail::NotPermitted(message.to_owned()))?;

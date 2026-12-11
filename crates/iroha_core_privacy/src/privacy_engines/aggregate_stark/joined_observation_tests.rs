@@ -101,6 +101,7 @@ fn assert_absent(record: &MeasurementRecord, labels: &[&str]) {
 fn fixture() -> (AggregateStarkDomainsV1, JoinedTraceCommitmentPlanV1) {
     let parameters = AggregateStarkParametersV1 {
         proof_magic: *b"OBS1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
         security_lanes: 2,

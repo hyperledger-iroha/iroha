@@ -432,7 +432,9 @@ fn a_refused_leg_fails_prepare_and_the_later_leg_recovers_its_durable_certificat
         panic!("the original committee refusal was replaced: {error:?}");
     };
     assert!(
-        cause.to_string().contains("phase quorum is unavailable"),
+        cause
+            .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+            .is_some(),
         "the first leg's refusal is returned: {cause}"
     );
     // The later leg shared the window: its committee holds a durable QC, the refused leg none.

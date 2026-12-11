@@ -100,6 +100,10 @@ impl PolynomialField for GoldilocksFp4V1 {
     fn scale_base(self, value: u64) -> Self {
         self.mul_base(value)
     }
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "the names follow the norm derivation in the comments below and the Lean FieldInverse model (`evenConj s t`, `norm s t`) this anchored impl is reviewed against"
+    )]
     fn inverse(self) -> Option<Self> {
         if self == Self::ZERO || self.noncanonical_coefficient().is_some() {
             return None;

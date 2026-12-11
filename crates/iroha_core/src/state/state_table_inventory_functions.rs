@@ -90,6 +90,15 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
     ),
     function(
+        "crates/iroha_core/src/private_settlement/global_state.rs",
+        "rebuild_private_settlement_lock_indexes_v1",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Indexes canonical lock records by their existing bundle identity and expiry height",
+        ),
+    ),
+    function(
         "crates/iroha_core/src/query/musubi_pin_outbox/mod.rs",
         "consume_attempt",
         1,
@@ -901,6 +910,15 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state.rs",
+        "private_settlement_lock_index_storage",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Indexes canonical lock records by their existing bundle identity and expiry height",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/state.rs",
         "private_settlement_pool_head_v1",
         1,
         UseOwner::Accumulator("private_settlement_pool_roots"),
@@ -1436,12 +1454,6 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     function(
         "crates/iroha_core/src/state/output_seal.rs",
         "verify_publication_witness_with",
-        1,
-        UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
-    ),
-    function(
-        "crates/iroha_core/src/state/output_seal.rs",
-        "verify_sumeragi_execution_witness",
         1,
         UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
     ),

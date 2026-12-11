@@ -61,10 +61,6 @@ impl Presence {
         })
     }
 
-    pub fn cols(&self) -> usize {
-        self.cols
-    }
-
     /// Present cells.
     pub fn count(&self) -> usize {
         self.rank[self.words.len()] as usize
@@ -79,11 +75,6 @@ impl Presence {
         self.words.iter().rposition(|w| *w != 0).map_or(0, |i| {
             (i << 6) + 64 - self.words[i].leading_zeros() as usize
         })
-    }
-
-    #[inline]
-    pub fn contains(&self, col: usize) -> bool {
-        self.words[col >> 6] >> (col & 63) & 1 == 1
     }
 
     /// The value slot of column `col`, when present.
@@ -248,10 +239,16 @@ mod tests {
         Presence::from_words(cols, &words).unwrap()
     }
 
+    /// The bit of column `col`, read straight from the words: the oracle the
+    /// rank-based reads (`slot`, `columns`) are checked against.
+    fn contains(p: &Presence, col: usize) -> bool {
+        p.words[col >> 6] >> (col & 63) & 1 == 1
+    }
+
     fn dense_row(p: &Presence, seed: u64) -> Vec<Fp> {
-        (0..p.cols())
+        (0..p.cols)
             .map(|c| {
-                if p.contains(c) {
+                if contains(p, c) {
                     // Present cells include present zeros, as a build writes them.
                     Fp::from((c as u64).wrapping_mul(seed) % 7)
                 } else {
@@ -273,11 +270,11 @@ mod tests {
             assert_eq!(row.values().len(), p.count());
             for (c, v) in dense.iter().enumerate() {
                 assert_eq!(row.get(c), *v);
-                assert_eq!(p.contains(c), p.slot(c).is_some());
+                assert_eq!(contains(&p, c), p.slot(c).is_some());
             }
             assert_eq!(
                 p.columns().collect::<Vec<_>>(),
-                (0..cols).filter(|c| p.contains(*c)).collect::<Vec<_>>()
+                (0..cols).filter(|c| contains(&p, *c)).collect::<Vec<_>>()
             );
             assert_eq!(p.end(), cols);
             let mut copy = dense.clone();
@@ -286,7 +283,7 @@ mod tests {
                 row.set(c, v).unwrap();
                 copy[c] = v;
             }
-            let absent = (0..cols).find(|c| !p.contains(*c)).unwrap();
+            let absent = (0..cols).find(|c| !contains(&p, *c)).unwrap();
             assert_eq!(row.set(absent, Fp::ONE), Err(LayoutError::AbsentWrite));
             for (c, v) in copy.iter().enumerate() {
                 assert_eq!(row.get(c), *v);

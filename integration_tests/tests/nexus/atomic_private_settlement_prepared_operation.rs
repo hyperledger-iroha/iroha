@@ -4,8 +4,8 @@
 use super::*;
 use iroha::{
     client::{
-        FilePrivateSettlementFinality, PrivateSettlementError, PrivateSettlementOperation,
-        PrivateSettlementRequest, PrivateSettlementResult, PrivateSettlementRunOptions,
+        FilePrivateSettlementFinality, PrivateSettlementOperation, PrivateSettlementRequest,
+        PrivateSettlementResult, PrivateSettlementRunOptions,
     },
     workflow::{
         Digest32, FileWorkflowStorage, WorkflowId, WorkflowJournalV1, WorkflowRunnerLease,
@@ -28,11 +28,9 @@ use std::{
     },
 };
 
-pub(super) fn prepare_quorum_unavailable(error: &PrivateSettlementError) -> bool {
-    matches!(error, PrivateSettlementError::Protocol(cause)
-        if cause.to_string() == "private-settlement phase quorum is unavailable")
-}
-
+/// The journal an unaudited original leaves: availability complete, a Prepare round whose
+/// intent is durable but which has neither completed nor failed, and a Register that was
+/// never attempted.
 pub(super) fn check_unaudited_prepare_checkpoint(journal: &WorkflowJournalV1) -> Result<()> {
     let [availability, prepare, register, ..] = journal.steps.as_slice() else {
         return Err(eyre!(
@@ -44,7 +42,7 @@ pub(super) fn check_unaudited_prepare_checkpoint(journal: &WorkflowJournalV1) ->
             && prepare
                 .round
                 .as_ref()
-                .is_some_and(|round| { round.state.is_unresolved() && round.transcript.is_none() })
+                .is_some_and(|round| round.state.is_unresolved() && round.transcript.is_none())
             && register
                 .transaction
                 .as_ref()
@@ -251,8 +249,15 @@ impl PreparedSdkFlow {
     pub(super) fn await_independent_audit(&self, runtime: &tokio::runtime::Runtime) -> Result<()> {
         let operation = self.open()?;
         let outcome = runtime.block_on(operation.run(&Self::options()));
+        // The SDK returns its typed phase quorum error without journaling it. It reports too
+        // few votes, not their cause; the journal below fixes the step.
         ensure!(
-            matches!(&outcome, Err(error) if prepare_quorum_unavailable(error)),
+            matches!(
+                &outcome,
+                Err(iroha::client::PrivateSettlementError::Protocol(error)) if error
+                    .downcast_ref::<iroha::client::PrivateSettlementPhaseQuorumError>()
+                    .is_some()
+            ),
             "unaudited operation must stop specifically at Prepare: {outcome:?}"
         );
         check_unaudited_prepare_checkpoint(&self.journal()?)?;

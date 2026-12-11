@@ -2078,6 +2078,7 @@ fn instruction_settlement_dataspace_target_with_stack(
         || any
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .is_some()
+        || crate::private_swap::carrier::is_private_swap_carrier_instruction_v1(any)
     {
         return Ok(Some(DataSpaceId::UNIVERSAL));
     }
@@ -2294,6 +2295,7 @@ fn instruction_settlement_dataspace_target_with_world_and_stack<W: WorldReadOnly
         || any
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .is_some()
+        || crate::private_swap::carrier::is_private_swap_carrier_instruction_v1(any)
     {
         return Ok(Some(DataSpaceId::UNIVERSAL));
     }
@@ -6558,6 +6560,7 @@ fn instruction_transaction_target_requires_universal_coordinator(
         || any
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .is_some()
+        || crate::private_swap::carrier::is_private_swap_carrier_instruction_v1(any)
     {
         return Ok(true);
     }
@@ -6728,6 +6731,7 @@ fn instruction_transaction_target_requires_universal_coordinator_with_world<W: W
         || any
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .is_some()
+        || crate::private_swap::carrier::is_private_swap_carrier_instruction_v1(any)
     {
         return Ok(true);
     }

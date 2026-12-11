@@ -25,23 +25,29 @@ import org.hyperledger.iroha.sdk.crypto.BlsNormalPublicKeyAdmission;
 
 /** Exact-route V1 client for prepared-leg, audit, coordination, and redacted query workflows. */
 public final class AtomicPrivateSettlementToriiClientV1 {
+  private record SettlementRoute(
+      BigInteger dataspaceId, BigInteger laneId, String laneIncarnation) {}
+
   private static final class AuditApprovalRequestContext {
     private final String networkId;
     private final String bundleId;
     private final BigInteger legOrdinal;
-    private final BigInteger dataspaceId;
+    private final SettlementRoute route;
+    private final String authorityDigest;
     private final BigInteger expiryHeight;
 
     private AuditApprovalRequestContext(
         final String networkId,
         final String bundleId,
         final BigInteger legOrdinal,
-        final BigInteger dataspaceId,
+        final SettlementRoute route,
+        final String authorityDigest,
         final BigInteger expiryHeight) {
       this.networkId = networkId;
       this.bundleId = bundleId;
       this.legOrdinal = legOrdinal;
-      this.dataspaceId = dataspaceId;
+      this.route = route;
+      this.authorityDigest = authorityDigest;
       this.expiryHeight = expiryHeight;
     }
   }
@@ -99,6 +105,7 @@ public final class AtomicPrivateSettlementToriiClientV1 {
   private static final Pattern REJECT_CODE =
       Pattern.compile("^[A-Za-z0-9_.:-]{1,128}$");
   private static final BigInteger U8_MAX = BigInteger.valueOf(255L);
+  private static final BigInteger U32_MAX = BigInteger.valueOf(0xFFFF_FFFFL);
   private static final int BLS_SIGNATURE_BYTES = 96;
 
   private static final Set<String> FORBIDDEN_DEFAULT_HEADERS =
@@ -831,10 +838,8 @@ public final class AtomicPrivateSettlementToriiClientV1 {
           "settlement approval acknowledgement bundle is substituted");
     }
     final Map<?, ?> authority = (Map<?, ?>) parsed.get("committee_authority");
-    final Object rawRoute = authority.get("route");
-    if (!(rawRoute instanceof Map<?, ?> route)
-        || !attestationInteger(route.get("dataspace_id"))
-            .equals(approvalContext.dataspaceId)) {
+    if (!approvalContext.route.equals(settlementRoute(authority.get("route")))
+        || !approvalContext.authorityDigest.equals(typedBody.get("authority_digest"))) {
       throw new AtomicPrivateSettlementToriiExceptionV1(
           "settlement approval acknowledgement authority is substituted");
     }
@@ -874,15 +879,18 @@ public final class AtomicPrivateSettlementToriiClientV1 {
             "network_id",
             "bundle_id",
             "leg_ordinal",
-            "dataspace_id",
+            "route",
             "auditor_id",
             "audit_policy_digest",
             "audit_key_epoch",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest",
             "old_root",
             "new_root",
+            "authority_digest",
+            "authority_context_height",
             "expiry_height");
     final Object rawBody = approval.get("body");
     if (!(rawBody instanceof Map<?, ?> body) || !body.keySet().equals(expectedFields)) {
@@ -894,13 +902,16 @@ public final class AtomicPrivateSettlementToriiClientV1 {
     final String bundleId = canonicalPreparedHash(typedBody.get("bundle_id"), "bundle_id");
     final BigInteger version = preparedInteger(typedBody.get("version"));
     final BigInteger legOrdinal = preparedInteger(typedBody.get("leg_ordinal"));
-    final BigInteger dataspaceId = preparedInteger(typedBody.get("dataspace_id"));
+    final SettlementRoute route = settlementRoute(typedBody.get("route"));
+    final BigInteger authorityContextHeight =
+        preparedInteger(typedBody.get("authority_context_height"));
     final BigInteger expiryHeight = preparedInteger(typedBody.get("expiry_height"));
     if (!BigInteger.ONE.equals(version)
         || legOrdinal.signum() < 0
         || legOrdinal.compareTo(U8_MAX) >= 0
-        || dataspaceId.signum() < 0
-        || dataspaceId.compareTo(U64_MAX) > 0
+        || route == null
+        || authorityContextHeight.signum() <= 0
+        || authorityContextHeight.compareTo(U64_MAX) > 0
         || expiryHeight.signum() <= 0
         || expiryHeight.compareTo(U64_MAX) > 0) {
       throw new IllegalArgumentException(
@@ -909,13 +920,58 @@ public final class AtomicPrivateSettlementToriiClientV1 {
     for (final String field :
         List.of(
             "audit_policy_digest",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest")) {
       canonicalPreparedHash(typedBody.get(field), field);
     }
+    final String authorityDigest =
+        canonicalPreparedHash(typedBody.get("authority_digest"), "authority_digest");
     return new AuditApprovalRequestContext(
-        networkId, bundleId, legOrdinal, dataspaceId, expiryHeight);
+        networkId, bundleId, legOrdinal, route, authorityDigest, expiryHeight);
+  }
+
+  /** Returns the exact settlement route, or {@code null} when the JSON shape is not canonical. */
+  private static SettlementRoute settlementRoute(final Object value) {
+    if (!(value instanceof Map<?, ?> route)
+        || !route.keySet().equals(Set.of("dataspace_id", "lane_id", "lane_incarnation"))
+        || !(route.get("lane_incarnation") instanceof String laneIncarnation)) {
+      return null;
+    }
+    final BigInteger dataspaceId = exactInteger(route.get("dataspace_id"));
+    final BigInteger laneId = exactInteger(route.get("lane_id"));
+    if (dataspaceId == null
+        || dataspaceId.signum() < 0
+        || dataspaceId.compareTo(U64_MAX) > 0
+        || laneId == null
+        || laneId.signum() < 0
+        || laneId.compareTo(U32_MAX) > 0) {
+      return null;
+    }
+    try {
+      if (!AtomicPrivateSettlementIdentifierV1.parse(laneIncarnation)
+          .jsonLiteral()
+          .equals(laneIncarnation)) {
+        return null;
+      }
+    } catch (final IllegalArgumentException error) {
+      return null;
+    }
+    return new SettlementRoute(dataspaceId, laneId, laneIncarnation);
+  }
+
+  private static BigInteger exactInteger(final Object value) {
+    if (value instanceof BigInteger integer) {
+      return integer;
+    }
+    if (value instanceof Byte
+        || value instanceof Short
+        || value instanceof Integer
+        || value instanceof Long) {
+      return BigInteger.valueOf(((Number) value).longValue());
+    }
+    return null;
   }
 
   private static String canonicalPreparedHash(final Object value, final String field) {

@@ -104,6 +104,7 @@ use iroha_data_model::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, FeeSponsorProgram, FeeSponsorProgramId,
         FeeSponsorProgramRevision, LANE_PRIVACY_MAX_MERKLE_DEPTH_V1, LaneLifecycleParameterV1,
         LaneLifecyclePlan, LaneLifecycleStatusV1, LanePrivacyProof,
+        PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
     },
     nft::NftId,
     parameter::Parameter,
@@ -4707,6 +4708,67 @@ fn sorafs_validate_governance_dag_head_chain_json_py(
     );
     sorafs_validation_outcome_json(&outcome)
 }
+
+#[cfg(test)]
+mod private_settlement_approval_known_answer_py_tests {
+    use super::*;
+
+    /// The frozen Rust-generated approval vector, passed through this exact
+    /// Python entry point as the Python client passes it.
+    #[test]
+    fn frozen_approval_vector_verifies_and_altered_and_retired_requests_fail() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../../fixtures/norito_rpc/atomic_private_settlement_audit_approval_kat_v1.json",
+        );
+        let vector: json::Value =
+            json::from_str(&std::fs::read_to_string(path).expect("known-answer fixture"))
+                .expect("known-answer JSON");
+        let text = |key: &str| {
+            vector[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is a string"))
+                .to_owned()
+        };
+        let bytes = |key: &str| hex::decode(text(key)).expect("fixture hex");
+        let response = text("response_json");
+        let network = bytes("network_id_hex");
+        let payload = bytes("requested_payload_digest_hex");
+        let key = text("auditor_signing_key");
+        let verify_with = |request: &str, response: &str| {
+            private_settlement_verify_audit_approval_response_v1_py(
+                response.as_bytes(),
+                request.as_bytes(),
+                &network,
+                &payload,
+                &key,
+            )
+        };
+        let verify = |request: &str| verify_with(request, &response);
+        assert!(verify(&text("request_json")).is_ok());
+        assert!(verify(&text("altered_request_json")).is_err());
+        assert!(verify(&text("retired_bare_hash_request_json")).is_err());
+        // Each negative with its own acknowledgement, genuinely attested over
+        // its approval: only the approval signature is invalid. The typed
+        // reason is asserted on the same bytes in `iroha_torii_shared`.
+        for (request, own_response) in [
+            ("altered_request_json", "altered_response_json"),
+            (
+                "retired_bare_hash_request_json",
+                "retired_bare_hash_response_json",
+            ),
+        ] {
+            assert!(
+                verify_with(&text(request), &text(own_response)).is_err(),
+                "{request}"
+            );
+        }
+        assert_eq!(
+            private_settlement_audit_approval_signature_domain_v1_py(),
+            bytes("signature_domain_hex").as_slice()
+        );
+    }
+}
+
 #[cfg(test)]
 mod sorafs_reference_validation_py_tests {
     use super::*;
@@ -15874,6 +15936,17 @@ fn private_settlement_verify_auditor_capsule_response_with_request_v1_py(
         .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))
 }
 
+/// Report the purpose domain this module's approval verifier requires.
+///
+/// A module built before approvals carried this domain verified a bare body
+/// hash and lacks this export; the Python client compares the returned bytes
+/// with its own constant and refuses the module otherwise.
+#[pyfunction]
+#[pyo3(name = "private_settlement_audit_approval_signature_domain_v1")]
+fn private_settlement_audit_approval_signature_domain_v1_py() -> &'static [u8] {
+    PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1
+}
+
 #[pyfunction]
 #[pyo3(name = "private_settlement_verify_audit_approval_response_v1")]
 fn private_settlement_verify_audit_approval_response_v1_py(
@@ -15898,11 +15971,7 @@ fn private_settlement_verify_audit_approval_response_v1_py(
         .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))?;
     if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
         || request.approval.body.network_id != expected_network
-        || request
-            .approval
-            .signature
-            .verify(&auditor_key, &request.approval.body)
-            .is_err()
+        || request.approval.verify_signature(&auditor_key).is_err()
     {
         return Err(PyValueError::new_err(
             "atomic private settlement response is invalid",
@@ -16316,6 +16385,10 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(
         private_settlement_verify_audit_approval_response_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        private_settlement_audit_approval_signature_domain_v1_py,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(cuda_available_py, module)?)?;

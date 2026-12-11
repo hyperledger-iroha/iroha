@@ -4,27 +4,52 @@
 //! committee verifier or by the read-only complete-barrier check. Prepare
 //! returns only after the exact transition is durably staged. Commit requires
 //! a locally durable Prepare QC and never writes world state.
+//!
+//! The same key signs a priced Prepare body only after the priced committee
+//! check (`crate::private_swap::committee`) passed and the store staged its
+//! result with the shared evidence.
+//! TODO: the priced Commit vote, Prepare-QC handoff and custody repair.
 
 use super::{
-    committee::prepare_private_settlement_leg_v1,
-    global_state::validate_private_settlement_prepare_lock_registration_v1,
+    committee::{PrivateSettlementCommitteeErrorV1, prepare_private_settlement_leg_v1},
+    global_state::{
+        PrivateSettlementLockLookupV1, PrivateSettlementStagedLockKeyV1,
+        PrivateSettlementStagedLockRecordV1,
+        validate_private_settlement_prepare_lock_registration_v1,
+    },
     protocol::{
         sign_private_settlement_phase_vote_v1, validate_private_settlement_committee_authority_v1,
         validate_private_settlement_prepare_barrier_v1,
     },
     sidecar_store::PrivateSettlementFileSidecarStoreV1,
 };
-use crate::state::StateView;
+use crate::{
+    private_swap::{
+        committee::{
+            PricedCommitteeRefusalV1, PricedLegProofSystemV1, PricedPrepareRequestV1,
+            verify_priced_prepare_leg_v1,
+        },
+        planner::{PricedAdmissionV1, PricedExecutionContextV1, PrivateSwapLedgerReadV1},
+        protocol::{
+            Apx1PrivateSwapProofSystemV1, PrivateSwapProofSystemV1, sign_priced_phase_vote_v1,
+        },
+    },
+    state::{StateView, private_swap_execution::PricedCommitteeViewV1},
+};
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::nexus::{
-    AtomicPrivateSettlementV1, PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseCertificateV1,
-    PrivateSettlementPhaseV1, PrivateSettlementPhaseVoteV1, PrivateSettlementPrepareBarrierV1,
+    AtomicPrivateSettlementV1, PricedPhaseVoteV1, PrivateSettlementPhaseBodyV1,
+    PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1, PrivateSettlementPhaseVoteV1,
+    PrivateSettlementPrepareBarrierV1,
 };
 use iroha_model_base::peer::PeerId;
 use std::fmt;
 use thiserror::Error;
 
 /// Uniform redacted failure for operational participant-phase requests.
+///
+/// The Prepare vote returns [`PrivateSettlementCommitteeErrorV1`] instead,
+/// which keeps the class of a proof verifier that stopped before judging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("private-settlement phase request rejected")]
 pub struct PrivateSettlementPhaseErrorV1;
@@ -69,8 +94,15 @@ impl PrivateSettlementPhaseSignerV1 {
     ///
     /// # Errors
     ///
-    /// Returns one redacted rejection for any request, WSV, proof, audit,
-    /// availability, committee-membership, or persistence failure.
+    /// Returns [`PrivateSettlementCommitteeErrorV1::Rejected`], one redacted
+    /// rejection, for any request, WSV, proof, audit, availability,
+    /// committee-membership, or persistence failure. A native proof verifier
+    /// that stopped on a local resource limit or a local invariant or profile
+    /// fault before it judged the proof returns
+    /// [`PrivateSettlementCommitteeErrorV1::VerifierResourceLimit`] or
+    /// [`PrivateSettlementCommitteeErrorV1::VerifierFault`]. No vote is signed
+    /// on any error, and a verifier stop stages nothing, so a later request
+    /// for the same leg verifies again.
     pub fn prepare_vote(
         &self,
         state: &StateView<'_>,
@@ -78,18 +110,18 @@ impl PrivateSettlementPhaseSignerV1 {
         manifest: &AtomicPrivateSettlementV1,
         payload_digest: Hash,
         authoritative_height: u64,
-    ) -> Result<PrivateSettlementPhaseVoteV1, PrivateSettlementPhaseErrorV1> {
+    ) -> Result<PrivateSettlementPhaseVoteV1, PrivateSettlementCommitteeErrorV1> {
         manifest
             .validate()
-            .map_err(|_| PrivateSettlementPhaseErrorV1)?;
-        let state_height =
-            u64::try_from(state.height()).map_err(|_| PrivateSettlementPhaseErrorV1)?;
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        let state_height = u64::try_from(state.height())
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
         if state_height != authoritative_height
             || manifest.network_id != state.network_id
             || authoritative_height < manifest.authority_context_height
             || authoritative_height > manifest.expiry_height
         {
-            return Err(PrivateSettlementPhaseErrorV1);
+            return Err(PrivateSettlementCommitteeErrorV1::Rejected);
         }
         let (_, authority) = store
             .validate_phase_manifest(
@@ -98,13 +130,15 @@ impl PrivateSettlementPhaseSignerV1 {
                 manifest,
                 authoritative_height,
             )
-            .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
         validate_private_settlement_committee_authority_v1(
             state,
             manifest.authority_context_height,
             &authority,
         )
-        .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        // The committee error passes through unchanged: its verifier classes
+        // say only that the request reached proof verification.
         let body = prepare_private_settlement_leg_v1(
             state,
             store,
@@ -112,18 +146,99 @@ impl PrivateSettlementPhaseSignerV1 {
             &self.peer_id,
             *state.network_id.as_bytes(),
             authoritative_height,
-        )
-        .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        )?;
         let manifest_digest = manifest
             .manifest_digest()
-            .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
         if body.phase != PrivateSettlementPhaseV1::Prepare
             || body.bundle_id != manifest.bundle_id
             || body.manifest_digest != manifest_digest
         {
-            return Err(PrivateSettlementPhaseErrorV1);
+            return Err(PrivateSettlementCommitteeErrorV1::Rejected);
         }
         self.sign(body)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
+    }
+
+    /// Verify one priced leg against a committed view, stage it durably with
+    /// the shared evidence, then sign its priced Prepare body.
+    ///
+    /// The view must be at `authoritative_height`. The swap proof is checked
+    /// by the linked APX1 system; `leg_proofs` checks the member's own APZ1
+    /// leg proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivateSettlementCommitteeErrorV1::Rejected`] for any refusal,
+    /// or the class of a proof verifier that stopped before it judged a proof.
+    /// No vote is signed on any error, and nothing is staged unless every
+    /// check passed.
+    pub fn priced_prepare_vote<L: PricedLegProofSystemV1>(
+        &self,
+        state: &StateView<'_>,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        request: &PricedPrepareRequestV1,
+        authoritative_height: u64,
+        leg_proofs: &L,
+    ) -> Result<PricedPhaseVoteV1, PrivateSettlementCommitteeErrorV1> {
+        let state_height = u64::try_from(state.height())
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        if state_height != authoritative_height {
+            return Err(PrivateSettlementCommitteeErrorV1::Rejected);
+        }
+        let view = PricedCommitteeViewV1::read(state, authoritative_height)
+            .ok_or(PrivateSettlementCommitteeErrorV1::Rejected)?;
+        self.priced_prepare_vote_with(
+            &view.ledger,
+            &view.context,
+            &view.admission(),
+            store,
+            request,
+            &Apx1PrivateSwapProofSystemV1,
+            leg_proofs,
+        )
+    }
+
+    /// [`Self::priced_prepare_vote`] over an explicit committed reader,
+    /// context, admission and swap-proof system.
+    ///
+    /// The body signed is the one [`verify_priced_prepare_leg_v1`] derived, and
+    /// it is signed only after `store` reported both priced objects durable.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::priced_prepare_vote`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn priced_prepare_vote_with<R, P, L>(
+        &self,
+        ledger: &R,
+        context: &PricedExecutionContextV1,
+        admission: &PricedAdmissionV1<'_>,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        request: &PricedPrepareRequestV1,
+        swap_proofs: &P,
+        leg_proofs: &L,
+    ) -> Result<PricedPhaseVoteV1, PrivateSettlementCommitteeErrorV1>
+    where
+        R: PrivateSwapLedgerReadV1,
+        P: PrivateSwapProofSystemV1,
+        L: PricedLegProofSystemV1,
+    {
+        let verified = verify_priced_prepare_leg_v1(
+            ledger,
+            context,
+            admission,
+            swap_proofs,
+            leg_proofs,
+            &self.peer_id,
+            request,
+        )
+        .map_err(PricedCommitteeRefusalV1::redact)?;
+        store
+            .stage_priced_prepare_v1(&request.shared, &verified)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        sign_priced_phase_vote_v1(*verified.prepare_body(), &self.key_pair)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
     }
 
     /// Verify the all-Prepare certified-body identity and local durable Prepare QC before Commit.
@@ -151,6 +266,7 @@ impl PrivateSettlementPhaseSignerV1 {
         }
         validate_private_settlement_prepare_lock_registration_v1(
             &state.world.private_settlement_staged_locks,
+            &state.world.private_settlement_lock_counts,
             barrier,
             authoritative_height,
         )
@@ -213,6 +329,83 @@ impl PrivateSettlementPhaseSignerV1 {
             }
         }
         .map_err(|_| PrivateSettlementPhaseErrorV1)
+    }
+
+    /// Persist the registered Prepare QC for this member's already-staged leg.
+    ///
+    /// Torii uses this for a Prepare QC handoff past the Prepare deadline and
+    /// inside the Commit window: Commit votes are still collected there, and a
+    /// Commit vote needs the member's own durable Prepare QC. A certificate is
+    /// accepted only with the same certified body and authority catalog index
+    /// as this leg's certificate in the live registered all-Prepare barrier,
+    /// from any genuine signer subset or valid alternate encoding, and only
+    /// while that barrier's complete lock set is live at this exact
+    /// authenticated height. [`Self::persist_certificate`] then applies the
+    /// ordinary checks: this member's own staged record and manifest, the
+    /// expected body, the aggregate signature, expiry, and no conflicting
+    /// certificate. No vote is produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same redacted rejection as [`Self::persist_certificate`],
+    /// also for an unregistered bundle, a manifest other than the registered
+    /// one, a certificate whose body or authority catalog index differs from
+    /// the registered certificate's, or a height other than the State height.
+    pub fn persist_registered_prepare_certificate(
+        &self,
+        state: &StateView<'_>,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        manifest: &AtomicPrivateSettlementV1,
+        payload_digest: Hash,
+        certificate: PrivateSettlementPhaseCertificateV1,
+        authoritative_height: u64,
+    ) -> Result<(), PrivateSettlementPhaseErrorV1> {
+        let state_height =
+            u64::try_from(state.height()).map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        if state_height != authoritative_height
+            || manifest.network_id != state.network_id
+            || certificate.body.phase != PrivateSettlementPhaseV1::Prepare
+        {
+            return Err(PrivateSettlementPhaseErrorV1);
+        }
+        let Some(PrivateSettlementStagedLockRecordV1::Bundle { barrier, .. }) =
+            PrivateSettlementLockLookupV1::lock(
+                &state.world.private_settlement_staged_locks,
+                &PrivateSettlementStagedLockKeyV1::Bundle(manifest.bundle_id),
+            )
+        else {
+            return Err(PrivateSettlementPhaseErrorV1);
+        };
+        // The request's own fields are compared with the typed row first, so a
+        // mismatching submission costs no registration walk over the lock set.
+        let registered = manifest
+            .legs
+            .iter()
+            .position(|leg| leg.payload_digest == payload_digest)
+            .and_then(|ordinal| barrier.prepare_certificates.get(ordinal))
+            .ok_or(PrivateSettlementPhaseErrorV1)?;
+        // Quorum-equivalent: the same certified body and authority index, from any
+        // genuine signer subset. The store re-verifies the aggregate signature.
+        if &barrier.manifest != manifest
+            || registered.body != certificate.body
+            || registered.authority_catalog_index != certificate.authority_catalog_index
+        {
+            return Err(PrivateSettlementPhaseErrorV1);
+        }
+        validate_private_settlement_prepare_lock_registration_v1(
+            &state.world.private_settlement_staged_locks,
+            &state.world.private_settlement_lock_counts,
+            barrier,
+            authoritative_height,
+        )
+        .map_err(|_| PrivateSettlementPhaseErrorV1)?;
+        self.persist_certificate(
+            store,
+            manifest,
+            payload_digest,
+            certificate,
+            authoritative_height,
+        )
     }
 }
 

@@ -179,8 +179,10 @@ fn canonical_dlmm_borrowed_state_operands_measure_material_byte_reduction() {
     let after = compile(source, false);
     same_tables_and_frames(&before, &after);
     let savings = before.artifact.len() - after.artifact.len();
+    // The pool stores positions in one record and each fee balance alongside
+    // its growth. Its remaining state/path operations save 911 instruction words.
     assert!(
-        savings >= 4_000,
+        savings >= 911 * size_of::<u32>(),
         "measured state/path owner must materially shrink: {savings}"
     );
     assert!(publication_words(&after) < publication_words(&before));

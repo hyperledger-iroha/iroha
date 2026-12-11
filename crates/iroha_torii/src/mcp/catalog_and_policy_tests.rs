@@ -2438,7 +2438,7 @@ fn one_of_requires_exactly_one_matching_branch_in_any_position() {
             .collect::<Vec<_>>();
         let result =
             validate_json_schema_value(&norito::json!({ "oneOf": (branches) }), &value, "x");
-        if mask.count_ones() == 1 {
+        if mask.is_power_of_two() {
             assert!(result.is_ok());
         } else {
             assert_eq!(

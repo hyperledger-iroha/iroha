@@ -596,7 +596,7 @@ fn authenticated_genesis_uses_the_actual_whole_output_owner() {
             .expect("valid fixture proposal projection")
     );
     assert_eq!(source.header(), original.header());
-    block.verify_execution_output_seal(source).unwrap();
+    block.verified_execution_output(source).unwrap();
     assert!(
         matches!(
             block.commit().unwrap_err(),

@@ -2379,7 +2379,9 @@ def test_block_start_phase_calls_reject_disconnected_or_late_owners(mutation: st
 
 
 @pytest.mark.parametrize("original,replacement", (
-    ("barrier.manifest.expiry_height < now_h", "barrier.manifest.expiry_height <= now_h"),
+    (".private_settlement_lock_expiries", ".private_settlement_lock_counts"),
+    (".first_key_value()", ".last_key_value()"),
+    ("*expiry < now_h", "*expiry <= now_h"),
     ("let mut expiry = sb.try_transaction()?;", "let mut expiry = sb.try_transaction().unwrap();"),
     ("expiry.apply();", "drop(expiry);"),
     ("*enact_at_height < now_h", "*enact_at_height > now_h"),

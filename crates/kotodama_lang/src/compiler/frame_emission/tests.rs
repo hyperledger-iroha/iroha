@@ -220,7 +220,7 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
     for name in [
         "bin_price",
         "min_quantity",
-        "swap_output_from_gross",
+        "available_output",
         "native_range_governor_tick",
     ] {
         let budget = after

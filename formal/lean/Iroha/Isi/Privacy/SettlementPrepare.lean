@@ -112,6 +112,8 @@ isi "iroha.private_settlement.register_atomic_prepare.v1" where
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_admission(",
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_private_settlement_sponsor_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_prepare_locks_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::fn exact_staged_lock_keys_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn rebuild_private_settlement_lock_indexes_v1(",
     "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
     "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn append_proof_managed_commitments_v1("]
   model := prepare

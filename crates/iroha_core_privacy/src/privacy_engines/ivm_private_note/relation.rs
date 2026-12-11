@@ -24,10 +24,10 @@ pub const PRIVATE_PROGRAM_INSTRUCTION_COUNT_V1: usize = 16;
 pub const PRIVATE_PROGRAM_INSTRUCTION_BYTES_V1: usize = 8;
 /// Number of checked 128-bit VM registers.
 pub const PRIVATE_PROGRAM_REGISTER_COUNT_V1: usize = 8;
-pub(super) const HASH_FRAME_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:hash-frame:v1";
+pub(crate) const HASH_FRAME_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:hash-frame:v1";
 pub(super) const PROGRAM_ID_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:program-id:v1";
 pub(super) const NOTE_AUTHORITY_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:authority:v1";
-pub(super) const NOTE_COMMITMENT_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:commitment:v1";
+pub(crate) const NOTE_COMMITMENT_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:commitment:v1";
 pub(super) const NOTE_NULLIFIER_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:nullifier:v1";
 pub(super) const ACCUMULATOR_LEAF_DOMAIN_V1: &[u8] =
     b"iroha.privacy.proof-managed-note-tree.leaf.v1";

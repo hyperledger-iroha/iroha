@@ -207,7 +207,9 @@ fn run_with_voter_loss(n: usize) -> Result<()> {
         Ok(())
     })();
     rt.block_on(network.shutdown());
-    result.and(rs16_hold::clean_exits(&network, &rt, &mut exits, &runs))
+    // The exit check runs on every path, also after a failed scenario.
+    let exits_clean = rs16_hold::clean_exits(&network, &rt, &mut exits, &runs);
+    result.and(exits_clean)
 }
 
 #[test]

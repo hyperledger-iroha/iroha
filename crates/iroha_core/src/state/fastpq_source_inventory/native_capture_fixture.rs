@@ -581,7 +581,10 @@ fn native_publication_refuses_original_source_public_content_substitution() {
         assert!(
             original
                 .state
-                .verify_sumeragi_execution_witness(original.block.as_ref(), original.witness.wire())
+                .verify_captured_execution_witness(
+                    original.block.as_ref(),
+                    original.witness.captured()
+                )
                 .is_err()
         );
     });

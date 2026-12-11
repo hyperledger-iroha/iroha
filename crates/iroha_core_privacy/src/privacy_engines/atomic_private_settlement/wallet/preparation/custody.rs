@@ -96,6 +96,10 @@ pub struct AtomicPrivateSettlementReservationInspectionV1 {
     pub audit_plaintext_commitment: Hash,
     /// Existing relation's exact ordered input-openings commitment.
     pub audit_input_commitment: [u8; 32],
+    /// Exact canonical Norito length of the authorized audit plaintext, which is the length
+    /// native preparation seals: preparation rewrites only fixed-width input and output memo
+    /// digests and commitments, and the leg-preparation owner rechecks the length at seal.
+    pub plaintext_bytes: usize,
 }
 impl std::fmt::Debug for AtomicPrivateSettlementReservationInspectionV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -197,7 +201,26 @@ fn inspect(
         audit_input_commitment: atomic_private_settlement_audit_input_commitment_v1(
             &plaintext.inputs,
         )?,
+        plaintext_bytes: norito::canonical_frame_len(plaintext).map_err(|_| E::Encoding)?,
     })
+}
+
+/// Inspect one original authorized wallet leg in memory, exactly as staging and reopening do.
+///
+/// The same native validation as [`encode_atomic_private_settlement_reservation_v1`] (intent
+/// binding, normalized inputs, rederived nullifiers, every payer and view signature) runs before
+/// the non-witness inspection is returned; nothing is encoded or retained. A caller that sized
+/// a leg before reserving it compares this inspection of the authorization actually reserved
+/// with the sized one, plaintext length included, before proving.
+/// # Errors
+/// Malformed/foreign intent, substituted inputs or invalid authorization.
+pub fn inspect_atomic_private_settlement_authorized_leg_v1(
+    intent: &PrivateSettlementProofIntentV1,
+    ordinal: u8,
+    authorized: &AtomicPrivateSettlementAuthorizedWalletLegV1,
+) -> Result<AtomicPrivateSettlementReservationInspectionV1, AtomicPrivateSettlementPreparationErrorV1>
+{
+    inspect(intent, ordinal, authorized)
 }
 
 /// Validate and encode the original authorized native wallet inputs before proving.

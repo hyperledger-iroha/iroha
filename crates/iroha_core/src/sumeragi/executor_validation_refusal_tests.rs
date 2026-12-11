@@ -929,7 +929,7 @@ fn validated_witness_guard_failure_requires_recovery_without_reexecuting_origina
                     Some("completed execution retains immutable original State")
                 );
                 assert_eq!(overlay.committed_fragment_count(), original_fragments);
-                assert!(overlay.verify_execution_output_seal(valid.as_ref()).is_ok());
+                assert!(overlay.verified_execution_output(valid.as_ref()).is_ok());
             }
             let outcome = worker.retain_validated_execution(
                 &block,

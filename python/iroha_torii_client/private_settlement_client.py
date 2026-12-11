@@ -32,6 +32,35 @@ _RESPONSE_PUBLIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024
 _RESPONSE_RESTRICTED_MAX_BYTES = 32 * 1024 * 1024
 _JSON_MAX_DEPTH = 128
 _JSON_MAX_NODES = 1_000_000
+# Purpose domain that begins every approval signing preimage. A native module
+# built before approvals carried it verified a bare body hash and lacks the
+# domain export, so every restricted-response verifier refuses that module.
+# TODO: rebuild and pin the iroha_python native wheel from this source; wheels
+# built before the domain export are refused.
+_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1 = (
+    b"iroha:nexus:private-settlement:audit-approval-signature:v1\x00"
+)
+
+
+def _require_current_approval_signature_domain(verifier: Any) -> None:
+    report = getattr(
+        verifier, "private_settlement_audit_approval_signature_domain_v1", None
+    )
+    if not callable(report):
+        raise RuntimeError(
+            "native verifier is missing "
+            "private_settlement_audit_approval_signature_domain_v1; "
+            "install/rebuild iroha_python for this SDK version"
+        )
+    reported = report()
+    if (
+        not isinstance(reported, (bytes, bytearray))
+        or bytes(reported) != _AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1
+    ):
+        raise RuntimeError(
+            "native verifier uses another approval signature domain; "
+            "install/rebuild iroha_python for this SDK version"
+        )
 _U64_MAX = (1 << 64) - 1
 _U256_MAX = (1 << 256) - 1
 
@@ -538,15 +567,18 @@ def _audit_approval_request_context(
             "network_id",
             "bundle_id",
             "leg_ordinal",
-            "dataspace_id",
+            "route",
             "auditor_id",
             "audit_policy_digest",
             "audit_key_epoch",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest",
             "old_root",
             "new_root",
+            "authority_digest",
+            "authority_context_height",
             "expiry_height",
         }
     )
@@ -562,6 +594,7 @@ def _audit_approval_request_context(
     )
     for field in (
         "audit_policy_digest",
+        "statement_digest",
         "proof_digest",
         "capsule_digest",
         "delta_digest",
@@ -569,6 +602,14 @@ def _audit_approval_request_context(
         _canonical_attestation_hash(
             body.get(field), f"prepared settlement approval {field}"
         )
+    authority_digest = _canonical_attestation_hash(
+        body.get("authority_digest"), "prepared settlement approval authority_digest"
+    )
+    _u64(
+        body.get("authority_context_height"),
+        "prepared settlement approval authority_context_height",
+        nonzero=True,
+    )
     leg_ordinal = _u8(
         body.get("leg_ordinal"), "prepared settlement approval leg_ordinal"
     )
@@ -578,16 +619,33 @@ def _audit_approval_request_context(
         "network_id": AtomicPrivateSettlementIdentifierV1(network_id),
         "bundle_id": AtomicPrivateSettlementIdentifierV1(bundle_id),
         "leg_ordinal": leg_ordinal,
-        "dataspace_id": _u64(
-            body.get("dataspace_id"),
-            "prepared settlement approval dataspace_id",
+        "route": _settlement_route(
+            body.get("route"), "prepared settlement approval route"
         ),
+        "authority_digest": authority_digest,
         "expiry_height": _u64(
             body.get("expiry_height"),
             "prepared settlement approval expiry_height",
             nonzero=True,
         ),
     }
+
+
+def _settlement_route(value: Any, context: str) -> tuple[int, int, str]:
+    if not isinstance(value, dict) or frozenset(value) != frozenset(
+        {"dataspace_id", "lane_id", "lane_incarnation"}
+    ):
+        raise ValueError(f"{context} is invalid")
+    lane_id = value.get("lane_id")
+    if type(lane_id) is not int or lane_id < 0 or lane_id > 0xFFFF_FFFF:
+        raise ValueError(f"{context} lane_id must be a u32")
+    return (
+        _u64(value.get("dataspace_id"), f"{context} dataspace_id"),
+        lane_id,
+        _canonical_attestation_hash(
+            value.get("lane_incarnation"), f"{context} lane_incarnation"
+        ),
+    )
 
 
 def _validate_auditor_capsule_attestation(
@@ -785,12 +843,11 @@ def _validate_audit_approval_acknowledgement_attestation(
         else None
     )
     if (
-        not isinstance(authority_route, dict)
-        or _u64(
-            authority_route.get("dataspace_id"),
-            "settlement approval acknowledgement authority dataspace_id",
+        _settlement_route(
+            authority_route, "settlement approval acknowledgement authority route"
         )
-        != approval_context["dataspace_id"]
+        != approval_context["route"]
+        or body["authority_digest"] != approval_context["authority_digest"]
     ):
         raise ValueError("settlement approval acknowledgement authority is invalid")
     _validate_bls_normal_signature_literal(
@@ -858,6 +915,7 @@ def create_atomic_private_settlement_client_mixin(
                             f"native verifier is missing {name}; "
                             "install/rebuild iroha_python for this SDK version"
                         )
+                _require_current_approval_signature_domain(verifier)
             self.__private_settlement_native_verifier = verifier
 
         def _private_settlement_native_verifier(self) -> Any:
@@ -878,12 +936,14 @@ def create_atomic_private_settlement_client_mixin(
             return verifier
 
         def _private_settlement_native_function(self, name: str) -> Callable[..., Any]:
-            function = getattr(self._private_settlement_native_verifier(), name, None)
+            verifier = self._private_settlement_native_verifier()
+            function = getattr(verifier, name, None)
             if not callable(function):
                 raise RuntimeError(
                     f"native verifier is missing {name}; "
                     "install/rebuild iroha_python for this SDK version"
                 )
+            _require_current_approval_signature_domain(verifier)
             return function
 
         @staticmethod

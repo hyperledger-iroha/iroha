@@ -27,7 +27,7 @@ impl StateBlock<'_> {
             .as_ref()
             .ok_or("test projection requires a captured execution witness")?;
         let block = valid.as_ref();
-        self.verify_execution_output_seal(block)?;
+        self.verified_execution_output(block)?;
         let inventory = self.verified_fastpq_source_inventory_for_capture()?;
         self.verify_cached_ordinary_witness_content(&inventory)?;
         self.verify_sumeragi_lane_state_witness(witness)?;

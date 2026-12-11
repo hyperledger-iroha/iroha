@@ -1674,6 +1674,14 @@ mod tests {
         );
     }
     #[test]
+    fn minimal_root_cfg_streaming_identity_is_ed25519_whatever_the_default() {
+        let cfg = super::mk_minimal_root_cfg();
+        assert_eq!(
+            cfg.streaming.key_material.identity().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
+    }
+    #[test]
     fn contract_code_hash_hex_matches_domain_separated_full_artifact_hash() {
         let code = minimal_ivm_program(1);
         let expected = hex::encode(<[u8; 32]>::from(ivm::contract_code_hash(&code)));

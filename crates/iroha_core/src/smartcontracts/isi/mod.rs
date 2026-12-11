@@ -51,6 +51,8 @@ pub mod parliament_anonymous;
 pub mod privacy;
 /// Atomic private cross-dataspace settlement carrier execution.
 pub mod private_settlement;
+/// Swap-pool administration and priced private-settlement carrier execution.
+pub mod private_swap;
 pub mod query;
 pub mod ram_lfe;
 pub mod repo;
@@ -942,6 +944,19 @@ define_instruction_handlers! {
     dispatch_instruction::<
         iroha_data_model::isi::private_settlement::FinalizeAtomicPrivateSettlementV1
     > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    // The `iroha.private_swap.v1` addition. Core enforces every rule; a priced completion moves
+    // shielded value between notes of the shared pools and no numeric asset balance.
+    dispatch_instruction::<iroha_data_model::isi::private_swap::RegisterPrivateSwapPoolV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::private_swap::UpdatePrivateSwapPoolV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
+        iroha_data_model::isi::private_swap::RegisterPricedSettlementPrepareV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
+        iroha_data_model::isi::private_swap::RecordPricedSettlementCommitV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
+        iroha_data_model::isi::private_swap::ReleaseExpiredPricedSettlementV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     // Core enforces every SCCP v1 rule (`specs/sccp.md` §4.19); exact user payments and
     // protected custody retain the common numeric mutation and fee checks.
     dispatch_instruction::<iroha_data_model::isi::sccp::InitializeSccpV1> => CoreAuthorized,
@@ -1498,6 +1513,13 @@ mod registry_dispatch_tests {
             "iroha_data_model::isi::private_settlement::",
             &(BTreeSet::new()),
         );
+        // The five priced-settlement instructions of the `iroha.private_swap.v1` addition.
+        assert_reviewed_asset_effect_family(
+            "iroha_data_model::isi::private_swap::",
+            5,
+            &(BTreeSet::new()),
+        );
+        assert_reviewed_initial_family("iroha_data_model::isi::private_swap::", &(BTreeSet::new()));
     }
     #[test]
     fn default_instruction_registry_entries_have_core_dispatch_handlers() {

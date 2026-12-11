@@ -670,6 +670,25 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
             wrongDataspace["committee_authority"] = authority
         }
         invalidApprovals.append(wrongDataspace)
+        let routeSubstitutions: [(String, Any)] = [
+            ("lane_id", 4),
+            ("lane_incarnation", try XCTUnwrap(ids["bundle_json"] as? String)),
+        ]
+        for (field, replacement) in routeSubstitutions {
+            var wrongRoute = approval
+            if var authority = wrongRoute["committee_authority"] as? [String: Any],
+               var route = authority["route"] as? [String: Any] {
+                route[field] = replacement
+                authority["route"] = route
+                wrongRoute["committee_authority"] = authority
+            }
+            invalidApprovals.append(wrongRoute)
+        }
+        invalidApprovals.append(
+            changingAttestationBody(approval) {
+                $0["authority_digest"] = ids["bundle_json"]
+            }
+        )
         var invalidCounts = approval
         invalidCounts["collected"] = 2
         invalidApprovals.append(invalidCounts)
@@ -1073,23 +1092,34 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
         networkId: NetworkId = TestNetworkIds.canonical
     ) throws -> AtomicPrivateSettlementPreparedRequestV1 {
         let ids = try XCTUnwrap(root["identifiers"] as? [String: Any])
+        let responses = try XCTUnwrap(root["responses"] as? [String: Any])
+        let acknowledgement = try XCTUnwrap(responses["audit_approval"] as? [String: Any])
+        let committeeAuthority = try XCTUnwrap(
+            acknowledgement["committee_authority"] as? [String: Any]
+        )
+        let attestation = try XCTUnwrap(
+            acknowledgement["responder_attestation"] as? [String: Any]
+        )
+        let attestationBody = try XCTUnwrap(attestation["body"] as? [String: Any])
         let body: [String: Any] = [
             "version": 1,
             "network_id": networkId.literal,
             "bundle_id": try XCTUnwrap(ids["bundle_json"] as? String),
             "leg_ordinal": 0,
-            "dataspace_id": 7,
+            "route": try XCTUnwrap(committeeAuthority["route"] as? [String: Any]),
             "auditor_id": "auditor-test",
             "audit_policy_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "audit_key_epoch": 1,
+            "statement_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "proof_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "capsule_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "delta_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "old_root": String(repeating: "11", count: 32),
             "new_root": String(repeating: "22", count: 32),
+            "authority_digest": try XCTUnwrap(attestationBody["authority_digest"] as? String),
+            "authority_context_height": 100,
             "expiry_height": 200,
         ]
-        let responses = try XCTUnwrap(root["responses"] as? [String: Any])
         let capsule = try XCTUnwrap(responses["auditor_capsule"] as? [String: Any])
         let accessPolicy = try XCTUnwrap(capsule["access_audit_policy"] as? [String: Any])
         let object: [String: Any] = [

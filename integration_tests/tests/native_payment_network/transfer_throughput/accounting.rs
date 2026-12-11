@@ -268,7 +268,11 @@ mod tests {
         rows[0] = Outcome::Missing;
         assert!(!S.report(&rows).unwrap().passes(S));
         assert_eq!(S.observation_limit(), Duration::from_secs(33));
-        rows[59] = Outcome::Applied(S.observation_limit() - Duration::from_nanos(1));
+        rows[59] = Outcome::Applied(
+            S.observation_limit()
+                .checked_sub(Duration::from_nanos(1))
+                .unwrap(),
+        );
         assert!(S.report(&rows).is_ok());
         rows[59] = Outcome::Applied(S.observation_limit());
         assert!(S.report(&rows).is_err());

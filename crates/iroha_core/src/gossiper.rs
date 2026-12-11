@@ -1927,13 +1927,22 @@ impl TransactionGossiper {
                     signatures.push(signed.signature().payload().payload());
                     public_keys.push(public_key);
                 }
+                let gossip_state = &self.state;
+                let issue = |position: usize| {
+                    let idx = batch_items[position];
+                    checked[idx].as_ref()?.record_verified_gossip_ed25519(
+                        materialized[idx].prepared.as_ref()?,
+                        gossip_state,
+                        crypto_policy,
+                    )
+                };
                 let results = verify_ingress_ed25519_batches(
                     Some(&self.state),
                     &messages,
                     &signatures,
                     &public_keys,
                     batch_cap,
-                    None,
+                    Some(&issue),
                 );
                 for (indices, result) in batch_items.chunks(batch_cap.get()).zip(results) {
                     match result {
@@ -5270,6 +5279,160 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             plane: GossipPlane::Public,
         }));
         assert_eq!(gossiper.queue.queued_len(), 1);
+    }
+    fn single_lane_gossip(txs: &[&SignedTransaction]) -> Arc<TransactionGossip> {
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        Arc::new(TransactionGossip {
+            txs: txs.iter().map(|tx| (*tx).clone().into()).collect(),
+            routes: vec![route; txs.len()],
+            plans: vec![default_plan(); txs.len()],
+            plane: GossipPlane::Public,
+        })
+    }
+    /// Node-local evidence `ctx` holds for `tx`, required to equal its cold preparation and
+    /// an independently established strict equation.
+    fn assert_gossip_evidence(ctx: &crate::tx::Ed25519EvidenceContext<'_>, tx: &SignedTransaction) {
+        let (metadata, equation) = ctx
+            .get_single(tx)
+            .expect("gossip ingress recorded evidence");
+        let cold = AcceptedTransaction::prepare_signed_metadata(tx).with_decoded_key_for_test(tx);
+        metadata.assert_same_derivation(&cold);
+        assert!(metadata.signed_bytes.is_none() && metadata.entrypoint_bytes.is_none());
+        let strict = cold
+            .single_ed25519_key
+            .decoded_key()
+            .expect("single Ed25519 signatory")
+            .verify_equation_for_evidence(
+                cold.payload_hash.as_ref(),
+                tx.signature().payload().payload(),
+            );
+        assert_eq!(Some(equation), strict);
+    }
+    #[test]
+    fn gossip_ed25519_precheck_records_evidence_equal_to_cold_preparation() {
+        let _cache = crate::tx::isolate_ed25519_evidence();
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (first, _) = build_transaction("gossip-evidence-a");
+        let (second, _) = build_transaction("gossip-evidence-b");
+        let (beside, _) = build_transaction("gossip-evidence-valid-beside-invalid");
+        let (mut invalid, _) = build_transaction("gossip-evidence-invalid-beside-valid");
+        corrupt_signature(&mut invalid);
+        let parameters = gossiper.state.transaction_admission_parameters();
+        let policy = parameters.require_crypto_policy().expect("fixture policy");
+        let ctx = crate::tx::Ed25519EvidenceContext::new(&gossiper.state, policy);
+        for tx in [&first, &second, &beside] {
+            assert!(ctx.get_single(tx).is_none());
+        }
+        gossiper.handle_transaction_gossip(single_lane_gossip(&[&first, &second]));
+        assert_eq!(gossiper.queue.queued_len(), 2);
+        assert_gossip_evidence(&ctx, &first);
+        assert_gossip_evidence(&ctx, &second);
+        // A valid input whose chunk also holds an invalid one: its own strict equation holds,
+        // so it is recorded, exactly as Torii records such an input.
+        gossiper.handle_transaction_gossip(single_lane_gossip(&[&beside, &invalid]));
+        assert_eq!(gossiper.queue.queued_len(), 3);
+        assert_gossip_evidence(&ctx, &beside);
+    }
+    #[test]
+    fn gossip_ed25519_precheck_records_nothing_for_an_invalid_signature() {
+        let _cache = crate::tx::isolate_ed25519_evidence();
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let (valid, _) = build_transaction("gossip-evidence-valid-before-invalid");
+        let (mut invalid, _) = build_transaction("gossip-evidence-invalid-signature");
+        corrupt_signature(&mut invalid);
+        let parameters = gossiper.state.transaction_admission_parameters();
+        let policy = parameters.require_crypto_policy().expect("fixture policy");
+
+        // The refusal is the chunk verifier's: with the gossip issuer offered for each input,
+        // the chunk reports the same first bad index and detail as without it, and the issuer
+        // records only the input whose own equation holds.
+        let cap = NonZeroUsize::new(
+            gossiper
+                .state
+                .installed_pipeline()
+                .signature_batch_max_ed25519,
+        )
+        .expect("fixture batches Ed25519 checks");
+        let txs = [&valid, &invalid];
+        let prepared = txs.map(|tx| {
+            let entrypoint = TransactionEntrypoint::External(tx.clone());
+            AcceptedTransaction::prepare_gossip_signed_metadata(
+                tx,
+                entrypoint.hash(),
+                payload_for(tx),
+            )
+        });
+        let messages: Vec<&[u8]> = prepared
+            .iter()
+            .map(|p| p.payload_hash.as_ref().as_slice())
+            .collect();
+        let signatures: Vec<&[u8]> = txs
+            .iter()
+            .map(|tx| tx.signature().payload().payload())
+            .collect();
+        let gate = crate::tx::BatchGate {
+            expected_network_id: gossiper.state.network_id_ref(),
+            max_clock_drift: parameters.sumeragi().max_clock_drift(),
+            limits: parameters.transaction(),
+            admission_policy: Some(policy),
+            now: invalid.creation_time().max(valid.creation_time()),
+        };
+        let checked: Vec<_> = txs
+            .iter()
+            .zip(&prepared)
+            .map(|(tx, p)| gate.check(tx, p).expect("checks before the signature pass"))
+            .collect();
+        let keys: Vec<_> = prepared
+            .iter()
+            .zip(&checked)
+            .map(|(p, checked)| {
+                p.single_ed25519_key
+                    .get(checked)
+                    .expect("single Ed25519 signatory")
+            })
+            .collect();
+        let plain = verify_ingress_ed25519_batches(None, &messages, &signatures, &keys, cap, None);
+        assert!(
+            matches!(plain.as_slice(), [ChunkVerdict::Failed(1, _)]),
+            "{plain:?}"
+        );
+        // A detached State keeps this comparison's records away from the gossiper's.
+        let detached = Arc::new(State::new_for_testing(
+            world_with_alice(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        // A passed admission gate authorizes only its own envelope's metadata.
+        assert!(
+            checked[0]
+                .record_verified_gossip_ed25519(&prepared[1], &detached, policy)
+                .is_none()
+        );
+        let issue = |position: usize| {
+            checked[position].record_verified_gossip_ed25519(&prepared[position], &detached, policy)
+        };
+        let issued = verify_ingress_ed25519_batches(
+            Some(&detached),
+            &messages,
+            &signatures,
+            &keys,
+            cap,
+            Some(&issue),
+        );
+        assert_eq!(issued, plain);
+        let detached_ctx = crate::tx::Ed25519EvidenceContext::new(&detached, policy);
+        assert!(detached_ctx.get_single(&invalid).is_none());
+        assert_gossip_evidence(&detached_ctx, &valid);
+
+        // Gossip admission refuses as without evidence: the invalid input is dropped, the
+        // valid one admitted, and no record names the invalid input.
+        gossiper.handle_transaction_gossip(single_lane_gossip(&[&valid, &invalid]));
+        assert_eq!(gossiper.queue.queued_len(), 1);
+        let ctx = crate::tx::Ed25519EvidenceContext::new(&gossiper.state, policy);
+        assert!(ctx.get_single(&invalid).is_none());
     }
     #[test]
     fn gossip_admission_derives_each_view_route_once() {

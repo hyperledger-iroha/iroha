@@ -307,21 +307,10 @@ impl StateBlock<'_> {
         }
     }
 
-    /// Check a borrowed witness against the exact original sealed execution.
+    /// Check the retained original witness owner against the exact original sealed
+    /// execution, comparing the hash it computed once from its own immutable original.
     /// Return the certificate-free identity actually measured during the check.
     /// This grants no finality and performs no durable write or ownership transfer.
-    pub(crate) fn verify_sumeragi_execution_witness(
-        &self,
-        block: &SignedBlock,
-        witness: &iroha_data_model::block::consensus::ExecWitness,
-    ) -> Result<(u64, Hash), String> {
-        self.verify_publication_witness(block, PublicationWitness::Borrowed(witness), || {
-            MeasuredOutputAttachment::measure(block)
-        })
-    }
-
-    /// [`Self::verify_sumeragi_execution_witness`] for the retained original owner,
-    /// comparing the hash it computed once from its own immutable original.
     pub(crate) fn verify_captured_execution_witness(
         &self,
         block: &SignedBlock,
@@ -941,13 +930,6 @@ impl StateBlock<'_> {
                 Err(error)
             }
         }
-    }
-
-    /// Check the exact attached wire while publication is still gated. Later
-    /// signatures or result changes require the eventual final publication owner;
-    /// they cannot reuse this earlier attachment's binding.
-    pub(crate) fn verify_execution_output_seal(&self, block: &SignedBlock) -> Result<(), String> {
-        self.verified_execution_output(block).map(|_| ())
     }
 
     fn validated_output_seal(

@@ -103,6 +103,7 @@ pub const IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1: usize = 8 * 1024 * 1024;
 const PRIVATE_NOTE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: *b"IPS1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
         security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -210,16 +211,26 @@ fn private_note_profile_fixed_columns_with_relation_profile_v1(
 ) -> Result<Vec<Vec<F>>, ProofManagedNoteStarkErrorV1> {
     let fixed = build_private_note_fixed_trace_with_profile_v1(statement, profile)
         .map_err(map_air_error_v1)?;
-    if fixed.rows.len() != PRIVATE_NOTE_TRACE_SIZE_V1 {
+    profile_fixed_columns_from_rows_v1(
+        &fixed.rows,
+        statement.action_digest.as_bytes(),
+        u128::from(statement.execution_epoch).to_be_bytes(),
+    )
+}
+
+/// Compile the fixed policy shared by private-note and private-swap SHA rows.
+pub(in crate::privacy_engines) fn profile_fixed_columns_from_rows_v1(
+    rows: &[PrivateNoteFixedRowV1],
+    action: &[u8; 32],
+    epoch: [u8; 16],
+) -> Result<Vec<Vec<F>>, ProofManagedNoteStarkErrorV1> {
+    if rows.len() != PRIVATE_NOTE_TRACE_SIZE_V1 {
         return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
     }
     let mut columns =
         vec![vec![F::ZERO; PRIVATE_NOTE_TRACE_SIZE_V1]; PRIVATE_NOTE_PROFILE_FIXED_WIDTH_V1];
-    let action = statement.action_digest.as_bytes();
-    let epoch = u128::from(statement.execution_epoch).to_be_bytes();
-    for (row, current) in fixed.rows.iter().enumerate() {
-        let next = fixed
-            .rows
+    for (row, current) in rows.iter().enumerate() {
+        let next = rows
             .get((row + 1).min(PRIVATE_NOTE_TRACE_SIZE_V1 - 1))
             .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
         match current {

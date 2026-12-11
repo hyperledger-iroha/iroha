@@ -468,7 +468,7 @@ pub struct UniformCircuit<F> {
     pub label: &'static str,
     pub arrays: Vec<Array<F>>,
     /// The arrays' template rows and lookup tuples once packed
-    /// ([`Self::build_packed_rows_grouped_with_release`]): the arrays then
+    /// ([`Self::build_rows_grouped`] handed sealed templates): the arrays then
     /// hold none, and every reader takes them from here.
     packed: Option<packed_templates::PackedTemplates<F>>,
     /// log2 of each family's `p` range, and its used count (`p < count`).
@@ -716,7 +716,7 @@ impl<F: Scalar> Sealed<F> {
 
 /// Test control of the ordinary build entry: on this thread, every circuit
 /// built inside [`test_build::packed`] packs its templates midway, exactly
-/// as [`UniformCircuit::build_packed_rows_grouped_with_release`] does.
+/// as [`UniformCircuit::build_rows_grouped`] does when handed sealed templates.
 #[cfg(test)]
 pub(crate) mod test_build {
     use std::cell::Cell;
@@ -2153,46 +2153,13 @@ impl<F: Scalar> UniformCircuit<F> {
         (c, i, witness.expect("dense witness requested"), rows)
     }
 
-    /// [`Self::build_rows_grouped_with_release`] for a circuit that is only
-    /// proved and checked against its program (a native operation's): its
-    /// templates are packed ([`packed_templates`]) and stay packed. A sealed
-    /// wiring hands them over packed already (`templates`, with `arrays`
-    /// holding only what was added since); whatever `arrays` still hold in
-    /// the builder's form is packed first. The build's stages rewrite them
-    /// an array at a time. The circuit is the same.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_packed_rows_grouped_with_release<const GROUP: usize>(
-        label: &'static str,
-        arrays: Vec<Array<F>>,
-        templates: PackedTemplates<F>,
-        pi: Vec<usize>,
-        counts: Vec<usize>,
-        table_specs: Vec<(usize, u32)>,
-        copies: Copies<F>,
-        col_bits: usize,
-        io_len: usize,
-        seed: &[u8],
-        target: Option<Layout>,
-        release: impl Fn(&mut Vec<Vec<F>>),
-    ) -> (Self, Instance<F>, Witness<F>, Vec<RowFill>) {
-        let (c, i, witness, rows) = Self::build_rows_grouped::<GROUP>(
-            label,
-            arrays,
-            pi,
-            counts,
-            table_specs,
-            copies,
-            col_bits,
-            io_len,
-            seed,
-            target,
-            release,
-            Some(templates),
-            None,
-        );
-        (c, i, witness.expect("dense witness requested"), rows)
-    }
-
+    /// The ordinary build. A circuit that is only proved and checked against
+    /// its program (a native operation's) keeps its templates packed
+    /// ([`packed_templates`]): a sealed wiring hands them over packed already
+    /// (`sealed`, with `arrays` holding only what was added since), whatever
+    /// `arrays` still hold in the builder's form is packed first, and the
+    /// build's stages rewrite them an array at a time. The circuit is the same
+    /// as from the builder's form.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_rows_grouped<const GROUP: usize>(
         label: &'static str,

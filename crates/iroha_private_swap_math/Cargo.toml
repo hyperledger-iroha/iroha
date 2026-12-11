@@ -1,0 +1,11 @@
+[package]
+name = "iroha_private_swap_math"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Exact reference arithmetic of the production DLMM pool swap: conformance oracle and witness generator for the private swap relation"
+
+[lints]
+workspace = true

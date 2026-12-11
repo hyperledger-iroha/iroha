@@ -1908,7 +1908,7 @@ type PrivateRows<S> = (
 /// program, so its templates are never held in the builder's form as a
 /// whole: its wiring seals each array's rows as it grows
 /// ([`full::Wiring::sealed`]) and its build keeps them packed
-/// ([`UniformCircuit::build_packed_rows_grouped_with_release`]), through the
+/// ([`UniformCircuit::build_rows_grouped`] handed the sealed templates), through the
 /// first-phase commitments, both proofs and the exact program check.
 #[allow(clippy::too_many_arguments)]
 fn build_private_rows<S: Scalar + zeroize::Zeroize>(

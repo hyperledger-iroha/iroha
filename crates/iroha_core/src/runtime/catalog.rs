@@ -826,6 +826,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
+                || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::CONTRACT_LIFECYCLE.module;
             let (storage_dependencies, interface_dependencies) = if addition.module
                 == additions::NATIVE_GAME_CAPTURE.module

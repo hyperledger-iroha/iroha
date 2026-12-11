@@ -495,8 +495,8 @@ mod tests {
     }
     #[test]
     fn source_has_one_bounded_typed_codec_registration_inventory() {
-        // 410 frozen assignments and 45 additions with tolerant decoding.
-        const EXPECTED_TYPED_CODEC_REGISTRARS: usize = 455;
+        // 410 frozen assignments and 50 additions with tolerant decoding.
+        const EXPECTED_TYPED_CODEC_REGISTRARS: usize = 460;
         let registry_source = include_str!("registry.rs");
         let production = registry_source
             .split("\n#[cfg(test)]\nmod tests")
@@ -658,6 +658,11 @@ mod tests {
                 privacy::BootstrapPrivacyIronwoodPoolV1::WIRE_ID,
                 privacy::SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID,
                 privacy::SubmitPrivacyIronwoodProofV1::WIRE_ID,
+                crate::isi::private_swap::RecordPricedSettlementCommitV1::WIRE_ID,
+                crate::isi::private_swap::RegisterPrivateSwapPoolV1::WIRE_ID,
+                crate::isi::private_swap::RegisterPricedSettlementPrepareV1::WIRE_ID,
+                crate::isi::private_swap::ReleaseExpiredPricedSettlementV1::WIRE_ID,
+                crate::isi::private_swap::UpdatePrivateSwapPoolV1::WIRE_ID,
                 crate::isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1::WIRE_ID,
                 crate::isi::runtime_boundary::RaiseRuntimeStartupFloorV1::WIRE_ID,
                 "iroha.runtime.child_admin.attest.v1",

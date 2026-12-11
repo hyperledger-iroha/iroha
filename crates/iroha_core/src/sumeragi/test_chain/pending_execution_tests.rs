@@ -18,7 +18,7 @@ fn pending_execution_retains_one_source_and_publishes_once() {
     let inspect = |original: super::super::super::executor::PendingExecutionView<'_, '_>| {
         original
             .state
-            .verify_sumeragi_execution_witness(original.block.as_ref(), original.witness.wire())
+            .verify_captured_execution_witness(original.block.as_ref(), original.witness.captured())
             .unwrap();
         (
             original.block.as_ref().hash(),
@@ -83,9 +83,9 @@ fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
             .inspect(move |mut original| {
                 original
                     .state
-                    .verify_sumeragi_execution_witness(
+                    .verify_captured_execution_witness(
                         original.block.as_ref(),
-                        original.witness.wire(),
+                        original.witness.captured(),
                     )
                     .unwrap();
                 match mutation {
@@ -212,9 +212,9 @@ fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
                         );
                         original
                             .state
-                            .verify_sumeragi_execution_witness(
+                            .verify_captured_execution_witness(
                                 original.block.as_ref(),
-                                original.witness.wire(),
+                                original.witness.captured(),
                             )
                             .expect("refused mutation preserves the original witness");
                         return;
@@ -255,9 +255,9 @@ fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
                         assert!(
                             original
                                 .state
-                                .verify_sumeragi_execution_witness(
+                                .verify_captured_execution_witness(
                                     original.block.as_ref(),
-                                    original.witness.wire(),
+                                    original.witness.captured(),
                                 )
                                 .is_err()
                         );
@@ -267,9 +267,9 @@ fn original_wire_witness_and_world_tampering_fail_before_durable_staging() {
                 assert!(
                     original
                         .state
-                        .verify_sumeragi_execution_witness(
+                        .verify_captured_execution_witness(
                             original.block.as_ref(),
-                            original.witness.wire()
+                            original.witness.captured()
                         )
                         .is_err()
                 );

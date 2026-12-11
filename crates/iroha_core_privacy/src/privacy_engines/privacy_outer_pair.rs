@@ -504,6 +504,207 @@ mod tests {
         assert!(visited.into_iter().all(|seen| seen));
     }
 
+    /// Keccak-f\[1600\] from FIPS 202, written for these tests only. It shares no code with the
+    /// `keccak` crate backends that `sha3` and `fastpq_prover` use.
+    fn portable_keccak_f1600_v1(state: &mut [u64; 25]) {
+        const ROUND_CONSTANTS: [u64; 24] = [
+            0x0000_0000_0000_0001,
+            0x0000_0000_0000_8082,
+            0x8000_0000_0000_808a,
+            0x8000_0000_8000_8000,
+            0x0000_0000_0000_808b,
+            0x0000_0000_8000_0001,
+            0x8000_0000_8000_8081,
+            0x8000_0000_0000_8009,
+            0x0000_0000_0000_008a,
+            0x0000_0000_0000_0088,
+            0x0000_0000_8000_8009,
+            0x0000_0000_8000_000a,
+            0x0000_0000_8000_808b,
+            0x8000_0000_0000_008b,
+            0x8000_0000_0000_8089,
+            0x8000_0000_0000_8003,
+            0x8000_0000_0000_8002,
+            0x8000_0000_0000_0080,
+            0x0000_0000_0000_800a,
+            0x8000_0000_8000_000a,
+            0x8000_0000_8000_8081,
+            0x8000_0000_0000_8080,
+            0x0000_0000_8000_0001,
+            0x8000_0000_8000_8008,
+        ];
+        // Rotation offsets r[x + 5y] of FIPS 202, section 3.2.2.
+        const ROTATION: [u32; 25] = [
+            0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61,
+            56, 14,
+        ];
+        for round_constant in ROUND_CONSTANTS {
+            let parity = core::array::from_fn::<u64, 5, _>(|x| {
+                (0..5).fold(0, |sum, y| sum ^ state[x + 5 * y])
+            });
+            for x in 0..5 {
+                let theta = parity[(x + 4) % 5] ^ parity[(x + 1) % 5].rotate_left(1);
+                for y in 0..5 {
+                    state[x + 5 * y] ^= theta;
+                }
+            }
+            let mut moved = [0_u64; 25];
+            for x in 0..5 {
+                for y in 0..5 {
+                    moved[y + 5 * ((2 * x + 3 * y) % 5)] =
+                        state[x + 5 * y].rotate_left(ROTATION[x + 5 * y]);
+                }
+            }
+            for x in 0..5 {
+                for y in 0..5 {
+                    state[x + 5 * y] = moved[x + 5 * y]
+                        ^ (!moved[(x + 1) % 5 + 5 * y] & moved[(x + 2) % 5 + 5 * y]);
+                }
+            }
+            state[0] ^= round_constant;
+        }
+    }
+
+    /// SHA3-384 over [`portable_keccak_f1600_v1`], absorbing one byte at a time.
+    fn portable_sha3_384_v1(bytes: &[u8]) -> PrivacyOuterDigestV1 {
+        let mut state = [0_u64; 25];
+        let mut position = 0;
+        for &byte in bytes {
+            state[position / 8] ^= u64::from(byte) << (8 * (position % 8));
+            position += 1;
+            if position == RATE_BYTES {
+                portable_keccak_f1600_v1(&mut state);
+                position = 0;
+            }
+        }
+        state[position / 8] ^= 0x06 << (8 * (position % 8));
+        state[(RATE_BYTES - 1) / 8] ^= 0x80 << (8 * ((RATE_BYTES - 1) % 8));
+        portable_keccak_f1600_v1(&mut state);
+        PrivacyOuterDigestV1::from_bytes(core::array::from_fn(|i| {
+            state[i / 8].to_le_bytes()[i % 8]
+        }))
+    }
+
+    /// The backend that `keccak` 0.2 dispatches to in this build on this CPU.
+    ///
+    /// It mirrors `Keccak::with_backend`: the build-wide `keccak_backend` cfg when one is set,
+    /// otherwise the SHA3 extension on `aarch64` when the CPU reports it, otherwise software.
+    // `keccak_backend` is the `keccak` crate's own cfg, which this workspace does not declare.
+    #[allow(unexpected_cfgs)]
+    fn selected_keccak_backend_v1() -> &'static str {
+        if cfg!(any(
+            keccak_backend = "simd128",
+            keccak_backend = "simd256",
+            keccak_backend = "simd512"
+        )) {
+            return "simd";
+        }
+        if cfg!(keccak_backend = "aarch64_sha3") {
+            return "aarch64_sha3";
+        }
+        if cfg!(keccak_backend = "soft") {
+            return "soft";
+        }
+        #[cfg(all(target_arch = "aarch64", not(target_abi = "softfloat")))]
+        if std::arch::is_aarch64_feature_detected!("sha3") {
+            return "aarch64_sha3";
+        }
+        "soft"
+    }
+
+    /// Paired Merkle parents against SHA3-384 computed without the `keccak` crate.
+    ///
+    /// A test cannot choose the `keccak` backend: the build-wide `keccak_backend` cfg selects
+    /// one, and without it the CPU does. This test checks the backend that its build and its
+    /// machine select, in the paired kernel and in the scalar `sha3` path, and prints its name;
+    /// a build with `--cfg keccak_backend="soft"` checks the software permutation on any CPU.
+    #[test]
+    fn merkle_parents_match_portable_sha3_384_on_the_selected_keccak_backend() {
+        let backend = selected_keccak_backend_v1();
+        println!("keccak backend selected: {backend}");
+        // The reference is SHA3-384 itself over the first three rate blocks.
+        for length in 0..=3 * RATE_BYTES + 1 {
+            let bytes = (0..length)
+                .map(|i| (i * 7 + length) as u8)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                portable_sha3_384_v1(&bytes),
+                PrivacyOuterDigestV1::from_bytes(Sha3_384::digest(&bytes).into()),
+                "length {length}"
+            );
+        }
+        // The paired kernel permutes each lane exactly as the reference does.
+        for seed in [0_u64, 1, 17, u64::MAX] {
+            let mut states = [[0_u64; 25]; 2];
+            for (index, word) in states.iter_mut().flatten().enumerate() {
+                *word = seed.wrapping_add((index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            }
+            let mut expected = states;
+            expected.iter_mut().for_each(portable_keccak_f1600_v1);
+            fastpq_prover::keccak_permute_pair_v1(&mut states);
+            assert_eq!(states, expected, "seed {seed}");
+        }
+        let children: [PrivacyOuterDigestV1; 4] = core::array::from_fn(|j| {
+            PrivacyOuterDigestV1::from_bytes(core::array::from_fn(|i| (i * 5 + j * 37 + 1) as u8))
+        });
+        let mut visited = [false; RATE_BYTES];
+        for extra in 0..RATE_BYTES {
+            let role = vec![b'p'; 1 + extra];
+            let prefix = PrivacyOuterDomainPrefixV1::new(PrivacyOuterDomainV1 {
+                catalog: &[23; 32],
+                protocol: b"test",
+                profile: b"profile",
+                proof_scope: None,
+                role: &role,
+                phase: b"merkle-node",
+                level: 5,
+                index: 0,
+                counter: 0,
+            })
+            .unwrap();
+            let pair = prefix.pair_prefix_v1().unwrap();
+            visited[pair.position] = true;
+            for first in [0, 2, 254, u64::MAX - 1] {
+                let parents = pair.merkle_parents_v1(first, &children);
+                for (lane, parent) in parents.into_iter().enumerate() {
+                    let index = first + lane as u64;
+                    let fields: [&[u8]; 2] = [
+                        children[2 * lane].as_bytes(),
+                        children[2 * lane + 1].as_bytes(),
+                    ];
+                    // The frame `hash_at_with_counter` hashes, written out independently.
+                    let mut frame = b"iroha:privacy:stark:sha3-384:frame:v1\0".to_vec();
+                    frame.extend_from_slice(&[23; 32]);
+                    for label in [b"test".as_slice(), b"profile", &role, b"merkle-node"] {
+                        frame.extend_from_slice(&u16::try_from(label.len()).unwrap().to_be_bytes());
+                        frame.extend_from_slice(label);
+                    }
+                    for coordinate in [5, index, 0_u64] {
+                        frame.extend_from_slice(&coordinate.to_be_bytes());
+                    }
+                    frame.extend_from_slice(&2_u32.to_be_bytes());
+                    for field in fields {
+                        frame.extend_from_slice(&(field.len() as u64).to_be_bytes());
+                        frame.extend_from_slice(field);
+                    }
+                    let expected = portable_sha3_384_v1(&frame);
+                    assert_eq!(
+                        parent, expected,
+                        "rate offset {}, parent {index}",
+                        pair.position
+                    );
+                    assert_eq!(
+                        prefix.hash_at_with_counter(index, 0, &fields).unwrap(),
+                        expected,
+                        "scalar owner at rate offset {}, parent {index}",
+                        pair.position
+                    );
+                }
+            }
+        }
+        assert!(visited.into_iter().all(|seen| seen));
+    }
+
     #[test]
     fn prepared_nonce_words_match_scalar_hash_at_every_rate_offset() {
         let seed = PrivacyOuterDigestV1::from_bytes(core::array::from_fn(|i| (i * 3) as u8));

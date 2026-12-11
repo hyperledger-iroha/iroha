@@ -115,6 +115,11 @@ fn key(algorithm: Algorithm) -> PublicKey {
     if algorithm == Algorithm::MlDsa {
         return PublicKey::from_bytes(algorithm, &[0x5b; 1952]).unwrap();
     }
+    #[cfg(not(feature = "pqc"))]
+    if algorithm == Algorithm::AigisSig2Sm3 {
+        let bytes = [0x5b; iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES];
+        return PublicKey::from_bytes(algorithm, &bytes).unwrap();
+    }
     KeyPair::try_from_seed(vec![0x5b; 32], algorithm)
         .unwrap()
         .public_key()

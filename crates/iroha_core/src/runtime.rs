@@ -112,6 +112,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::RUNTIME_RETIREMENT.module
         || through == catalog::additions::CHILD_ADMIN.module
         || through == catalog::additions::MULTISIG_REGISTRATION.module
+        || through == catalog::additions::PRIVATE_SWAP.module
     {
         &catalog.additions[last..=last]
     } else {

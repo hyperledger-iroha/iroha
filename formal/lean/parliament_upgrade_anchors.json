@@ -279,7 +279,7 @@
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(": "c031d8be0127c78386c23450ccf585adfa495097f14621ba711d98d86d608633",
     "crates/iroha_core/src/state.rs::fn apply_prepared(self)": "9516550ca802a30eddf51b4332214e4e1df01400bc4e6bd36a95acf6dfeffe16",
     "crates/iroha_core/src/state.rs::fn prepare_apply(": "e397c5fa4ecc515aed8e206d486558f17efd4a16b44efdc12e3747928601137e",
-    "crates/iroha_core/src/state.rs::pub fn apply(mut self: Box<Self>)": "45879dc419e6268588406b289405c8e4abb197418d777ba9d42abe1441d45488",
+    "crates/iroha_core/src/state.rs::pub fn apply(mut self: Box<Self>)": "bfb03348b48236e9e627ab9c318e2c9034da1b90518559efbd98bb22bb589824",
     "crates/iroha_core/src/state/governance_start.rs::pub(crate) fn publish_parliament_enactment(": "fc7d6db373d16995fa4dbb648103a5bfe2edab3a7cd2b22e0d66d3766aee339d",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt(": "6749169f4e6166d20149fa3814b8579cc48b0d672f4ba24e6632ae3ff33cecbf",
     "crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs::pub fn enact_at_ms(": "3410ab614a5d2175afe60d2137dafa4e8294fb7db552c0293dc3939c5bd7a0c3",

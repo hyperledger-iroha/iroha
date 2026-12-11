@@ -35,26 +35,28 @@ use rand::TryRng;
 /// Exact settlement proof relation and transcript descriptor.
 pub const ATOMIC_PRIVATE_SETTLEMENT_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:wire=APZ1-v1:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:shared-proof-managed-note-geometry:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:relation=ivm-private-note-fixed-2-input-3-output-balanced-with-virtual-zero-inputs-and-audited-input-openings:public-input=sha3-384-opaque48(canonical-manifest-intent-proof-binding,canonical-leg-statement-including-successor-root+epoch,canonical-internal-statement,canonical-genesis):successor-correctness=validator-derived-frontier:post-proof-artifacts=manifest+committee-qc+carrier:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms+success-fee-carriers-2:transparent-amx=separate:governed-disabled-by-default";
 
-const SETTLEMENT_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
-    aggregate::AggregateStarkParametersV1 {
-        proof_magic: *b"APZ1",
-        proof_version: 1,
-        fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
-        security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
-        query_count: PROOF_MANAGED_NOTE_QUERY_COUNT_V1,
-        blowup_log2: PROOF_MANAGED_NOTE_BLOWUP_LOG2_V1,
-        terminal_log2: PROOF_MANAGED_NOTE_TERMINAL_LOG2_V1,
-        terminal_degree_bound: PROOF_MANAGED_NOTE_TERMINAL_DEGREE_BOUND_V1,
-        composition_degree_chunks: PROOF_MANAGED_NOTE_COMPOSITION_DEGREE_CHUNKS_V1,
-        minimum_trace_log2: PRIVATE_NOTE_TRACE_LOG2_V1,
-        maximum_trace_log2: PRIVATE_NOTE_TRACE_LOG2_V1,
-        maximum_trace_groups: 1,
-        maximum_segment_instances: 1,
-        maximum_base_columns_per_instance: PRIVATE_NOTE_BASE_WIDTH_V1,
-        maximum_aux_columns_per_instance: NOTE_COPY_AUX_WIDTH_V1
-            + PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1,
-        maximum_proof_bytes: IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1,
-    };
+pub(in crate::privacy_engines) const SETTLEMENT_PARAMETERS_V1:
+    aggregate::AggregateStarkParametersV1 = aggregate::AggregateStarkParametersV1 {
+    proof_magic: *b"APZ1",
+    quotient_mask_domain: Some(
+        b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+    ),
+    proof_version: 1,
+    fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
+    security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
+    query_count: PROOF_MANAGED_NOTE_QUERY_COUNT_V1,
+    blowup_log2: PROOF_MANAGED_NOTE_BLOWUP_LOG2_V1,
+    terminal_log2: PROOF_MANAGED_NOTE_TERMINAL_LOG2_V1,
+    terminal_degree_bound: PROOF_MANAGED_NOTE_TERMINAL_DEGREE_BOUND_V1,
+    composition_degree_chunks: PROOF_MANAGED_NOTE_COMPOSITION_DEGREE_CHUNKS_V1,
+    minimum_trace_log2: PRIVATE_NOTE_TRACE_LOG2_V1,
+    maximum_trace_log2: PRIVATE_NOTE_TRACE_LOG2_V1,
+    maximum_trace_groups: 1,
+    maximum_segment_instances: 1,
+    maximum_base_columns_per_instance: PRIVATE_NOTE_BASE_WIDTH_V1,
+    maximum_aux_columns_per_instance: NOTE_COPY_AUX_WIDTH_V1 + PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1,
+    maximum_proof_bytes: IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1,
+};
 
 // The adjacent-block reserve covers each sampled position, one DEEP point, and one unopened position.
 const _: () = assert!(PROOF_MANAGED_NOTE_DEEP_QUERY_COUNT_V1 == 1);
@@ -145,6 +147,7 @@ impl ProofManagedNoteStarkAdapterV1 for AtomicPrivateSettlementStarkAdapterV1<'_
             // This test-only prefix is absent from the transcript and the AIR.
             let mut reference = settlement_protocol_v1();
             reference.parameters.proof_magic = *b"REF1";
+            reference.parameters.quotient_mask_domain = None;
             return reference;
         }
         settlement_protocol_v1()
@@ -436,6 +439,105 @@ pub(super) mod tests {
             old_statement.validate(),
             Err(iroha_data_model::nexus::PrivateSettlementValidationError::ZeroCommitment)
         );
+    }
+
+    pub(in super::super) fn replay_simulator(
+        manifest: &PrivateSettlementProofIntentV1,
+        statement: &PrivateSettlementProofStatementV1,
+    ) {
+        use crate::privacy_engines::{apz1_rom_model, proof_managed_note_stark::apz1_simulator};
+        let genesis = *manifest.network_id.as_genesis_hash().as_ref();
+        let height = manifest.authority_context_height;
+        let internal = internal_statement_v1(manifest, statement).unwrap();
+        let profile = relation_profile_v1(manifest, statement).unwrap();
+        let adapter = AtomicPrivateSettlementStarkAdapterV1::new(
+            manifest, statement, &internal, genesis, height, profile,
+        );
+        let verify = |bytes: &[u8]| {
+            super::super::verify_atomic_private_settlement_intent_v1(
+                manifest, statement, genesis, height, bytes,
+            )
+        };
+        let mut previous = None;
+        for seed in [19u8, 91u8] {
+            let (encoded, programs) = apz1_simulator::simulate(&adapter, [seed; 32]);
+            assert_eq!(encoded.len(), 2_527_280);
+            assert_eq!(encoded.len(), 2_527_280);
+            assert!(
+                verify(&encoded).is_err(),
+                "ordinary hash must reject the simulated transcript"
+            );
+            let layout = quotient_test_layout();
+            let (mut altered, deep) =
+                aggregate::decode_proof_with_deep_v1(&encoded, SETTLEMENT_PARAMETERS_V1, &layout)
+                    .unwrap();
+            let word = &mut altered.queries[0].fri_mask_values[0][0];
+            *word = u64::from(*word == 0);
+            let altered = aggregate::encode_proof_with_deep_v1(
+                &altered,
+                &deep,
+                SETTLEMENT_PARAMETERS_V1,
+                &layout,
+            )
+            .unwrap();
+            apz1_rom_model::with_fixture(programs, || {
+                verify(&encoded).expect("complete verifier in the programmed oracle");
+                assert!(verify(&altered).is_err());
+            });
+            assert!(verify(&encoded).is_err());
+            if let Some(prev) = previous {
+                assert_ne!(encoded, prev);
+            }
+            let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&encoded));
+            eprintln!(
+                "APZ1 full verifier: public-only simulation seed={seed}, {} bytes, sha256={sha256}; model accepted, fixed hash and altered opening rejected",
+                encoded.len()
+            );
+            previous = Some(encoded);
+        }
+    }
+
+    #[test]
+    fn profile_descriptors_name_the_prover_quotient_geometry() {
+        // The prover derives this layout from the relation widths
+        // (`prepare_note_profile_with_fixed_v1`). Both descriptors must name the
+        // cap, stride and boundary-mask size computed from it, so the reserve and
+        // the descriptors' geometry fields cannot change apart.
+        let parameters = settlement_protocol_v1().parameters;
+        let layout = aggregate::AggregateProofLayoutV1::new(
+            parameters,
+            vec![aggregate::AggregateTraceGroupLayoutV1 {
+                native_trace_log2: PrivateNoteStarkRelationV1::trace_log2_v1(),
+                segment_instances: 1,
+                base_width: PrivateNoteStarkRelationV1::base_width_v1(),
+                aux_width: NOTE_COPY_AUX_WIDTH_V1
+                    + PrivateNoteStarkRelationV1::profile_aux_width_v1(),
+            }],
+        )
+        .expect("APZ1 prover layout");
+        assert_eq!(layout, quotient_test_layout());
+        let cap = layout.fri_degree_cap(parameters).unwrap();
+        let stride = layout.composition_stride_v1(parameters).unwrap();
+        let geometry = format!(
+            ":cap={cap}:stride={stride}:boundary-mask={}-fp4:",
+            cap - stride
+        );
+        for (name, descriptor) in [
+            (
+                "data-model profile descriptor",
+                iroha_data_model::nexus::PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1,
+            ),
+            (
+                "STARK profile descriptor",
+                ATOMIC_PRIVATE_SETTLEMENT_STARK_PROFILE_DESCRIPTOR_V1,
+            ),
+        ] {
+            let descriptor = core::str::from_utf8(descriptor).expect("ASCII descriptor");
+            assert!(
+                descriptor.contains(&geometry),
+                "{name} does not contain `{geometry}`"
+            );
+        }
     }
 
     fn quotient_test_layout() -> aggregate::AggregateProofLayoutV1 {

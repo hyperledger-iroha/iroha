@@ -921,6 +921,10 @@ Root {
         atomic_private_settlement: NexusAtomicPrivateSettlement {
             sidecar_max_records: 256,
             sidecar_max_total_bytes: 3221225472,
+            sidecar_max_unbound_records_per_sponsor: 32,
+            sidecar_max_unbound_bytes_per_sponsor: 402653184,
+            max_inflight_requests: 32,
+            max_inflight_requests_per_account: 8,
         },
         lane_catalog: LaneCatalog {
             lane_count: 1,

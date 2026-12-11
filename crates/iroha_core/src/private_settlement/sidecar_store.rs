@@ -1,9 +1,30 @@
 //! Durable restricted-availability storage for atomic private settlement legs.
 //!
 //! The store persists encrypted sidecars as canonical Norito records addressed
-//! by their committed payload digest. It exposes separate least-privilege views
+//! by their committed payload digest. An independent inventory binds every
+//! nonterminal certified digest across restart. The store exposes separate views
 //! to the exact four-validator committee and to governed auditors. No plaintext
 //! audit material is accepted or persisted by this module.
+
+mod admission;
+mod inventory;
+mod priced;
+
+pub use admission::{
+    admit_private_settlement_provisional_upload_v1,
+    recheck_private_settlement_provisional_upload_v1,
+};
+
+#[cfg(test)]
+mod fault_tests;
+#[cfg(test)]
+use fault_tests::PrivateDirectory;
+#[cfg(test)]
+use inventory::SidecarInventorySlotV1;
+use inventory::{INVENTORY_DIRECTORY, INVENTORY_SIZE, InventoryIndex};
+#[cfg(test)]
+pub(crate) use priced::tests::{priced_shared_record_admitted_v1, priced_shared_record_len_v1};
+use priced::{PRICED_DIRECTORY_V1, PricedCustodyIndexV1, load_priced_custody_v1};
 
 #[cfg(test)]
 use super::state::private_settlement_approvals_digest_v1;
@@ -53,7 +74,9 @@ use iroha_data_model::{
     },
     privacy::{PrivacyCommitmentV1, PrivacyNullifierV1, PrivacyPoolIdV1, PrivacyRootV1},
 };
-use iroha_fs::{FileIdentity, FileSnapshot, PrivateDirectory, PublishMode};
+#[cfg(not(test))]
+use iroha_fs::PrivateDirectory;
+use iroha_fs::{FileIdentity, FileSnapshot, PublishMode};
 use iroha_model_base::peer::PeerId;
 use norito::codec::{Decode, Encode};
 use std::{
@@ -93,6 +116,48 @@ pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1: usize = 256;
 pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1: u64 =
     PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1
         * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1 as u64;
+/// Canonical bytes reserved at admission for the later growth of one live record.
+///
+/// Promotion adds the aggregate availability certificate; the certified
+/// lifecycle adds at most one approval per governed auditor (at most 32), one
+/// verified leg, two phase certificates and two evidence digests. The reserve
+/// is sized for ordinary auditor identities; an approval set with very large
+/// auditor identities (for example multisig controllers) is not proven to fit
+/// it. Growth beyond the reserve is still accepted against the configured
+/// byte total, but never past the hard per-record bound.
+// TODO: bound the worst-case legal growth of a specific record at admission
+// (auditor roster encoding included) and test it with a maximal fixture.
+pub const PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1: u64 = 1024 * 1024;
+/// Maximum canonical bytes of one newly admitted record.
+///
+/// The reserve keeps every later lifecycle record inside
+/// [`PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1`].
+pub const PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1: u64 =
+    PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1
+        - PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
+/// Default number of records one sponsor may hold before a Prepare
+/// certificate or committed finalization ends their charge.
+pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1: usize = 32;
+/// Default canonical bytes one sponsor may hold before a Prepare
+/// certificate or committed finalization ends their charge.
+pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1: u64 =
+    PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1
+        * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1 as u64;
+// A sponsor's quota of largest admissible records fits its byte quota, so the
+// record quota binds first.
+const _: () = assert!(
+    PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
+        * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1 as u64
+        <= PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1
+);
+// A full default store of largest admissible records, each with its reserve,
+// fits the default byte total.
+const _: () = assert!(
+    (PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
+        + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1)
+        * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1 as u64
+        <= PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1
+);
 /// Maximum records examined by one finality-reconciliation page.
 pub const PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGE_RECORDS_V1: usize = 256;
 
@@ -227,14 +292,28 @@ mod staged_lock_evidence_tests {
 }
 
 /// Capacity policy for one durable restricted-sidecar store.
+///
+/// The totals bound every retained record. The sponsor quotas bound only
+/// material whose sponsor charge has not ended: provisional records and
+/// certified records with neither a persisted Prepare certificate nor a
+/// committed finalization, including aborted or expired ones until their
+/// signed retention passes. Both are checked when a new upload is admitted
+/// and never afterwards, so a certificate-dependent transition is never
+/// refused against a configured limit; it remains subject to the hard
+/// per-record bound [`PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementSidecarStoreConfigV1 {
     max_records: usize,
     max_total_bytes: u64,
+    max_unbound_records_per_sponsor: usize,
+    max_unbound_bytes_per_sponsor: u64,
 }
 
 impl PrivateSettlementSidecarStoreConfigV1 {
     /// Construct a bounded store configuration.
+    ///
+    /// The sponsor quotas start equal to the totals; narrow them with
+    /// [`Self::with_sponsor_quota`].
     ///
     /// # Errors
     ///
@@ -253,6 +332,31 @@ impl PrivateSettlementSidecarStoreConfigV1 {
         Ok(Self {
             max_records,
             max_total_bytes,
+            max_unbound_records_per_sponsor: max_records,
+            max_unbound_bytes_per_sponsor: max_total_bytes,
+        })
+    }
+
+    /// Bound the material one sponsor may hold before a Prepare certificate
+    /// or committed finalization ends its charge.
+    ///
+    /// A quota above the matching total never binds before the total does.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a zero quota.
+    pub fn with_sponsor_quota(
+        self,
+        max_unbound_records_per_sponsor: usize,
+        max_unbound_bytes_per_sponsor: u64,
+    ) -> Result<Self, PrivateSettlementSidecarStoreErrorV1> {
+        if max_unbound_records_per_sponsor == 0 || max_unbound_bytes_per_sponsor == 0 {
+            return Err(PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid);
+        }
+        Ok(Self {
+            max_unbound_records_per_sponsor,
+            max_unbound_bytes_per_sponsor,
+            ..self
         })
     }
 
@@ -267,6 +371,20 @@ impl PrivateSettlementSidecarStoreConfigV1 {
     pub const fn max_total_bytes(self) -> u64 {
         self.max_total_bytes
     }
+
+    /// Maximum records one sponsor may hold before a Prepare certificate or
+    /// committed finalization ends their charge.
+    #[must_use]
+    pub const fn max_unbound_records_per_sponsor(self) -> usize {
+        self.max_unbound_records_per_sponsor
+    }
+
+    /// Maximum canonical bytes one sponsor may hold before a Prepare
+    /// certificate or committed finalization ends their charge.
+    #[must_use]
+    pub const fn max_unbound_bytes_per_sponsor(self) -> u64 {
+        self.max_unbound_bytes_per_sponsor
+    }
 }
 
 impl Default for PrivateSettlementSidecarStoreConfigV1 {
@@ -274,6 +392,10 @@ impl Default for PrivateSettlementSidecarStoreConfigV1 {
         Self {
             max_records: PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1,
             max_total_bytes: PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1,
+            max_unbound_records_per_sponsor:
+                PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1,
+            max_unbound_bytes_per_sponsor:
+                PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1,
         }
     }
 }
@@ -379,12 +501,7 @@ impl PrivateSettlementRestrictedSidecarV1 {
                     validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
                         || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
                 })
-            || self.policy.body.auditors.iter().any(|auditor| {
-                self.authority
-                    .validators
-                    .iter()
-                    .any(|validator| validator.public_key() == &auditor.signing_key)
-            })
+            || !self.policy.signing_keys_are_disjoint_from(&self.authority)
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
         }
@@ -636,7 +753,9 @@ pub struct PrivateSettlementPublicBundleStatusV1 {
     pub durable_legs: u8,
 }
 
-/// Allowlisted nonterminal record selected for one bounded reconciliation pass.
+/// Allowlisted record selected for one bounded reconciliation pass: a
+/// nonterminal certified record, or an unpromoted provisional record whose
+/// sponsor charge is still open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementReconciliationCandidateV1 {
     /// Content address of the encrypted local leg.
@@ -645,8 +764,8 @@ pub struct PrivateSettlementReconciliationCandidateV1 {
     pub bundle_id: Hash,
     /// Manifest expiry height used for marker-free authoritative expiry.
     pub expiry_height: u64,
-    /// Current durable local lifecycle.
-    pub lifecycle: PrivateSettlementSidecarLifecycleV1,
+    /// Current durable local lifecycle; `None` for a provisional record.
+    pub lifecycle: Option<PrivateSettlementSidecarLifecycleV1>,
 }
 
 /// One deterministic bounded page of nonterminal local records.
@@ -669,6 +788,14 @@ pub enum PrivateSettlementReconciliationOutcomeV1 {
     Aborted,
     /// An exact expiry marker or authoritative height expiry is durable locally.
     Expired,
+    /// The committed observation predates the record's local lifecycle
+    /// height: a writer advanced the record from a newer committed view after
+    /// the observation was taken. The observation cannot decide expiry at the
+    /// record's height, so nothing was written; reconcile again from a newer
+    /// committed view. Only
+    /// [`PrivateSettlementFileSidecarStoreV1::reconcile_committed_state_v1`]
+    /// returns it.
+    StaleObservation,
 }
 
 /// Redacted restricted-sidecar persistence or access failure.
@@ -680,12 +807,31 @@ pub enum PrivateSettlementSidecarStoreErrorV1 {
     /// Upload content or one of its cross-object bindings is invalid.
     #[error("private-settlement restricted sidecar is invalid")]
     InvalidSidecar,
+    /// The native proof verifier stopped on a local resource limit, such as
+    /// a failed allocation, before judging the upload. Nothing was written or
+    /// remembered; an identical retry may verify.
+    #[error("private-settlement proof verification lacked local resources")]
+    VerificationResourceExhausted,
+    /// The native proof verifier stopped on a local invariant fault before
+    /// judging the upload. Nothing was written or remembered.
+    #[error("private-settlement proof verification failed locally")]
+    VerificationFault,
     /// A record exceeds configured count or byte capacity.
     #[error("private-settlement sidecar store capacity is exhausted")]
     CapacityExceeded,
+    /// The sponsor already holds its quota of material not bound to a Prepare.
+    #[error("private-settlement sponsor upload quota is exhausted")]
+    SponsorQuotaExceeded,
+    /// Committed state does not entitle this upload to local custody.
+    #[error("private-settlement upload is not admissible against committed state")]
+    NotAdmissible,
     /// Same content address or bundle leg was presented with different material.
     #[error("private-settlement restricted sidecar conflicts with durable content")]
     Conflict,
+    /// An upload of the same digest or bundle leg is already being admitted;
+    /// retry once it is durable or refused.
+    #[error("private-settlement upload for this leg is already being admitted")]
+    AdmissionPending,
     /// Missing and unauthorized fetches intentionally share this response.
     #[error("private-settlement restricted sidecar is unavailable")]
     Unavailable,
@@ -720,6 +866,12 @@ struct DurablePrivateSettlementSidecarV1 {
     commit_certificate: Option<PrivateSettlementPhaseCertificateV1>,
     terminal_evidence_digest: Option<Hash>,
     lifecycle_evidence_digest: Option<Hash>,
+    /// Digest of the committed receipt that finalized this leg's exact
+    /// payload under this or another valid availability certificate. Like the
+    /// provisional marker it continues, it is accounting-only and monotonic:
+    /// it ends the sponsor charge, the record keeps its lifecycle, bytes and
+    /// signed retention, and no later transition removes it.
+    sponsor_charge_release: Option<Hash>,
 }
 
 #[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
@@ -743,6 +895,11 @@ struct DurablePrivateSettlementProvisionalSidecarV1 {
     version: u8,
     material: PrivateSettlementProvisionalLegMaterialV1,
     stored_at_height: u64,
+    /// Digest of the committed receipt that finalized this exact material,
+    /// written when this validator kept only the provisional record. It is
+    /// an accounting-only marker: it ends the sponsor charge, and the record
+    /// keeps its bytes and signed retention.
+    sponsor_charge_release: Option<Hash>,
 }
 
 impl DurablePrivateSettlementProvisionalSidecarV1 {
@@ -752,6 +909,7 @@ impl DurablePrivateSettlementProvisionalSidecarV1 {
             version: PROVISIONAL_RECORD_VERSION_V1,
             material,
             stored_at_height,
+            sponsor_charge_release: None,
         }
     }
 
@@ -760,6 +918,7 @@ impl DurablePrivateSettlementProvisionalSidecarV1 {
             || self.version != PROVISIONAL_RECORD_VERSION_V1
             || self.stored_at_height < self.material.manifest.authority_context_height
             || self.stored_at_height > self.material.manifest.expiry_height
+            || self.sponsor_charge_release == Some(Hash::prehashed([0; Hash::LENGTH]))
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
         }
@@ -822,6 +981,7 @@ impl DurablePrivateSettlementSidecarV1 {
             commit_certificate: None,
             terminal_evidence_digest: None,
             lifecycle_evidence_digest: None,
+            sponsor_charge_release: None,
         }
     }
 
@@ -829,6 +989,13 @@ impl DurablePrivateSettlementSidecarV1 {
         if self.magic != SIDECAR_RECORD_MAGIC_V1
             || self.version != SIDECAR_RECORD_VERSION_V1
             || self.lifecycle_height < self.sidecar.stored_at_height
+            || self.sponsor_charge_release == Some(Hash::prehashed([0; Hash::LENGTH]))
+            // A bundle has one committed receipt: a record finalized by it
+            // and released by a receipt names the same one.
+            || (self.lifecycle == PrivateSettlementSidecarLifecycleV1::Finalized
+                && self
+                    .sponsor_charge_release
+                    .is_some_and(|released| Some(released) != self.terminal_evidence_digest))
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
         }
@@ -1012,12 +1179,54 @@ struct IndexedPrivateSettlementSidecarV1 {
     canonical_bytes: u64,
     bundle_id: Hash,
     leg_ordinal: u8,
+    sponsor: AccountId,
     expiry_height: u64,
     retention_until_height: u64,
     stored_at_height: u64,
     lifecycle: PrivateSettlementSidecarLifecycleV1,
     lifecycle_height: u64,
+    prepare_certified: bool,
+    /// The leg committee's four validators, the only readers of the proof
+    /// view; indexed so an outside key is refused without reading the record.
+    committee: Vec<PeerId>,
     reservations: Option<PrivateSettlementReservationKeysV1>,
+    /// Digest of the record's final manifest, against which reconciliation
+    /// matches a committed receipt or abort without reading the record.
+    manifest_digest: Hash,
+    /// [`projected_manifest_digest_v1`] of that manifest. A committed
+    /// receipt with the same projection finalized this leg's exact payload,
+    /// possibly under another valid availability certificate.
+    projected_manifest_digest: Hash,
+    /// The record holds a durable finality release of its sponsor charge.
+    charge_released: bool,
+}
+
+impl IndexedPrivateSettlementSidecarV1 {
+    /// Material whose sponsor charge has not ended.
+    ///
+    /// The charge ends only on certified evidence: a verified Prepare
+    /// certificate persisted here, or the committed global receipt that
+    /// finalized the bundle, recorded as this record's lifecycle or as its
+    /// release marker. A local Prepare vote is not such evidence.
+    fn unbound(&self) -> bool {
+        !self.prepare_certified
+            && self.lifecycle != PrivateSettlementSidecarLifecycleV1::Finalized
+            && !self.charge_released
+    }
+
+    /// A record that can still grow by a lifecycle transition.
+    fn live(&self) -> bool {
+        !self.lifecycle.is_terminal()
+    }
+
+    /// Whether `prune` at `authoritative_height` reclaims this record.
+    ///
+    /// Every certified record here was promoted from provisional material
+    /// this validator signed, so it keeps the retention height of that
+    /// signature: only a terminal record past it is reclaimed.
+    fn reclaimable_at(&self, authoritative_height: u64) -> bool {
+        self.lifecycle.is_terminal() && authoritative_height > self.retention_until_height
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1025,7 +1234,341 @@ struct IndexedPrivateSettlementProvisionalSidecarV1 {
     canonical_bytes: u64,
     bundle_id: Hash,
     leg_ordinal: u8,
+    sponsor: AccountId,
+    expiry_height: u64,
     retention_until_height: u64,
+    /// Digest of the committed receipt for this exact material that ended
+    /// the sponsor charge, rebuilt from the record's durable marker.
+    charge_release: Option<Hash>,
+    /// [`projected_manifest_digest_v1`] of the provisional manifest. A
+    /// committed receipt whose projection differs finalized other material
+    /// for this bundle, which reconciliation knows without reading the record.
+    manifest_digest: Hash,
+    /// Digest of a verified committed receipt that finalized other material
+    /// for this bundle. One committed receipt resolves a bundle for good, so
+    /// reconciliation sets the record aside: the page skips it and a repeated
+    /// observation of that receipt reads nothing. The record keeps its
+    /// sponsor charge, bytes and signed retention. Held in memory only; after
+    /// a restart the first observation of the receipt sets it again from the
+    /// index, without reading the record.
+    set_aside_by: Option<Hash>,
+}
+
+impl IndexedPrivateSettlementProvisionalSidecarV1 {
+    /// Whether reconciliation already recorded what a committed receipt
+    /// established about this record, so the page need not offer it again.
+    fn reconciled(&self) -> bool {
+        self.charge_release.is_some() || self.set_aside_by.is_some()
+    }
+
+    /// The outcome already recorded for the receipt `receipt_digest`, if any.
+    ///
+    /// A bundle has at most one committed receipt, so a different receipt
+    /// after one was recorded is a conflict.
+    fn recorded_receipt_outcome(
+        &self,
+        receipt_digest: Hash,
+    ) -> Option<
+        Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>,
+    > {
+        let (recorded, outcome) = match (self.charge_release, self.set_aside_by) {
+            (Some(released), _) => (
+                released,
+                PrivateSettlementReconciliationOutcomeV1::Finalized,
+            ),
+            (None, Some(examined)) => (examined, PrivateSettlementReconciliationOutcomeV1::Pending),
+            (None, None) => return None,
+        };
+        Some(if recorded == receipt_digest {
+            Ok(outcome)
+        } else {
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        })
+    }
+}
+
+/// One new upload holding quota and capacity while its proof verifies.
+#[derive(Clone, Debug)]
+struct PendingProvisionalAdmissionV1 {
+    leg_key: (Hash, u8),
+    sponsor: AccountId,
+    canonical_bytes: u64,
+    /// Identifies the admission that holds this entry, so a guard releases
+    /// only its own reservation.
+    ticket: u64,
+}
+
+/// Admission of one provisional upload, from the store precheck to the write.
+///
+/// A new upload holds its sponsor quota, record count, bytes and growth
+/// reserve here while its proof verifies, so concurrent uploads cannot all
+/// pass the last free slot. While it is held, another request for the same
+/// digest or bundle leg is refused with
+/// [`PrivateSettlementSidecarStoreErrorV1::AdmissionPending`]. The provisional
+/// write takes the reservation over; dropping this value releases a
+/// reservation the write did not take, exactly once.
+#[must_use = "dropping the admission releases its reservation before the write"]
+pub struct PrivateSettlementProvisionalAdmissionV1<'store> {
+    store: &'store PrivateSettlementFileSidecarStoreV1,
+    reservation: Option<(Hash, u64)>,
+}
+
+impl PrivateSettlementProvisionalAdmissionV1<'_> {
+    /// Whether this exact upload was already durable here at the precheck.
+    ///
+    /// Such an upload holds no reservation. A durable record is evidence of
+    /// bytes only, never of a verified proof, so admission still runs the
+    /// native verifier on it.
+    #[must_use]
+    pub fn already_durable(&self) -> bool {
+        self.reservation.is_none()
+    }
+}
+
+/// A provisional upload that passed admission, native proof verification included.
+///
+/// Only [`admit_private_settlement_provisional_upload_v1`] mints this value,
+/// after the native verifier accepted the upload's proof at
+/// [`Self::verified_at_height`]. An upload already durable here is verified
+/// again: the record proves its bytes, not its proof. The value owns the exact
+/// material and the admission's reservation and borrows the store that made
+/// it, so publication can write only this material, into that store, under
+/// that reservation. Dropping it releases the reservation without a write.
+#[must_use = "dropping the verified upload releases its reservation without a write"]
+pub struct PrivateSettlementVerifiedProvisionalUploadV1<'store> {
+    admission: PrivateSettlementProvisionalAdmissionV1<'store>,
+    material: PrivateSettlementProvisionalLegMaterialV1,
+    verified_at_height: u64,
+}
+
+impl<'store> PrivateSettlementVerifiedProvisionalUploadV1<'store> {
+    /// Exact material whose proof verified.
+    #[must_use]
+    pub fn material(&self) -> &PrivateSettlementProvisionalLegMaterialV1 {
+        &self.material
+    }
+
+    /// Committed height of the view the proof verified against; the write
+    /// stores it as the record's height.
+    #[must_use]
+    pub fn verified_at_height(&self) -> u64 {
+        self.verified_at_height
+    }
+
+    /// Store that admitted this upload and will hold it.
+    #[must_use]
+    pub fn store(&self) -> &'store PrivateSettlementFileSidecarStoreV1 {
+        self.admission.store
+    }
+
+    /// Durably write the verified material under this admission's reservation.
+    ///
+    /// # Errors
+    ///
+    /// As the store's `store_provisional_v1`: a redacted validation,
+    /// conflict, pending, capacity, corruption, or persistence error.
+    pub(super) fn publish(
+        self,
+    ) -> Result<PrivateSettlementSidecarStoreOutcomeV1, PrivateSettlementSidecarStoreErrorV1> {
+        let Self {
+            admission,
+            material,
+            verified_at_height,
+        } = self;
+        admission
+            .store
+            .store_provisional_v1(&admission, material, verified_at_height)
+    }
+
+    /// Treat a precheck's admission as verified, for store tests whose fixture
+    /// proofs are synthetic and cannot pass the native verifier.
+    #[cfg(test)]
+    pub(crate) fn assume_verified_for_store_tests(
+        admission: PrivateSettlementProvisionalAdmissionV1<'store>,
+        material: PrivateSettlementProvisionalLegMaterialV1,
+        verified_at_height: u64,
+    ) -> Self {
+        Self {
+            admission,
+            material,
+            verified_at_height,
+        }
+    }
+}
+
+impl fmt::Debug for PrivateSettlementVerifiedProvisionalUploadV1<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PrivateSettlementVerifiedProvisionalUploadV1")
+            .field("admission", &self.admission)
+            .field("verified_at_height", &self.verified_at_height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for PrivateSettlementProvisionalAdmissionV1<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PrivateSettlementProvisionalAdmissionV1")
+            .field("reservation", &self.reservation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PrivateSettlementProvisionalAdmissionV1<'_> {
+    fn drop(&mut self) {
+        let Some((digest, ticket)) = self.reservation.take() else {
+            return;
+        };
+        let mut state = self
+            .store
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .pending
+            .get(&digest)
+            .is_some_and(|pending| pending.ticket == ticket)
+        {
+            state.pending.remove(&digest);
+        }
+    }
+}
+
+/// Records and canonical bytes charged to one sponsor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SidecarUsageV1 {
+    records: usize,
+    bytes: u64,
+}
+
+impl SidecarUsageV1 {
+    fn plus(self, other: Self) -> Option<Self> {
+        Some(Self {
+            records: self.records.checked_add(other.records)?,
+            bytes: self.bytes.checked_add(other.bytes)?,
+        })
+    }
+}
+
+/// Admission accounting rebuilt exactly from the index on every open.
+///
+/// Every index insertion, update and removal adjusts it, so restart, prune
+/// and lifecycle transitions keep it equal to a recomputation from the
+/// retained records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SidecarAccountingV1 {
+    /// Unbound records and bytes per manifest sponsor.
+    unbound_by_sponsor: BTreeMap<AccountId, SidecarUsageV1>,
+    /// Provisional and nonterminal certified records.
+    live_records: usize,
+}
+
+impl SidecarAccountingV1 {
+    fn unbound(&self, sponsor: &AccountId) -> SidecarUsageV1 {
+        self.unbound_by_sponsor
+            .get(sponsor)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn charge(
+        &mut self,
+        sponsor: &AccountId,
+        unbound: bool,
+        live: bool,
+        bytes: u64,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        let live_records = if live {
+            self.live_records
+                .checked_add(1)
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?
+        } else {
+            self.live_records
+        };
+        if unbound {
+            let usage = self.unbound(sponsor);
+            let usage = SidecarUsageV1 {
+                records: usage
+                    .records
+                    .checked_add(1)
+                    .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?,
+                bytes: usage
+                    .bytes
+                    .checked_add(bytes)
+                    .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?,
+            };
+            self.unbound_by_sponsor.insert(sponsor.clone(), usage);
+        }
+        self.live_records = live_records;
+        Ok(())
+    }
+
+    fn release(
+        &mut self,
+        sponsor: &AccountId,
+        unbound: bool,
+        live: bool,
+        bytes: u64,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        let live_records = if live {
+            self.live_records
+                .checked_sub(1)
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?
+        } else {
+            self.live_records
+        };
+        if unbound {
+            let usage = self
+                .unbound_by_sponsor
+                .get(sponsor)
+                .copied()
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+            let usage = SidecarUsageV1 {
+                records: usage
+                    .records
+                    .checked_sub(1)
+                    .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?,
+                bytes: usage
+                    .bytes
+                    .checked_sub(bytes)
+                    .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?,
+            };
+            if usage == SidecarUsageV1::default() {
+                self.unbound_by_sponsor.remove(sponsor);
+            } else if usage.records == 0 {
+                return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
+            } else {
+                self.unbound_by_sponsor.insert(sponsor.clone(), usage);
+            }
+        }
+        self.live_records = live_records;
+        Ok(())
+    }
+
+    fn charge_indexed(
+        &mut self,
+        metadata: &IndexedPrivateSettlementSidecarV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        self.charge(
+            &metadata.sponsor,
+            metadata.unbound(),
+            metadata.live(),
+            metadata.canonical_bytes,
+        )
+    }
+
+    fn release_indexed(
+        &mut self,
+        metadata: &IndexedPrivateSettlementSidecarV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        self.release(
+            &metadata.sponsor,
+            metadata.unbound(),
+            metadata.live(),
+            metadata.canonical_bytes,
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1050,6 +1593,7 @@ struct PrivateSettlementReservationKeysV1 {
 
 #[derive(Debug)]
 struct SidecarStoreStateV1 {
+    inventory: InventoryIndex,
     index: BTreeMap<Hash, IndexedPrivateSettlementSidecarV1>,
     by_leg: BTreeMap<(Hash, u8), Hash>,
     provisional_index: BTreeMap<Hash, IndexedPrivateSettlementProvisionalSidecarV1>,
@@ -1079,7 +1623,13 @@ struct SidecarStoreStateV1 {
         ),
         Hash,
     >,
+    /// New uploads admitted for proof verification but not yet written.
+    pending: BTreeMap<Hash, PendingProvisionalAdmissionV1>,
+    next_pending_ticket: u64,
     canonical_bytes: u64,
+    accounting: SidecarAccountingV1,
+    /// Priced committee records under `.priced`, outside `canonical_bytes`.
+    priced: PricedCustodyIndexV1,
     poisoned: bool,
 }
 
@@ -1104,8 +1654,12 @@ impl Drop for SidecarStoreDirectoryLeaseV1 {
 pub struct PrivateSettlementFileSidecarStoreV1 {
     root: PrivateDirectory,
     staging: PrivateDirectory,
+    inventory_directory: PrivateDirectory,
     config: PrivateSettlementSidecarStoreConfigV1,
     state: Mutex<SidecarStoreStateV1>,
+    /// Native proof verifications of provisional uploads, in memory only and
+    /// under their own lock so verification never holds the store lock.
+    proof_verifications: Mutex<admission::ProvisionalProofVerificationsV1>,
     _lease: SidecarStoreDirectoryLeaseV1,
     writer_lock: File,
 }
@@ -1126,7 +1680,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// # Errors
     ///
     /// Rejects unsafe filesystems, concurrent openers, permissive ownership,
-    /// unknown entries, corrupt/non-canonical records, and capacity violations.
+    /// unknown entries, missing custody obligations or their records,
+    /// corrupt/non-canonical records, and capacity violations.
     pub fn open(
         root: impl AsRef<Path>,
         config: PrivateSettlementSidecarStoreConfigV1,
@@ -1140,14 +1695,23 @@ impl PrivateSettlementFileSidecarStoreV1 {
         let lease = acquire_sidecar_store_lease_v1(root.path().to_owned())?;
         let staging = open_sidecar_staging_v1(&root)?;
         let writer_lock = acquire_sidecar_store_writer_lock_v1(&staging)?;
-        reconcile_sidecar_staging_v1(&root, &staging)?;
-        let state = load_file_store_v1(&root, config)?;
+        let (inventory_directory, size) = inventory::open(&root, &staging)?;
+        // Persist the namespace observed after an interrupted rename before any
+        // repair can make that observation authoritative across a second crash.
+        for directory in [&root, &staging, &inventory_directory] {
+            directory
+                .sync()
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        }
+        let state = load_file_store_v1(&root, &staging, &inventory_directory, size)?;
         validate_sidecar_writer_v1(&staging, &writer_lock)?;
         Ok(Self {
             root,
             staging,
+            inventory_directory,
             config,
             state: Mutex::new(state),
+            proof_verifications: Mutex::default(),
             _lease: lease,
             writer_lock,
         })
@@ -1209,16 +1773,22 @@ impl PrivateSettlementFileSidecarStoreV1 {
 
     /// Durably persist exact pre-certification material before issuing a share.
     ///
-    /// Exact retries are idempotent. The durable record is fsynced and its
-    /// directory entry committed before this method returns success; callers
-    /// must not sign the availability body before that point.
+    /// Reached only through [`PrivateSettlementVerifiedProvisionalUploadV1::publish`],
+    /// so the material passed native proof verification. Exact retries are
+    /// idempotent. A new record must hold `admission`'s own reservation, by
+    /// digest and ticket, and the write takes that reservation over; a write
+    /// without one is refused while another admission holds the digest or leg.
+    /// The durable record is fsynced and its directory entry committed before
+    /// this method returns success; callers must not sign the availability
+    /// body before that point.
     ///
     /// # Errors
     ///
-    /// Returns a redacted validation, conflict, capacity, corruption, or
-    /// persistence error.
-    pub(super) fn store_provisional(
+    /// Returns a redacted validation, conflict, pending, capacity, corruption,
+    /// or persistence error.
+    fn store_provisional_v1(
         &self,
+        admission: &PrivateSettlementProvisionalAdmissionV1<'_>,
         material: PrivateSettlementProvisionalLegMaterialV1,
         stored_at_height: u64,
     ) -> Result<PrivateSettlementSidecarStoreOutcomeV1, PrivateSettlementSidecarStoreErrorV1> {
@@ -1242,6 +1812,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        // Only the readable bound applies before the identity checks, so an
+        // exact retry of durable custody stays idempotent; the admitted bound
+        // applies to new records below.
         if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
@@ -1270,17 +1843,44 @@ impl PrivateSettlementFileSidecarStoreV1 {
         if state.provisional_by_leg.contains_key(&leg_key) || state.by_leg.contains_key(&leg_key) {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
-        state
-            .index
-            .len()
-            .checked_add(state.provisional_index.len())
-            .and_then(|count| count.checked_add(1))
-            .filter(|count| *count <= self.config.max_records)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        state.inventory.ensure_slot_available()?;
+        match admission.reservation {
+            // This write takes over the reservation its own admission holds,
+            // by digest and ticket, so the bounds below count the record once
+            // and the admission guard finds no entry of its own to release.
+            Some((reserved_digest, ticket)) => {
+                if reserved_digest != digest
+                    || !state
+                        .pending
+                        .get(&digest)
+                        .is_some_and(|pending| pending.ticket == ticket)
+                {
+                    return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
+                }
+                state.pending.remove(&digest);
+            }
+            // The upload was durable at the precheck and has since been
+            // removed; it never takes another admission's reservation.
+            None => {
+                if state.pending.contains_key(&digest)
+                    || state
+                        .pending
+                        .values()
+                        .any(|pending| pending.leg_key == leg_key)
+                {
+                    return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+                }
+            }
+        }
+        admit_new_record_v1(
+            &state,
+            self.config,
+            &candidate.material.manifest.sponsor,
+            encoded_len,
+        )?;
         let next_bytes = state
             .canonical_bytes
             .checked_add(encoded_len)
-            .filter(|bytes| *bytes <= self.config.max_total_bytes)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
         match self.persist_provisional_record_v1(digest, &encoded) {
             Ok(()) => {}
@@ -1344,7 +1944,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
         }
         let provisional = self.read_provisional_record_v1(digest)?;
         sidecar.stored_at_height = provisional.stored_at_height;
-        let candidate = DurablePrivateSettlementSidecarV1::new(sidecar);
+        let mut candidate = DurablePrivateSettlementSidecarV1::new(sidecar);
+        // A finality release recorded on the provisional record carries over,
+        // whichever valid certificate the promotion presents: promotion never
+        // reinstates a charge that finality ended.
+        candidate.sponsor_charge_release = provisional.sponsor_charge_release;
         candidate.validate()?;
         if !final_matches_provisional_v1(&candidate.sidecar, &provisional) {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
@@ -1353,6 +1957,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        // Promotion replaces an admitted record whose growth was reserved at
+        // admission, so of the byte bounds only the readable per-record bound
+        // applies; the certified record still needs an inventory slot.
         if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
@@ -1360,12 +1967,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .canonical_bytes
             .checked_sub(provisional_metadata.canonical_bytes)
             .and_then(|bytes| bytes.checked_add(encoded_len))
-            .filter(|bytes| *bytes <= self.config.max_total_bytes)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        if let Err(failure) = self.persist_record_v1(digest, &encoded, false) {
-            state.poisoned = failure.may_have_committed;
-            return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
-        }
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+        self.create_inventoried_record_v1(&mut state, digest, &encoded)?;
         if self.remove_provisional_record_v1(digest).is_err() {
             state.poisoned = true;
             return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
@@ -1401,7 +2004,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+        if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1
+        {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
 
@@ -1421,31 +2025,149 @@ impl PrivateSettlementFileSidecarStoreV1 {
         if state.by_leg.contains_key(&leg_key) {
             return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
-        state
-            .index
-            .len()
-            .checked_add(state.provisional_index.len())
-            .and_then(|count| count.checked_add(1))
-            .filter(|count| *count <= self.config.max_records)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        admit_new_record_v1(
+            &state,
+            self.config,
+            &candidate.sidecar.manifest.sponsor,
+            encoded_len,
+        )?;
         let next_bytes = state
             .canonical_bytes
             .checked_add(encoded_len)
-            .filter(|bytes| *bytes <= self.config.max_total_bytes)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        match self.persist_record_v1(digest, &encoded, false) {
-            Ok(()) => {}
-            Err(failure) if failure.may_have_committed => {
-                insert_index_v1(&mut state, &candidate, encoded_len)?;
-                state.canonical_bytes = next_bytes;
-                state.poisoned = true;
-                return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
-            }
-            Err(_) => return Err(PrivateSettlementSidecarStoreErrorV1::Backend),
-        }
+        self.create_inventoried_record_v1(&mut state, digest, &encoded)?;
         insert_index_v1(&mut state, &candidate, encoded_len)?;
         state.canonical_bytes = next_bytes;
         Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+    }
+
+    /// Refuse, before proof verification, an upload the write could not admit.
+    ///
+    /// The record is measured exactly as `store_provisional_v1` would encode
+    /// it at `stored_at_height`. An upload whose full material is already
+    /// durable here passes without a reservation, so idempotent share
+    /// requests keep working at quota; admission still verifies its proof. A
+    /// digest or bundle leg durable with different material is refused as a
+    /// conflict, and one already being admitted as pending. A new upload then
+    /// reserves its quota and capacity until the returned admission is dropped
+    /// or the write takes it over. `store_provisional_v1` repeats the binding
+    /// checks under the same lock as the write.
+    fn precheck_provisional_admission_v1(
+        &self,
+        material: &PrivateSettlementProvisionalLegMaterialV1,
+        stored_at_height: u64,
+    ) -> Result<PrivateSettlementProvisionalAdmissionV1<'_>, PrivateSettlementSidecarStoreErrorV1>
+    {
+        let candidate =
+            DurablePrivateSettlementProvisionalSidecarV1::new(material.clone(), stored_at_height);
+        let digest = candidate.payload_digest();
+        let leg_key = candidate.leg_key();
+        let encoded_len = norito::canonical_frame_len(&candidate)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+            .and_then(|len| {
+                u64::try_from(len)
+                    .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
+            })?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        ensure_healthy_v1(&state)?;
+        if state.provisional_index.contains_key(&digest) {
+            let durable = self.read_provisional_record_v1(digest)?;
+            return if durable.material == candidate.material {
+                Ok(PrivateSettlementProvisionalAdmissionV1 {
+                    store: self,
+                    reservation: None,
+                })
+            } else {
+                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+            };
+        }
+        if state.index.contains_key(&digest) {
+            let durable = self.read_record_v1(digest)?;
+            return if final_matches_provisional_v1(&durable.sidecar, &candidate) {
+                Ok(PrivateSettlementProvisionalAdmissionV1 {
+                    store: self,
+                    reservation: None,
+                })
+            } else {
+                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+            };
+        }
+        if state.provisional_by_leg.contains_key(&leg_key) || state.by_leg.contains_key(&leg_key) {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
+        }
+        if state.pending.contains_key(&digest)
+            || state
+                .pending
+                .values()
+                .any(|pending| pending.leg_key == leg_key)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+        }
+        admit_new_record_v1(&state, self.config, &material.manifest.sponsor, encoded_len)?;
+        let ticket = state.next_pending_ticket;
+        state.next_pending_ticket = ticket
+            .checked_add(1)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        state.pending.insert(
+            digest,
+            PendingProvisionalAdmissionV1 {
+                leg_key,
+                sponsor: material.manifest.sponsor.clone(),
+                canonical_bytes: encoded_len,
+                ticket,
+            },
+        );
+        Ok(PrivateSettlementProvisionalAdmissionV1 {
+            store: self,
+            reservation: Some((digest, ticket)),
+        })
+    }
+
+    /// Run the precheck with its reservation and treat the upload as
+    /// verified, for tests whose fixture proofs are synthetic. Production
+    /// uploads come only from admission after native verification.
+    #[cfg(test)]
+    pub(crate) fn admit_provisional_unverified_for_tests(
+        &self,
+        material: PrivateSettlementProvisionalLegMaterialV1,
+        stored_at_height: u64,
+    ) -> Result<
+        PrivateSettlementVerifiedProvisionalUploadV1<'_>,
+        PrivateSettlementSidecarStoreErrorV1,
+    > {
+        let admission = self.precheck_provisional_admission_v1(&material, stored_at_height)?;
+        Ok(
+            PrivateSettlementVerifiedProvisionalUploadV1::assume_verified_for_store_tests(
+                admission,
+                material,
+                stored_at_height,
+            ),
+        )
+    }
+
+    /// Write provisional material through the precheck and publication
+    /// without proof verification, for store tests whose fixture proofs are
+    /// synthetic. Production writes need a verified upload.
+    #[cfg(test)]
+    pub(crate) fn store_provisional_unverified_for_tests(
+        &self,
+        material: PrivateSettlementProvisionalLegMaterialV1,
+        stored_at_height: u64,
+    ) -> Result<PrivateSettlementSidecarStoreOutcomeV1, PrivateSettlementSidecarStoreErrorV1> {
+        self.admit_provisional_unverified_for_tests(material, stored_at_height)?
+            .publish()
+    }
+
+    #[cfg(test)]
+    fn accounting_v1(&self) -> SidecarAccountingV1 {
+        self.state
+            .lock()
+            .expect("sidecar store lock")
+            .accounting
+            .clone()
     }
 
     /// Test-only direct access to fsync-backed Prepare evidence.
@@ -1514,8 +2236,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// Recover exact durable phase certificates as the immutable bundle sponsor.
     ///
     /// Unknown, wrong-sponsor, and retention-expired records deliberately share
-    /// the same unavailable result. The full owner-only record is decoded and
-    /// validated before any quorum material is returned.
+    /// the same unavailable result. A caller who is not the indexed sponsor is
+    /// refused from the index, with retention, before the record is read. For
+    /// the sponsor, the full owner-only record is decoded and validated, and
+    /// its durable sponsor checked again, before any quorum material is
+    /// returned.
     ///
     /// # Errors
     ///
@@ -1536,7 +2261,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .index
             .get(&digest)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-        if authoritative_height > metadata.retention_until_height {
+        if authoritative_height > metadata.retention_until_height || &metadata.sponsor != sponsor {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
@@ -1574,12 +2299,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
+        // Only this bundle's legs: a range of the leg index, not a store scan.
         let mut digests = state
             .by_leg
-            .iter()
-            .filter_map(|((candidate_bundle, ordinal), digest)| {
-                (*candidate_bundle == bundle_id).then_some((*ordinal, *digest))
-            })
+            .range((bundle_id, 0)..=(bundle_id, u8::MAX))
+            .map(|((_, ordinal), digest)| (*ordinal, *digest))
             .collect::<Vec<_>>();
         if digests.is_empty() {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
@@ -1675,10 +2399,14 @@ impl PrivateSettlementFileSidecarStoreV1 {
 
     /// Enumerate one deterministic bounded page of nonterminal local records.
     ///
-    /// The projection contains only opaque public identifiers and lifecycle
-    /// metadata. It never decodes or returns proof, capsule, policy, or account
-    /// material. The cursor advances across terminal records as well, ensuring
-    /// a bounded full-store pass even when most records are already complete.
+    /// Certified and provisional records are visited in one digest order; a
+    /// candidate is a nonterminal certified record or a provisional record
+    /// that no committed receipt has yet released or set aside. The
+    /// projection contains only opaque public identifiers and
+    /// lifecycle metadata. It never decodes or returns proof, capsule, policy,
+    /// or account material. The cursor advances across terminal and released
+    /// records as well, ensuring a bounded full-store pass even when most
+    /// records are already complete.
     ///
     /// # Errors
     ///
@@ -1697,24 +2425,55 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
         let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-        let mut rows = state.index.range((lower, std::ops::Bound::Unbounded));
+        let mut certified = state
+            .index
+            .range((lower, std::ops::Bound::Unbounded))
+            .peekable();
+        let mut provisional = state
+            .provisional_index
+            .range((lower, std::ops::Bound::Unbounded))
+            .peekable();
         let mut candidates = Vec::with_capacity(limit);
         let mut last_visited = None;
         for _ in 0..limit {
-            let Some((payload_digest, metadata)) = rows.next() else {
-                break;
+            // A digest names a certified or a provisional record, never both.
+            let take_certified = match (certified.peek(), provisional.peek()) {
+                (Some((certified_digest, _)), Some((provisional_digest, _))) => {
+                    certified_digest < provisional_digest
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
             };
-            last_visited = Some(*payload_digest);
-            if !metadata.lifecycle.is_terminal() {
-                candidates.push(PrivateSettlementReconciliationCandidateV1 {
-                    payload_digest: *payload_digest,
-                    bundle_id: metadata.bundle_id,
-                    expiry_height: metadata.expiry_height,
-                    lifecycle: metadata.lifecycle,
-                });
+            if take_certified {
+                let Some((payload_digest, metadata)) = certified.next() else {
+                    break;
+                };
+                last_visited = Some(*payload_digest);
+                if !metadata.lifecycle.is_terminal() {
+                    candidates.push(PrivateSettlementReconciliationCandidateV1 {
+                        payload_digest: *payload_digest,
+                        bundle_id: metadata.bundle_id,
+                        expiry_height: metadata.expiry_height,
+                        lifecycle: Some(metadata.lifecycle),
+                    });
+                }
+            } else {
+                let Some((payload_digest, metadata)) = provisional.next() else {
+                    break;
+                };
+                last_visited = Some(*payload_digest);
+                if !metadata.reconciled() {
+                    candidates.push(PrivateSettlementReconciliationCandidateV1 {
+                        payload_digest: *payload_digest,
+                        bundle_id: metadata.bundle_id,
+                        expiry_height: metadata.expiry_height,
+                        lifecycle: None,
+                    });
+                }
             }
         }
-        let next_cursor = if rows.next().is_some() {
+        let next_cursor = if certified.peek().is_some() || provisional.peek().is_some() {
             last_visited
         } else {
             None
@@ -1749,7 +2508,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .index
             .get(&digest)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-        if authoritative_height > metadata.retention_until_height {
+        // Refuse a key outside the leg committee from the index, before the
+        // record is read under the store mutex.
+        if authoritative_height > metadata.retention_until_height
+            || !metadata.committee.contains(validator)
+        {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
@@ -2371,13 +3134,39 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// An exact receipt has precedence over height expiry. Conflicting receipt
     /// and abort rows fail closed. With neither row present, expiry is admitted
     /// only after the manifest height has passed. Every terminal transition is
-    /// persisted and fsynced before its staged reservations are released from
-    /// the in-memory index.
+    /// persisted and fsynced before its inventory slot is vacated and the
+    /// in-memory reservations are released.
     ///
     /// # Errors
     ///
-    /// Returns a redacted substitution, transition, corruption, or backend error.
+    /// Returns a redacted substitution, transition, corruption, or backend
+    /// error. With neither row present, a height below the record's local
+    /// lifecycle height is an invalid transition.
     pub fn reconcile_terminal_state(
+        &self,
+        digest: Hash,
+        receipt: Option<&PrivateSettlementReceiptV1>,
+        abort: Option<&PrivateSettlementAbortReceiptV1>,
+        authoritative_height: u64,
+    ) -> Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>
+    {
+        match self.reconcile_terminal_observation_v1(
+            digest,
+            receipt,
+            abort,
+            authoritative_height,
+        )? {
+            PrivateSettlementReconciliationOutcomeV1::StaleObservation => {
+                Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+            }
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// [`Self::reconcile_terminal_state`], except that an observation below
+    /// the record's local lifecycle height with neither row present is
+    /// reported as [`PrivateSettlementReconciliationOutcomeV1::StaleObservation`].
+    fn reconcile_terminal_observation_v1(
         &self,
         digest: Hash,
         receipt: Option<&PrivateSettlementReceiptV1>,
@@ -2410,14 +3199,302 @@ impl PrivateSettlementFileSidecarStoreV1 {
                     }
                 })
             }
-            (None, None) => {
-                if self.expire_at_authoritative_height(digest, authoritative_height)? {
-                    Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
-                } else {
-                    Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
-                }
-            }
+            (None, None) => self.expire_at_authoritative_height(digest, authoritative_height),
         }
+    }
+
+    /// Reconcile one record against the committed terminal rows of its bundle.
+    ///
+    /// Committed rows are found by bundle identifier, which does not bind the
+    /// final manifest: this validator can hold another valid final manifest of
+    /// the same intent (for example one carrying a different availability
+    /// certificate for some leg) while the network finalizes or aborts the
+    /// selected one. A row naming another manifest is no evidence about this
+    /// record, so it is set aside and the record keeps its own custody rules:
+    /// local expiry after its manifest height, then its signed retention. A
+    /// row naming this record's exact manifest goes to
+    /// [`Self::reconcile_terminal_state`], which still fails closed on every
+    /// other inconsistency. A receipt and an abort for the same bundle are
+    /// refused before either is set aside: committed state never holds both,
+    /// whichever manifests they name.
+    ///
+    /// An observation taken before a writer advanced the record (an audit
+    /// approval or certificate recorded from a newer committed view) returns
+    /// [`PrivateSettlementReconciliationOutcomeV1::StaleObservation`] and
+    /// writes nothing, so an ordinary block between the caller's snapshot and
+    /// this call does not fail reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reconcile_terminal_state`], plus conflict for a receipt and
+    /// an abort together, unavailable for an unknown record and corruption for
+    /// an unreadable one. For a provisional record, a receipt of another
+    /// bundle or one that does not verify is an invalid transition and
+    /// records nothing.
+    pub fn reconcile_committed_state_v1(
+        &self,
+        digest: Hash,
+        receipt: Option<&PrivateSettlementReceiptV1>,
+        abort: Option<&PrivateSettlementAbortReceiptV1>,
+        authoritative_height: u64,
+    ) -> Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>
+    {
+        if receipt.is_some() && abort.is_some() {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
+        }
+        if let Some(outcome) =
+            self.reconcile_provisional_receipt_v1(digest, receipt, authoritative_height)?
+        {
+            return Ok(outcome);
+        }
+        let (receipt, abort) = if receipt.is_none() && abort.is_none() {
+            (None, None)
+        } else {
+            // The index holds the manifest digests, so a row naming another
+            // manifest is set aside without reading the record.
+            let metadata = self.indexed_record_v1(digest)?;
+            let receipt = match receipt {
+                None => None,
+                Some(receipt) => {
+                    let named = receipt
+                        .manifest
+                        .manifest_digest()
+                        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?;
+                    if named == metadata.manifest_digest {
+                        Some(receipt)
+                    } else {
+                        // Another valid final manifest can still have
+                        // finalized this leg's exact payload under another
+                        // availability certificate; that ends the charge.
+                        self.release_certified_charge_v1(
+                            digest,
+                            &metadata,
+                            receipt,
+                            authoritative_height,
+                        )?;
+                        None
+                    }
+                }
+            };
+            (
+                receipt,
+                abort.filter(|abort| abort.manifest_digest == metadata.manifest_digest),
+            )
+        };
+        self.reconcile_terminal_observation_v1(digest, receipt, abort, authoritative_height)
+    }
+
+    /// Reconcile an unpromoted provisional record against its bundle's
+    /// committed receipt.
+    ///
+    /// A validator that signed an availability share but missed promotion
+    /// keeps only the provisional record. A receipt that binds its exact
+    /// material shows that the bundle settled with this leg, so the record is
+    /// no failed attempt: the receipt's digest is written into the record as
+    /// an accounting-only marker that ends the sponsor charge. The record
+    /// keeps its bytes and its signed retention, and reopening rebuilds the
+    /// release from the marker.
+    ///
+    /// A verified receipt that finalized other material for the bundle sets
+    /// the record aside: one committed receipt resolves a bundle for good, so
+    /// later pages skip the record and a repeated observation of that receipt
+    /// reads nothing. When the receipt's projected manifest differs from the
+    /// indexed one, which includes every receipt naming another payload on
+    /// any leg, this is decided without reading the record. A set-aside
+    /// record keeps its charge, bytes and retention, as do records with an
+    /// abort, an expiry or no row.
+    ///
+    /// Returns `None` when `digest` names no provisional record here, so the
+    /// caller reconciles a certified record instead.
+    fn reconcile_provisional_receipt_v1(
+        &self,
+        digest: Hash,
+        receipt: Option<&PrivateSettlementReceiptV1>,
+        authoritative_height: u64,
+    ) -> Result<
+        Option<PrivateSettlementReconciliationOutcomeV1>,
+        PrivateSettlementSidecarStoreErrorV1,
+    > {
+        let metadata = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+            ensure_healthy_v1(&state)?;
+            let Some(metadata) = state.provisional_index.get(&digest).cloned() else {
+                return Ok(None);
+            };
+            metadata
+        };
+        let Some(receipt) = receipt else {
+            return Ok(Some(PrivateSettlementReconciliationOutcomeV1::Pending));
+        };
+        if receipt.finalized_height > authoritative_height
+            || receipt.manifest.bundle_id != metadata.bundle_id
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+        }
+        let receipt_digest = private_settlement_receipt_digest_v1(receipt)?;
+        if let Some(outcome) = metadata.recorded_receipt_outcome(receipt_digest) {
+            return outcome.map(Some);
+        }
+        let may_bind = projected_manifest_digest_v1(&receipt.manifest)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?
+            == metadata.manifest_digest;
+        // Verified outside the store lock; the classification below is
+        // recorded only for a receipt that verifies.
+        verify_private_settlement_receipt_v1(receipt)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        ensure_healthy_v1(&state)?;
+        // Promotion may have replaced the record, or another pass recorded
+        // this receipt, while it verified.
+        let Some(metadata) = state.provisional_index.get(&digest).cloned() else {
+            return Ok(None);
+        };
+        if let Some(outcome) = metadata.recorded_receipt_outcome(receipt_digest) {
+            return outcome.map(Some);
+        }
+        // Only a receipt whose projection matches can bind this material; the
+        // record is read for the remaining checks and the marker write.
+        let binding = if may_bind {
+            let durable = self.read_provisional_record_v1(digest)?;
+            receipt_binds_provisional_v1(receipt, &durable).then_some(durable)
+        } else {
+            None
+        };
+        let Some(mut durable) = binding else {
+            state
+                .provisional_index
+                .get_mut(&digest)
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?
+                .set_aside_by = Some(receipt_digest);
+            return Ok(Some(PrivateSettlementReconciliationOutcomeV1::Pending));
+        };
+        durable.sponsor_charge_release = Some(receipt_digest);
+        durable.validate()?;
+        let encoded = norito::encode_canonical(&durable)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+        let encoded_len = u64::try_from(encoded.len())
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        // The marker grows the record by one digest, within the growth
+        // reserve the live record already holds.
+        if encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+            return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
+        }
+        let next_total = state
+            .canonical_bytes
+            .checked_sub(metadata.canonical_bytes)
+            .and_then(|bytes| bytes.checked_add(encoded_len))
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+        if let Err(failure) =
+            self.persist_named_record_v1(&provisional_file_name_v1(digest), &encoded, true)
+        {
+            state.poisoned = failure.may_have_committed;
+            return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
+        }
+        // Rebuild this record's accounting exactly as reopening would.
+        if remove_provisional_index_v1(&mut state, digest, &metadata)
+            .and_then(|()| insert_provisional_index_v1(&mut state, &durable, encoded_len))
+            .is_err()
+        {
+            state.poisoned = true;
+            return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
+        }
+        state.canonical_bytes = next_total;
+        Ok(Some(PrivateSettlementReconciliationOutcomeV1::Finalized))
+    }
+
+    /// End a certified record's sponsor charge on a committed receipt that
+    /// finalized its exact leg under another valid final manifest.
+    ///
+    /// Final manifests of one bundle can differ in which valid quorum
+    /// certified a leg's availability body. A verified receipt with this
+    /// record's projected manifest, leg delta and committee authority
+    /// finalized this leg's exact payload, so the record is no failed attempt
+    /// even though the receipt names another certificate: the receipt's
+    /// digest is written into the record as its release marker. The marker
+    /// is accounting-only: the lifecycle is unchanged, so the record still
+    /// expires after its manifest height, and it keeps its bytes and signed
+    /// retention. The match is by payload, which the projected manifest
+    /// commits; the receipt does not carry the winning availability body, so
+    /// its retention height is not compared, and the record keeps its own.
+    ///
+    /// A record that is already released, Prepare-certified or finalized has
+    /// no charge to end, and a receipt with another projection finalized
+    /// other material; neither reads the record. A projection that matches
+    /// while the delta or authority does not leaves the charge in place.
+    fn release_certified_charge_v1(
+        &self,
+        digest: Hash,
+        metadata: &IndexedPrivateSettlementSidecarV1,
+        receipt: &PrivateSettlementReceiptV1,
+        authoritative_height: u64,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        if !metadata.unbound()
+            || projected_manifest_digest_v1(&receipt.manifest)
+                .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?
+                != metadata.projected_manifest_digest
+        {
+            return Ok(());
+        }
+        if receipt.finalized_height > authoritative_height {
+            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+        }
+        verify_private_settlement_receipt_v1(receipt)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidTransition)?;
+        let receipt_digest = private_settlement_receipt_digest_v1(receipt)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        ensure_healthy_v1(&state)?;
+        // Another writer may have advanced the record while the receipt
+        // verified.
+        let metadata = state
+            .index
+            .get(&digest)
+            .cloned()
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
+        if !metadata.unbound() {
+            return Ok(());
+        }
+        let mut durable = self.read_record_v1(digest)?;
+        let ordinal = usize::from(durable.sidecar.payload.statement.leg_ordinal);
+        let binds = receipt
+            .legs
+            .get(ordinal)
+            .is_some_and(|leg| leg.delta == durable.sidecar.payload.delta)
+            && receipt
+                .authority_catalog
+                .authority_for_leg(&receipt.manifest, ordinal)
+                .is_ok_and(|authority| authority == durable.sidecar.authority);
+        if !binds {
+            return Ok(());
+        }
+        durable.sponsor_charge_release = Some(receipt_digest);
+        durable.validate()?;
+        self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)
+    }
+
+    /// Index metadata of one certified record, read without touching its file.
+    fn indexed_record_v1(
+        &self,
+        digest: Hash,
+    ) -> Result<IndexedPrivateSettlementSidecarV1, PrivateSettlementSidecarStoreErrorV1> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        ensure_healthy_v1(&state)?;
+        state
+            .index
+            .get(&digest)
+            .cloned()
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)
     }
 
     /// Persist a cryptographically complete global receipt and release locks.
@@ -2471,6 +3548,13 @@ impl PrivateSettlementFileSidecarStoreV1 {
             })
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+        }
+        // A recorded release names the bundle's one committed receipt.
+        if durable
+            .sponsor_charge_release
+            .is_some_and(|released| released != receipt_digest)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
         durable.lifecycle = PrivateSettlementSidecarLifecycleV1::Finalized;
         durable.lifecycle_height = metadata.lifecycle_height.max(receipt.finalized_height);
@@ -2553,11 +3637,15 @@ impl PrivateSettlementFileSidecarStoreV1 {
         self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)
     }
 
+    /// Expire a record locally once `authoritative_height` passes its manifest
+    /// expiry: `Expired`, `Pending` before that, or `StaleObservation` for a
+    /// height below the record's local lifecycle height, writing nothing.
     fn expire_at_authoritative_height(
         &self,
         digest: Hash,
         authoritative_height: u64,
-    ) -> Result<bool, PrivateSettlementSidecarStoreErrorV1> {
+    ) -> Result<PrivateSettlementReconciliationOutcomeV1, PrivateSettlementSidecarStoreErrorV1>
+    {
         let mut state = self
             .state
             .lock()
@@ -2569,10 +3657,10 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?
             .clone();
         if authoritative_height < metadata.lifecycle_height {
-            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition);
+            return Ok(PrivateSettlementReconciliationOutcomeV1::StaleObservation);
         }
         if authoritative_height <= metadata.expiry_height {
-            return Ok(false);
+            return Ok(PrivateSettlementReconciliationOutcomeV1::Pending);
         }
         let mut durable = self.read_record_v1(digest)?;
         if metadata.lifecycle == PrivateSettlementSidecarLifecycleV1::Expired {
@@ -2582,7 +3670,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 metadata.lifecycle_height,
             )?;
             return if durable.terminal_evidence_digest == Some(evidence) {
-                Ok(true)
+                Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
             } else {
                 Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
             };
@@ -2604,7 +3692,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         durable.terminal_evidence_digest = Some(evidence);
         durable.validate()?;
         self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)?;
-        Ok(true)
+        Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
     }
 
     fn persist_lifecycle_record_v1(
@@ -2614,30 +3702,36 @@ impl PrivateSettlementFileSidecarStoreV1 {
         metadata: &IndexedPrivateSettlementSidecarV1,
         durable: &DurablePrivateSettlementSidecarV1,
     ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
-        let candidate_metadata = indexed_metadata_v1(durable, metadata.canonical_bytes);
+        let candidate_metadata = indexed_metadata_v1(durable, metadata.canonical_bytes)?;
         ensure_reservations_available_v1(state, digest, candidate_metadata.reservations.as_ref())?;
         let encoded = norito::encode_canonical(durable)
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        // Admission reserved this record's lifecycle growth, so a certified
+        // transition is never refused for store capacity. The record must
+        // still be readable by `read_record_v1`.
+        if encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+            return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
+        }
         let next_total = state
             .canonical_bytes
             .checked_sub(metadata.canonical_bytes)
             .and_then(|bytes| bytes.checked_add(encoded_len))
-            .filter(|bytes| *bytes <= self.config.max_total_bytes)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-        match self.persist_record_v1(digest, &encoded, true) {
-            Ok(()) => {}
-            Err(failure) if failure.may_have_committed => {
-                if update_index_v1(state, durable, encoded_len).is_err() {
-                    state.poisoned = true;
-                    return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
-                }
-                state.canonical_bytes = next_total;
-                state.poisoned = true;
-                return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
-            }
-            Err(_) => return Err(PrivateSettlementSidecarStoreErrorV1::Backend),
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+        if let Err(failure) = self.persist_record_v1(digest, &encoded, true) {
+            state.poisoned = failure.may_have_committed;
+            return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
+        }
+        if !metadata.lifecycle.is_terminal() && durable.lifecycle.is_terminal() {
+            // Both the terminal record and the slot release must survive before
+            // the in-memory reservations can be used for another Prepare.
+            state.poisoned = true;
+            state
+                .inventory
+                .release(&self.inventory_directory, &self.staging, digest)?;
+            validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+            state.poisoned = false;
         }
         if update_index_v1(state, durable, encoded_len).is_err() {
             state.poisoned = true;
@@ -2647,11 +3741,16 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(())
     }
 
-    /// Remove terminal records whose advertised retention height has passed.
+    /// Reclaim records whose signed retention height has passed.
     ///
-    /// Certified collecting, audited, prepared, and commit-certified records
-    /// are never pruned. Unpromoted provisional records are released only after
-    /// their signed retention height passes.
+    /// This validator signs an availability share only after the material is
+    /// durable here, and the store does not record whether a share left the
+    /// node, so every record is treated as covered by a retention commitment
+    /// this validator signed. Certified collecting, audited, prepared, and
+    /// commit-certified records are never pruned. Terminal certified records
+    /// and unpromoted provisional records are removed only once the
+    /// `retention_until_height` of their signed availability body passes,
+    /// whatever their lifecycle or the manifest expiry.
     ///
     /// # Errors
     ///
@@ -2670,8 +3769,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .index
             .iter()
             .filter_map(|(digest, metadata)| {
-                (metadata.lifecycle.is_terminal()
-                    && authoritative_height > metadata.retention_until_height)
+                metadata
+                    .reclaimable_at(authoritative_height)
                     .then_some(*digest)
             })
             .collect::<Vec<_>>();
@@ -2731,7 +3830,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
         digest: Hash,
     ) -> Result<DurablePrivateSettlementSidecarV1, PrivateSettlementSidecarStoreErrorV1> {
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        let bytes = read_sidecar_bytes_v1(&self.root, &sidecar_file_name_v1(digest))?;
+        let bytes = read_private_journal_bytes_v1(
+            &self.root,
+            &sidecar_file_name_v1(digest),
+            PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1,
+        )?;
         let record = norito::decode_canonical::<DurablePrivateSettlementSidecarV1>(&bytes)
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
         record.validate()?;
@@ -2748,7 +3851,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ) -> Result<DurablePrivateSettlementProvisionalSidecarV1, PrivateSettlementSidecarStoreErrorV1>
     {
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
-        let bytes = read_sidecar_bytes_v1(&self.root, &provisional_file_name_v1(digest))?;
+        let bytes = read_private_journal_bytes_v1(
+            &self.root,
+            &provisional_file_name_v1(digest),
+            PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1,
+        )?;
         let record =
             norito::decode_canonical::<DurablePrivateSettlementProvisionalSidecarV1>(&bytes)
                 .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
@@ -2758,6 +3865,32 @@ impl PrivateSettlementFileSidecarStoreV1 {
         }
         validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
         Ok(record)
+    }
+
+    fn create_inventoried_record_v1(
+        &self,
+        state: &mut SidecarStoreStateV1,
+        digest: Hash,
+        bytes: &[u8],
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        state.inventory.ensure_slot_available()?;
+        // Any error after beginning an intent requires a fresh inventory scan.
+        state.poisoned = true;
+        let slot = state.inventory.begin_create(
+            &self.root,
+            &self.inventory_directory,
+            &self.staging,
+            digest,
+        )?;
+        self.persist_record_v1(digest, bytes, false)
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
+        state
+            .inventory
+            .acknowledge(&self.inventory_directory, &self.staging, slot, digest)?;
+        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        state.poisoned = false;
+        Ok(())
     }
 
     fn persist_record_v1(
@@ -2934,6 +4067,103 @@ impl DurableSidecarMutationFailureV1 {
     }
 }
 
+/// The `max_total_bytes` an empty store needs to admit `material` stored at
+/// `stored_at_height`: the record's canonical frame, measured as the
+/// provisional precheck measures it, plus the one growth reserve
+/// [`admit_new_record_v1`] charges for it. Route tests use it to place a
+/// store exactly one byte short of an upload's need.
+///
+/// # Panics
+/// If the material has no canonical frame.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+#[doc(hidden)]
+pub fn private_settlement_empty_store_admission_bytes_for_tests_v1(
+    material: &PrivateSettlementProvisionalLegMaterialV1,
+    stored_at_height: u64,
+) -> u64 {
+    let candidate =
+        DurablePrivateSettlementProvisionalSidecarV1::new(material.clone(), stored_at_height);
+    u64::try_from(norito::canonical_frame_len(&candidate).expect("canonical provisional frame"))
+        .expect("frame length fits u64")
+        + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1
+}
+
+/// Decide whether one new record of `encoded_len` bytes may enter the store.
+///
+/// This is the only capacity gate. It runs before a new record is written
+/// and never on promotion or a lifecycle transition, so material that a
+/// certificate depends on is never evicted or refused for capacity. It
+/// charges the sponsor's unbound quota first, then the global record count,
+/// then the global bytes together with one growth reserve per live record.
+fn admit_new_record_v1(
+    state: &SidecarStoreStateV1,
+    config: PrivateSettlementSidecarStoreConfigV1,
+    sponsor: &AccountId,
+    encoded_len: u64,
+) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+    if encoded_len == 0 || encoded_len > PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1 {
+        return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
+    }
+    let this = SidecarUsageV1 {
+        records: 1,
+        bytes: encoded_len,
+    };
+    // Uploads admitted for proof verification but not yet written hold their
+    // share of every bound, as if already stored.
+    let mut pending_sponsor = SidecarUsageV1::default();
+    let mut pending_total = SidecarUsageV1::default();
+    for pending in state.pending.values() {
+        let usage = SidecarUsageV1 {
+            records: 1,
+            bytes: pending.canonical_bytes,
+        };
+        pending_total = pending_total
+            .plus(usage)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        if pending.sponsor == *sponsor {
+            pending_sponsor = pending_sponsor
+                .plus(usage)
+                .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+        }
+    }
+    let within_quota = state
+        .accounting
+        .unbound(sponsor)
+        .plus(pending_sponsor)
+        .and_then(|usage| usage.plus(this))
+        .is_some_and(|usage| {
+            usage.records <= config.max_unbound_records_per_sponsor
+                && usage.bytes <= config.max_unbound_bytes_per_sponsor
+        });
+    if !within_quota {
+        return Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded);
+    }
+    state
+        .index
+        .len()
+        .checked_add(state.provisional_index.len())
+        .and_then(|count| count.checked_add(pending_total.records))
+        .and_then(|count| count.checked_add(1))
+        .filter(|count| *count <= config.max_records)
+        .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+    let reserve = state
+        .accounting
+        .live_records
+        .checked_add(pending_total.records)
+        .and_then(|live| live.checked_add(1))
+        .and_then(|live| u64::try_from(live).ok())
+        .and_then(|live| live.checked_mul(PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1))
+        .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+    state
+        .canonical_bytes
+        .checked_add(pending_total.bytes)
+        .and_then(|bytes| bytes.checked_add(encoded_len))
+        .and_then(|bytes| bytes.checked_add(reserve))
+        .filter(|bytes| *bytes <= config.max_total_bytes)
+        .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
+    Ok(())
+}
+
 fn ensure_healthy_v1(
     state: &SidecarStoreStateV1,
 ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
@@ -2973,6 +4203,49 @@ fn final_matches_provisional_v1(
         && final_sidecar.payload.availability.body == material.availability_body
 }
 
+/// Digest of a manifest with every availability-certificate digest cleared.
+///
+/// Final manifests that differ only in which valid quorum certified each
+/// leg's availability body share it, and it equals the digest of the
+/// provisional manifest their legs were uploaded under. A committed receipt
+/// with another projection finalized other material for the bundle.
+fn projected_manifest_digest_v1(
+    manifest: &AtomicPrivateSettlementV1,
+) -> Result<Hash, norito::Error> {
+    let mut projected = manifest.clone();
+    for leg in &mut projected.legs {
+        leg.availability_certificate_digest = Hash::prehashed([0; Hash::LENGTH]);
+    }
+    projected.manifest_digest()
+}
+
+/// Whether a committed receipt finalized this provisional record's exact material.
+///
+/// The final manifest with its availability-certificate digests cleared must
+/// equal the provisional manifest; each manifest leg commits the payload
+/// digest of its complete restricted sidecar. The receipt's leg delta and
+/// committee authority must also match.
+fn receipt_binds_provisional_v1(
+    receipt: &PrivateSettlementReceiptV1,
+    provisional: &DurablePrivateSettlementProvisionalSidecarV1,
+) -> bool {
+    let material = &provisional.material;
+    let ordinal = usize::from(material.statement.leg_ordinal);
+    let mut projected_manifest = receipt.manifest.clone();
+    for leg in &mut projected_manifest.legs {
+        leg.availability_certificate_digest = Hash::prehashed([0; Hash::LENGTH]);
+    }
+    projected_manifest == material.manifest
+        && receipt
+            .legs
+            .get(ordinal)
+            .is_some_and(|leg| leg.delta == material.delta)
+        && receipt
+            .authority_catalog
+            .authority_for_leg(&receipt.manifest, ordinal)
+            .is_ok_and(|authority| authority == material.committee_authority)
+}
+
 fn insert_provisional_index_v1(
     state: &mut SidecarStoreStateV1,
     record: &DurablePrivateSettlementProvisionalSidecarV1,
@@ -2987,13 +4260,27 @@ fn insert_provisional_index_v1(
     {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
+    let sponsor = &record.material.manifest.sponsor;
+    let manifest_digest = projected_manifest_digest_v1(&record.material.manifest)
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+    // Provisional material is live, and unbound until a committed receipt
+    // for its exact material is recorded in it.
+    let charge_release = record.sponsor_charge_release;
+    state
+        .accounting
+        .charge(sponsor, charge_release.is_none(), true, canonical_bytes)?;
     state.provisional_index.insert(
         digest,
         IndexedPrivateSettlementProvisionalSidecarV1 {
             canonical_bytes,
             bundle_id: leg_key.0,
             leg_ordinal: leg_key.1,
+            sponsor: sponsor.clone(),
+            expiry_height: record.material.manifest.expiry_height,
             retention_until_height: record.material.availability_body.retention_until_height,
+            charge_release,
+            manifest_digest,
+            set_aside_by: None,
         },
     );
     state.provisional_by_leg.insert(leg_key, digest);
@@ -3016,6 +4303,12 @@ fn remove_provisional_index_v1(
     {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
+    state.accounting.release(
+        &metadata.sponsor,
+        metadata.charge_release.is_none(),
+        true,
+        metadata.canonical_bytes,
+    )?;
     state.canonical_bytes = state
         .canonical_bytes
         .checked_sub(metadata.canonical_bytes)
@@ -3029,12 +4322,13 @@ fn insert_index_v1(
     canonical_bytes: u64,
 ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
     let digest = record.payload_digest();
-    let metadata = indexed_metadata_v1(record, canonical_bytes);
+    let metadata = indexed_metadata_v1(record, canonical_bytes)?;
     let leg_key = (metadata.bundle_id, metadata.leg_ordinal);
     if state.index.contains_key(&digest) || state.by_leg.contains_key(&leg_key) {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
     ensure_reservations_available_v1(state, digest, metadata.reservations.as_ref())?;
+    state.accounting.charge_indexed(&metadata)?;
     insert_reservations_v1(state, digest, metadata.reservations.as_ref())?;
     state.index.insert(digest, metadata);
     state.by_leg.insert(leg_key, digest);
@@ -3047,13 +4341,15 @@ fn update_index_v1(
     canonical_bytes: u64,
 ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
     let digest = record.payload_digest();
-    let metadata = indexed_metadata_v1(record, canonical_bytes);
+    let metadata = indexed_metadata_v1(record, canonical_bytes)?;
     let existing = state
         .index
         .get(&digest)
         .cloned()
         .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     ensure_reservations_available_v1(state, digest, metadata.reservations.as_ref())?;
+    state.accounting.release_indexed(&existing)?;
+    state.accounting.charge_indexed(&metadata)?;
     remove_reservations_v1(state, digest, existing.reservations.as_ref())?;
     insert_reservations_v1(state, digest, metadata.reservations.as_ref())?;
     state.index.insert(digest, metadata);
@@ -3076,6 +4372,7 @@ fn remove_index_v1(
     if removed != Some(digest) {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
+    state.accounting.release_indexed(metadata)?;
     state.canonical_bytes = state
         .canonical_bytes
         .checked_sub(metadata.canonical_bytes)
@@ -3177,7 +4474,14 @@ fn remove_reservations_v1(
 fn indexed_metadata_v1(
     record: &DurablePrivateSettlementSidecarV1,
     canonical_bytes: u64,
-) -> IndexedPrivateSettlementSidecarV1 {
+) -> Result<IndexedPrivateSettlementSidecarV1, PrivateSettlementSidecarStoreErrorV1> {
+    let manifest_digest = record
+        .sidecar
+        .manifest
+        .manifest_digest()
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+    let projected_manifest_digest = projected_manifest_digest_v1(&record.sidecar.manifest)
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     let reservations = matches!(
         record.lifecycle,
         PrivateSettlementSidecarLifecycleV1::Prepared
@@ -3207,10 +4511,11 @@ fn indexed_metadata_v1(
                 .collect(),
         }
     });
-    IndexedPrivateSettlementSidecarV1 {
+    Ok(IndexedPrivateSettlementSidecarV1 {
         canonical_bytes,
         bundle_id: record.sidecar.manifest.bundle_id,
         leg_ordinal: record.sidecar.payload.statement.leg_ordinal,
+        sponsor: record.sidecar.manifest.sponsor.clone(),
         expiry_height: record.sidecar.manifest.expiry_height,
         retention_until_height: record
             .sidecar
@@ -3221,13 +4526,19 @@ fn indexed_metadata_v1(
         stored_at_height: record.sidecar.stored_at_height,
         lifecycle: record.lifecycle,
         lifecycle_height: record.lifecycle_height,
+        prepare_certified: record.prepare_certificate.is_some(),
+        committee: record.sidecar.authority.validators.clone(),
         reservations,
-    }
+        manifest_digest,
+        projected_manifest_digest,
+        charge_released: record.sponsor_charge_release.is_some(),
+    })
 }
 
 // A promotion publishes one certified record before deleting its provisional
-// counterpart. A crash may therefore leave one extra record, plus the staging child.
-const SIDECAR_MAX_COMMITTED_NAMES_V1: usize = PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 2;
+// counterpart. A crash may leave one extra record alongside staging, inventory,
+// its size and the priced directory.
+const SIDECAR_MAX_COMMITTED_NAMES_V1: usize = PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 5;
 // The operation mutex and persistent exclusive lock serialize atomic writers;
 // open cleans a prior interrupted publication before admitting another operation.
 const SIDECAR_MAX_STAGED_FILES_V1: usize = 1;
@@ -3293,15 +4604,16 @@ fn validate_sidecar_target_v1(
     }
 }
 
-fn read_sidecar_bytes_v1(
+fn read_private_journal_bytes_v1(
     root: &PrivateDirectory,
     name: &str,
+    max_bytes: u64,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, PrivateSettlementSidecarStoreErrorV1> {
     let read = || -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
         let original = root.open_retained_private(name)?;
         let before = FileSnapshot::private_journal(original.file())?;
         let length = original.file().metadata()?.len();
-        if length == 0 || length > PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 {
+        if length == 0 || length > max_bytes {
             return Err(std::io::Error::other("invalid sidecar extent"));
         }
         let length = usize::try_from(length)
@@ -3342,8 +4654,13 @@ fn open_sidecar_staging_v1(
         let name = name
             .to_str()
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if name != SIDECAR_STAGING_DIRECTORY_V1
-            && parse_sidecar_file_name_v1(name).is_err()
+        if !matches!(
+            name,
+            SIDECAR_STAGING_DIRECTORY_V1
+                | INVENTORY_DIRECTORY
+                | INVENTORY_SIZE
+                | PRICED_DIRECTORY_V1
+        ) && parse_sidecar_file_name_v1(name).is_err()
             && parse_provisional_file_name_v1(name).is_err()
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
@@ -3365,13 +4682,17 @@ fn reconcile_sidecar_staging_v1(
         .entries(SIDECAR_MAX_COMMITTED_NAMES_V1)
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     for name in &names {
-        if name == SIDECAR_STAGING_DIRECTORY_V1 {
+        if name == SIDECAR_STAGING_DIRECTORY_V1
+            || name == INVENTORY_DIRECTORY
+            || name == PRICED_DIRECTORY_V1
+        {
             continue;
         }
         let name = name
             .to_str()
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if parse_sidecar_file_name_v1(name).is_err()
+        if name != INVENTORY_SIZE
+            && parse_sidecar_file_name_v1(name).is_err()
             && parse_provisional_file_name_v1(name).is_err()
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
@@ -3414,9 +4735,12 @@ fn reconcile_sidecar_staging_v1(
 
 fn load_file_store_v1(
     root: &PrivateDirectory,
-    config: PrivateSettlementSidecarStoreConfigV1,
+    staging: &PrivateDirectory,
+    inventory_directory: &PrivateDirectory,
+    inventory_size: u32,
 ) -> Result<SidecarStoreStateV1, PrivateSettlementSidecarStoreErrorV1> {
     let mut state = SidecarStoreStateV1 {
+        inventory: InventoryIndex::default(),
         index: BTreeMap::new(),
         by_leg: BTreeMap::new(),
         provisional_index: BTreeMap::new(),
@@ -3424,7 +4748,11 @@ fn load_file_store_v1(
         pool_reservations: BTreeMap::new(),
         nullifier_reservations: BTreeMap::new(),
         output_reservations: BTreeMap::new(),
+        pending: BTreeMap::new(),
+        next_pending_ticket: 0,
         canonical_bytes: 0,
+        accounting: SidecarAccountingV1::default(),
+        priced: PricedCustodyIndexV1::default(),
         poisoned: false,
     };
     let mut entries = root
@@ -3442,7 +4770,13 @@ fn load_file_store_v1(
         let name = entry
             .into_string()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if name == SIDECAR_STAGING_DIRECTORY_V1 {
+        if matches!(
+            name.as_str(),
+            SIDECAR_STAGING_DIRECTORY_V1
+                | INVENTORY_DIRECTORY
+                | INVENTORY_SIZE
+                | PRICED_DIRECTORY_V1
+        ) {
             continue;
         }
         let provisional = name.ends_with(PROVISIONAL_RECORD_EXTENSION_V1);
@@ -3451,7 +4785,11 @@ fn load_file_store_v1(
         } else {
             parse_sidecar_file_name_v1(&name)?
         };
-        let bytes = read_sidecar_bytes_v1(root, &name)?;
+        let bytes = read_private_journal_bytes_v1(
+            root,
+            &name,
+            PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1,
+        )?;
         let canonical_bytes = bytes.len() as u64;
         let next_total = state
             .canonical_bytes
@@ -3479,6 +4817,7 @@ fn load_file_store_v1(
         }
         state.canonical_bytes = next_total;
     }
+    let mut promoted = Vec::new();
     for (digest, provisional) in provisional_records {
         let leg_key = provisional.leg_key();
         let Some(final_digest) = state.by_leg.get(&leg_key).copied() else {
@@ -3490,7 +4829,11 @@ fn load_file_store_v1(
         let final_record = final_records
             .get(&digest)
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if !final_matches_provisional_v1(&final_record.sidecar, &provisional) {
+        // Promotion copies the provisional release marker under the store
+        // lock, so both files of an interrupted promotion carry the same one.
+        if !final_matches_provisional_v1(&final_record.sidecar, &provisional)
+            || final_record.sponsor_charge_release != provisional.sponsor_charge_release
+        {
             return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
         }
         let metadata = state
@@ -3498,12 +4841,7 @@ fn load_file_store_v1(
             .get(&digest)
             .cloned()
             .ok_or(PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
-        if !root
-            .remove_private(provisional_file_name_v1(digest))
-            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?
-        {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
-        }
+        promoted.push(digest);
         remove_provisional_index_v1(&mut state, digest, &metadata)?;
     }
     let record_count = state
@@ -3511,8 +4849,24 @@ fn load_file_store_v1(
         .len()
         .checked_add(state.provisional_index.len())
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
-    if record_count > config.max_records || state.canonical_bytes > config.max_total_bytes {
+    // Only admission adds records, and it enforces the configured bounds.
+    // Open checks only the hard count: an operator who lowers the configured
+    // count or bytes below what the store holds must still be able to read,
+    // reconcile and drain signed custody. Such a store admits nothing new
+    // until prune brings it back under the configured bounds.
+    if record_count > PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 {
         return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
+    }
+    load_priced_custody_v1(root, &mut state)?;
+    state.inventory =
+        InventoryIndex::recover(root, inventory_directory, staging, inventory_size, &state)?;
+    for digest in promoted {
+        if !root
+            .remove_private(provisional_file_name_v1(digest))
+            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
+        }
     }
     Ok(state)
 }
@@ -3610,6 +4964,11 @@ pub(crate) mod tests {
     use super::*;
     use std::{fs, fs::OpenOptions, io::Write as _};
     include!("sidecar_custody_tests.rs");
+    mod crash {
+        use super::*;
+        include!("sidecar_store/crash_tests.rs");
+    }
+    include!("sidecar_store/quota_tests.rs");
     use crate::privacy_engines::atomic_private_settlement::test_fixtures::*;
     use crate::private_settlement::protocol::{
         private_settlement_prepare_barrier_v1, private_settlement_prepared_bundle_digest_v1,
@@ -3679,6 +5038,10 @@ pub(crate) mod tests {
             };
         }
         check!(PrivateSettlementStagedLockCountsV1, counts);
+        check!(
+            SidecarInventorySlotV1,
+            SidecarInventorySlotV1::Held(fixture.sidecar.payload_digest())
+        );
         check!(PrivateSettlementRestrictedSidecarWireV1, wire);
         check!(DurablePrivateSettlementSidecarV1, durable);
         check!(DurablePrivateSettlementProvisionalSidecarV1, provisional);
@@ -3725,16 +5088,39 @@ pub(crate) mod tests {
         material
     }
 
+    /// Exact canonical length of the provisional record a publication
+    /// writes for `material` at `stored_at_height`.
+    pub fn provisional_record_len(
+        material: &PrivateSettlementProvisionalLegMaterialV1,
+        stored_at_height: u64,
+    ) -> u64 {
+        u64::try_from(
+            norito::encode_canonical(&DurablePrivateSettlementProvisionalSidecarV1::new(
+                material.clone(),
+                stored_at_height,
+            ))
+            .expect("canonical provisional record")
+            .len(),
+        )
+        .expect("record length fits u64")
+    }
+
     pub fn sidecar_fixture_with_threshold(min_approvals: u8) -> SidecarFixtureV1 {
         sidecar_fixture_with_threshold_and_ordinal(min_approvals, 0)
     }
 
-    fn sidecar_fixture_with_threshold_and_ordinal(
+    pub fn sidecar_fixture_with_threshold_and_ordinal(
         min_approvals: u8,
         ordinal: u8,
     ) -> SidecarFixtureV1 {
-        let material =
-            aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(min_approvals, ordinal);
+        restricted_fixture_from(aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
+            min_approvals,
+            ordinal,
+        ))
+    }
+
+    /// The restricted sidecar fixture of one core-privacy fixture leg, stored at height 11.
+    fn restricted_fixture_from(material: ApsSidecarMaterialFixtureV1) -> SidecarFixtureV1 {
         let parts = material.sidecar;
         let sidecar = PrivateSettlementRestrictedSidecarV1 {
             manifest: parts.manifest,
@@ -3755,6 +5141,190 @@ pub(crate) mod tests {
             pool_governance: material.pool_governance,
             plaintext: material.plaintext,
         }
+    }
+
+    /// The canonical fixture leg built under a policy revision fixing `padding` and sealed in
+    /// that class. With `KiB16` it is built exactly as [`sidecar_fixture`].
+    pub fn sidecar_fixture_with_padding(
+        padding: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> SidecarFixtureV1 {
+        restricted_fixture_from(aps_sidecar_material_fixture_with_accounts_v1(
+            1,
+            0,
+            ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+            padding,
+        ))
+    }
+
+    /// A class other than `class`, for wrong-class negatives.
+    pub(crate) fn other_capsule_padding(
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1 {
+        use iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
+        if class == KiB64 { KiB16 } else { KiB64 }
+    }
+
+    /// Label a capsule with `class` and size its ciphertext for that class, keeping every other
+    /// byte: a correctly sized ciphertext falsely labelled when `class` is not its policy's.
+    pub(crate) fn relabel_capsule(
+        capsule: &mut PrivateSettlementAuditCapsuleV1,
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) {
+        capsule.padding = class;
+        capsule.ciphertext.resize(class.ciphertext_bytes(), 0xA5);
+    }
+
+    /// Rebind everything that depends on a provisional leg's audit capsule after the capsule
+    /// changed: the statement and delta capsule digests, the delta statement digest, the
+    /// manifest leg's delta and payload digests and the availability body's payload digest and
+    /// byte count.
+    pub(crate) fn rebind_provisional_capsule(
+        material: &mut PrivateSettlementProvisionalLegMaterialV1,
+    ) {
+        let capsule_digest = material.audit_capsule.digest().expect("capsule digest");
+        material.statement.audit_capsule_digest = capsule_digest;
+        material.delta.capsule_digest = capsule_digest;
+        material.delta.statement_digest = material.statement.digest().expect("statement digest");
+        let delta_digest = material.delta.digest().expect("delta digest");
+        let payload_digest = material.payload_digest().expect("payload digest");
+        let payload_bytes = u32::try_from(
+            material
+                .sidecar_material_bytes_len()
+                .expect("material byte count"),
+        )
+        .expect("fixture material byte bound");
+        let ordinal = material.statement.leg_ordinal;
+        let leg = material
+            .manifest
+            .legs
+            .iter_mut()
+            .find(|leg| leg.ordinal == ordinal)
+            .expect("fixture leg");
+        leg.delta_digest = delta_digest;
+        leg.payload_digest = payload_digest;
+        material.availability_body.payload_digest = payload_digest;
+        material.availability_body.payload_bytes = payload_bytes;
+    }
+
+    /// As [`rebind_provisional_capsule`] for a certified leg, which also re-signs the
+    /// availability certificate by three fixture validators and names its digest in the
+    /// manifest leg.
+    pub(crate) fn rebind_certified_capsule(
+        manifest: &mut AtomicPrivateSettlementV1,
+        payload: &mut PrivateSettlementLegPayloadV1,
+        validator_keys: &[KeyPair],
+    ) {
+        let capsule_digest = payload.audit_capsule.digest().expect("capsule digest");
+        payload.statement.audit_capsule_digest = capsule_digest;
+        payload.delta.capsule_digest = capsule_digest;
+        payload.delta.statement_digest = payload.statement.digest().expect("statement digest");
+        let delta_digest = payload.delta.digest().expect("delta digest");
+        let payload_digest = payload.payload_digest().expect("payload digest");
+        payload.availability.body.payload_digest = payload_digest;
+        payload.availability.body.payload_bytes = u32::try_from(
+            payload
+                .sidecar_material_bytes_len()
+                .expect("payload byte count"),
+        )
+        .expect("fixture payload byte bound");
+        let preimage = payload
+            .availability
+            .signature_preimage()
+            .expect("availability preimage");
+        let signatures = validator_keys[..3]
+            .iter()
+            .map(|key| {
+                Signature::try_new(key.private_key(), &preimage)
+                    .expect("availability signature")
+                    .payload()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        payload.availability.aggregate_signature =
+            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
+                .expect("availability aggregate");
+        let ordinal = payload.statement.leg_ordinal;
+        let leg = manifest
+            .legs
+            .iter_mut()
+            .find(|leg| leg.ordinal == ordinal)
+            .expect("fixture leg");
+        leg.delta_digest = delta_digest;
+        leg.payload_digest = payload_digest;
+        leg.availability_certificate_digest =
+            payload.availability.digest().expect("availability digest");
+    }
+
+    /// `sidecar` with its capsule relabelled to `class` and every dependent binding rebound.
+    /// With the policy's own class this is `sidecar` again; with another class only the class
+    /// check refuses it.
+    pub(crate) fn relabelled_sidecar(
+        sidecar: &PrivateSettlementRestrictedSidecarV1,
+        validator_keys: &[KeyPair],
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> PrivateSettlementRestrictedSidecarV1 {
+        let mut relabelled = sidecar.clone();
+        relabel_capsule(&mut relabelled.payload.audit_capsule, class);
+        rebind_certified_capsule(
+            &mut relabelled.manifest,
+            &mut relabelled.payload,
+            validator_keys,
+        );
+        relabelled
+    }
+
+    /// Rewrite the certified record of `digest` under the store directory `root` in place, as
+    /// a writer with access to that directory could: its capsule is relabelled to `class` and
+    /// every dependent binding rebound, the record is canonically re-encoded and the file keeps
+    /// its name. Returns the shared-boundary verdict on the rewritten leg.
+    pub(crate) fn rewrite_stored_capsule_class(
+        root: &std::path::Path,
+        digest: Hash,
+        validator_keys: &[KeyPair],
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> Result<(), iroha_data_model::nexus::PrivateSettlementValidationError> {
+        let path = root.join(sidecar_file_name_v1(digest));
+        let bytes = fs::read(&path).expect("stored record");
+        let mut record = norito::decode_canonical::<DurablePrivateSettlementSidecarV1>(&bytes)
+            .expect("stored record decodes");
+        relabel_capsule(&mut record.sidecar.payload.audit_capsule, class);
+        rebind_certified_capsule(
+            &mut record.sidecar.manifest,
+            &mut record.sidecar.payload,
+            validator_keys,
+        );
+        fs::write(
+            &path,
+            norito::encode_canonical(&record).expect("rewritten record encodes"),
+        )
+        .expect("rewrite record");
+        record
+            .sidecar
+            .payload
+            .validate_against(&record.sidecar.manifest, &record.sidecar.policy)
+            .map(|_| ())
+    }
+
+    /// As [`rewrite_stored_capsule_class`] for the provisional record of `digest`.
+    pub(crate) fn rewrite_provisional_capsule_class(
+        root: &std::path::Path,
+        digest: Hash,
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> Result<(), iroha_data_model::nexus::PrivateSettlementValidationError> {
+        let path = root.join(provisional_file_name_v1(digest));
+        let bytes = fs::read(&path).expect("provisional record");
+        let mut record =
+            norito::decode_canonical::<DurablePrivateSettlementProvisionalSidecarV1>(&bytes)
+                .expect("provisional record decodes");
+        relabel_capsule(&mut record.material.audit_capsule, class);
+        rebind_provisional_capsule(&mut record.material);
+        fs::write(
+            &path,
+            norito::encode_canonical(&record).expect("rewritten provisional record encodes"),
+        )
+        .expect("rewrite provisional record");
+        record.material.validate()
     }
 
     fn extend_sidecar_retention(fixture: &mut SidecarFixtureV1, retention_until_height: u64) {
@@ -3816,6 +5386,7 @@ pub(crate) mod tests {
                 - 100,
             retirement_height: None,
             min_approvals: 1,
+            capsule_padding: fixture.sidecar.policy.body.capsule_padding,
             auditors: vec![PrivateSettlementAuditorV1 {
                 auditor_id,
                 signing_key: signing.public_key().clone(),
@@ -4155,6 +5726,7 @@ pub(crate) mod tests {
         let owner_a = Hash::new(b"bundle-a");
         let owner_b = Hash::new(b"bundle-b");
         let mut state = SidecarStoreStateV1 {
+            inventory: InventoryIndex::default(),
             index: BTreeMap::new(),
             by_leg: BTreeMap::new(),
             provisional_index: BTreeMap::new(),
@@ -4162,7 +5734,11 @@ pub(crate) mod tests {
             pool_reservations: BTreeMap::new(),
             nullifier_reservations: BTreeMap::new(),
             output_reservations: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            next_pending_ticket: 0,
             canonical_bytes: 0,
+            accounting: SidecarAccountingV1::default(),
+            priced: PricedCustodyIndexV1::default(),
             poisoned: false,
         };
 
@@ -4246,6 +5822,25 @@ pub(crate) mod tests {
         assert_eq!(
             store.public_bundle_status(wrong_bundle, 12),
             Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+    }
+
+    #[test]
+    fn missing_prepared_record_refuses_restart() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("prepared");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).unwrap();
+        stage_fixture(&store, &fixture, digest);
+        assert_eq!(store.staged_lock_evidence_v1().unwrap().counts.total, 6);
+        drop(store);
+        fs::remove_file(root.join(sidecar_file_name_v1(digest))).unwrap();
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(&root, config)
+                .expect_err("loss of an acknowledged Prepared record must refuse restart"),
+            PrivateSettlementSidecarStoreErrorV1::Corrupt
         );
     }
 
@@ -4974,7 +6569,7 @@ pub(crate) mod tests {
         assert_eq!(page.candidates[0].bundle_id, receipt.manifest.bundle_id);
         assert_eq!(
             page.candidates[0].lifecycle,
-            PrivateSettlementSidecarLifecycleV1::CommitCertified
+            Some(PrivateSettlementSidecarLifecycleV1::CommitCertified)
         );
         assert!(
             store
@@ -5292,6 +6887,785 @@ pub(crate) mod tests {
                 .expect("delayed abort recovery is idempotent after restart"),
             PrivateSettlementReconciliationOutcomeV1::Aborted
         );
+    }
+
+    #[test]
+    fn committee_reads_refuse_outside_keys_from_the_index_before_reading_the_record() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("committee-index-sidecars");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        store
+            .store(fixture.sidecar.clone())
+            .expect("store fixture leg");
+        // Damage the durable record so that any read of it reports corruption.
+        fs::write(root.join(sidecar_file_name_v1(digest)), b"damaged")
+            .expect("overwrite durable record");
+        let outside = PeerId::from(
+            KeyPair::from_seed(vec![0xF3; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        assert_eq!(
+            store.fetch_for_committee(digest, &outside, 12).err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Unavailable),
+            "an outside key is refused from the index without reading the record"
+        );
+        assert_eq!(
+            store
+                .fetch_for_committee(digest, &fixture.validator, 12)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Corrupt),
+            "a committee member's read does reach the record"
+        );
+    }
+
+    #[test]
+    fn sponsor_recovery_refuses_another_account_from_the_index_before_reading_the_record() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let sponsor = fixture.sidecar.manifest.sponsor.clone();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("sponsor-index-sidecars");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        store
+            .store(fixture.sidecar.clone())
+            .expect("store fixture leg");
+        assert!(
+            store
+                .sponsor_phase_certificates(digest, &sponsor, 12)
+                .is_ok(),
+            "the sponsor recovers its own record"
+        );
+        // Damage the durable record so that any read of it reports corruption.
+        fs::write(root.join(sidecar_file_name_v1(digest)), b"damaged")
+            .expect("overwrite durable record");
+        let other = AccountId::new(
+            KeyPair::from_seed(vec![0xF4; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        assert_eq!(
+            store.sponsor_phase_certificates(digest, &other, 12).err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Unavailable),
+            "another account is refused from the index without reading the record"
+        );
+        assert_eq!(
+            store
+                .sponsor_phase_certificates(Hash::new(b"unknown recovery digest"), &other, 12)
+                .err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Unavailable),
+            "the refusal is the same as for an unknown digest"
+        );
+        assert_eq!(
+            store.sponsor_phase_certificates(digest, &sponsor, 12).err(),
+            Some(PrivateSettlementSidecarStoreErrorV1::Corrupt),
+            "the sponsor's read does reach the record"
+        );
+    }
+
+    #[test]
+    fn a_write_after_the_reconciliation_snapshot_makes_the_observation_stale_not_a_failure() {
+        let fixture = sidecar_fixture_with_threshold(2);
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("stale-observation");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        store
+            .store(fixture.sidecar.clone())
+            .expect("store collecting sidecar");
+        // The reconciler snapshots committed state at H, which holds no
+        // terminal row for the bundle.
+        let snapshot_height = fixture.sidecar.stored_at_height;
+        // Before it reconciles, an authorized approval completes from a view
+        // at H + 1 and advances the record's local lifecycle height.
+        let approval = audit_approval(&store, &fixture, digest, snapshot_height + 1);
+        store
+            .record_audit_approval(digest, approval, snapshot_height + 1)
+            .expect("record an approval at H + 1");
+        let path = root.join(sidecar_file_name_v1(digest));
+        let written = fs::read(&path).expect("read the record after the H + 1 write");
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, None, None, snapshot_height),
+            Ok(PrivateSettlementReconciliationOutcomeV1::StaleObservation)
+        );
+        assert_eq!(
+            fs::read(&path).expect("read after the stale observation"),
+            written
+        );
+        // The exact-row entry point still refuses a height below the record's.
+        assert_eq!(
+            store.reconcile_terminal_state(digest, None, None, snapshot_height),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+        );
+        // A resnapshot at H + 1 classifies the record normally, and expiry
+        // still applies once its height passes.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, None, None, snapshot_height + 1),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        assert_eq!(
+            store.reconcile_committed_state_v1(
+                digest,
+                None,
+                None,
+                fixture.sidecar.manifest.expiry_height + 1
+            ),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+        );
+    }
+
+    #[test]
+    fn a_receipt_for_the_exact_provisional_material_releases_only_its_sponsor_charge() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let sponsor = material.manifest.sponsor.clone();
+        let retention = material.availability_body.retention_until_height;
+        let receipt = global_receipt_fixture(&fixture);
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("provisional-release");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        // This validator signed a share but never received the promotion.
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let charged = store.accounting_v1();
+        assert_eq!(charged.unbound(&sponsor).records, 1);
+        let page = store
+            .reconciliation_page(None, 1)
+            .expect("open-charge page");
+        assert_eq!(page.candidates.len(), 1);
+        assert_eq!(page.candidates[0].payload_digest, digest);
+        assert_eq!(page.candidates[0].lifecycle, None);
+
+        // No row keeps the charge. A receipt whose certificates do not verify
+        // (here an altered manifest under the original certificates) is
+        // refused and records nothing, so the record stays on the page.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, None, None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        let mut variant = receipt.clone();
+        variant.manifest.expiry_height += 1;
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&variant), None, 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+        );
+        assert_eq!(store.accounting_v1(), charged);
+        assert_eq!(
+            store
+                .reconciliation_page(None, 1)
+                .expect("page after a refused receipt")
+                .candidates
+                .len(),
+            1
+        );
+
+        // The receipt for this exact material ends the charge, keeps the
+        // record live and its bytes, and is idempotent.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        let released = store.accounting_v1();
+        assert_eq!(released.unbound(&sponsor), SidecarUsageV1::default());
+        assert_eq!(released.live_records, charged.live_records);
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 16),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        assert!(
+            store
+                .reconciliation_page(None, 1)
+                .expect("released page")
+                .candidates
+                .is_empty()
+        );
+        drop(store);
+
+        // Reopening rebuilds the release from the durable marker; the bytes
+        // stay until the signed retention passes.
+        let reopened = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("reopen store");
+        assert_eq!(reopened.accounting_v1(), released);
+        assert_eq!(reopened.prune(retention).expect("prune at retention"), 0);
+        assert_eq!(
+            reopened.prune(retention + 1).expect("prune past retention"),
+            1
+        );
+        assert_eq!(reopened.accounting_v1().live_records, 0);
+    }
+
+    /// `fixture`'s leg 0 sidecar with the same availability body certified by
+    /// another valid quorum: the validators whose bits are set in
+    /// `signers_bitmap`. Its final manifest differs only in that leg's
+    /// availability-certificate digest.
+    fn recertified_sidecar(
+        fixture: &SidecarFixtureV1,
+        signers_bitmap: u8,
+    ) -> PrivateSettlementRestrictedSidecarV1 {
+        let mut sidecar = fixture.sidecar.clone();
+        let preimage = sidecar
+            .payload
+            .availability
+            .signature_preimage()
+            .expect("availability preimage");
+        let signatures = fixture
+            .validator_keys
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| signers_bitmap & (1_u8 << *index) != 0)
+            .map(|(_, key)| {
+                Signature::try_new(key.private_key(), &preimage)
+                    .expect("availability signature")
+                    .payload()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        sidecar.payload.availability.signers_bitmap = signers_bitmap;
+        sidecar.payload.availability.aggregate_signature =
+            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
+                .expect("availability aggregate");
+        sidecar.manifest.legs[0].availability_certificate_digest = sidecar
+            .payload
+            .availability
+            .digest()
+            .expect("availability digest");
+        sidecar.validate().expect("recertified sidecar");
+        sidecar
+    }
+
+    #[test]
+    fn a_finality_release_survives_late_promotion_under_any_valid_certificate_and_restart() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let sponsor = material.manifest.sponsor.clone();
+        let expiry = material.manifest.expiry_height;
+        let receipt = global_receipt_fixture(&fixture);
+        let alternate = recertified_sidecar(&fixture, 0b1110);
+        assert_eq!(
+            alternate.payload.availability.body,
+            fixture.sidecar.payload.availability.body
+        );
+        assert_ne!(alternate.manifest, receipt.manifest);
+        let other_leg =
+            provisional_material_fixture(&sidecar_fixture_with_threshold_and_ordinal(1, 1));
+        assert_eq!(other_leg.manifest.sponsor, sponsor);
+        let config = PrivateSettlementSidecarStoreConfigV1::default()
+            .with_sponsor_quota(1, 1 << 30)
+            .expect("one-record sponsor quota");
+        let temp = tempfile::tempdir().expect("temporary parent");
+        for (label, promoted) in [
+            ("winning", fixture.sidecar.clone()),
+            ("alternate", alternate),
+        ] {
+            let root = temp.path().join(label);
+            let store =
+                PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+            assert_eq!(
+                store.store_provisional_unverified_for_tests(material.clone(), 11),
+                Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+            );
+            // This validator missed promotion; finality releases the charge.
+            assert_eq!(
+                store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+                Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+            );
+            assert_eq!(
+                store.accounting_v1().unbound(&sponsor),
+                SidecarUsageV1::default()
+            );
+            // The sponsor reuses the freed slot of its one-record quota.
+            assert_eq!(
+                store.store_provisional_unverified_for_tests(other_leg.clone(), 11),
+                Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+            );
+            let reused = store.accounting_v1();
+            assert_eq!(reused.unbound(&sponsor).records, 1);
+
+            // A late promotion keeps the release, whichever valid certificate
+            // it presents.
+            let provisional_path = root.join(provisional_file_name_v1(digest));
+            let provisional_bytes = fs::read(&provisional_path).expect("released provisional");
+            assert_eq!(
+                store.promote(promoted.clone()),
+                Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored),
+                "{label} promotion"
+            );
+            assert_eq!(store.accounting_v1(), reused, "{label} promotion");
+
+            // Crash point: the promoted record committed, the provisional
+            // deletion did not. Reopening keeps the release.
+            store
+                .persist_named_record_v1(
+                    &provisional_file_name_v1(digest),
+                    &provisional_bytes,
+                    false,
+                )
+                .expect("restore the provisional file of the interrupted promotion");
+            drop(store);
+            let reopened =
+                PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+            assert!(!provisional_path.exists());
+            assert_eq!(reopened.accounting_v1(), reused, "{label} restart");
+
+            // Reconciliation finalizes the winning manifest and lets the
+            // alternate one expire; neither reinstates the charge.
+            let at_receipt =
+                reopened.reconcile_committed_state_v1(digest, Some(&receipt), None, 15);
+            if label == "winning" {
+                assert_eq!(
+                    at_receipt,
+                    Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+                );
+            } else {
+                assert_eq!(
+                    at_receipt,
+                    Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+                );
+                assert_eq!(
+                    reopened.reconcile_committed_state_v1(digest, Some(&receipt), None, expiry + 1),
+                    Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+                );
+            }
+            assert_eq!(
+                reopened.accounting_v1().unbound(&sponsor),
+                reused.unbound(&sponsor),
+                "{label} reconciliation"
+            );
+        }
+    }
+
+    #[test]
+    fn a_receipt_naming_another_certificate_for_the_same_body_releases_a_promoted_record() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let sponsor = material.manifest.sponsor.clone();
+        let expiry = material.manifest.expiry_height;
+        let retention = material.availability_body.retention_until_height;
+        // The network finalized the manifest certified by validators 0, 1
+        // and 2; this validator was promoted with validators 1, 2 and 3.
+        let receipt = global_receipt_fixture(&fixture);
+        let alternate = recertified_sidecar(&fixture, 0b1110);
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("alternate-certificate");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material, 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store.promote(alternate),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let charged = store.accounting_v1();
+        assert_eq!(charged.unbound(&sponsor).records, 1);
+
+        // The receipt names another manifest, so the record is not finalized,
+        // but it finalized this leg's exact payload: the charge ends.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        let released = store.accounting_v1();
+        assert_eq!(released.unbound(&sponsor), SidecarUsageV1::default());
+        assert_eq!(released.live_records, charged.live_records);
+        // A repeated observation reads nothing.
+        let path = root.join(sidecar_file_name_v1(digest));
+        let intact = fs::read(&path).expect("read the released record");
+        fs::write(&path, b"damaged").expect("overwrite the certified record");
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 16),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        fs::write(&path, &intact).expect("restore the certified record");
+        drop(store);
+
+        // The release is durable; the record still expires after its own
+        // manifest height and keeps its bytes until the signed retention.
+        let reopened =
+            PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+        assert_eq!(reopened.accounting_v1(), released);
+        assert_eq!(
+            reopened.reconcile_committed_state_v1(digest, Some(&receipt), None, expiry + 1),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+        );
+        assert_eq!(
+            reopened.accounting_v1().unbound(&sponsor),
+            SidecarUsageV1::default()
+        );
+        assert_eq!(reopened.prune(retention).expect("prune at retention"), 0);
+        assert_eq!(
+            reopened.prune(retention + 1).expect("prune past retention"),
+            1
+        );
+    }
+
+    #[test]
+    fn release_markers_refuse_zero_another_receipt_and_a_split_promotion() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let receipt = global_receipt_fixture(&fixture);
+        let receipt_digest =
+            private_settlement_receipt_digest_v1(&receipt).expect("receipt digest");
+        let zero = Hash::prehashed([0; Hash::LENGTH]);
+        let another = Hash::new(b"another committed receipt");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let temp = tempfile::tempdir().expect("temporary parent");
+
+        // A provisional marker is a non-zero receipt digest.
+        let mut provisional =
+            DurablePrivateSettlementProvisionalSidecarV1::new(material.clone(), 11);
+        assert_eq!(provisional.validate(), Ok(()));
+        provisional.sponsor_charge_release = Some(zero);
+        assert_eq!(
+            provisional.validate(),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+        provisional.sponsor_charge_release = Some(receipt_digest);
+        assert_eq!(provisional.validate(), Ok(()));
+
+        // A finalized record released by a receipt names that receipt, and no
+        // certified marker is zero.
+        let root = temp.path().join("finalized");
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        assert_eq!(
+            store.promote(fixture.sidecar.clone()),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        let mut finalized = store.read_record_v1(digest).expect("finalized record");
+        assert_eq!(
+            finalized.lifecycle,
+            PrivateSettlementSidecarLifecycleV1::Finalized
+        );
+        assert_eq!(finalized.terminal_evidence_digest, Some(receipt_digest));
+        assert_eq!(finalized.sponsor_charge_release, Some(receipt_digest));
+        assert_eq!(finalized.validate(), Ok(()));
+        for refused in [another, zero] {
+            finalized.sponsor_charge_release = Some(refused);
+            assert_eq!(
+                finalized.validate(),
+                Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+            );
+        }
+        finalized.sponsor_charge_release = None;
+        assert_eq!(finalized.validate(), Ok(()));
+        drop(store);
+
+        // A durable release names the bundle's one committed receipt, so
+        // finalization by another receipt is a conflict and writes nothing.
+        let root = temp.path().join("another-release");
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store.promote(fixture.sidecar.clone()),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let mut released = store.read_record_v1(digest).expect("certified record");
+        released.sponsor_charge_release = Some(another);
+        assert_eq!(released.validate(), Ok(()));
+        store
+            .persist_record_v1(
+                digest,
+                &norito::encode_canonical(&released).expect("encode the record"),
+                true,
+            )
+            .expect("record a release by another receipt");
+        drop(store);
+        let reopened =
+            PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+        assert_eq!(
+            reopened.finalize_with_receipt(digest, &receipt),
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+        assert!(reopened.read_record_v1(digest).expect("unchanged record") == released);
+        drop(reopened);
+
+        // Promotion copies the provisional marker under the store lock, so
+        // the two files of an interrupted promotion with different markers
+        // refuse restart.
+        let root = temp.path().join("split-promotion");
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material, 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let unreleased =
+            fs::read(root.join(provisional_file_name_v1(digest))).expect("unreleased provisional");
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
+        );
+        assert_eq!(
+            store.promote(fixture.sidecar.clone()),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        store
+            .persist_named_record_v1(&provisional_file_name_v1(digest), &unreleased, false)
+            .expect("restore the unreleased provisional file");
+        drop(store);
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(&root, config)
+                .expect_err("split release markers must refuse restart"),
+            PrivateSettlementSidecarStoreErrorV1::Corrupt
+        );
+    }
+
+    #[test]
+    fn a_receipt_for_another_final_manifest_sets_a_provisional_record_aside_without_rereading_it() {
+        let mut fixture = sidecar_fixture();
+        let original = fixture.sidecar.clone();
+        let exact = global_receipt_fixture(&fixture);
+        let material = provisional_material_fixture(&fixture);
+        let digest = material.availability_body.payload_digest;
+        let expiry = material.manifest.expiry_height;
+        let retention = material.availability_body.retention_until_height;
+        assert!(15 <= expiry && expiry < retention);
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("provisional-set-aside");
+        let config = PrivateSettlementSidecarStoreConfigV1::default();
+        let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("open store");
+        assert_eq!(
+            store.store_provisional_unverified_for_tests(material.clone(), 11),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        let charged = store.accounting_v1();
+
+        // The bundle finalized another final manifest: this leg is unchanged,
+        // but the sibling leg committed other material.
+        fixture.sidecar.manifest.legs[1].payload_digest = Hash::new(b"sibling leg material");
+        let sibling = global_receipt_fixture(&fixture);
+        assert_eq!(sibling.manifest.bundle_id, material.manifest.bundle_id);
+        verify_private_settlement_receipt_v1(&sibling).expect("the sibling receipt verifies");
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&sibling), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+
+        // Damage the record so that any later read of it reports corruption.
+        let path = root.join(provisional_file_name_v1(digest));
+        let intact = fs::read(&path).expect("read the set-aside record");
+        fs::write(&path, b"damaged").expect("overwrite the provisional record");
+        assert!(
+            store
+                .reconciliation_page(None, 16)
+                .expect("page after the set-aside")
+                .candidates
+                .is_empty(),
+            "the page no longer offers the set-aside record"
+        );
+        for height in [15, 16, expiry + 1, retention] {
+            assert_eq!(
+                store.reconcile_committed_state_v1(digest, Some(&sibling), None, height),
+                Ok(PrivateSettlementReconciliationOutcomeV1::Pending),
+                "a repeated observation at {height} reads nothing"
+            );
+        }
+        // The record keeps its sponsor charge; only one receipt can resolve
+        // the bundle, so another one conflicts.
+        assert_eq!(store.accounting_v1(), charged);
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&exact), None, 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+        fs::write(&path, &intact).expect("restore the provisional record");
+        drop(store);
+
+        // A restart forgets the classification; the first observation sets
+        // the record aside again from the index alone.
+        let reopened =
+            PrivateSettlementFileSidecarStoreV1::open(&root, config).expect("reopen store");
+        assert_eq!(reopened.accounting_v1(), charged);
+        assert_eq!(
+            reopened
+                .reconciliation_page(None, 16)
+                .expect("page after restart")
+                .candidates
+                .len(),
+            1
+        );
+        fs::write(&path, b"damaged").expect("overwrite the provisional record again");
+        assert_eq!(
+            reopened.reconcile_committed_state_v1(digest, Some(&sibling), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        assert!(
+            reopened
+                .reconciliation_page(None, 16)
+                .expect("page after the second set-aside")
+                .candidates
+                .is_empty()
+        );
+        fs::write(&path, &intact).expect("restore the provisional record again");
+
+        // A promotion is a new generation and is reconsidered: the certified
+        // record expires after its manifest height under the same receipt.
+        assert_eq!(
+            reopened.promote(original),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            reopened
+                .reconciliation_page(None, 16)
+                .expect("page after promotion")
+                .candidates
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened.reconcile_committed_state_v1(digest, Some(&sibling), None, 15),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+        );
+        assert_eq!(
+            reopened.reconcile_committed_state_v1(digest, Some(&sibling), None, expiry + 1),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+        );
+        // The bytes stay until the signed retention passes.
+        assert_eq!(reopened.prune(retention).expect("prune at retention"), 0);
+        assert_eq!(
+            reopened.prune(retention + 1).expect("prune past retention"),
+            1
+        );
+    }
+
+    #[test]
+    fn committed_rows_for_another_final_manifest_leave_the_record_to_its_own_custody() {
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let expiry = fixture.sidecar.manifest.expiry_height;
+        let retention = fixture
+            .sidecar
+            .payload
+            .availability
+            .body
+            .retention_until_height;
+        assert!(15 <= expiry && expiry < retention);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("variant-manifest-sidecars");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        let receipt = commit_certified_fixture(&store, &fixture, digest);
+        let record_path = root.join(sidecar_file_name_v1(digest));
+        let certified_bytes = fs::read(&record_path).expect("read CommitCertified record");
+
+        // The bundle settled, or aborted, under another final manifest of the
+        // same intent: here one with another availability certificate on leg 0.
+        let mut variant_receipt = receipt.clone();
+        variant_receipt.manifest.legs[0].availability_certificate_digest =
+            Hash::new(b"another availability certificate");
+        assert_eq!(
+            variant_receipt.manifest.bundle_id,
+            fixture.sidecar.manifest.bundle_id
+        );
+        let mut variant_abort = abort_receipt(
+            &fixture,
+            15,
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        );
+        variant_abort.manifest_digest = Hash::new(b"another final manifest");
+
+        // The exact-row entry point keeps refusing both rows.
+        assert_eq!(
+            store.reconcile_terminal_state(digest, Some(&variant_receipt), None, 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+        );
+        assert_eq!(
+            store.reconcile_terminal_state(digest, None, Some(&variant_abort), 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+        );
+        // The committed-row entry point sets a single variant row aside
+        // instead of failing the whole reconciliation pass, and writes nothing.
+        for (receipt_row, abort_row) in
+            [(Some(&variant_receipt), None), (None, Some(&variant_abort))]
+        {
+            assert_eq!(
+                store.reconcile_committed_state_v1(digest, receipt_row, abort_row, 15),
+                Ok(PrivateSettlementReconciliationOutcomeV1::Pending)
+            );
+        }
+        // Committed state never holds a receipt and an abort for one bundle,
+        // so the pair is refused before either row is set aside.
+        assert_eq!(
+            store.reconcile_committed_state_v1(
+                digest,
+                Some(&variant_receipt),
+                Some(&variant_abort),
+                15
+            ),
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+        assert_eq!(
+            fs::read(&record_path).expect("read after variant rows"),
+            certified_bytes
+        );
+        // A row naming this exact manifest still fails closed on conflict.
+        let exact_abort = abort_receipt(
+            &fixture,
+            15,
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        );
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&receipt), Some(&exact_abort), 15),
+            Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
+        );
+
+        // Past its own expiry the record expires locally and keeps the
+        // retention its availability signature promised.
+        assert_eq!(
+            store.reconcile_committed_state_v1(digest, Some(&variant_receipt), None, expiry + 1),
+            Ok(PrivateSettlementReconciliationOutcomeV1::Expired)
+        );
+        assert_eq!(store.prune(retention).expect("prune at retention"), 0);
+        store
+            .fetch_for_committee(digest, &fixture.validator, retention)
+            .expect("expired signed custody stays readable through retention");
+        assert_eq!(store.prune(retention + 1).expect("prune past retention"), 1);
+        assert!(!record_path.exists());
     }
 
     #[test]
@@ -5726,5 +8100,458 @@ pub(crate) mod tests {
             .expect_err("tamper must fail"),
             PrivateSettlementSidecarStoreErrorV1::Corrupt
         );
+    }
+
+    /// Certified upload refuses a capsule falsely labelled with another class than its policy
+    /// revision fixes. Its ciphertext is sized for the false class and every dependent digest,
+    /// byte count and the availability certificate are rebound, so the class check alone
+    /// differs from the stored fixture: the shared boundary names the class mismatch, the store
+    /// answers its redacted invalid-sidecar refusal, and neither `store` nor `promote` writes a
+    /// record or releases the provisional copy. The same rebinding with the policy's own class
+    /// reproduces the fixture, which promotes. A capsule labelled with the policy's class but
+    /// sized for another is a ciphertext refusal, and a capsule whose digest was not rebound a
+    /// digest refusal.
+    #[test]
+    fn certified_upload_refuses_a_capsule_relabelled_with_another_class() {
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        let fixture = sidecar_fixture();
+        let class = fixture.sidecar.policy.body.capsule_padding;
+        let other = other_capsule_padding(class);
+        let digest = fixture.sidecar.payload_digest();
+
+        // Accepted edge: the rebinding itself changes nothing under the policy's class.
+        assert_eq!(
+            relabelled_sidecar(&fixture.sidecar, &fixture.validator_keys, class),
+            fixture.sidecar
+        );
+
+        let relabelled = relabelled_sidecar(&fixture.sidecar, &fixture.validator_keys, other);
+        assert_eq!(relabelled.payload.audit_capsule.padding, other);
+        assert_eq!(
+            relabelled.payload.audit_capsule.ciphertext.len(),
+            other.ciphertext_bytes()
+        );
+        verify_private_settlement_availability_certificate_v1(
+            &relabelled.payload.availability,
+            &relabelled.authority,
+        )
+        .expect("the rebound certificate verifies");
+        assert_eq!(
+            relabelled
+                .payload
+                .validate_against(&relabelled.manifest, &relabelled.policy)
+                .map(|_| ()),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            relabelled.validate(),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        let relabelled_digest = relabelled.payload_digest();
+        assert_ne!(relabelled_digest, digest);
+
+        // Failing controls: the policy's class with another class's ciphertext size, and the
+        // false class without the capsule digest rebound, refuse for their own reasons.
+        let mut oversized = fixture.sidecar.clone();
+        oversized
+            .payload
+            .audit_capsule
+            .ciphertext
+            .resize(other.ciphertext_bytes(), 0xA5);
+        rebind_certified_capsule(
+            &mut oversized.manifest,
+            &mut oversized.payload,
+            &fixture.validator_keys,
+        );
+        assert_eq!(
+            oversized
+                .payload
+                .validate_against(&oversized.manifest, &oversized.policy)
+                .map(|_| ()),
+            Err(PrivateSettlementValidationError::InvalidAuditCapsuleCiphertext)
+        );
+        let mut stale_digest = fixture.sidecar.clone();
+        relabel_capsule(&mut stale_digest.payload.audit_capsule, class);
+        stale_digest.payload.audit_capsule.nonce[0] ^= 1;
+        assert_eq!(
+            stale_digest
+                .payload
+                .validate_against(&stale_digest.manifest, &stale_digest.policy)
+                .map(|_| ()),
+            Err(PrivateSettlementValidationError::AuditCapsuleDigestMismatch)
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("relabelled-class-upload");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        let files = |root: &std::path::Path| {
+            let mut names = fs::read_dir(root)
+                .expect("store directory")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let empty = files(&root);
+        assert_eq!(
+            store.store(relabelled.clone()),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        assert_eq!(files(&root), empty, "a refused upload writes nothing");
+        assert_eq!(
+            store.public_status(relabelled_digest, 12).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
+
+        // Promotion of the provisional copy: the relabelled certificate is refused and the
+        // provisional record stays; the fixture's own certificate promotes it.
+        store
+            .store_provisional_unverified_for_tests(provisional_material_fixture(&fixture), 11)
+            .expect("provisional copy");
+        let with_provisional = files(&root);
+        assert_eq!(
+            store.promote(relabelled),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        assert_eq!(files(&root), with_provisional);
+        assert_eq!(
+            store.public_status(digest, 12).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
+        assert_eq!(
+            store.promote(fixture.sidecar.clone()),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store
+                .fetch_for_auditor(digest, &fixture.auditor, 12)
+                .expect("promoted leg")
+                .audit_capsule
+                .padding,
+            class
+        );
+    }
+
+    /// A stored record rewritten on disk with its capsule relabelled to another class, every
+    /// dependent binding rebound and the record canonically re-encoded under its old name, is
+    /// refused: at the next read of a running store and at restart, for certified and for
+    /// provisional records. Rewriting with the policy's own class leaves the record as it was,
+    /// and the store keeps serving it.
+    #[test]
+    fn rewritten_capsule_class_in_a_stored_record_is_refused_at_read_and_restart() {
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        let fixture = sidecar_fixture();
+        let class = fixture.sidecar.policy.body.capsule_padding;
+        let other = other_capsule_padding(class);
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("rewritten-class-records");
+        let open = || {
+            PrivateSettlementFileSidecarStoreV1::open(
+                &root,
+                PrivateSettlementSidecarStoreConfigV1::default(),
+            )
+        };
+
+        let store = open().expect("open store");
+        store.store(fixture.sidecar.clone()).expect("store");
+        let record = fs::read(root.join(sidecar_file_name_v1(digest))).expect("record");
+        assert_eq!(
+            rewrite_stored_capsule_class(&root, digest, &fixture.validator_keys, class),
+            Ok(())
+        );
+        assert_eq!(
+            fs::read(root.join(sidecar_file_name_v1(digest))).expect("record"),
+            record,
+            "rewriting with the policy's class reproduces the record"
+        );
+        assert_eq!(
+            store
+                .fetch_for_auditor(digest, &fixture.auditor, 12)
+                .expect("unchanged record serves")
+                .audit_capsule
+                .padding,
+            class
+        );
+
+        assert_eq!(
+            rewrite_stored_capsule_class(&root, digest, &fixture.validator_keys, other),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            store
+                .fetch_for_auditor(digest, &fixture.auditor, 12)
+                .map(|view| view.audit_capsule.padding),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+        assert_eq!(
+            store.public_status(digest, 12).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+        drop(store);
+        assert_eq!(
+            open().map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+
+        // The provisional record.
+        let provisional_root = temp.path().join("rewritten-class-provisional");
+        let material = provisional_material_fixture(&fixture);
+        let provisional_digest = material.payload_digest().expect("provisional digest");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &provisional_root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open provisional store");
+        store
+            .store_provisional_unverified_for_tests(material, 11)
+            .expect("provisional record");
+        drop(store);
+        assert_eq!(
+            rewrite_provisional_capsule_class(&provisional_root, provisional_digest, class),
+            Ok(())
+        );
+        PrivateSettlementFileSidecarStoreV1::open(
+            &provisional_root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("an unchanged provisional record reopens");
+        assert_eq!(
+            rewrite_provisional_capsule_class(&provisional_root, provisional_digest, other),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(
+                &provisional_root,
+                PrivateSettlementSidecarStoreConfigV1::default(),
+            )
+            .map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+    }
+
+    /// Historical audit reads keep the original revision's class after a rotation to a policy
+    /// of another class. A retained capsule is opened under the original policy, whose class
+    /// it carries, with the access authority of the successor; the predecessor's credentials
+    /// are stale and read nothing. The read is denied when the view presents the successor
+    /// policy as the capsule's own. A retained record rewritten with the successor's class,
+    /// every dependent binding and the availability certificate rebound, is refused as corrupt
+    /// by the validated record read, which is where the class is refused: the authorization
+    /// stage takes its view only from that read.
+    #[test]
+    fn historical_audit_read_keeps_the_original_class_after_rotation_to_another() {
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        let mut fixture = sidecar_fixture();
+        extend_sidecar_retention(&mut fixture, 600);
+        let original_class = fixture.sidecar.policy.body.capsule_padding;
+        let successor_class = other_capsule_padding(original_class);
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("class-rotated-auditor-access");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        store.store(fixture.sidecar.clone()).expect("store");
+
+        let successor_signing = KeyPair::from_seed(vec![0xD3; 32], Algorithm::Ed25519);
+        let mut successor_hybrid_rng =
+            iroha_crypto::rng_from_seed_slice(b"class-rotated auditor encryption key");
+        let successor_hybrid =
+            HybridKeyPair::generate(&mut successor_hybrid_rng).expect("successor hybrid key");
+        let mut body = make_successor_policy(
+            &fixture,
+            fixture.auditor.clone(),
+            &successor_signing,
+            &successor_hybrid,
+        )
+        .body;
+        body.capsule_padding = successor_class;
+        let successor_policy =
+            PrivateSettlementAuditPolicyV1::new(body).expect("successor policy of another class");
+        let successor_governance = successor_governance_projection(&fixture, &successor_policy);
+        let historical_view = store
+            .auditor_material_v1(digest, 500)
+            .expect("retained historical capsule");
+        assert_eq!(historical_view.policy, fixture.sidecar.policy);
+        assert_eq!(historical_view.audit_capsule.padding, original_class);
+        let authorize = |view: PrivateSettlementAuditorSidecarViewV1| {
+            authorize_private_settlement_auditor_view_against_governance_v1(
+                &successor_governance,
+                &fixture.sidecar.manifest.network_id,
+                &successor_policy,
+                successor_signing.public_key(),
+                500,
+                view,
+            )
+        };
+
+        // Permitted: the original class under the original revision, read with the
+        // successor's access authority.
+        let historical = authorize(historical_view.clone()).expect("historical read");
+        assert_eq!(historical.view.audit_capsule.padding, original_class);
+        assert_eq!(historical.view.policy.body.capsule_padding, original_class);
+        assert_eq!(historical.access_policy, successor_policy);
+        assert_eq!(
+            historical.access_policy.body.capsule_padding,
+            successor_class
+        );
+
+        // Denied: the predecessor's stale credentials, as its own access policy with its key
+        // or as its key under the successor policy.
+        for (label, access_policy, signing_key) in [
+            (
+                "predecessor policy and key",
+                &fixture.sidecar.policy,
+                fixture.signing.public_key(),
+            ),
+            (
+                "predecessor key under the successor policy",
+                &successor_policy,
+                fixture.signing.public_key(),
+            ),
+        ] {
+            assert_eq!(
+                authorize_private_settlement_auditor_view_against_governance_v1(
+                    &successor_governance,
+                    &fixture.sidecar.manifest.network_id,
+                    access_policy,
+                    signing_key,
+                    500,
+                    historical_view.clone(),
+                )
+                .map(|_| ()),
+                Err(PrivateSettlementSidecarStoreErrorV1::Unavailable),
+                "{label}"
+            );
+        }
+
+        // Denied: the successor policy presented as the capsule's own.
+        let mut successor_as_original = historical_view.clone();
+        successor_as_original.policy = successor_policy.clone();
+        assert_eq!(
+            successor_as_original
+                .audit_capsule
+                .validate_against(&successor_as_original.policy),
+            Err(PrivateSettlementValidationError::AuditCapsuleBindingMismatch)
+        );
+        assert_eq!(
+            authorize(successor_as_original).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
+
+        // Denied: the retained capsule relabelled with the successor's class. The shared
+        // check refuses it, and a record rewritten that way is refused by the read before the
+        // authorization stage, where it is never presented.
+        let mut relabelled = historical_view;
+        relabel_capsule(&mut relabelled.audit_capsule, successor_class);
+        assert_eq!(
+            relabelled
+                .audit_capsule
+                .validate_against(&relabelled.policy),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            rewrite_stored_capsule_class(&root, digest, &fixture.validator_keys, successor_class),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            store.auditor_material_v1(digest, 500).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+    }
+
+    /// An approval made for a stored record is not recorded once the record's capsule class
+    /// is rewritten on disk: the read refuses the record as corrupt, the record bytes stay as
+    /// rewritten and no approval is collected. The identity rewrite records the same approval.
+    #[test]
+    fn approval_for_a_rewritten_class_record_is_not_recorded() {
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        let fixture = sidecar_fixture();
+        let class = fixture.sidecar.policy.body.capsule_padding;
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (label, rewrite_class) in [("identity", class), ("other", other_capsule_padding(class))]
+        {
+            let root = temp.path().join(label);
+            let store = PrivateSettlementFileSidecarStoreV1::open(
+                &root,
+                PrivateSettlementSidecarStoreConfigV1::default(),
+            )
+            .expect("open store");
+            store.store(fixture.sidecar.clone()).expect("store");
+            let approval = audit_approval(&store, &fixture, digest, 12);
+            let rewritten =
+                rewrite_stored_capsule_class(&root, digest, &fixture.validator_keys, rewrite_class);
+            let record = fs::read(root.join(sidecar_file_name_v1(digest))).expect("record");
+            let recorded = store.record_audit_approval(digest, approval, 12);
+            if rewrite_class == class {
+                assert_eq!(rewritten, Ok(()));
+                let outcome = recorded.expect("identity rewrite records");
+                assert!(outcome.newly_recorded);
+                assert_eq!(outcome.collected, 1);
+            } else {
+                assert_eq!(
+                    rewritten,
+                    Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+                );
+                assert_eq!(
+                    recorded.map(|outcome| outcome.collected),
+                    Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+                );
+                assert_eq!(
+                    fs::read(root.join(sidecar_file_name_v1(digest))).expect("record"),
+                    record,
+                    "no approval is written into the record"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_store_admission_bytes_are_the_exact_capacity_edge() {
+        let material = provisional_material_fixture(&sidecar_fixture());
+        let need = private_settlement_empty_store_admission_bytes_for_tests_v1(&material, 11);
+        assert_eq!(
+            need,
+            provisional_record_len(&material, 11)
+                + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1
+        );
+        for (budget, expected) in [
+            (need, Ok(())),
+            (
+                need - 1,
+                Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded),
+            ),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let store = PrivateSettlementFileSidecarStoreV1::open(
+                temp.path().join("restricted-sidecars"),
+                PrivateSettlementSidecarStoreConfigV1::new(4, budget).expect("bounded store"),
+            )
+            .expect("open empty store");
+            assert_eq!(
+                store
+                    .admit_provisional_unverified_for_tests(material.clone(), 11)
+                    .map(|_| ()),
+                expected,
+                "budget {budget} of {need}"
+            );
+            assert!(
+                !temp
+                    .path()
+                    .join("restricted-sidecars")
+                    .join(provisional_file_name_v1(
+                        material.availability_body.payload_digest
+                    ))
+                    .exists(),
+                "the precheck writes no record"
+            );
+        }
     }
 }

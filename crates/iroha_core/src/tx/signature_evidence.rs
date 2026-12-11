@@ -11,20 +11,26 @@
 //! `NetworkId` and the complete committed algorithm set, and never read or written by a caller
 //! with active Norito accounting. A miss prepares and verifies in full; no verdict depends on a
 //! record being present.
+//!
+//! Two ingress owners issue records, each only for an input whose own strict equation holds and
+//! from the chunk issuer of `gossiper::verify_ingress_ed25519_batches`: Torii for canonical
+//! decoded submissions (`DecodedVersionedSignedTransaction::record_verified_ed25519`) and
+//! transaction gossip for the inputs it checks in Ed25519 chunks
+//! (`PreSignatureChecked::record_verified_gossip_ed25519`). Block preparation reads them
+//! (`Ed25519EvidenceContext::get_single`): a block holding an envelope this node received by
+//! either route takes its metadata and equation from the record instead of preparing it again.
 
 use super::{
-    AcceptedTransaction, DecodedVersionedSignedTransaction, PreparedTransactionMetadata,
-    StatelessValidationCacheKey,
+    AcceptedTransaction, DecodedVersionedSignedTransaction, PreSignatureChecked,
+    PreparedTransactionMetadata, StatelessValidationCacheKey,
 };
 use crate::state::State;
+use indexmap::IndexMap;
 use iroha_crypto::{Algorithm, Ed25519EquationEvidence};
 use iroha_data_model::{
     NetworkId, crypto_admission_policy::CryptoAdmissionPolicyV1, transaction::SignedTransaction,
 };
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, Weak},
-};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 const SHARDS: usize = 64;
 /// Records per generation and shard. Each shard keeps its current and previous generation, so
@@ -35,13 +41,17 @@ const ENTRIES_PER_GENERATION: usize = 512;
 type LookupKey = (NetworkId, [u8; 32], [u8; 64]);
 type Record = (PreparedTransactionMetadata, Ed25519EquationEvidence);
 
+/// Generations are keyed lookups only and are never iterated. `IndexMap` keeps the crate's
+/// deterministic-order map rule (no `std` `HashMap`) while retaining what the bound needs:
+/// O(1) keyed lookup with a randomly keyed hasher, fallible reservation and allocation reuse
+/// across `clear`.
 #[derive(Default)]
 struct Shard {
     // Keeping a Weak prevents address reuse. Limit old State allocations retained by the
     // process to one per shard, even for applications running many nodes in one process.
     owner: Weak<State>,
-    current: HashMap<LookupKey, Arc<Record>>,
-    previous: HashMap<LookupKey, Arc<Record>>,
+    current: IndexMap<LookupKey, Arc<Record>>,
+    previous: IndexMap<LookupKey, Arc<Record>>,
 }
 
 impl Shard {
@@ -77,10 +87,57 @@ static CACHE: LazyLock<[Mutex<Shard>; SHARDS]> =
     LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
 
 /// Serialize tests that need guaranteed retention of freshly populated node-local evidence.
+///
+/// While the returned guard lives, only its own thread inserts records. Every other test that
+/// admits gossip issues evidence for its own `State`, and an insert from another `State` resets
+/// the shard it lands in; such a concurrent test simply records nothing, which no verdict
+/// depends on.
 #[cfg(test)]
-pub(crate) fn isolate_ed25519_evidence() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn isolate_ed25519_evidence() -> isolation::EvidenceIsolation {
+    isolation::EvidenceIsolation::acquire()
+}
+
+#[cfg(test)]
+mod isolation {
+    use std::{
+        cell::Cell,
+        sync::{
+            Mutex, MutexGuard,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
     static SERIAL: Mutex<()> = Mutex::new(());
-    SERIAL.lock().unwrap_or_else(|err| err.into_inner())
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static HOLDER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Exclusive use of the process-wide evidence cache by one test thread.
+    pub(crate) struct EvidenceIsolation {
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl EvidenceIsolation {
+        pub(super) fn acquire() -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+            HOLDER.set(true);
+            ACTIVE.store(true, Ordering::SeqCst);
+            Self { _serial: serial }
+        }
+    }
+
+    impl Drop for EvidenceIsolation {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Ordering::SeqCst);
+            HOLDER.set(false);
+        }
+    }
+
+    /// Whether an isolation is held by another thread.
+    pub(super) fn excludes_this_thread() -> bool {
+        ACTIVE.load(Ordering::SeqCst) && !HOLDER.get()
+    }
 }
 
 fn accounting_active() -> bool {
@@ -158,6 +215,12 @@ impl<'state> Ed25519EvidenceContext<'state> {
 
     fn insert(&self, state: &Arc<State>, signature: [u8; 64], record: Arc<Record>) {
         if let Ok(mut shard) = CACHE[usize::from(signature[0]) % SHARDS].lock() {
+            // Under the shard lock, so no insert that passed this check can follow an
+            // isolated test's own insert into the same shard.
+            #[cfg(test)]
+            if isolation::excludes_this_thread() {
+                return;
+            }
             if !std::ptr::eq(shard.owner.as_ptr(), state.as_ref()) {
                 shard.reset(Arc::downgrade(state));
             }
@@ -230,6 +293,50 @@ impl DecodedVersionedSignedTransaction {
     }
 }
 
+impl PreSignatureChecked<'_> {
+    /// Issue evidence for this checked gossip input using the key its batch decoded.
+    /// Gossip passes the metadata separately, so verify its identities and the decoded
+    /// key against the checked envelope before publishing a reusable record.
+    pub(crate) fn record_verified_gossip_ed25519(
+        &self,
+        prepared: &PreparedTransactionMetadata,
+        state: &Arc<State>,
+        policy: &CryptoAdmissionPolicyV1,
+    ) -> Option<Ed25519EquationEvidence> {
+        if accounting_active() {
+            return None;
+        }
+        let iroha_data_model::transaction::AuthorizingKeys::Single {
+            algorithm: Algorithm::Ed25519,
+            key: bound,
+        } = self.keys()
+        else {
+            return None;
+        };
+        if prepared
+            .single_ed25519_key
+            .decoded_key()?
+            .as_bytes()
+            .as_slice()
+            != *bound
+        {
+            return None;
+        }
+        let identities = self.tx.canonical_identities().ok()?;
+        if prepared.entrypoint_hash != identities.entrypoint.hash()
+            || prepared.payload_hash != identities.payload_hash
+            || prepared.stateless_cache_key != StatelessValidationCacheKey(identities.envelope_hash)
+            || prepared.encoded_len
+                != AcceptedTransaction::framed_encoded_payload_len::<SignedTransaction>(
+                    identities.envelope_len,
+                )
+        {
+            return None;
+        }
+        Ed25519EvidenceContext::record(state, policy, self.tx, prepared)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,7 +345,7 @@ mod tests {
     use iroha_data_model::{
         account::AccountId,
         isi::Log,
-        transaction::{FeePaymentIntent, TransactionBuilder},
+        transaction::{FeePaymentIntent, TransactionBuilder, TransactionEntrypoint},
     };
     use iroha_logger::Level;
     use iroha_version::codec::EncodeVersioned;
@@ -258,26 +365,26 @@ mod tests {
         let decoded =
             DecodedVersionedSignedTransaction::decode_versioned(&signed.encode_versioned())
                 .unwrap();
-        decode_key_after_checks(signed, &decoded.prepared);
+        let _ = decode_key_after_checks(signed, &decoded.prepared);
         decoded
     }
 
     /// Decode `prepared`'s key as a batch does: after the pre-signature checks of `signed`.
-    fn decode_key_after_checks(signed: &SignedTransaction, prepared: &PreparedTransactionMetadata) {
+    fn decode_key_after_checks<'a>(
+        signed: &'a SignedTransaction,
+        prepared: &PreparedTransactionMetadata,
+    ) -> Option<PreSignatureChecked<'a>> {
         let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
-        let Some(network) = signed.network_id() else {
-            return;
-        };
         let gate = crate::tx::BatchGate {
-            expected_network_id: network,
+            expected_network_id: signed.network_id()?,
             max_clock_drift: core::time::Duration::ZERO,
             limits: iroha_data_model::parameter::TransactionParameters::default(),
             admission_policy: Some(&policy),
             now: signed.creation_time(),
         };
-        if let Some(checked) = gate.check(signed, prepared) {
-            let _ = prepared.single_ed25519_key.get(&checked);
-        }
+        let checked = gate.check(signed, prepared)?;
+        prepared.single_ed25519_key.get(&checked)?;
+        Some(checked)
     }
 
     fn assert_same_metadata(
@@ -447,6 +554,79 @@ mod tests {
     }
 
     #[test]
+    fn gossip_issuer_accepts_only_metadata_of_the_exact_envelope() {
+        let state = make_state();
+        let _cache = isolate_ed25519_evidence();
+        let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        let signer = KeyPair::try_from_seed(vec![0x67; 32], Algorithm::Ed25519).unwrap();
+        let build = |label: &str| {
+            TransactionBuilder::new(
+                *state.network_id_ref(),
+                AccountId::new(signer.public_key().clone()),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, label.to_owned())])
+            .sign(signer.private_key())
+        };
+        let gossip = |signed: &SignedTransaction| {
+            let entrypoint = TransactionEntrypoint::External(signed.clone());
+            let bytes = Arc::new(norito::encode_canonical(&entrypoint).unwrap());
+            AcceptedTransaction::prepare_gossip_signed_metadata(signed, entrypoint.hash(), bytes)
+        };
+        let signed = build("gossip equation fixture");
+        let other = build("another gossip input");
+        let prepared = gossip(&signed);
+        let checked = decode_key_after_checks(&signed, &prepared).unwrap();
+        let issue = |metadata: &PreparedTransactionMetadata| {
+            checked.record_verified_gossip_ed25519(metadata, &state, &policy)
+        };
+        let foreign = gossip(&other);
+        decode_key_after_checks(&other, &foreign).unwrap();
+        assert!(issue(&foreign).is_none());
+        let mut wrong_identity = prepared.clone();
+        wrong_identity.entrypoint_hash = foreign.entrypoint_hash;
+        assert!(issue(&wrong_identity).is_none());
+        let mut wrong_length = prepared.clone();
+        wrong_length.encoded_len += 1;
+        assert!(issue(&wrong_length).is_none());
+        let mut wrong_message = prepared.clone();
+        wrong_message.payload_hash = foreign.payload_hash;
+        assert!(issue(&wrong_message).is_none());
+        let mut wrong_envelope = prepared.clone();
+        wrong_envelope.stateless_cache_key = foreign.stateless_cache_key;
+        assert!(issue(&wrong_envelope).is_none());
+
+        let mut bundled = signed.clone();
+        bundled.set_multisig_signatures(
+            iroha_data_model::transaction::signed::MultisigSignatures::new(Vec::new()),
+        );
+        let bundled_metadata = gossip(&bundled);
+        assert!(decode_key_after_checks(&bundled, &bundled_metadata).is_none());
+        assert!(bundled_metadata.single_ed25519_key.decoded_key().is_none());
+        let ctx = Ed25519EvidenceContext::new(&state, &policy);
+        assert!(ctx.get_single(&signed).is_none());
+
+        let proof = issue(&prepared).expect("original gossip metadata issues evidence");
+        let (retained, retained_proof) = ctx.get_single(&signed).unwrap();
+        assert_eq!(proof, retained_proof);
+        assert_same_metadata(
+            &retained,
+            &AcceptedTransaction::prepare_signed_metadata(&signed),
+        );
+
+        // A cached proof for this envelope cannot authorize another decoded key.
+        let other_signer = KeyPair::try_from_seed(vec![0x68; 32], Algorithm::Ed25519).unwrap();
+        let key = iroha_crypto::ed25519_parse_public_key(
+            other_signer.public_key().try_to_bytes().unwrap().1,
+        )
+        .unwrap();
+        let mut wrong_key = prepared.clone();
+        wrong_key.single_ed25519_key = crate::tx::PreparedEd25519Key::decoded(key);
+        assert!(issue(&wrong_key).is_none());
+        assert_eq!(ctx.get_single(&signed).unwrap().1, proof);
+    }
+
+    #[test]
     fn evidence_for_one_witness_does_not_cover_a_copy_with_another() {
         let state = make_state();
         let _cache = isolate_ed25519_evidence();
@@ -612,6 +792,88 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn gossip_issuance_beyond_capacity_keeps_every_shard_bounded() {
+        let state = make_state();
+        let _cache = isolate_ed25519_evidence();
+        let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        let signer = KeyPair::try_from_seed(vec![0x69; 32], Algorithm::Ed25519).unwrap();
+        let authority = AccountId::new(signer.public_key().clone());
+        let capacity = SHARDS * 2 * ENTRIES_PER_GENERATION;
+        // More distinct gossip inputs than every shard's two generations hold together.
+        let inputs = capacity + SHARDS * ENTRIES_PER_GENERATION / 4;
+        // Each input exactly as gossip ingress prepares it from its canonical frame.
+        let gossip_input = |index: usize| {
+            let signed = TransactionBuilder::new(
+                *state.network_id_ref(),
+                authority.clone(),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("bound {index}"))])
+            .sign(signer.private_key());
+            let entrypoint = TransactionEntrypoint::External(signed.clone());
+            let bytes = Arc::new(norito::encode_canonical(&entrypoint).unwrap());
+            let prepared = AcceptedTransaction::prepare_gossip_signed_metadata(
+                &signed,
+                entrypoint.hash(),
+                bytes,
+            );
+            (signed, prepared)
+        };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let ctx = Ed25519EvidenceContext::new(&state, &policy);
+        let mut last = None;
+        // Inputs are built on helper threads in blocks; every record is issued on this thread,
+        // which holds the isolation.
+        for block_start in (0..inputs).step_by(4_096) {
+            let block_end = (block_start + 4_096).min(inputs);
+            let built: Vec<_> = std::thread::scope(|scope| {
+                // Every helper is spawned before any is joined.
+                let mut handles = Vec::with_capacity(workers);
+                for worker in 0..workers {
+                    handles.push(scope.spawn(move || {
+                        (block_start + worker..block_end)
+                            .step_by(workers)
+                            .map(|index| (index, gossip_input(index)))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut built: Vec<_> = handles
+                    .into_iter()
+                    .flat_map(|handle| handle.join().unwrap())
+                    .collect();
+                built.sort_unstable_by_key(|(index, _)| *index);
+                built
+            });
+            for (_, (signed, prepared)) in built {
+                assert!(
+                    decode_key_after_checks(&signed, &prepared)
+                        .unwrap()
+                        .record_verified_gossip_ed25519(&prepared, &state, &policy)
+                        .is_some()
+                );
+                last = Some(signed);
+            }
+        }
+        let mut held = 0;
+        for shard in CACHE.iter() {
+            let shard = shard.lock().unwrap();
+            assert!(shard.len() <= 2 * ENTRIES_PER_GENERATION);
+            held += shard.len();
+        }
+        assert!(
+            held <= capacity && held < inputs,
+            "{held} of {inputs} inputs held"
+        );
+        // The newest record is retained and still names exactly its envelope.
+        let last = last.unwrap();
+        let (retained, _) = ctx.get_single(&last).unwrap();
+        assert_same_metadata(
+            &retained,
+            &AcceptedTransaction::prepare_signed_metadata(&last),
+        );
     }
 
     #[test]

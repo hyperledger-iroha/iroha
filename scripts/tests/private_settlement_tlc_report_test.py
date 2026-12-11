@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,16 @@ assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+DROP_STAGE_CONFIG = "AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg"
+STAGED_RELEASE_CONFIG = (
+    "AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg"
+)
+DURABILITY_MARKER = "Error: Action property APSDurabilityTemporal is violated."
+STAGED_RELEASE_MARKER = (
+    "Error: Action property APSStagedReleaseOnlyAfterTerminal is violated."
+)
 
 
 def run_header(*, seed: int = 20260829, fingerprint: int = 0, workers: int = 4) -> str:
@@ -60,12 +71,16 @@ def negative_log(*, generated: int = 9, distinct: int = 7, depth: int = 3) -> st
 
 
 def action_property_negative_log(
-    *, generated: int = 12, distinct: int = 8, depth: int = 4
+    *,
+    generated: int = 12,
+    distinct: int = 8,
+    depth: int = 4,
+    marker: str = DURABILITY_MARKER,
 ) -> str:
     """Return a minimal complete TLC action-property counterexample."""
 
     return run_header() + (
-        f"{MODULE.ACTION_PROPERTY_VIOLATION_MARKER}\n"
+        f"{marker}\n"
         f"{MODULE.VIOLATION_BEHAVIOR_MARKER}\n"
         "State 1: <Initial predicate>\n"
         "State 2: <CrashCommitteeAt>\n"
@@ -113,7 +128,7 @@ class PrivateSettlementTlcReportTests(unittest.TestCase):
         self.assertEqual(negative.generated_states, 9)
 
         action_property = MODULE.parse_run(
-            name="action-property-negative.cfg",
+            name=DROP_STAGE_CONFIG,
             model="Negative.tla",
             expected_outcome="action_property_violation",
             stdout=action_property_negative_log(),
@@ -181,7 +196,7 @@ Finished in 00s at (2026-09-07 11:35:01)
             MODULE.ReportError, "exact action-property violation"
         ):
             MODULE.parse_run(
-                name="action-property-wrong-status.cfg",
+                name=DROP_STAGE_CONFIG,
                 model="Negative.tla",
                 expected_outcome="action_property_violation",
                 stdout=action_property_negative_log(),
@@ -200,7 +215,7 @@ Finished in 00s at (2026-09-07 11:35:01)
             MODULE.ReportError, "exact action-property violation"
         ):
             MODULE.parse_run(
-                name="action-property-missing-trace.cfg",
+                name=DROP_STAGE_CONFIG,
                 model="Negative.tla",
                 expected_outcome="action_property_violation",
                 stdout=missing_trace_header,
@@ -232,7 +247,7 @@ Finished in 00s at (2026-09-07 11:35:01)
         )
         with self.assertRaisesRegex(MODULE.ReportError, "unexpected diagnostics"):
             MODULE.parse_run(
-                name="action-property-unrelated-error.cfg",
+                name=DROP_STAGE_CONFIG,
                 model="Negative.tla",
                 expected_outcome="action_property_violation",
                 stdout=unrelated_failure,
@@ -243,6 +258,94 @@ Finished in 00s at (2026-09-07 11:35:01)
                 workers="4",
                 tlc_version="2.19",
             )
+
+    def test_each_action_property_control_requires_its_own_property(self) -> None:
+        action_rows = {
+            name
+            for name, outcome, _ in MODULE.CONFIGURATIONS
+            if outcome == "action_property_violation"
+        }
+        self.assertEqual(set(MODULE.ACTION_PROPERTY_BY_CONFIGURATION), action_rows)
+        self.assertEqual(
+            MODULE.action_property_violation_marker(DROP_STAGE_CONFIG),
+            DURABILITY_MARKER,
+        )
+        self.assertEqual(
+            MODULE.action_property_violation_marker(STAGED_RELEASE_CONFIG),
+            STAGED_RELEASE_MARKER,
+        )
+        arguments = dict(
+            model=MODULE.INDEXED_MODEL,
+            expected_outcome="action_property_violation",
+            stderr="",
+            status=13,
+            seed=20260829,
+            fingerprint_index=0,
+            workers="4",
+            tlc_version="2.19",
+        )
+        accepted = MODULE.parse_run(
+            name=STAGED_RELEASE_CONFIG,
+            stdout=action_property_negative_log(marker=STAGED_RELEASE_MARKER),
+            **arguments,
+        )
+        self.assertEqual(accepted.observed_outcome, "action_property_violation")
+        with self.assertRaisesRegex(
+            MODULE.ReportError, "exact action-property violation"
+        ):
+            MODULE.parse_run(
+                name=STAGED_RELEASE_CONFIG,
+                stdout=action_property_negative_log(marker=DURABILITY_MARKER),
+                **arguments,
+            )
+        with self.assertRaisesRegex(
+            MODULE.ReportError, "exact action-property violation"
+        ):
+            MODULE.parse_run(
+                name=DROP_STAGE_CONFIG,
+                stdout=action_property_negative_log(marker=STAGED_RELEASE_MARKER),
+                **arguments,
+            )
+        with self.assertRaisesRegex(MODULE.ReportError, "no declared action property"):
+            MODULE.parse_run(
+                name="undeclared-action-property.cfg",
+                stdout=action_property_negative_log(),
+                **arguments,
+            )
+        with self.assertRaisesRegex(MODULE.ReportError, "exact Safety violation"):
+            MODULE.parse_run(
+                name="staged-release-as-safety.cfg",
+                model=MODULE.INDEXED_MODEL,
+                expected_outcome="safety_violation",
+                stdout=negative_log().replace(
+                    "Error: The behavior up to this point is:\n",
+                    f"{STAGED_RELEASE_MARKER}\n"
+                    "Error: The behavior up to this point is:\n",
+                ),
+                stderr="",
+                status=12,
+                seed=20260829,
+                fingerprint_index=0,
+                workers="4",
+                tlc_version="2.19",
+            )
+
+    def test_runner_declares_the_same_action_property_per_control(self) -> None:
+        source = RUNNER.read_text(encoding="utf-8")
+        start = source.index("configuration_action_property() {")
+        body = source[start : source.index("\n}\n", start)]
+        declared: dict[str, str] = {}
+        for arm in body.split(";;"):
+            names = re.findall(r"[A-Za-z0-9_]+\.cfg", arm)
+            action_property = re.search(r"printf '%s\\n' ([A-Za-z0-9_]+)", arm)
+            if names and action_property:
+                for name in names:
+                    declared[name] = action_property.group(1)
+        self.assertEqual(declared, MODULE.ACTION_PROPERTY_BY_CONFIGURATION)
+        self.assertIn(
+            '"Error: Action property ${action_property} is violated."', source
+        )
+        self.assertNotIn("Action property APSDurabilityTemporal is violated", source)
 
     def test_shell_action_property_result_contract_uses_status_13(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -263,7 +366,7 @@ Finished in 00s at (2026-09-07 11:35:01)
                 str(log),
             ]
             accepted = subprocess.run(
-                [*invocation, "13", MODULE.ACTION_PROPERTY_VIOLATION_MARKER],
+                [*invocation, "13", DURABILITY_MARKER],
                 check=False,
                 text=True,
                 capture_output=True,
@@ -271,7 +374,7 @@ Finished in 00s at (2026-09-07 11:35:01)
             self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
             wrong_status = subprocess.run(
-                [*invocation, "12", MODULE.ACTION_PROPERTY_VIOLATION_MARKER],
+                [*invocation, "12", DURABILITY_MARKER],
                 check=False,
                 text=True,
                 capture_output=True,
@@ -287,7 +390,7 @@ Finished in 00s at (2026-09-07 11:35:01)
                 encoding="utf-8",
             )
             extra_diagnostic = subprocess.run(
-                [*invocation, "13", MODULE.ACTION_PROPERTY_VIOLATION_MARKER],
+                [*invocation, "13", DURABILITY_MARKER],
                 check=False,
                 text=True,
                 capture_output=True,
@@ -437,7 +540,7 @@ Finished in 00s at (2026-09-07 11:35:01)
             original = MODULE.formal_package_sha256(formal_dir)
             self.assertEqual(
                 original,
-                "3928371d12ea9523dec157a37ed466d729c17efe810131bc9648c2d7342f9ac8",
+                "572f10e3ba1bda6c939564645b172a616674ebfb5073f5386c2e67d87d90e932",
             )
             changed_path = formal_dir / MODULE.CONFIGURATIONS[0][0]
             changed_path.write_text("changed\n", encoding="utf-8")
@@ -482,7 +585,10 @@ Finished in 00s at (2026-09-07 11:35:01)
                 else:
                     self.assertEqual(outcome, "action_property_violation")
                     stdout = action_property_negative_log(
-                        generated=index + 10, distinct=index, depth=index
+                        generated=index + 10,
+                        distinct=index,
+                        depth=index,
+                        marker=MODULE.action_property_violation_marker(name),
                     )
                 prefix.with_suffix(prefix.suffix + ".stdout.log").write_text(
                     stdout, encoding="utf-8"
@@ -700,6 +806,28 @@ Finished in 00s at (2026-09-07 11:35:01)
             ),
             expected,
         )
+        self.assertIn(
+            (
+                "AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg",
+                "action_property_violation",
+                MODULE.COUNT_MODEL,
+            ),
+            expected,
+        )
+        self.assertIn(
+            (
+                "AtomicPrivateSettlementV1CommitteeFaults_terminal_recovery.cfg",
+                "pass",
+                MODULE.INDEXED_MODEL,
+            ),
+            expected,
+        )
+        self.assertEqual(len(expected), 20)
+        self.assertEqual(
+            [sum(outcome == kind for _, outcome, _ in expected)
+             for kind in ("pass", "safety_violation", "action_property_violation")],
+            [9, 8, 3],
+        )
         self.assertEqual(result.stderr, "")
 
         complete = subprocess.run(
@@ -825,6 +953,79 @@ Finished in 00s at (2026-09-07 11:35:01)
                 continue
             config = (formal_dir / name).read_text(encoding="utf-8")
             self.assertIn("APSPrepareRegistrationCrashRecoveryTemporal", config)
+
+    def test_release_matrix_configurations_carry_their_declared_mutation(self) -> None:
+        formal_dir = ROOT / "formal" / "private_settlement"
+        count_modes = {
+            "AtomicPrivateSettlementV1_partial_apply_bug.cfg": "PartialApply",
+            "AtomicPrivateSettlementV1_commit_before_prepare_bug.cfg": (
+                "CommitBeforeAllPrepare"
+            ),
+            "AtomicPrivateSettlementV1_drop_stage_on_crash_bug.cfg": "DropStageOnCrash",
+            "AtomicPrivateSettlementV1_apply_after_abort_bug.cfg": "ApplyAfterAbort",
+            "AtomicPrivateSettlementV1_release_wallet_before_terminal_bug.cfg": (
+                "ReleaseWalletBeforeTerminal"
+            ),
+            "AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg": (
+                "ReleaseStageBeforeTerminal"
+            ),
+        }
+        indexed_mutations = {
+            "AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg": (
+                "DropDurableStageOnCommitteeCrash"
+            ),
+            "AtomicPrivateSettlementV1CommitteeFaults_commit_without_registration_bug.cfg": (
+                "CommitWithoutPrepareRegistration"
+            ),
+            "AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg": (
+                "ReleaseStageWithoutTerminalOutcome"
+            ),
+            "AtomicPrivateSettlementV1CommitteeFaults_apply_after_abort_bug.cfg": (
+                "ApplyAfterAbort"
+            ),
+            "AtomicPrivateSettlementV1CommitteeFaults_release_wallet_without_terminal_bug.cfg": (
+                "ReleaseWalletWithoutTerminalOutcome"
+            ),
+        }
+        # The 255-leg and three-leg full-fault rows keep the whole-bundle audit
+        # barrier; every other row gates staging on each leg's own audit.
+        barrier = {
+            "AtomicPrivateSettlementV1_255.cfg",
+            "AtomicPrivateSettlementV1CommitteeFaults_3.cfg",
+        }
+        names = [name for name, _, _ in MODULE.CONFIGURATIONS]
+        self.assertEqual(
+            set(count_modes) | set(indexed_mutations),
+            {name for name, outcome, _ in MODULE.CONFIGURATIONS if outcome != "pass"},
+        )
+        self.assertEqual(
+            sorted(names),
+            sorted(path.name for path in formal_dir.glob("*.cfg")),
+        )
+        for name, outcome, model in MODULE.CONFIGURATIONS:
+            config = (formal_dir / name).read_text(encoding="utf-8")
+            with self.subTest(config=name):
+                gating = "FALSE" if name in barrier else "TRUE"
+                self.assertIn(f"PerLegAuditGating = {gating}\n", config)
+                if outcome == "pass":
+                    self.assertIn("SPECIFICATION FairSpec\n", config)
+                    self.assertIn("APSStagedReleaseOnlyAfterTerminal", config)
+                    self.assertIn("APSTerminalOutcomeIsFinal", config)
+                else:
+                    self.assertIn("SPECIFICATION Spec\n", config)
+                if outcome == "action_property_violation":
+                    self.assertEqual(config.count("PROPERTY"), 1)
+                    self.assertEqual(
+                        config.split("PROPERTY", 1)[1].split(),
+                        [MODULE.ACTION_PROPERTY_BY_CONFIGURATION[name]],
+                    )
+                if model == MODULE.COUNT_MODEL:
+                    mode = count_modes.get(name, "Fixed")
+                    self.assertIn(f'Mode = "{mode}"\n', config)
+                else:
+                    for constant in sorted(set(indexed_mutations.values())):
+                        value = "TRUE" if indexed_mutations.get(name) == constant else "FALSE"
+                        self.assertIn(f"{constant} = {value}\n", config)
 
     def test_runner_pins_the_candidate_before_invoking_the_toolchain(self) -> None:
         source = RUNNER.read_text(encoding="utf-8")

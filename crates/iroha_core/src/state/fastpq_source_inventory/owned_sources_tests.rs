@@ -675,7 +675,7 @@ fn actual_three_phase_zero_transcript_inventory_retains_every_call_in_output_ord
             .all(|entry| entry.route == FastpqSourceRouteV1::Unrouted
                 && entry.dataspace_id == DataSpaceId::UNIVERSAL)
     );
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     // A second consumer cannot obtain or finalize the already sealed source owner.
     assert!(
         block
@@ -836,7 +836,7 @@ fn known_rejected_call_capture_and_typed_protocol_extra_remain_owned() {
         assert_eq!(delta.to_account, *BOB_ID);
         assert_eq!(delta.amount, fee);
     }
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     assert!(matches!(
         block.commit().unwrap_err(),
         TransactionsBlockError::ExecutionOutputCapacity
@@ -1054,7 +1054,7 @@ fn owned_seal_still_rejects_late_applied_capture_after_transcript_drain() {
     assert!(block.fastpq_transcripts.is_empty());
     assert_eq!(source.fastpq_transcripts().len(), 1);
     assert_eq!(source.fastpq_transcripts()[&call].len(), 1);
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     // The completed output owner refuses the attempted append before it can
     // invalidate the original source. The paired inspection test below reaches
     // the actual accumulator's applied-after-seal rejection before completion.
@@ -1072,7 +1072,7 @@ fn owned_seal_still_rejects_late_applied_capture_after_transcript_drain() {
     );
     assert_eq!(source.fastpq_transcripts(), &archive);
     assert!(block.fastpq_transcripts.is_empty());
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     assert!(matches!(
         block.commit().unwrap_err(),
         TransactionsBlockError::ExecutionOutputCapacity
@@ -1228,7 +1228,7 @@ fn actual_private_root_pipeline_and_time_keep_authenticated_invocation_dataspace
             FastpqSourceExecutionKindV1::ExecutionCall
         );
     }
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     // This actual producer/inventory control does not supply a QC or claim finality.
     assert!(matches!(
         block.commit().unwrap_err(),

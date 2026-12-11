@@ -94,7 +94,7 @@ impl MlDsaSuite {
     /// internally inconsistent public material.
     #[expect(
         clippy::inline_always,
-        reason = "inlined on purpose for the compact linked clients (c7c1b6d164)"
+        reason = "fixed-suite callers can link only the selected key-validation kernel"
     )]
     #[inline(always)]
     pub fn validate_secret_key(self, bytes: &[u8]) -> Result<(), MlDsaError> {
@@ -108,7 +108,7 @@ impl MlDsaSuite {
     /// Returns an error when the secret key is malformed or internally inconsistent.
     #[expect(
         clippy::inline_always,
-        reason = "inlined on purpose for the compact linked clients (c7c1b6d164)"
+        reason = "fixed-suite callers can link only the selected key-validation kernel"
     )]
     #[inline(always)]
     pub fn public_key_from_secret_key(self, bytes: &[u8]) -> Result<Vec<u8>, MlDsaError> {

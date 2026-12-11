@@ -15,7 +15,8 @@ fn ns_per_call<T>(iterations: usize, mut plan: impl FnMut([u8; 32]) -> T) -> f64
         let seed = [1 + (counter % 31) as u8; 32];
         black_box(plan(black_box(seed)));
     }
-    let iterations = u32::try_from(iterations).expect("a benchmark iteration count fits u32");
+    // Every caller runs at most 65,536 iterations; a `u32` count converts to `f64` exactly.
+    let iterations = u32::try_from(iterations).expect("benchmark iteration count fits u32");
     start.elapsed().as_secs_f64() * 1e9 / f64::from(iterations)
 }
 

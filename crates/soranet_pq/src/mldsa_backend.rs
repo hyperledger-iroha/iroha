@@ -48,7 +48,7 @@ pub(super) fn sign(
 }
 #[expect(
     clippy::inline_always,
-    reason = "inlined on purpose for the compact linked clients (c7c1b6d164)"
+    reason = "fixed-suite callers can link only the selected key-validation kernel"
 )]
 #[inline(always)]
 pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Result<(), MlDsaError> {
@@ -60,7 +60,7 @@ pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Resul
 }
 #[expect(
     clippy::inline_always,
-    reason = "inlined on purpose for the compact linked clients (c7c1b6d164)"
+    reason = "fixed-suite callers can link only the selected key-validation kernel"
 )]
 #[inline(always)]
 pub(super) fn public_key_from_secret_key(

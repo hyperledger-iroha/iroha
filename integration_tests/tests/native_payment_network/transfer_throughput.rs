@@ -668,8 +668,11 @@ fn run(schedule: Schedule, pairs: usize, recipients: Recipients, phase_audit: bo
                 Ok((completions?, acknowledged))
             })?;
         let report = schedule.report(&completions).map_err(|e| eyre!(e))?;
-        let steady_tps = report.buckets.iter().sum::<usize>() as f64
-            / (schedule.window_secs * schedule.windows) as f64;
+        // The schedules here count well under u32::MAX, so both conversions to f64 are exact;
+        // a larger count is an error, not a rounded rate.
+        let steady_applied = u32::try_from(report.buckets.iter().sum::<usize>())?;
+        let steady_secs = u32::try_from(schedule.window_secs * schedule.windows)?;
+        let steady_tps = f64::from(steady_applied) / f64::from(steady_secs);
         eprintln!(
             "partial_batch_ingress_acknowledged={} partial_batch_acknowledged_per_window={:?}",
             partial_acks.total, partial_acks.per_window

@@ -38,6 +38,7 @@ mod manifest;
 mod native_lane_manifest;
 mod privacy;
 mod private_settlement;
+mod private_swap;
 mod relay;
 mod runtime_catalog;
 pub use amx_context::*;
@@ -54,6 +55,9 @@ pub use privacy::*;
 #[cfg(test)]
 pub(crate) use private_settlement::tests::measured_receipt as measured_private_settlement_receipt;
 pub use private_settlement::*;
+#[cfg(test)]
+pub(crate) use private_swap::tests::fixtures as private_swap_fixtures;
+pub use private_swap::*;
 pub mod portfolio;
 pub use portfolio::*;
 pub mod staking;

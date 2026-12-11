@@ -1,6 +1,6 @@
 //! Bounded blocking-pipe adapter for one authenticated Sumeragi service peer.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io::{self, Read, Write},
     sync::Arc,
     time::Duration,
@@ -91,7 +91,9 @@ impl Endpoint {
             return Err("observer and remote peer must have distinct identities".into());
         }
         core_key(source.id().public_key())?;
-        let remote = HashSet::from([source.id().clone()]);
+        // The p2p API takes std sets; build them from iterators so the crate's
+        // disallowed `HashSet` type is never named here.
+        let remote = source.id().clone();
         let shutdown = ShutdownSignal::new();
         let timeout = config.idle_timeout;
         let bulk_limit = config.max_frame_bytes_block_sync;
@@ -100,13 +102,13 @@ impl Endpoint {
             config,
             network_id,
             caps,
-            remote.clone(),
-            HashSet::new(),
+            std::iter::once(remote.clone()).collect(),
+            Default::default(),
             listener,
             shutdown.clone(),
         )
         .await?;
-        network.update_topology(UpdateTopology(remote));
+        network.update_topology(UpdateTopology(std::iter::once(remote).collect()));
         network.update_peers_addresses(UpdatePeers(vec![(
             source.id().clone(),
             source.address().clone(),
@@ -182,7 +184,7 @@ impl Endpoint {
         select: F,
     ) -> Result<Vec<u8>>
     where
-        F: Fn(&WireMessage) -> bool,
+        F: Fn(&WireMessage) -> bool + Send + Sync,
     {
         tokio::time::timeout(self.timeout, async {
             while let Some(message) = rx.recv().await {

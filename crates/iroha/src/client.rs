@@ -82,12 +82,13 @@ pub use payment_return::{
 };
 pub use private_settlement::{
     FilePrivateSettlementFinality, MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES,
-    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementError,
-    PrivateSettlementFinalityStorageError, PrivateSettlementOperation,
-    PrivateSettlementReceiptError, PrivateSettlementRecovery, PrivateSettlementRequest,
-    PrivateSettlementResult, PrivateSettlementRunOptions, VerifiedPrivateSettlementAbort,
-    VerifiedPrivateSettlementOutcome, VerifiedPrivateSettlementReceipt,
-    validate_private_settlement_committee_endpoints_v1,
+    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementAdmissionError,
+    PrivateSettlementCommitAuthorityError, PrivateSettlementError,
+    PrivateSettlementFinalityStorageError, PrivateSettlementLegEvidence,
+    PrivateSettlementOperation, PrivateSettlementPhaseQuorumError, PrivateSettlementReceiptError,
+    PrivateSettlementRecovery, PrivateSettlementRequest, PrivateSettlementResult,
+    PrivateSettlementRunOptions, VerifiedPrivateSettlementAbort, VerifiedPrivateSettlementOutcome,
+    VerifiedPrivateSettlementReceipt, validate_private_settlement_committee_endpoints_v1,
 };
 pub use transaction_wait::TransactionFinalityFailure;
 pub use verified_payment::{PaymentReceiptVerificationError, VerifiedPaymentReceipt};
