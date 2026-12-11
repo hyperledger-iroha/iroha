@@ -186,21 +186,22 @@ fn continues_waiting_round(journal: &WorkflowJournalV1, phase: usize) -> bool {
 /// that open a prepared operation; [`AccountClient::private_settlement`] gives each operation
 /// its own.
 ///
-/// The Prepare entry also holds, for each leg, the committee members that acknowledged this
-/// journal's promotion of the leg (stored or already stored) in this process. A sidecar never
-/// replaces a promoted record and refuses a promotion under another availability certificate,
-/// so such a member holds the record that this journal's Prepare statement names. A
-/// continuation sends the promotion only to the members not bound here before it asks for any
-/// Prepare vote (see the Prepare branch of `collect_phase`). Beside them it holds the members
-/// that refused this journal's promotion with 409 `private_settlement_conflict` in this
-/// process: they are never counted, and a send to a leg's unbound members after the status gate
-/// leaves them out, while a send to a whole committee includes them. A leg whose Prepare vote
-/// collection fails loses both sets, so the next pass promotes its whole committee again.
+/// The Prepare entry also holds, for each leg, each committee member's last definitive answer
+/// to this journal's promotion of the leg in this process. A member that acknowledged it
+/// (stored or already stored) is bound: a sidecar never replaces a promoted record and refuses
+/// a promotion under another availability certificate, so such a member holds the record that
+/// this journal's Prepare statement names. A member that refused it with 409
+/// `private_settlement_conflict` is conflicted and never counted. Only a whole-committee
+/// promotion sends to a conflicted member again. A leg whose Prepare vote collection fails
+/// loses both sets, so the next pass promotes its whole committee again (see the Prepare branch
+/// of `collect_phase`). Beside them the entry holds the current call's upload counts: per leg,
+/// the whole-committee promotions and the members sent the single upload, and whether the
+/// call's first Prepare pass has run. [`Self::begin_call`] starts them afresh.
 ///
 /// Bounded: one entry for Prepare and one for Commit, each bound to that phase's durable round
 /// identity and start ordinal, the exact statement its certificates sign and the bundle's leg
-/// count, and holding at most one public phase certificate and, for Prepare, one set of
-/// committee roster indices per leg. A different binding
+/// count, and holding at most one public phase certificate and, for Prepare, three sets of
+/// committee roster indices and one count per leg. A different binding
 /// replaces the entry, and a phase's entry is discarded when the driver next loads a journal
 /// that records the phase complete or another current round. Nothing here is persisted, and
 /// the journal has no place for partial certificates: a process stop loses it, and a new
@@ -232,6 +233,48 @@ struct VerifiedLegs {
     // Per leg, the roster indices of the members whose last answer to this journal's promotion
     // in this process was 409 `private_settlement_conflict`. Never in `bound`. Prepare only.
     conflicted: LegMembers,
+    // The current call's audit-wait uploads of this Prepare round. Prepare only.
+    call: PrepareCall,
+}
+
+/// One call's audit-wait uploads of the current Prepare round.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PrepareCall {
+    // Per leg, the whole-committee promotions sent in this call.
+    whole: Vec<u8>,
+    // Per leg, the members sent the single upload in this call.
+    single: LegMembers,
+    // Whether this call's first Prepare pass has run.
+    passed: bool,
+}
+
+impl PrepareCall {
+    fn new(legs: usize) -> Self {
+        Self {
+            whole: vec![0; legs],
+            single: vec![BTreeSet::new(); legs],
+            passed: false,
+        }
+    }
+
+    // Count the uploads `selection` sends and the pass that selects them.
+    fn record(&mut self, selection: &[(usize, Option<Vec<usize>>)]) {
+        for (leg, members) in selection {
+            match members {
+                None => {
+                    if let Some(whole) = self.whole.get_mut(*leg) {
+                        *whole = whole.saturating_add(1);
+                    }
+                }
+                Some(members) => {
+                    if let Some(single) = self.single.get_mut(*leg) {
+                        single.extend(members.iter().copied());
+                    }
+                }
+            }
+        }
+        self.passed = true;
+    }
 }
 
 impl VerifiedLegs {
@@ -242,6 +285,7 @@ impl VerifiedLegs {
             certificates: vec![None; legs],
             bound: vec![BTreeSet::new(); legs],
             conflicted: vec![BTreeSet::new(); legs],
+            call: PrepareCall::new(legs),
         }
     }
 
@@ -412,6 +456,46 @@ impl PrivateSettlementLegEvidence {
         Ok(())
     }
 
+    /// Start a `run` or `abort` call of an operation holding this evidence: the audit wait's
+    /// per-call upload counts of the current Prepare round start afresh. Bound and conflicted
+    /// members are kept.
+    pub(super) fn begin_call(&self) -> std::result::Result<(), PrivateSettlementError> {
+        let index = evidence_slot(PREPARE).ok_or(PrivateSettlementError::Binding)?;
+        if let Some(entry) = &mut lock(&self.0)?[index] {
+            entry.call = PrepareCall::new(entry.certificates.len());
+        }
+        Ok(())
+    }
+
+    /// The uploads `select` chooses from this call's counts for exactly this Prepare round,
+    /// statement and leg count, counted in this call before anything is sent. An entry with
+    /// another binding is replaced, so a new round starts with fresh counts. A round without a
+    /// persisted identity keeps nothing: `select` then sees fresh counts.
+    fn select_uploads(
+        &self,
+        round: Option<(Digest32, u32)>,
+        statement: Hash,
+        legs: usize,
+        select: impl FnOnce(&PrepareCall) -> Vec<(usize, Option<Vec<usize>>)>,
+    ) -> std::result::Result<Vec<(usize, Option<Vec<usize>>)>, PrivateSettlementError> {
+        let Some(bound) = round else {
+            return Ok(select(&PrepareCall::new(legs)));
+        };
+        let index = evidence_slot(PREPARE).ok_or(PrivateSettlementError::Binding)?;
+        let mut entries = lock(&self.0)?;
+        let slot = &mut entries[index];
+        if !slot
+            .as_ref()
+            .is_some_and(|entry| entry.binds(round, statement, legs))
+        {
+            *slot = Some(VerifiedLegs::new(bound, statement, legs));
+        }
+        let entry = slot.as_mut().ok_or(PrivateSettlementError::Binding)?;
+        let selection = select(&entry.call);
+        entry.call.record(&selection);
+        Ok(selection)
+    }
+
     /// Discard a phase's entry unless its round is `current`, the phase's current round.
     fn retain_round(
         &self,
@@ -454,6 +538,37 @@ impl PrivateSettlementLegEvidence {
 // one. Lifecycle is a scheduling hint, never vote evidence.
 type AuditObservations = Vec<Vec<Option<PrivateSettlementLifecycleDtoV1>>>;
 
+// Whether a lifecycle is terminal custody.
+fn terminal_lifecycle(lifecycle: PrivateSettlementLifecycleDtoV1) -> bool {
+    use PrivateSettlementLifecycleDtoV1::*;
+    matches!(lifecycle, Aborted | Expired)
+}
+
+// Whether a lifecycle is at the audit threshold (`Audited` or later, not terminal).
+fn audited_lifecycle(lifecycle: PrivateSettlementLifecycleDtoV1) -> bool {
+    use PrivateSettlementLifecycleDtoV1::*;
+    matches!(lifecycle, Audited | Prepared | CommitCertified | Finalized)
+}
+
+// Three members of one observed leg reporting terminal custody, counted or not, end the phase,
+// whatever every other leg reports.
+fn terminal_custody(observed: &[Vec<Option<PrivateSettlementLifecycleDtoV1>>]) -> Result<()> {
+    let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
+    if observed.iter().any(|members| {
+        members
+            .iter()
+            .flatten()
+            .filter(|lifecycle| terminal_lifecycle(**lifecycle))
+            .count()
+            >= quorum
+    }) {
+        return Err(eyre!(
+            "private-settlement committee reported terminal custody"
+        ));
+    }
+    Ok(())
+}
+
 // Whether every observed leg has three members at the audit threshold (`Audited` or later)
 // among the members that `counted` admits by the leg's position and the member's roster index.
 // Three members of a leg reporting terminal custody, counted or not, end the phase.
@@ -461,30 +576,18 @@ fn audited_quorums(
     observed: &[Vec<Option<PrivateSettlementLifecycleDtoV1>>],
     counted: impl Fn(usize, usize) -> bool,
 ) -> Result<bool> {
-    use PrivateSettlementLifecycleDtoV1::*;
+    terminal_custody(observed)?;
     let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
-    let mut ready = true;
-    for (position, members) in observed.iter().enumerate() {
-        let (mut audited, mut terminal) = (0_usize, 0_usize);
-        for (member, lifecycle) in members.iter().enumerate() {
-            match lifecycle {
-                Some(Audited | Prepared | CommitCertified | Finalized)
-                    if counted(position, member) =>
-                {
-                    audited += 1;
-                }
-                Some(Aborted | Expired) => terminal += 1,
-                _ => {}
-            }
-        }
-        if terminal >= quorum {
-            return Err(eyre!(
-                "private-settlement committee reported terminal custody"
-            ));
-        }
-        ready &= audited >= quorum;
-    }
-    Ok(ready)
+    Ok(observed.iter().enumerate().all(|(position, members)| {
+        members
+            .iter()
+            .enumerate()
+            .filter(|(member, lifecycle)| {
+                lifecycle.is_some_and(audited_lifecycle) && counted(position, *member)
+            })
+            .count()
+            >= quorum
+    }))
 }
 
 // The selected (still pending) legs' small status projections, read from every member of each
@@ -519,65 +622,83 @@ fn audit_status(
     })
 }
 
-// What a Prepare pass does before it judges the pending legs' audit readiness.
-#[derive(Debug, PartialEq, Eq)]
-enum AuditPromotion {
-    // Three members of every pending committee answered the status read and some committee has
-    // fewer than three at the audit threshold: wait, and upload nothing.
-    Wait,
-    // Promote these legs in this order: `None` sends a leg to its whole committee under the
-    // promotion quorum rule, `Some` only to the listed roster members. Empty: send nothing.
-    Send(Vec<(usize, Option<Vec<usize>>)>),
-}
+// Whole-committee promotions of one leg in one call.
+const WHOLE_PROMOTIONS_PER_CALL: u8 = 2;
 
-// What the Prepare branch promotes in this pass, given this pass's status read of the pending
-// legs (`None` on a first start) and, per leg, the members bound and the members conflicted in
-// this process. After the status gate a leg with no member bound is sent to its whole
-// committee, conflicted members included (a member that lost its record can accept this
-// journal's promotion again), a leg with every member bound to none, and any other leg to its
-// unbound members that are not conflicted.
-fn promotion_selection(
+// What one Prepare pass uploads, per pending leg in the order given and independent of its
+// siblings: `None` promotes the leg to its whole committee under the promotion quorum rule,
+// `Some` sends one upload to each listed roster member. Inputs: this pass's status read of the
+// pending legs (`None` on a first start), per leg the members bound and the members conflicted
+// in this process, and this call's counts so far.
+//
+// A member is counted by the status read when it is bound and reports a non-terminal row. A
+// leg with fewer than three such members is short (every leg on a first start and in a new
+// process): it is promoted to its whole committee, conflicted members included, at most
+// `WHOLE_PROMOTIONS_PER_CALL` times in one call, and then waits. Any other leg sends one upload
+// to each member that is neither bound nor conflicted and was not sent it in this call, only
+// in the first Prepare pass of a call that resumes the round or in a pass whose status read
+// finds three counted members of every pending leg at the threshold; otherwise it sends
+// nothing, so a committee whose bound members are being audited receives no upload.
+fn audit_uploads(
     pending: &[usize],
     committee: impl Fn(usize) -> usize,
     status: Option<&[Vec<Option<PrivateSettlementLifecycleDtoV1>>]>,
     (bound, conflicted): (&[BTreeSet<usize>], &[BTreeSet<usize>]),
-) -> Result<AuditPromotion> {
+    call: &PrepareCall,
+) -> Vec<(usize, Option<Vec<usize>>)> {
     let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
-    let whole = || pending.iter().map(|leg| (*leg, None)).collect();
-    // A first start, or fewer than three members of some pending committee answer (for
-    // example after lost custody): the journal-bound promotion of every pending leg to its whole
-    // committee, conflicted members included, which rehydrates lost custody with the original
-    // certificates.
-    let Some(status) = status.filter(|status| {
-        status
-            .iter()
-            .all(|members| members.iter().flatten().count() >= quorum)
-    }) else {
-        return Ok(AuditPromotion::Send(whole()));
-    };
-    if !audited_quorums(status, |_, _| true)? {
-        return Ok(AuditPromotion::Wait);
-    }
-    Ok(AuditPromotion::Send(
-        pending
-            .iter()
-            .filter_map(|leg| {
-                let members = committee(*leg);
-                let unbound = (0..members)
-                    .filter(|member| !bound[*leg].contains(member))
-                    .collect::<Vec<_>>();
-                if unbound.len() == members {
-                    return Some((*leg, None));
-                }
-                // Conflict memory applies only here, to a send to the unbound members.
-                let unbound = unbound
-                    .into_iter()
-                    .filter(|member| !conflicted[*leg].contains(member))
-                    .collect::<Vec<_>>();
-                (!unbound.is_empty()).then_some((*leg, Some(unbound)))
+    // Per pending leg, the members counted by the status read alone and those of them at the
+    // audit threshold.
+    let standing = pending
+        .iter()
+        .enumerate()
+        .map(|(position, leg)| {
+            let rows = status.and_then(|status| status.get(position));
+            let counted = rows
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(member, row)| {
+                    row.filter(|lifecycle| {
+                        !terminal_lifecycle(*lifecycle) && bound[*leg].contains(&member)
+                    })
+                });
+            counted.fold((0_usize, 0_usize), |(counted, audited), lifecycle| {
+                (
+                    counted + 1,
+                    audited + usize::from(audited_lifecycle(lifecycle)),
+                )
             })
-            .collect(),
-    ))
+        })
+        .collect::<Vec<_>>();
+    // A pass of a resuming call before any other Prepare pass of the call, or a pass that
+    // finds every pending leg ready by its status read alone.
+    let single = status.is_some()
+        && (!call.passed || standing.iter().all(|(_, audited)| *audited >= quorum));
+    pending
+        .iter()
+        .zip(standing)
+        .filter_map(|(leg, (counted, _))| {
+            if counted < quorum {
+                let whole = call.whole.get(*leg).copied().unwrap_or(u8::MAX);
+                return (whole < WHOLE_PROMOTIONS_PER_CALL).then_some((*leg, None));
+            }
+            if !single {
+                return None;
+            }
+            let members = (0..committee(*leg))
+                .filter(|member| {
+                    !bound[*leg].contains(member)
+                        && !conflicted[*leg].contains(member)
+                        && !call
+                            .single
+                            .get(*leg)
+                            .is_some_and(|sent| sent.contains(member))
+                })
+                .collect::<Vec<_>>();
+            (!members.is_empty()).then_some((*leg, Some(members)))
+        })
+        .collect()
 }
 
 /// [`run_with_evidence`] with nothing kept before or after the call, as in a new process.
@@ -786,14 +907,15 @@ fn collect_phase(
                 .collect::<Vec<_>>();
             if !pending.is_empty() {
                 // An independent auditor may approve after promotion, and no Prepare vote is
-                // asked for until three members of every pending leg's committee both
-                // acknowledged this journal's promotion in this process (they are bound in
-                // `evidence` for this Prepare round) and report the audit threshold. A status
-                // row names no availability certificate, so only a bound member counts: a
-                // sidecar never replaces a promoted record and answers a promotion under
-                // another certificate with 409 `private_settlement_conflict`, writing nothing.
-                // Such a member is remembered as conflicted for this round in this process and
-                // is never counted.
+                // asked for until three counted members of every pending leg's committee report
+                // the audit threshold. A member is counted in a pass when its last definitive
+                // answer to this journal's promotion in this process (kept in `evidence` for
+                // this Prepare round) bound it, and in this pass it acknowledged the promotion
+                // or reports a non-terminal status row. A status row alone never counts: it
+                // names no availability certificate. A sidecar never replaces a promoted record
+                // and answers a promotion under another certificate with 409
+                // `private_settlement_conflict`, writing nothing; such a member is conflicted
+                // for this round in this process and never counted.
                 let (mut bound, conflicted) = evidence.promoted(round, statement, legs)?;
                 // A continuation of a waiting round first reads the pending legs' status from
                 // every member. A first start reads none.
@@ -805,29 +927,24 @@ fn collect_phase(
                 } else {
                     None
                 };
-                // A first start, or a continuation where fewer than three members of some
-                // pending committee answer, promotes every pending leg to its whole committee
-                // under the promotion quorum rule (rehydrating lost custody). A continuation
-                // where three members of every pending committee answer waits, uploading
-                // nothing, while some committee has fewer than three at the threshold, and
-                // otherwise promotes each pending leg only to its members not bound in this
-                // process: none in one call that waited, all of them in a new process. That
-                // send leaves out the members conflicted in this process; a whole-committee
-                // send (a first start, fewer than three answers, or a leg with no member bound)
-                // includes them. This exact all-leg certificate snapshot is already durable in
-                // the preceding round. Promotion must never recollect availability or change
-                // signer subsets.
-                let selection = match promotion_selection(
-                    &pending,
-                    |leg| request.0.endpoints[leg].len(),
-                    status.as_deref(),
-                    (&bound, &conflicted),
-                )
-                .map_err(PrivateSettlementError::from_protocol)?
-                {
-                    AuditPromotion::Wait => return Ok(None),
-                    AuditPromotion::Send(selection) => selection,
-                };
+                // Three members of one pending committee reporting terminal custody end the
+                // call before any upload, whatever every other leg answers.
+                if let Some(status) = &status {
+                    terminal_custody(status).map_err(PrivateSettlementError::from_protocol)?;
+                }
+                // Each pending leg is selected on its own (`audit_uploads`), and the uploads are
+                // counted in this call before any is sent. A whole-committee promotion uses this
+                // exact all-leg certificate snapshot, already durable in the preceding round:
+                // promotion never recollects availability or changes signer subsets.
+                let selection = evidence.select_uploads(round, statement, legs, |call| {
+                    audit_uploads(
+                        &pending,
+                        |leg| request.0.endpoints[leg].len(),
+                        status.as_deref(),
+                        (&bound, &conflicted),
+                        call,
+                    )
+                })?;
                 // This pass's lifecycle of each member: its acknowledgement below, else its
                 // status row.
                 let mut observed = status.unwrap_or_else(|| {
@@ -836,16 +953,20 @@ fn collect_phase(
                         .map(|leg| vec![None; request.0.endpoints[*leg].len()])
                         .collect()
                 });
-                if !selection.is_empty() {
-                    let acknowledged = client
+                let promotion = if selection.is_empty() {
+                    Ok(())
+                } else {
+                    let (answers, result) = client
                         .promote_leg_members_v1(
                             &request.0.materials,
                             &availability,
                             &request.0.endpoints,
                             &selection,
                         )
-                        .map_err(PrivateSettlementError::from_protocol)?;
-                    for ((leg, _), answers) in selection.iter().zip(acknowledged) {
+                        .into_parts();
+                    // Every definitive answer of every leg whose requests ran is applied before
+                    // anything else, whether or not that leg or a sibling then failed.
+                    for ((leg, _), answers) in selection.iter().zip(answers) {
                         let position = pending
                             .iter()
                             .position(|pending| pending == leg)
@@ -864,8 +985,14 @@ fn collect_phase(
                             bound[*leg].remove(&member);
                         }
                     }
-                }
-                // Until three bound members of every pending leg report the threshold the
+                    result
+                };
+                // Terminal custody in this pass's acknowledgements and status rows takes
+                // precedence over a promotion error; then a promotion that fell short ends the
+                // call with its own selected error.
+                terminal_custody(&observed).map_err(PrivateSettlementError::from_protocol)?;
+                promotion.map_err(PrivateSettlementError::from_protocol)?;
+                // Until three counted members of every pending leg report the threshold the
                 // round waits; every kept leg and every bound member stay kept.
                 let ready = audited_quorums(&observed, |position, member| {
                     bound[pending[position]].contains(&member)
@@ -1153,13 +1280,67 @@ mod tests {
         evidence.bind(None, statement, (0, 2), 3, true).unwrap();
         assert_eq!(evidence.promoted(None, statement, 2).unwrap(), empty);
     }
+
+    // A call's upload counts are recorded before anything is sent, kept across the call's
+    // passes, started afresh by every call and by every new binding, and never kept for a
+    // round without a persisted identity. Bound and conflicted members outlive the call.
+    #[test]
+    fn per_call_upload_counts_start_afresh_with_each_call_and_each_round() {
+        let (round, statement) = (Some(([7; 32], 1)), Hash::new(b"kept statement"));
+        let evidence = PrivateSettlementLegEvidence::default();
+        let whole_and_single = vec![(0, None), (1, Some(vec![2, 3]))];
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let selected = evidence
+                .select_uploads(round, statement, 2, |call| {
+                    seen.push(call.clone());
+                    whole_and_single.clone()
+                })
+                .unwrap();
+            assert_eq!(selected, whole_and_single);
+        }
+        let mut expected = PrepareCall::new(2);
+        assert_eq!(seen[0], expected);
+        expected.whole[0] = 1;
+        expected.single[1] = [2, 3].into();
+        expected.passed = true;
+        assert_eq!(seen[1], expected);
+        evidence.bind(round, statement, (0, 2), 1, false).unwrap();
+        // A new call keeps the members bound and starts its counts afresh.
+        evidence.begin_call().unwrap();
+        let mut fresh = None;
+        evidence
+            .select_uploads(round, statement, 2, |call| {
+                fresh = Some(call.clone());
+                Vec::new()
+            })
+            .unwrap();
+        assert_eq!(fresh, Some(PrepareCall::new(2)));
+        assert_eq!(
+            evidence.promoted(round, statement, 2).unwrap().0[0],
+            BTreeSet::from([1])
+        );
+        // Another round starts afresh, and a round without an identity keeps nothing.
+        let restarted = Some(([7; 32], 2));
+        for round in [restarted, None, None] {
+            evidence
+                .select_uploads(round, statement, 2, |call| {
+                    assert_eq!(*call, PrepareCall::new(2));
+                    whole_and_single.clone()
+                })
+                .unwrap();
+            if round.is_some() {
+                evidence.begin_call().unwrap();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod audit_readiness_tests {
     use super::{
-        AuditPromotion, BTreeSet, PrivateSettlementLifecycleDtoV1::*, audited_quorums,
-        promotion_selection,
+        BTreeSet, PrepareCall, PrivateSettlementLifecycleDtoV1::*, audit_uploads, audited_quorums,
+        terminal_custody,
     };
 
     #[test]
@@ -1208,98 +1389,120 @@ mod audit_readiness_tests {
         );
     }
 
+    // A first start reads no status: every pending leg is short and goes to its whole
+    // committee, at most twice per leg in one call, after which the leg waits. A short leg
+    // never makes a sibling with three counted members promote its whole committee.
     #[test]
-    fn promotes_whole_committees_waits_or_sends_only_to_unbound_members() {
+    fn a_short_leg_alone_is_promoted_to_its_whole_committee_at_most_twice_per_call() {
         let pending = [0, 1];
         let four = |_: usize| 4;
         let none = vec![BTreeSet::new(); 2];
-        let whole = AuditPromotion::Send(vec![(0, None), (1, None)]);
-        // A first start promotes every pending leg to its whole committee.
+        let all = vec![(0..4).collect::<BTreeSet<_>>(); 2];
+        let mut call = PrepareCall::new(2);
         assert_eq!(
-            promotion_selection(&pending, four, None, (&none, &none)).unwrap(),
-            whole
+            audit_uploads(&pending, four, None, (&none, &none), &call),
+            vec![(0, None), (1, None)]
         );
-        // Fewer than three members of one committee answer: the same whole promotion.
-        let answered = vec![
-            vec![Some(Audited); 4],
+        call.whole = vec![1, 2];
+        assert_eq!(
+            audit_uploads(&pending, four, None, (&all, &none), &call),
+            vec![(0, None)]
+        );
+        call.whole = vec![2, 2];
+        assert!(audit_uploads(&pending, four, None, (&all, &none), &call).is_empty());
+        // Leg 1 has two answers, leg 0 four bound members at `Collecting`: only leg 1 is short.
+        call = PrepareCall::new(2);
+        call.passed = true;
+        let status = vec![
+            vec![Some(Collecting); 4],
             vec![Some(Audited), Some(Audited), None, None],
         ];
         assert_eq!(
-            promotion_selection(&pending, four, Some(&answered), (&none, &none)).unwrap(),
-            whole
+            audit_uploads(&pending, four, Some(&status), (&all, &none), &call),
+            vec![(1, None)]
         );
-        // Every committee answers and one has fewer than three at the threshold: wait.
-        let collecting = vec![
-            vec![Some(Audited); 4],
-            vec![
-                Some(Audited),
-                Some(Audited),
-                Some(Collecting),
-                Some(Collecting),
-            ],
+        // Rows of unbound members, and terminal rows of bound ones, are not counted: leg 0
+        // has two counted members here and is short too.
+        let bound = vec![[0, 1, 2].into(), (0..4).collect()];
+        let status = vec![
+            vec![Some(Audited), Some(Audited), Some(Aborted), Some(Audited)],
+            vec![Some(Collecting); 4],
         ];
         assert_eq!(
-            promotion_selection(&pending, four, Some(&collecting), (&none, &none)).unwrap(),
-            AuditPromotion::Wait
-        );
-        // Ready by status: only the members not bound in this process are sent the promotion;
-        // a leg with none bound gets its whole committee, a leg with all bound nothing.
-        let ready = vec![vec![Some(Audited); 4], vec![Some(Audited); 4]];
-        let mut bound = vec![(0..4).collect::<BTreeSet<_>>(), BTreeSet::new()];
-        assert_eq!(
-            promotion_selection(&pending, four, Some(&ready), (&bound, &none)).unwrap(),
-            AuditPromotion::Send(vec![(1, None)])
-        );
-        bound[1] = [0, 2].into();
-        assert_eq!(
-            promotion_selection(&pending, four, Some(&ready), (&bound, &none)).unwrap(),
-            AuditPromotion::Send(vec![(1, Some(vec![1, 3]))])
-        );
-        bound[1] = (0..4).collect();
-        assert_eq!(
-            promotion_selection(&pending, four, Some(&ready), (&bound, &none)).unwrap(),
-            AuditPromotion::Send(Vec::new())
+            audit_uploads(&pending, four, Some(&status), (&bound, &none), &call),
+            vec![(0, None)]
         );
     }
 
-    // A member conflicted in this process is left out of a send to a leg's unbound members
-    // after the status gate, and included in every whole-committee send.
+    // A leg with three counted members sends one upload per call to each member that is
+    // neither bound nor conflicted: in the first pass of a resuming call, or in a pass whose
+    // status read finds every pending leg ready. Otherwise nothing is uploaded.
     #[test]
-    fn leaves_conflicted_members_out_only_of_sends_to_unbound_members() {
+    fn a_counted_leg_sends_each_unbound_unconflicted_member_one_upload_per_call() {
         let pending = [0, 1];
         let four = |_: usize| 4;
-        let none = vec![BTreeSet::new(); 2];
-        let ready = vec![vec![Some(Audited); 4], vec![Some(Audited); 4]];
-        let bound = vec![[0, 1, 2].into(), [0, 1].into()];
-        let conflicted = vec![[3].into(), [3].into()];
-        assert_eq!(
-            promotion_selection(&pending, four, Some(&ready), (&bound, &conflicted)).unwrap(),
-            AuditPromotion::Send(vec![(1, Some(vec![2]))])
-        );
-        // A leg with no member bound goes to its whole committee, the conflicted member too.
-        let unbound_leg = vec![[0, 1, 2].into(), BTreeSet::new()];
-        assert_eq!(
-            promotion_selection(&pending, four, Some(&ready), (&unbound_leg, &conflicted)).unwrap(),
-            AuditPromotion::Send(vec![(1, None)])
-        );
-        // A first start and a status read with fewer than three answers: whole committees.
-        let whole = AuditPromotion::Send(vec![(0, None), (1, None)]);
-        assert_eq!(
-            promotion_selection(&pending, four, None, (&bound, &conflicted)).unwrap(),
-            whole
-        );
-        let answered = vec![
+        let bound = vec![[0, 1, 2].into(), [0, 1, 2].into()];
+        let conflicted = vec![BTreeSet::new(), [3].into()];
+        let collecting = vec![
+            vec![Some(Audited), Some(Audited), Some(Collecting), None],
             vec![Some(Audited); 4],
-            vec![Some(Audited), Some(Audited), None, None],
         ];
+        let first = PrepareCall::new(2);
         assert_eq!(
-            promotion_selection(&pending, four, Some(&answered), (&bound, &conflicted)).unwrap(),
-            whole
+            audit_uploads(
+                &pending,
+                four,
+                Some(&collecting),
+                (&bound, &conflicted),
+                &first
+            ),
+            vec![(0, Some(vec![3]))]
         );
-        // Without conflict memory the same unbound members are sent the promotion.
+        let mut later = first.clone();
+        later.passed = true;
+        assert!(
+            audit_uploads(
+                &pending,
+                four,
+                Some(&collecting),
+                (&bound, &conflicted),
+                &later
+            )
+            .is_empty(),
+            "a waiting pass of the same call uploads nothing"
+        );
+        let ready = vec![vec![Some(Audited); 4], vec![Some(Audited); 4]];
         assert_eq!(
-            promotion_selection(&pending, four, Some(&ready), (&bound, &none)).unwrap(),
-            AuditPromotion::Send(vec![(0, Some(vec![3])), (1, Some(vec![2, 3]))])
+            audit_uploads(&pending, four, Some(&ready), (&bound, &conflicted), &later),
+            vec![(0, Some(vec![3]))]
+        );
+        later.single[0] = [3].into();
+        assert!(
+            audit_uploads(&pending, four, Some(&ready), (&bound, &conflicted), &later).is_empty(),
+            "a member sent the single upload in this call is not sent it again"
+        );
+        // Every member bound: nothing to send.
+        let all = vec![(0..4).collect::<BTreeSet<_>>(); 2];
+        let none = vec![BTreeSet::new(); 2];
+        assert!(audit_uploads(&pending, four, Some(&ready), (&all, &none), &first).is_empty());
+    }
+
+    // Terminal custody is judged per leg, whatever a sibling answers.
+    #[test]
+    fn three_terminal_members_of_one_leg_end_the_pass_beside_a_short_sibling() {
+        assert!(
+            terminal_custody(&[
+                vec![Some(Aborted), Some(Expired), Some(Aborted), None],
+                vec![Some(Audited), None, None, None],
+            ])
+            .is_err()
+        );
+        assert!(
+            terminal_custody(&[
+                vec![Some(Aborted), Some(Expired), None, None],
+                vec![Some(Aborted), None, None, None],
+            ])
+            .is_ok()
         );
     }
 }

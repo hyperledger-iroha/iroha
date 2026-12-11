@@ -1234,58 +1234,78 @@ read can fail the same way after the leg's votes and handoff, and sibling legs
 proceed concurrently meanwhile. The two-refusal rule belongs to the read-only
 Prepare probe alone: with two refusals and fewer than three bound replies it
 returns the preferred refusal.
-The prepared operation asks for no Prepare vote until three members of every
-pending leg's committee are bound and report the audit threshold (`Audited` or
-later). A member is bound when it acknowledged this journal's promotion (stored
-or already stored) for this operation's current Prepare round in this process. A
-status row alone never counts: it names no availability certificate. The binding
-is exact because a sidecar never replaces a certified record, and it answers a
-promotion under another availability certificate with 409
-`private_settlement_conflict` and writes nothing; such an answer is never
-counted. A first start promotes every pending leg to its whole committee. A
-continuation of the waiting round reads every pending leg's status from each
-member. While three members of every pending committee answer and some committee
-has fewer than three at the threshold, it uploads nothing. Otherwise it sends
-the promotion to every pending leg's whole committee while fewer than three
-members of some pending committee answer, and else, per pending leg, to its
-whole committee when none of its members is bound, to no member when all are,
-and otherwise to its unbound members. A member that answered this journal's
-promotion with 409 `private_settlement_conflict` in this process is remembered
-as conflicted for the round and is never counted; only that send to a leg's
-unbound members after the status gate leaves it out, and every whole-committee
-send (a first start, fewer than three answers from some pending committee, or a
-leg with no bound member) includes it, because a member that lost its record can
-accept the journal's promotion again. The pass then judges each bound member's
-lifecycle by its acknowledgement in that pass, else by its status row; an
-unbound member's status row only decides whether the round waits, or whether
-terminal custody ends the call. Three members of a pending committee that report
-terminal custody (`Aborted` or `Expired`) in a pass, bound or not, end the call
-with the protocol error `private-settlement committee reported terminal custody`
-before any Prepare vote request, and before any upload when three members of
-every pending committee answer the status read; nothing is journaled for it, and
-the round keeps, with no failure, the state the workflow engine recorded before
-the pass (waiting, for a continuation). Bound and conflicted members live only
-in the operation's memory for its current Prepare round: a new process or a new
-round starts with neither, and a leg whose Prepare vote collection fails loses
-both. The wait is bounded by the caller's `observation_timeout`, measured on the
-operation's workflow clock from the call's first waiting pass. Passes run every
-`PrivateSettlementRunOptions::prepare_audit_poll_interval`, which defaults to
-the workflow `poll_interval`. When the window ends, the call returns
-`RoundPending` for the Prepare step with the journal intact and the round still
-waiting, and a later call resumes it. One limit remains: a bound member that
-loses its durable record and is then promoted by a competing coordinator under
-another certificate within one window still counts as bound. If that leaves its
-leg short of three votes, the call ends with that leg's vote error (the typed
-phase quorum error, or a typed refusal observed in that pass as stated above),
-the leg loses its bound and conflicted members, and the next call promotes the
-leg's whole committee again.
+The prepared operation asks for no Prepare vote until three counted members of
+every pending leg's committee report the audit threshold (`Audited` or later).
+The operation keeps, per pending leg and only in memory for its current Prepare
+round, each member's last definitive answer to this journal's promotion in this
+process. An acknowledgement (stored or already stored) binds the member. 409
+`private_settlement_conflict` marks it conflicted and ends an earlier binding
+until the member acknowledges again. Any other failure changes neither. Every
+such answer is applied once its leg's requests have joined, a rehydration's
+answer last, whether or not that leg's or another leg's promotion then fails. In
+a pass a member is counted when it is bound and, in that pass, either
+acknowledged the promotion or reports a status row whose lifecycle is not
+terminal. A status row alone never counts: it names no availability certificate.
+The binding is exact because a sidecar never replaces a certified record, and it
+answers a promotion under another availability certificate with 409
+`private_settlement_conflict` and writes nothing.
+
+A first start reads no status. A continuation of the waiting round first reads
+every pending leg's status from each member. Three members of one pending
+committee that report terminal custody (`Aborted` or `Expired`), bound or not,
+end the call with the protocol error `private-settlement committee reported
+terminal custody` before any upload and before any Prepare vote request,
+whatever the other legs answer. The pass then selects uploads for each pending
+leg on its own:
+
+- A leg with fewer than three counted members, which is every leg on a first
+  start and in a new process, is promoted to its whole committee under the
+  promotion quorum rule, conflicted members included, with the journaled
+  certificate and at most one rehydration of each failed member. One call does
+  this at most twice per leg; after that the leg waits.
+- A leg with three counted members sends one upload, with no rehydration, to
+  each member that is neither bound nor conflicted, at most once per member in
+  one call: in the first Prepare pass of a call that resumes the round, and
+  otherwise in the pass whose status read finds three counted members of every
+  pending leg at the threshold. A failed upload there is no failure of the pass.
+- Otherwise the pass uploads nothing, so a committee whose bound members are
+  still being audited receives no upload, however short the poll interval.
+
+After the uploads the terminal check runs again over that pass's
+acknowledgements and status rows and takes precedence over a promotion error. A
+promotion that fell short of its quorum then ends the call with its own error
+(the preferred admission refusal, else the first failure), with every member's
+answer already applied. Otherwise the pass asks for Prepare votes when three
+counted members of every pending leg report the threshold, a member being judged
+by its acknowledgement in that pass, else by its status row; if not, the round
+waits. Nothing is journaled for a terminal or promotion error, and the round
+keeps, with no failure, the state the workflow engine recorded before the pass
+(waiting, for a continuation).
+
+Bound and conflicted members and the per-call upload counts live only in the
+operation's memory: a new process or a new round starts with none, every call
+starts with fresh counts, and a leg whose Prepare vote collection fails loses
+its bound and conflicted members. After the first Prepare pass returns pending,
+the caller's `observation_timeout` limits when another pass may start. Between
+passes the client sleeps, on the operation's workflow clock, for the lesser of
+`PrivateSettlementRunOptions::prepare_audit_poll_interval` (default: the
+workflow `poll_interval`) and the remaining window. A pass already in progress
+can finish later. If Prepare is still pending when the client observes expiry,
+it returns `RoundPending` with the round available to resume. One limit remains:
+a bound member that loses its durable record and is then promoted by a competing
+coordinator under another certificate still counts while it reports a row. If
+that leaves its leg short of three votes, the call ends with that leg's vote
+error (the typed phase quorum error, or a typed refusal observed in that pass as
+stated above), the leg loses its bound and conflicted members, and the next call
+promotes the leg's whole committee again.
 The prepared operation's active Commit collection, whose every failed leg fell
 short only by members answering the Commit signer's uniform phase rejection,
 as voters whose State has not yet applied the Register answer, is collected
 again within the caller's `observation_timeout`; step 6 of the lifecycle states
 the condition, the bounds and what the call returns when they end the wait.
-The SDK does not repeat a Prepare vote pass, a read-only probe or a standalone
-collector's collection within a call.
+While Prepare waits for audit, the client may repeat read-only probes, committee
+status reads and the bounded uploads stated above within one call. This wait
+does not retry a failed Prepare vote collection or a standalone collection.
 Recovery to a replica missing the original provisional material is still being
 qualified. The new SDK tests use
 synthetic outputs with real certificates; genuine localnet integration remains an

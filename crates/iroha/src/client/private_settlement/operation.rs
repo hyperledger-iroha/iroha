@@ -283,23 +283,23 @@ pub struct PrivateSettlementRunOptions {
     /// collection journals nothing and sends no Abort, and a later call resumes the Commit round.
     ///
     /// The same `observation_timeout` bounds the wait for a pending independent Prepare audit.
-    /// Prepare asks for no vote until three members of every pending leg's committee have
-    /// acknowledged this journal's promotion for the current Prepare round in this process and
-    /// report the audit threshold (`Audited` or later); until then the Prepare round waits. A
-    /// waiting pass reads the pending legs' status and uploads nothing while three members of
-    /// every pending committee answer and some committee has fewer than three at the threshold.
-    /// Otherwise it sends the promotion to every pending leg's whole committee while fewer than
-    /// three members of some pending committee answer, and else, per pending leg, to the whole
-    /// committee when none of its members acknowledged it in this process and otherwise to the
-    /// members that have neither acknowledged it nor refused it with 409
-    /// `private_settlement_conflict` in this process; such a refusal is never counted. Three
-    /// members of a pending committee reporting `Aborted` or `Expired` end the call with a
-    /// [`PrivateSettlementError::Protocol`] error before any Prepare vote request, and the
-    /// round stays as it was journaled. The call runs the round again every
-    /// [`Self::prepare_audit_poll_interval`] while `observation_timeout`, measured on the
-    /// operation's workflow clock from the first time the round waited in this call, has not
-    /// passed. When it passes the call returns the round's `RoundPending` error with the journal
-    /// unchanged and the round still waiting, and a later call resumes it.
+    /// Prepare asks for no vote until three counted members of every pending leg's committee report
+    /// the audit threshold (`Audited` or later); a member is counted when it acknowledged this
+    /// journal's promotion for the current Prepare round in this process, has not since refused it
+    /// with 409 `private_settlement_conflict`, and in the pass acknowledged it or reports a
+    /// non-terminal status row. A waiting pass reads the pending legs' status. A leg with fewer
+    /// than three counted members is promoted to its whole committee, at most twice in one call; a
+    /// leg with three sends one upload per call to each member that is neither bound nor conflicted
+    /// in the current round, in the first pass of a resuming call or in the pass that finds every
+    /// pending leg at the threshold; otherwise the pass uploads nothing. Three members of a pending
+    /// committee reporting `Aborted` or `Expired` end the call with a
+    /// [`PrivateSettlementError::Protocol`] error before any upload or Prepare vote request,
+    /// whatever the other legs answer, and the round stays as it was journaled. After the first
+    /// Prepare pass returns pending, `observation_timeout` limits when another pass may start.
+    /// Between passes the call sleeps, on the operation's workflow clock, for the lesser of
+    /// [`Self::prepare_audit_poll_interval`] and the remaining window. A pass already in progress
+    /// can finish later. If Prepare is still pending when the call observes expiry, it returns the
+    /// round's `RoundPending` error with the round available to resume.
     pub workflow: WorkflowRunOptions,
     /// Interval between the passes of the wait for a pending independent Prepare audit;
     /// `None` uses `workflow.poll_interval`. It paces nothing else.
@@ -474,6 +474,9 @@ pub struct PrivateSettlementOperation {
     action_lease: WorkflowId,
     driver: Arc<SettlementDriver>,
     ledger: Arc<SettlementLedger>,
+    // The leg evidence its phase owner keeps; each `run` or `abort` call starts its per-call
+    // audit-wait counts afresh.
+    evidence: PrivateSettlementLegEvidence,
     call: tokio::sync::Mutex<()>,
 }
 impl std::fmt::Debug for PrivateSettlementOperation {
@@ -600,6 +603,7 @@ impl AccountClient {
             handle: engine.workflow(plan)?,
             driver,
             ledger,
+            evidence: evidence.clone(),
             call: tokio::sync::Mutex::new(()),
         })
     }
@@ -655,6 +659,8 @@ impl PrivateSettlementOperation {
             .map_err(PrivateSettlementError::Custody)?;
         self.ledger
             .begin_call(usize::from(options.max_finality_proof_reads))?;
+        // The Prepare audit wait's per-call upload counts start here.
+        self.evidence.begin_call()?;
         *lock(&self.driver.wait)? = Some(options.workflow);
         let active = self.active_abort()?;
         let selected = if let Some(journal) = self.load()? {

@@ -71,6 +71,9 @@ struct Committees {
     // promotion whose manifest or payload differs from its record (`same_restricted_material_v1`);
     // its status row names no certificate.
     held: Mutex<BTreeMap<(usize, usize), Hash>>,
+    // (leg, member) -> the bundle id and leg ordinal of the status row that member answers a
+    // read of the leg with, in place of its own: a row of another bundle or another leg.
+    strays: Mutex<BTreeMap<(usize, usize), (Hash, u8)>>,
     // (stage, leg, member) of every promotion, recovery read, vote and handoff, in arrival order.
     sent: Mutex<Vec<(&'static str, usize, usize)>>,
 }
@@ -113,6 +116,7 @@ impl Committees {
             unreachable: Mutex::new(BTreeSet::new()),
             silent: Mutex::new(BTreeSet::new()),
             held: Mutex::new(BTreeMap::new()),
+            strays: Mutex::new(BTreeMap::new()),
             sent: Mutex::new(Vec::new()),
         })
     }
@@ -277,10 +281,17 @@ impl Committees {
                     |barrier| Some(barrier.prepare_certificates[leg].clone()),
                 );
                 let commit_certificate = self.commit.lock().unwrap().get(&(leg, member)).cloned();
+                let (bundle_id, leg_ordinal) = self
+                    .strays
+                    .lock()
+                    .unwrap()
+                    .get(&(leg, member))
+                    .copied()
+                    .unwrap_or((self.bundle_id, material.statement.leg_ordinal));
                 json(&PrivateSettlementPhaseCertificatesResponseV1 {
-                    bundle_id: self.bundle_id,
+                    bundle_id,
                     payload_digest: material.payload_digest().unwrap(),
-                    leg_ordinal: material.statement.leg_ordinal,
+                    leg_ordinal,
                     lifecycle: if commit_certificate.is_some() {
                         PrivateSettlementLifecycleDtoV1::CommitCertified
                     } else if prepare_certificate.is_some() {
@@ -635,9 +646,10 @@ fn pending_audit_waits_without_uploading_and_promotes_each_member_once() {
     assert_canonical_prepare(&request, &certificates, &transcript);
 }
 
-// A new process continues a round that waited in another one. Nothing is bound in it, so once
-// the status read finds every committee at the threshold it sends every member the promotion,
-// each before its vote.
+// A new process continues a round that waited in another one. Nothing is bound in it, so its
+// status read counts no member and every leg is short: its first pass sends every member the
+// promotion, and the acknowledgements at the threshold let the same pass ask for the votes, each
+// after that member's promotion.
 #[test]
 fn a_new_process_continuing_a_waiting_round_promotes_every_member_before_its_vote() {
     let client = client_with_base_url(base_url());
@@ -682,10 +694,10 @@ fn a_new_process_continuing_a_waiting_round_promotes_every_member_before_its_vot
 // `Audited` (a status row names no certificate). With only two bound members of leg 0 at
 // `Audited` the call waits instead of voting; once the third bound member reports it, the
 // three bound members decide. This process remembers the conflict for the round: across
-// several waiting passes past the status gate member 3 receives the promotion exactly once in
-// this process (the first start's whole-committee send), and a run in a new process, which
-// remembers nothing, sends it once again. Member 3 refuses its vote, and its vote is not in
-// leg 0's QC.
+// several waiting passes, in which leg 0 counts three bound members and so is not short,
+// member 3 receives the promotion exactly once in this process (the first start's
+// whole-committee send), and a run in a new process, which remembers nothing and so finds every
+// leg short, sends it once again. Member 3 refuses its vote, and its vote is not in leg 0's QC.
 #[test]
 fn a_member_holding_another_certificate_is_never_counted_toward_the_threshold() {
     let client = client_with_base_url(base_url());
@@ -716,9 +728,9 @@ fn a_member_holding_another_certificate_is_never_counted_toward_the_threshold() 
     record_waiting(&mut journal);
 
     // Members 0 and 1 of leg 0 and the conflicting member 3 report `Audited`; member 2 does
-    // not yet. Each status read counts three, which passes the gate; member 3 is not sent the
-    // promotion again, and two bound members at the threshold are too few: every pass waits
-    // and asks for no vote.
+    // not yet. Each status read counts the three bound members, so leg 0 is not short; member 3
+    // is not sent the promotion again, and two counted members at the threshold are too few:
+    // every pass waits and asks for no vote.
     *committees.audit.lock().unwrap() = PrivateSettlementLifecycleDtoV1::Audited;
     committees
         .audits
@@ -740,8 +752,9 @@ fn a_member_holding_another_certificate_is_never_counted_toward_the_threshold() 
     );
     assert_eq!(promotions(&committees.sent(), 0, 3), 1);
 
-    // A run in a new process remembers no member: the status read passes the gate, every
-    // pending leg goes to its whole committee, member 3 refuses once more, and the round waits.
+    // A run in a new process remembers no member: its status read counts none, every pending
+    // leg is short and goes to its whole committee, member 3 refuses once more, and the round
+    // waits.
     let before = committees.sent().len();
     assert!(
         run_phase(&client, &committees, PREPARE, &journal, false)
@@ -780,9 +793,10 @@ fn a_member_holding_another_certificate_is_never_counted_toward_the_threshold() 
 }
 
 // Within one Prepare round, a member conflicted in this process is not sent the promotion
-// again in a later pass that sends only to unbound members, and is sent it again in a pass
-// that sends to whole committees: here, the status read of a pass hears only two members of
-// leg 1. It refuses again and is still never counted.
+// again in a pass that sends only to members neither bound nor conflicted, and is sent it again
+// in a pass that promotes its leg to the whole committee: here, the status read of a pass hears
+// only member 0 of leg 0, so leg 0 is short. Leg 1 counts four members and is not promoted
+// again: the selection is per leg. Member 3 refuses again and is still never counted.
 #[test]
 fn a_conflicted_member_is_promoted_again_only_in_a_whole_committee_pass() {
     let client = client_with_base_url(base_url());
@@ -820,12 +834,14 @@ fn a_conflicted_member_is_promoted_again_only_in_a_whole_committee_pass() {
     let sent = pass(&committees);
     assert!(sent.iter().all(|sent| sent.0 == "recover"), "{sent:?}");
 
-    // Two members of leg 1 do not answer the status read: every pending leg goes to its whole
-    // committee, member 3 of leg 0 included; it refuses, and the round still waits.
-    committees.silent.lock().unwrap().extend([(1, 2), (1, 3)]);
+    // Members 1 and 2 of leg 0 do not answer the status read: leg 0 counts one member, is short
+    // and goes to its whole committee, member 3 included; it refuses, and the round still
+    // waits. Leg 1 is not promoted.
+    committees.silent.lock().unwrap().extend([(0, 1), (0, 2)]);
     let sent = pass(&committees);
     for (leg, member) in every_member(request.0.materials.len()) {
-        assert_eq!(promotions(&sent, leg, member), 1, "{sent:?}");
+        let expected = usize::from(leg == 0);
+        assert_eq!(promotions(&sent, leg, member), expected, "{sent:?}");
     }
     assert!(
         sent.iter()
@@ -953,6 +969,8 @@ fn a_failed_vote_collection_forgets_the_leg_s_bound_members_and_the_next_call_pr
         "no bound member is promoted again within the call"
     );
 
+    // The next call of the same process.
+    evidence.begin_call().unwrap();
     let before = committees.sent().len();
     let transcript = run_phase_kept(&client, &committees, &journal, &evidence)
         .unwrap()
@@ -966,6 +984,53 @@ fn a_failed_vote_collection_forgets_the_leg_s_bound_members_and_the_next_call_pr
     );
     assert_canonical_prepare(&request, &certificates, &transcript);
     assert!(!committees.prepare.lock().unwrap().contains_key(&(0, 3)));
+}
+
+// A status row counts only when it names this bundle and the leg read. Every member was promoted
+// and is bound; members 0 and 1 of leg 0 report `Audited` and member 2 `Collecting`, while
+// member 3 answers the read of leg 0 with an `Audited` row of another bundle, and in a second
+// pass with an `Audited` row of leg 1. Neither row counts: leg 0 has two counted members at the
+// threshold and the pass waits with no upload and no vote. Once member 2 reports `Audited` the
+// three counted members decide.
+#[test]
+fn a_status_row_of_another_bundle_or_leg_never_counts() {
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let committees = Committees::new(&request, &certificates, None, None);
+    let evidence = PrivateSettlementLegEvidence::default();
+    let mut journal = journal_with_prepare_round(&request, &certificates);
+    *committees.audit.lock().unwrap() = PrivateSettlementLifecycleDtoV1::Collecting;
+    assert!(
+        run_phase_kept(&client, &committees, &journal, &evidence)
+            .unwrap()
+            .is_none()
+    );
+    record_waiting(&mut journal);
+    *committees.audit.lock().unwrap() = PrivateSettlementLifecycleDtoV1::Audited;
+    committees
+        .audits
+        .lock()
+        .unwrap()
+        .insert((0, 2), PrivateSettlementLifecycleDtoV1::Collecting);
+    let other_bundle = Hash::new(b"another private-settlement bundle");
+    assert_ne!(other_bundle, committees.bundle_id);
+    for stray in [(other_bundle, 0), (committees.bundle_id, 1)] {
+        committees.strays.lock().unwrap().insert((0, 3), stray);
+        let before = committees.sent().len();
+        assert!(
+            run_phase_kept(&client, &committees, &journal, &evidence)
+                .unwrap()
+                .is_none(),
+            "a stray row counted: {stray:?}"
+        );
+        let sent = committees.sent()[before..].to_vec();
+        assert!(sent.iter().all(|sent| sent.0 == "recover"), "{sent:?}");
+    }
+    committees.audits.lock().unwrap().clear();
+    let transcript = run_phase_kept(&client, &committees, &journal, &evidence)
+        .unwrap()
+        .expect("three counted members of each committee vote");
+    assert_canonical_prepare(&request, &certificates, &transcript);
 }
 
 #[test]

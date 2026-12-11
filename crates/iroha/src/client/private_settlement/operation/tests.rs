@@ -135,7 +135,7 @@ fn prepared_with_expiry(
         certificates,
     )
 }
-fn availability(
+pub(super) fn availability(
     material: &PrivateSettlementProvisionalLegMaterialV1,
     indices: &[usize],
 ) -> PrivateSettlementSidecarAvailabilityV1 {

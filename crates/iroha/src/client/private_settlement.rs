@@ -295,14 +295,91 @@ fn private_settlement_conflict_v1(response: &Response<Vec<u8>>) -> bool {
             == Some("private_settlement_conflict")
 }
 
-/// One leg's answers to a promotion: the roster index and acknowledgement of every member that
-/// stored the upload or already held it, and the roster indices of the members that refused it
-/// with [`PrivateSettlementLegUploadConflictV1`] and did not acknowledge it in the same call.
-/// Any other failure of a member is in neither list.
+/// One leg's answers to a promotion, each member's last definitive answer: the roster index and
+/// acknowledgement of every member that stored the upload or already held it, and the roster
+/// indices of the members that refused it with [`PrivateSettlementLegUploadConflictV1`]. A
+/// member's later answer (a rehydration's last) replaces its earlier one, so no member is in
+/// both lists. Any other failure of a member is in neither list.
 #[derive(Debug, Default)]
 struct PrivateSettlementLegPromotionV1 {
     acknowledged: Vec<(usize, PrivateSettlementLegUploadResponseV1)>,
     conflicted: Vec<usize>,
+}
+
+/// One promotion's per-leg answers together with its selected result.
+///
+/// `legs` holds one entry per selected leg, in selection order: the definitive answers of every
+/// leg whose committee requests ran, whether or not that leg or a sibling then failed, and an
+/// empty entry for a leg whose requests never started. `result` is the error the promotion selected, exactly
+/// as the leg fan-out and the promotion quorum rule chose it. The two are only taken together.
+#[derive(Debug)]
+#[must_use]
+struct PrivateSettlementPromotionV1 {
+    legs: Vec<PrivateSettlementLegPromotionV1>,
+    result: Result<()>,
+}
+
+impl PrivateSettlementPromotionV1 {
+    /// The per-leg answers and the selected result.
+    fn into_parts(self) -> (Vec<PrivateSettlementLegPromotionV1>, Result<()>) {
+        (self.legs, self.result)
+    }
+}
+
+/// Every member's last definitive answer to one promotion, per selected leg, recorded as each
+/// upload returns: `Some` an acknowledgement, `None` the store conflict.
+struct PrivateSettlementPromotionAnswersV1(
+    std::sync::Mutex<Vec<BTreeMap<usize, Option<PrivateSettlementLegUploadResponseV1>>>>,
+);
+
+impl PrivateSettlementPromotionAnswersV1 {
+    fn new(legs: usize) -> Self {
+        Self(std::sync::Mutex::new(vec![BTreeMap::new(); legs]))
+    }
+
+    /// Record member `member`'s answer of selected leg `selected` when it is definitive, and
+    /// return the answer unchanged.
+    fn record(
+        &self,
+        selected: usize,
+        member: usize,
+        response: Result<PrivateSettlementLegUploadResponseV1>,
+    ) -> Result<PrivateSettlementLegUploadResponseV1> {
+        let answer = match &response {
+            Ok(acknowledgement) => Some(Some(*acknowledgement)),
+            Err(error) if error.is::<PrivateSettlementLegUploadConflictV1>() => Some(None),
+            Err(_) => None,
+        };
+        if let Some(answer) = answer {
+            // Each entry is written whole, so a panic elsewhere cannot leave one half-written.
+            let mut legs = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(leg) = legs.get_mut(selected) {
+                leg.insert(member, answer);
+            }
+        }
+        response
+    }
+
+    fn into_legs(self) -> Vec<PrivateSettlementLegPromotionV1> {
+        self.0
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_iter()
+            .map(|answers| {
+                let mut leg = PrivateSettlementLegPromotionV1::default();
+                for (member, answer) in answers {
+                    match answer {
+                        Some(acknowledgement) => leg.acknowledged.push((member, acknowledgement)),
+                        None => leg.conflicted.push(member),
+                    }
+                }
+                leg
+            })
+            .collect()
+    }
 }
 
 /// The committee authority supplied for one Commit leg is not the authority that
@@ -3413,30 +3490,58 @@ impl Client {
         legs: &[usize],
     ) -> Result<Vec<PrivateSettlementLegUploadResponseV1>> {
         let selection = legs.iter().map(|leg| (*leg, None)).collect::<Vec<_>>();
-        Ok(self
-            .promote_leg_members_v1(materials, certificates, committee_endpoints, &selection)?
+        let (answers, result) = self
+            .promote_leg_members_v1(materials, certificates, committee_endpoints, &selection)
+            .into_parts();
+        result?;
+        Ok(answers
             .into_iter()
             .flat_map(|leg| leg.acknowledged)
             .map(|(_, response)| response)
             .collect())
     }
 
-    /// Promote the listed legs, in the order given, and return each leg's acknowledgements
-    /// with the acknowledging member's roster index, and the members that refused it with the
-    /// store conflict. A leg listed with `None` is promoted to its whole committee under the
-    /// promotion quorum rule: `n - f` acknowledgements, with at most one rehydration of each
-    /// failed endpoint, else the preferred admission refusal or the first failure. A leg listed
-    /// with members is sent one upload per listed member and no rehydration, and a shortfall
-    /// there is no failure: the caller already holds the acknowledgements it counts. The final
-    /// manifest and every leg's endpoint list are still checked over the whole bundle before
-    /// any request.
+    /// Promote the listed legs, in the order given, and return each leg's answers beside the
+    /// promotion's selected result: the acknowledgements with the acknowledging member's
+    /// roster index, and the members that refused it with the store conflict, of every leg
+    /// whose committee requests ran, whether or not that leg or a sibling then failed. A leg
+    /// listed with `None` is promoted to its whole committee under the promotion quorum rule:
+    /// `n - f` acknowledgements, with at most one rehydration of each failed endpoint, else the
+    /// preferred admission refusal or the first failure. A leg listed with members is sent one
+    /// upload per listed member and no rehydration, and a shortfall there is no failure: the
+    /// caller already holds the acknowledgements it counts. The final manifest and every leg's
+    /// endpoint list are still checked over the whole bundle before any request.
     fn promote_leg_members_v1(
         &self,
         materials: &[PrivateSettlementProvisionalLegMaterialV1],
         certificates: &[PrivateSettlementSidecarAvailabilityV1],
         committee_endpoints: &[Vec<Url>],
         selection: &[(usize, Option<Vec<usize>>)],
-    ) -> Result<Vec<PrivateSettlementLegPromotionV1>> {
+    ) -> PrivateSettlementPromotionV1 {
+        let answers = PrivateSettlementPromotionAnswersV1::new(selection.len());
+        let result = self.promote_recorded_legs_v1(
+            materials,
+            certificates,
+            committee_endpoints,
+            selection,
+            &answers,
+        );
+        PrivateSettlementPromotionV1 {
+            legs: answers.into_legs(),
+            result,
+        }
+    }
+
+    // [`Self::promote_leg_members_v1`], recording every member's definitive answer in `answers`
+    // as its upload returns.
+    fn promote_recorded_legs_v1(
+        &self,
+        materials: &[PrivateSettlementProvisionalLegMaterialV1],
+        certificates: &[PrivateSettlementSidecarAvailabilityV1],
+        committee_endpoints: &[Vec<Url>],
+        selection: &[(usize, Option<Vec<usize>>)],
+        answers: &PrivateSettlementPromotionAnswersV1,
+    ) -> Result<()> {
         let final_manifest =
             private_settlement_manifest_with_availability_v1(materials, certificates)?;
         validate_private_settlement_sponsor_context_v1(
@@ -3471,7 +3576,9 @@ impl Client {
             ));
         }
         // Each leg promotes to its own committee; legs overlap within the bounded leg
-        // fan-out, and every started leg joins before any acknowledgement is returned.
+        // fan-out, and every started leg joins before any result is returned. Each member's
+        // definitive answer is recorded as its upload returns, so a leg that falls short and
+        // a sibling's failure leave every answer already received in `answers`.
         collect_private_settlement_legs_v1(selection.len(), |selected| {
             let (leg, members) = (selection[selected].0, selection[selected].1.as_deref());
             let (material, certificate, endpoints) = (
@@ -3479,50 +3586,39 @@ impl Client {
                 &certificates[leg],
                 &committee_endpoints[leg],
             );
-            let mut answers = PrivateSettlementLegPromotionV1::default();
             let request = PrivateSettlementLegUploadRequestV1 {
                 manifest: final_manifest.clone(),
                 audit_policy: material.audit_policy.clone(),
                 committee_authority: material.committee_authority.clone(),
                 payload: material.payload_with_certificate(certificate.clone()),
             };
+            let upload = |index: usize| {
+                answers.record(
+                    selected,
+                    index,
+                    self.upload_private_settlement_leg_to_v1(&endpoints[index], &request),
+                )
+            };
             if let Some(members) = members {
-                let uploaded = collect_private_settlement_committee_responses_v1(|index| {
+                // A failed upload here is no failure: only its definitive answer is kept.
+                collect_private_settlement_committee_responses_v1(|index| {
                     if !members.contains(&index) {
                         return Ok(None);
                     }
-                    self.upload_private_settlement_leg_to_v1(&endpoints[index], &request)
-                        .map(Some)
+                    upload(index).map(Some)
                 })?;
-                for (index, response) in uploaded.into_iter().enumerate() {
-                    match response {
-                        Ok(Some(response)) => answers.acknowledged.push((index, response)),
-                        Err(error) if error.is::<PrivateSettlementLegUploadConflictV1>() => {
-                            answers.conflicted.push(index);
-                        }
-                        _ => {}
-                    }
-                }
-                return Ok(answers);
+                return Ok(());
             }
             let n = material.committee_authority.validators.len();
             let required = n - (n - 1) / 3;
             let mut promoted = 0;
             let mut failures = Vec::with_capacity(n);
             let mut rehydratable = Vec::with_capacity(n);
-            let uploaded = collect_private_settlement_committee_responses_v1(|index| {
-                self.upload_private_settlement_leg_to_v1(&endpoints[index], &request)
-            })?;
+            let uploaded = collect_private_settlement_committee_responses_v1(upload)?;
             for (index, response) in uploaded.into_iter().enumerate() {
                 match response {
-                    Ok(response) => {
-                        promoted += 1;
-                        answers.acknowledged.push((index, response));
-                    }
+                    Ok(_) => promoted += 1,
                     Err(error) => {
-                        if error.is::<PrivateSettlementLegUploadConflictV1>() {
-                            answers.conflicted.push(index);
-                        }
                         // Missing original material can be repaired. Admission refusals
                         // have their own retry rules and cannot establish missing custody.
                         if !error.is::<PrivateSettlementAdmissionError>() {
@@ -3536,36 +3632,23 @@ impl Client {
                 // A returned replica may have missed the original provisional upload.
                 // Rehydrate only failed endpoints, with the exact original material,
                 // at most once per replica in this call. A verified new share confirms
-                // its identity/custody but is never selected into a new certificate.
+                // its identity/custody but is never selected into a new certificate. A
+                // rehydrated member's answer replaces its first one.
                 let rehydrated = collect_private_settlement_committee_responses_v1(|index| {
                     if !rehydratable.contains(&index) {
                         return Ok(None);
                     }
-                    let endpoint = &endpoints[index];
-                    let hydrated =
-                        self.request_private_settlement_availability_share_v1(endpoint, material)?;
+                    let hydrated = self
+                        .request_private_settlement_availability_share_v1(&endpoints[index], material)?;
                     if hydrated.share.signer != material.committee_authority.validators[index] {
                         return Ok(None);
                     }
-                    self.upload_private_settlement_leg_to_v1(endpoint, &request)
-                        .map(Some)
+                    upload(index).map(Some)
                 })?;
-                for (index, result) in rehydrated.into_iter().enumerate() {
+                for result in rehydrated {
                     match result {
-                        Ok(Some(response)) => {
-                            promoted += 1;
-                            // A member that acknowledged after rehydration holds the record.
-                            answers.conflicted.retain(|member| *member != index);
-                            answers.acknowledged.push((index, response));
-                        }
-                        Err(error) => {
-                            if error.is::<PrivateSettlementLegUploadConflictV1>()
-                                && !answers.conflicted.contains(&index)
-                            {
-                                answers.conflicted.push(index);
-                            }
-                            failures.push(error);
-                        }
+                        Ok(Some(_)) => promoted += 1,
+                        Err(error) => failures.push(error),
                         Ok(None) => {}
                     }
                 }
@@ -3580,8 +3663,9 @@ impl Client {
                     .unwrap_or_else(|| eyre!("private-settlement promotion has no quorum"));
                 return Err(error).wrap_err(format!("private-settlement promotion acknowledgements unavailable ({promoted}/{required})"));
             }
-            Ok(answers)
+            Ok(())
         })
+        .map(drop)
     }
 
     /// Read one account-authenticated, redacted leg lifecycle projection.
