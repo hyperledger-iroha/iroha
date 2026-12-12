@@ -888,6 +888,7 @@ fn recording_is_paged_and_unbounded_in_holders() {
                 stx,
                 &accounts()[HOLDER_A],
                 AccountController::Single(key(0x51).public_key().clone()),
+                false,
             )
         })
         .expect_err("rekey during recording");
@@ -1934,6 +1935,7 @@ fn rekey_moves_bond_parties_and_unclaimed_entitlements() {
                     stx,
                     &old,
                     AccountController::Single(key(seed).public_key().clone()),
+                    false,
                 )
             })
             .expect("rekey");
@@ -1965,6 +1967,7 @@ fn rekey_moves_bond_parties_and_unclaimed_entitlements() {
                 stx,
                 &vault,
                 AccountController::Single(key(0x64).public_key().clone()),
+                false,
             )
         })
         .expect_err("vault rekey");

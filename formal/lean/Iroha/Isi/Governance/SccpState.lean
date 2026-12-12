@@ -161,7 +161,12 @@ structure Env (P : Type) where
   /-- Canonical payload and message identifier of an outbound record. -/
   messageId : (network nonce revision deadline amount : Nat) → AccountId → (recipient : Nat) → Nat
   classify : P → Ledger → (recipient : Nat) → Option Class
-  classifyAccount : P → Ledger → AccountId → Option Class
+  /-- `recipients::classify_refund_sender`: a voided message's sender as its refund recipient.
+  An absent multisig sender is classified as the registration of the controller record it kept
+  (its binding, validation, algorithm and implementation checks); every other sender as
+  `classify_account`: a single-key sender by its clear curve, an absent multisig or protocol
+  sender by the registration precheck, which refuses it. -/
+  classifyRefundSender : P → Ledger → AccountId → Option Class
   /-- `PreparedReleases::check`: the index of the first refused credit. -/
   refused : P → Ledger → (escrow : AccountId) → List (AccountId × Nat) → Option Nat
   /-- The escrow account's address as a remote recipient never appears: sender codec checks. -/

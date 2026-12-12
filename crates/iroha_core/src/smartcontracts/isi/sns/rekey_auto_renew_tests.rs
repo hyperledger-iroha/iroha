@@ -1,9 +1,6 @@
 //! Signed multisig rekey and exact-owner auto-renew lifecycle regressions.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::{NonZeroU16, NonZeroU64},
-};
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 use crate::{
     state::{World, WorldReadOnly},
@@ -198,13 +195,12 @@ fn original_rekey_fixture_with_source_policy(
     let signer = KeyPair::from_seed(vec![0xD9; 32], Algorithm::Ed25519);
     let added = KeyPair::from_seed(vec![0xDA; 32], Algorithm::Ed25519);
     let signer_id = AccountId::new(signer.public_key().clone());
-    let old_owner = AccountId::new_multisig(
-        MultisigPolicy::new(
-            1,
-            vec![MultisigMember::new(signer.public_key().clone(), 1).unwrap()],
-        )
-        .unwrap(),
-    );
+    let old_policy = MultisigPolicy::new(
+        1,
+        vec![MultisigMember::new(signer.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
+    let old_owner = AccountId::new_multisig(old_policy.clone());
     let current_owner = AccountId::new_multisig(
         MultisigPolicy::new(
             1,
@@ -284,11 +280,7 @@ fn original_rekey_fixture_with_source_policy(
     nexus.fees.per_gas_unit_fee = Quantity::zero();
     config.nexus = Some(nexus);
     let mut chain = CertifiedTestChain::start(config).unwrap();
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(signer_id, 1)]),
-        NonZeroU16::new(1).unwrap(),
-        NonZeroU64::new(60_000).unwrap(),
-    );
+    let spec = MultisigSpec::new(old_policy, NonZeroU64::new(60_000).unwrap());
     let register = chain.sign(
         &signer,
         [MultisigRegister::new(old_owner.clone(), None, spec).into()],

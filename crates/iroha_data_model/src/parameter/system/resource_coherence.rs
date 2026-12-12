@@ -11,7 +11,7 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
-use super::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+use super::{BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES, MAX_TX_BYTES_FLOOR_V1};
 use crate::privacy::{
     PrivacyConsensusLimitsV1, PrivacyConsensusLimitsValidationError, PrivacyConsensusPolicyV1,
     PrivacyPolicyValidationErrorV1, PrivateSettlementPolicyV1,
@@ -44,6 +44,14 @@ pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 9_852;
 /// A concrete incompatibility between byte limits selected for the same height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ResourceCoherenceError {
+    /// The transaction cap is below [`MAX_TX_BYTES_FLOOR_V1`].
+    #[error("transaction cap {max_transaction_bytes} is below the floor {floor_bytes}")]
+    TransactionBelowFloor {
+        /// Prospective framed transaction cap.
+        max_transaction_bytes: u64,
+        /// [`MAX_TX_BYTES_FLOOR_V1`].
+        floor_bytes: u64,
+    },
     /// Adding the mandatory block reserve to the transaction cap overflowed.
     #[error(
         "transaction cap {max_transaction_bytes} plus block reserve {reserve_bytes} overflows u64"
@@ -253,6 +261,12 @@ pub fn validate_successor_resource_limits(
     let next = committed_height
         .checked_add(1)
         .ok_or(SuccessorResourceCoherenceError::HeightOverflow { committed_height })?;
+    validate_transaction_floor(max_transaction_bytes).map_err(|error| {
+        SuccessorResourceCoherenceError::AtHeight {
+            effective_height: next,
+            error,
+        }
+    })?;
     let after_next = next
         .checked_add(1)
         .ok_or(SuccessorResourceCoherenceError::HeightOverflow { committed_height })?;
@@ -312,6 +326,25 @@ pub fn validate_successor_resource_limits(
                 effective_height,
                 error,
             })?;
+    }
+    Ok(())
+}
+
+/// Refuse a committed transaction cap below [`MAX_TX_BYTES_FLOOR_V1`]
+/// (`specs/account_id_commitment.md` section 7.1). Genesis and every committed
+/// parameter set pass it ([`validate_successor_resource_limits`]).
+///
+/// # Errors
+/// [`ResourceCoherenceError::TransactionBelowFloor`] below the floor; the floor
+/// itself is accepted.
+pub fn validate_transaction_floor(
+    max_transaction_bytes: NonZeroU64,
+) -> Result<(), ResourceCoherenceError> {
+    if max_transaction_bytes.get() < MAX_TX_BYTES_FLOOR_V1 {
+        return Err(ResourceCoherenceError::TransactionBelowFloor {
+            max_transaction_bytes: max_transaction_bytes.get(),
+            floor_bytes: MAX_TX_BYTES_FLOOR_V1,
+        });
     }
     Ok(())
 }
@@ -501,6 +534,66 @@ pub fn validate_privacy_chain_limits(
 
 #[cfg(test)]
 mod tests {
+    /// R3 t3: the transaction floor refuses 1,048,575 and admits 1,048,576 at every
+    /// successor validation, and the coherence rule then needs a 1,114,112-byte block.
+    #[test]
+    fn the_transaction_floor_and_the_block_it_implies_are_enforced() {
+        assert_eq!(MAX_TX_BYTES_FLOOR_V1, 1_048_576);
+        let floor_block = u32::try_from(MAX_TX_BYTES_FLOOR_V1).unwrap()
+            + BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+        assert_eq!(floor_block, 1_114_112);
+        let privacy = PrivacyConsensusPolicyV1 {
+            current_limits: privacy_limits(1, 1, 1),
+            pending_update: None,
+        };
+        let validate = |max_tx_bytes: u64, max_block_bytes: u32| {
+            validate_successor_resource_limits(
+                2,
+                tx(max_tx_bytes),
+                tx(1),
+                block(max_block_bytes),
+                block(max_block_bytes),
+                &privacy,
+                None,
+                false,
+            )
+        };
+        assert_eq!(validate(MAX_TX_BYTES_FLOOR_V1, floor_block), Ok(()));
+        assert_eq!(
+            validate(MAX_TX_BYTES_FLOOR_V1 - 1, u32::MAX),
+            Err(SuccessorResourceCoherenceError::AtHeight {
+                effective_height: 3,
+                error: ResourceCoherenceError::TransactionBelowFloor {
+                    max_transaction_bytes: MAX_TX_BYTES_FLOOR_V1 - 1,
+                    floor_bytes: MAX_TX_BYTES_FLOOR_V1,
+                },
+            })
+        );
+        assert!(
+            validate(MAX_TX_BYTES_FLOOR_V1 - 1, u32::MAX)
+                .unwrap_err()
+                .to_string()
+                .contains("below the floor 1048576")
+        );
+        assert_eq!(
+            validate(MAX_TX_BYTES_FLOOR_V1, floor_block - 1),
+            Err(SuccessorResourceCoherenceError::AtHeight {
+                effective_height: 3,
+                error: ResourceCoherenceError::TransactionExceedsBlock {
+                    max_transaction_bytes: MAX_TX_BYTES_FLOOR_V1,
+                    reserve_bytes: BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES,
+                    required_block_bytes: u64::from(floor_block),
+                    max_block_bytes: floor_block - 1,
+                },
+            })
+        );
+        assert_eq!(
+            validate_transaction_floor(tx(MAX_TX_BYTES_FLOOR_V1)),
+            Ok(())
+        );
+        assert!(validate_transaction_floor(tx(MAX_TX_BYTES_FLOOR_V1 - 1)).is_err());
+    }
+
     #[test]
     fn original_generic_caps_remain_valid_without_private_obligations() {
         let privacy = PrivacyConsensusPolicyV1 {

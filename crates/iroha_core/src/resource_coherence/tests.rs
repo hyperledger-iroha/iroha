@@ -1000,3 +1000,49 @@ fn native_cleanup_reservation_uses_only_the_matching_cuts_outstanding_locks() {
         ));
     }
 }
+
+/// R3 t3 through a parameter change (`specs/account_id_commitment.md` section 7.1): a
+/// governance transaction lowering `max_tx_bytes` one byte under `MAX_TX_BYTES_FLOOR_V1`
+/// is rejected by the final policy check and leaves the cap, while the same change to the
+/// floor itself commits in the same block. Each change tightens privacy alongside, so the
+/// floor is the only rule the first one breaks.
+#[test]
+fn governance_cannot_lower_the_transaction_cap_below_the_floor() {
+    use iroha_data_model::parameter::system::MAX_TX_BYTES_FLOOR_V1;
+    let floor = u32::try_from(MAX_TX_BYTES_FLOOR_V1).unwrap();
+    let mut chain = CertifiedTestChain::start(genesis_config(Some(2))).unwrap();
+    let change = |cap: u32| -> Vec<InstructionBox> {
+        vec![
+            SetParameter::new(Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                NonZeroU64::new(u64::from(cap)).unwrap(),
+            )))
+            .into(),
+            SchedulePrivacyConsensusPolicyUpdateV1::new(
+                3,
+                lower_limits(exact_action(cap), 6 * MIB),
+            )
+            .into(),
+        ]
+    };
+    let below = chain.sign(&ALICE_KEYPAIR, change(floor - 1), 1);
+    let at = chain.sign(&ALICE_KEYPAIR, change(floor), 2);
+    assert_eq!(chain.commit(vec![below, at]), vec![false, true]);
+    let error = format!("{:?}", chain.committed(2).block().output_error(0));
+    assert!(
+        error.contains("incoherent final resource policy")
+            && error.contains("transaction cap 1048575 is below the floor 1048576"),
+        "{error}"
+    );
+    assert_eq!(
+        chain
+            .state()
+            .view()
+            .world()
+            .parameters()
+            .transaction()
+            .max_tx_bytes()
+            .get(),
+        MAX_TX_BYTES_FLOOR_V1
+    );
+    validate_restored_policy(chain.state().view().world(), 2).unwrap();
+}

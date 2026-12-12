@@ -103,7 +103,6 @@ pub mod isi {
     use iroha_data_model::smart_contract::ContractArtifactId;
     use iroha_data_model::{
         Level,
-        account::AccountController,
         asset::{
             AssetBalancePolicy, AssetBalanceScope,
             definition::{
@@ -14284,8 +14283,9 @@ pub mod isi {
     }
     /// Whether the manifest signer may act for `authority`: a single-key authority is compared as
     /// `AccountId::new(signer) == authority`, and a multisig authority's members come from its
-    /// controller (`StateTransaction::authority_controller`); a protocol authority or a multisig
-    /// one without a controller has no signer (`specs/account_id_commitment.md` section 7.1).
+    /// controller record (`StateTransaction::authority_controller`), a missing one refused with
+    /// `FindError::AccountController(authority)`; a protocol authority has no signer
+    /// (`specs/account_id_commitment.md` section 7.1).
     fn ensure_manifest_signer_authority(
         state_transaction: &StateTransaction<'_, '_>,
         authority: &AccountId,
@@ -14295,16 +14295,19 @@ pub mod isi {
             iroha_data_model::account::AccountClass::SingleKey => {
                 authority.bind_signer_key(&provenance.signer).is_ok()
             }
-            iroha_data_model::account::AccountClass::Multisig
-            | iroha_data_model::account::AccountClass::Protocol => state_transaction
+            iroha_data_model::account::AccountClass::Multisig => state_transaction
                 .authority_controller(authority)
-                .and_then(AccountController::multisig_policy)
+                .ok_or_else(|| {
+                    InstructionExecutionError::Find(FindError::AccountController(authority.clone()))
+                })?
+                .multisig_policy()
                 .is_some_and(|policy| {
                     policy
                         .members()
                         .iter()
                         .any(|member| member.public_key() == &provenance.signer)
                 }),
+            iroha_data_model::account::AccountClass::Protocol => false,
         };
         if !signer_allowed {
             return Err(InstructionExecutionError::InvalidParameter(
@@ -14314,6 +14317,69 @@ pub mod isi {
             ));
         }
         Ok(())
+    }
+    #[cfg(test)]
+    mod manifest_signer_tests {
+        use super::*;
+        use crate::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            state::{State, World},
+        };
+        use iroha_crypto::{Algorithm, KeyPair, Signature};
+        use iroha_data_model::{
+            account::{AccountController, MultisigMember, MultisigPolicy, protocol_domains},
+            block::BlockHeader,
+        };
+
+        /// Review F3 (`specs/account_id_commitment.md` section 7.1 reader table): a multisig
+        /// authority without a controller record is refused with
+        /// `FindError::AccountController`; with its record, a member signs; a protocol
+        /// authority has no signer.
+        #[test]
+        fn a_multisig_manifest_signer_needs_the_authority_record() {
+            let state = State::new_with_chain(
+                World::new(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+                iroha_model_base::chain::ChainId::from("manifest-signer-record"),
+            );
+            let mut block = state.block(BlockHeader::new(
+                core::num::NonZeroU64::new(1).expect("height"),
+                None,
+                None,
+                0,
+                0,
+            ));
+            let mut tx = block.transaction();
+            let member = KeyPair::from_seed(vec![0x71; 32], Algorithm::Ed25519);
+            let controller = AccountController::multisig(
+                MultisigPolicy::new(
+                    1,
+                    vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+                )
+                .expect("policy"),
+            );
+            let authority = controller.account_id();
+            let provenance = ManifestProvenance {
+                signer: member.public_key().clone(),
+                signature: Signature::new(member.private_key(), b"manifest"),
+            };
+            assert!(matches!(
+                ensure_manifest_signer_authority(&tx, &authority, &provenance),
+                Err(InstructionExecutionError::Find(FindError::AccountController(id)))
+                    if id == authority
+            ));
+            tx.world
+                .record_account_controller(&authority, &controller)
+                .expect("record");
+            ensure_manifest_signer_authority(&tx, &authority, &provenance).expect("a member signs");
+            let protocol = AccountId::protocol(protocol_domains::BOND_VAULT, &[b"manifest"]);
+            assert!(matches!(
+                ensure_manifest_signer_authority(&tx, &protocol, &provenance),
+                Err(InstructionExecutionError::InvalidParameter(_))
+            ));
+        }
     }
 
     fn ensure_new_c10_registration(tx: &StateTransaction<'_, '_>) -> Result<(), Error> {

@@ -142,6 +142,20 @@ fn seed_domain_name_lease_tx(
         norito::codec::Encode::encode(&record),
     );
 }
+/// Record the key of `signer`'s single-key account, as that account's first signed
+/// transaction does (write 3 of `specs/account_id_commitment.md` section 7.1). These
+/// component fixtures execute instructions as accounts that never signed a transaction, and
+/// a signer's key is read from its controller record.
+fn record_signer(state_transaction: &mut StateTransaction<'_, '_>, signer: &KeyPair) {
+    let key = signer.public_key().clone();
+    state_transaction
+        .world
+        .record_account_controller(
+            &AccountId::new(key.clone()),
+            &iroha_data_model::account::AccountController::Single(key),
+        )
+        .expect("record the signer's key");
+}
 fn state_with_soracloud_permission(kura: &Arc<Kura>) -> Result<State, eyre::Report> {
     state_with_soracloud_permission_on_chain(
         kura,
@@ -185,6 +199,7 @@ fn state_with_soracloud_permission_on_chain(
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
     Register::account(Account::new(ALICE_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
+    record_signer(&mut state_transaction, &ALICE_KEYPAIR);
     Grant::account_permission(
         Permission::new(CAN_MANAGE_SORACLOUD_PERMISSION.into(), Json::new(())),
         ALICE_ID.clone(),
@@ -858,6 +873,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
     let mut stx = state_block.transaction();
     Register::account(Account::new(BOB_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    record_signer(&mut stx, &BOB_KEYPAIR);
     insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
     let mut bundle = sample_bundle("victim_runtime", "1.0.0", 0);
     bundle.service.handlers.push(SoraServiceHandlerV1 {

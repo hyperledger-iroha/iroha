@@ -513,6 +513,114 @@
       ]
     },
     {
+      "id": "transaction.max_tx_bytes_floor",
+      "group": "transaction",
+      "what": "Smallest transaction cap that genesis and governance may commit: a transaction whose witness carries a maximal stored multisig policy and whose bundle carries every member's signature fits under it (specs/account_id_commitment.md section 7.1). With the block payload reserve, the block cap is then at least 1,114,112 bytes.",
+      "unit": "bytes",
+      "value": 1048576,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/parameter/system.rs",
+        "symbol": "MAX_TX_BYTES_FLOOR_V1",
+        "kind": "const",
+        "expr": "1_048_576"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "if max_transaction_bytes.get() < MAX_TX_BYTES_FLOOR_V1 {"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "validate_transaction_floor(max_transaction_bytes).map_err(|error| {"
+        },
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_genesis/src/lib.rs",
+          "contains": "iroha_data_model::parameter::system::resource_coherence::validate_transaction_floor( parameters.transaction().max_tx_bytes(), )?;"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "name": "the_transaction_floor_and_the_block_it_implies_are_enforced"
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "governance_cannot_lower_the_transaction_cap_below_the_floor"
+        },
+        {
+          "path": "crates/iroha_genesis/src/lib.rs",
+          "name": "effective_genesis_parameters_refuse_a_transaction_cap_below_the_floor"
+        },
+        {
+          "path": "crates/iroha_core/src/tx.rs",
+          "name": "a_maximal_policy_signed_by_every_member_is_admitted_at_the_transaction_floor"
+        }
+      ]
+    },
+    {
+      "id": "transaction.multisig_policy_max_encoded_bytes",
+      "group": "transaction",
+      "what": "Largest canonical multisig policy: every constructor and decoder, the authority witness at step W3 and the controller record write refuse a policy above it (specs/account_id_commitment.md sections 7.1 and 7.3).",
+      "unit": "bytes",
+      "value": 262144,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/account/controller.rs",
+        "symbol": "MULTISIG_POLICY_MAX_ENCODED_BYTES_V1",
+        "kind": "const",
+        "expr": "262_144"
+      },
+      "inclusive": true,
+      "framing": "Measured on the policy's canonical Norito payload under the default flags (version, threshold and the length-prefixed member sequence), without a header.",
+      "enforcement": [
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/account/controller.rs",
+          "contains": "if encoded_bytes > MULTISIG_POLICY_MAX_ENCODED_BYTES_V1 { return Err(MultisigPolicyError::PolicyTooLarge {"
+        },
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_data_model/src/account/controller/canonical_decode.rs",
+          "contains": "CanonicalPolicyValidation::shape(version, count, extent).map_err(policy_error)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/account/commitment.rs",
+          "contains": "if encoded_bytes > super::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1 { return Err(CommitmentInputError::PolicyTooLarge);"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/state.rs",
+          "contains": "policy_within_record_bound(policy.canonical_encoded_len())?;"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/account/controller/policy_bound_tests.rs",
+          "name": "a_policy_one_byte_over_the_bound_is_refused_before_any_key_is_decoded"
+        },
+        {
+          "path": "crates/iroha_data_model/src/account/controller/policy_bound_tests.rs",
+          "name": "a_witness_one_byte_over_the_bound_fails_its_structure_before_any_member_rule"
+        },
+        {
+          "path": "crates/iroha_data_model/src/account/controller/policy_bound_tests.rs",
+          "name": "policy_bound_member_counts_are_computed_from_the_encoder"
+        },
+        {
+          "path": "crates/iroha_core/src/state/deserialize_world_controller_record_tests.rs",
+          "name": "an_over_bound_record_is_refused_at_the_write_and_fails_the_restore_at_decode"
+        }
+      ]
+    },
+    {
       "id": "transaction.max_decompressed_bytes",
       "group": "transaction",
       "what": "Largest aggregate of signed attachment occurrence bytes one transaction carries at admission.",
@@ -13248,6 +13356,41 @@
           "stage": "follower",
           "path": "crates/iroha_core/src/state/deserialize_core.rs",
           "contains": "crate::resource_coherence::validate_restored_policy(&previous_world, previous_height)"
+        }
+      ]
+    },
+    {
+      "id": "transaction_cap_holds_the_floor",
+      "expr": "transaction.max_tx_bytes_floor <= transaction.max_tx_bytes",
+      "why": "A committed transaction cap below the floor would strand a registered multisig account whose policy is at the stored bound: its witness and its bundle of every member's signature could no longer be submitted. Genesis refuses such a cap before signing, and every successor validation (governance, executed genesis and restore) refuses it at the next effective height.",
+      "expect": {
+        "today": "holds",
+        "x2_target": "holds"
+      },
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "validate_transaction_floor(max_transaction_bytes).map_err(|error| {"
+        },
+        {
+          "stage": "sdk",
+          "path": "crates/iroha_genesis/src/lib.rs",
+          "contains": "iroha_data_model::parameter::system::resource_coherence::validate_transaction_floor( parameters.transaction().max_tx_bytes(), )?;"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "name": "the_transaction_floor_and_the_block_it_implies_are_enforced"
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "governance_cannot_lower_the_transaction_cap_below_the_floor"
+        },
+        {
+          "path": "crates/iroha_genesis/src/lib.rs",
+          "name": "effective_genesis_parameters_refuse_a_transaction_cap_below_the_floor"
         }
       ]
     },

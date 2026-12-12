@@ -4951,20 +4951,18 @@ impl StateBlock<'_> {
         let telemetry_handle: Option<&StateTelemetry> = Some(state_transaction.telemetry);
         #[cfg(not(feature = "telemetry"))]
         let telemetry_handle: Option<&StateTelemetry> = None;
-        if let Ok(account) = state_transaction.world.account(&authority) {
+        if state_transaction.world.account(&authority).is_ok() {
             let has_multisig_state = state_transaction
                 .world
                 .smart_contract_state
                 .get(&crate::smartcontracts::isi::multisig::multisig_account_state_key(&authority))
                 .is_some();
-            let has_multisig_metadata = account
-                .metadata()
-                .get(&crate::smartcontracts::isi::multisig::spec_key())
-                .is_some();
+            // The policy lives only in the controller record (`specs/account_id_commitment.md`
+            // section 7.3); no metadata marks an account multisig.
             let has_multisig_controller =
                 authority.class() == iroha_data_model::account::AccountClass::Multisig;
             // Only a multisig account's transaction needs the envelope answer.
-            if (has_multisig_state || has_multisig_metadata || has_multisig_controller)
+            if (has_multisig_state || has_multisig_controller)
                 && !multisig_envelopes_only(state_transaction, tx)?
             {
                 warn!(
@@ -7482,7 +7480,7 @@ pub mod tests {
     use iroha_data_model::transaction::signed::compute_sealed_transaction_commitment;
     use iroha_data_model::transaction::signed::identity_probe;
     use iroha_data_model::{
-        account::{Account, AccountId, MultisigMember, MultisigPolicy},
+        account::{Account, AccountController, AccountId, MultisigMember, MultisigPolicy},
         block::{BlockHeader, SignedBlock},
         domain::Domain,
         events::{
@@ -8377,83 +8375,6 @@ pub mod tests {
         }
     }
     #[test]
-    fn multisig_account_direct_signing_rejected_in_validation() {
-        use iroha_model_base::domain::DomainId;
-        let chain: ChainId = "multisig-direct".parse().unwrap();
-        let domain_id: DomainId = DomainId::try_new("multisig", "universal").unwrap();
-        let signer1 = checked_random_tx_keypair();
-        let signer2 = checked_random_tx_keypair();
-        let signer1_id = AccountId::new(signer1.public_key().clone());
-        let signer2_id = AccountId::new(signer2.public_key().clone());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
-        let multisig_key = checked_random_tx_keypair();
-        let multisig_id = AccountId::new(multisig_key.public_key().clone());
-        let mut multisig_metadata = Metadata::default();
-        multisig_metadata.insert(
-            crate::smartcontracts::isi::multisig::spec_key(),
-            Json::new(spec),
-        );
-        let domain = Domain::new(domain_id.clone()).build(&signer1_id);
-        let accounts = [
-            new_account_in_domain(&signer1_id, &domain_id).build(&signer1_id),
-            new_account_in_domain(&signer2_id, &domain_id).build(&signer2_id),
-            new_account_in_domain(&multisig_id, &domain_id)
-                .with_metadata(multisig_metadata)
-                .build(&multisig_id),
-        ];
-        let world = World::with([domain], accounts, []);
-        let mut config = crate::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
-        config.chain_id = chain;
-        let mut chain = crate::sumeragi::test_chain::CertifiedTestChain::start(config)
-            .expect("apply original signed four-validator genesis");
-        let tx = TransactionBuilder::new(
-            chain.network_id(),
-            multisig_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(
-            Level::INFO,
-            "direct multisig signer bypass".into(),
-        )])
-        .sign(multisig_key.private_key());
-        let limits = TransactionParameters::default();
-        let crypto_cfg = transaction_fixture_policy();
-        let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
-        let _accepted = AcceptedTransaction::accept_with_time_source(
-            tx.clone(),
-            &chain.network_id(),
-            Duration::ZERO,
-            limits,
-            &crypto_cfg,
-            &time_source,
-        )
-        .expect("admission must accept the signature shape");
-        chain.commit(vec![tx]);
-        let committed = chain.committed(2);
-        let result = committed
-            .block()
-            .network_output_at(0)
-            .expect("original transaction has an authenticated execution row")
-            .1
-            .result
-            .0
-            .clone();
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason))) => {
-                assert!(
-                    reason.contains("multisig"),
-                    "unexpected reject reason: {reason}"
-                );
-            }
-            other => panic!("expected multisig direct-sign reject, got {other:?}"),
-        }
-    }
-    #[test]
     fn deactivated_contract_subject_remains_in_the_non_signing_index() {
         use iroha_data_model::{
             isi::smart_contract_code::DeactivateContractInstance, smart_contract::ContractAddress,
@@ -8532,6 +8453,110 @@ pub mod tests {
             "deactivation must retain the canonical subject in the admission-denial index"
         );
     }
+    fn registered_multisig_authority() -> (
+        crate::sumeragi::test_chain::CertifiedTestChain,
+        MultisigPolicy,
+        iroha_crypto::KeyPair,
+        iroha_crypto::KeyPair,
+    ) {
+        use iroha_model_base::domain::DomainId;
+        let chain: ChainId = "multisig-direct".parse().unwrap();
+        let domain_id: DomainId = DomainId::try_new("multisig", "universal").unwrap();
+        let signer1 = checked_random_tx_keypair();
+        let signer2 = checked_random_tx_keypair();
+        let signer1_id = AccountId::new(signer1.public_key().clone());
+        let signer2_id = AccountId::new(signer2.public_key().clone());
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(signer1.public_key().clone(), 1).expect("signer1 member"),
+                MultisigMember::new(signer2.public_key().clone(), 1).expect("signer2 member"),
+            ],
+        )
+        .expect("multisig policy");
+        let spec = MultisigSpec::new(
+            policy.clone(),
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero multisig ttl"),
+        );
+        let multisig_id = spec.account_id();
+        let domain = Domain::new(domain_id.clone()).build(&signer1_id);
+        let accounts = [
+            new_account_in_domain(&signer1_id, &domain_id).build(&signer1_id),
+            new_account_in_domain(&signer2_id, &domain_id).build(&signer2_id),
+        ];
+        let world = World::with([domain], accounts, []);
+        let mut config = crate::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
+        config.chain_id = chain;
+        config.genesis_key = signer1.clone();
+        config
+            .genesis_instructions
+            .push(InstructionBox::from(MultisigRegister::from_spec(
+                domain_id.clone(),
+                spec,
+            )));
+        let chain = crate::sumeragi::test_chain::CertifiedTestChain::start(config)
+            .expect("register the multisig account through the original signed genesis");
+        assert_eq!(
+            chain
+                .state()
+                .view()
+                .world()
+                .account_controller(&multisig_id),
+            Some(&AccountController::multisig(policy.clone())),
+            "registration recorded the policy"
+        );
+        (chain, policy, signer1, signer2)
+    }
+
+    /// A registered multisig authority's own non-envelope transaction, signed by a quorum
+    /// of its members, is refused by stateful admission (`validate_stateful_admission`)
+    /// with `MULTISIG_DIRECT_SIGN_REJECTION`: the controller record, not metadata, marks
+    /// the account (`specs/account_id_commitment.md` section 7.1). An unregistered
+    /// multisig authority reaching execution is refused by execution-start check 1
+    /// (`executor_controller_record` `multisig_without_record_requires_registration`).
+    #[test]
+    fn multisig_account_direct_signing_rejected_in_validation() {
+        let (mut chain, policy, signer1, signer2) = registered_multisig_authority();
+        let multisig_id = AccountId::new_multisig(policy.clone());
+        let tx = TransactionBuilder::new(
+            chain.network_id(),
+            multisig_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(
+            Level::INFO,
+            "direct multisig signer bypass".into(),
+        )])
+        .sign_multisig_with_policy(&policy, [signer1.private_key(), signer2.private_key()]);
+        let limits = TransactionParameters::default();
+        let crypto_cfg = transaction_fixture_policy();
+        let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
+        let _accepted = AcceptedTransaction::accept_with_time_source(
+            tx.clone(),
+            &chain.network_id(),
+            Duration::ZERO,
+            limits,
+            &crypto_cfg,
+            &time_source,
+        )
+        .expect("stateless admission accepts the quorum's signatures");
+        chain.commit(vec![tx]);
+        let committed = chain.committed(2);
+        let result = committed
+            .block()
+            .network_output_at(0)
+            .expect("original transaction has an authenticated execution row")
+            .1
+            .result
+            .0
+            .clone();
+        match result {
+            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason))) => {
+                assert_eq!(reason, MULTISIG_DIRECT_SIGN_REJECTION);
+            }
+            other => panic!("expected the multisig direct-sign refusal, got {other:?}"),
+        }
+    }
     #[test]
     fn multisig_signatory_role_does_not_block_direct_signing() {
         use iroha_model_base::domain::DomainId;
@@ -8608,12 +8633,17 @@ pub mod tests {
         let signer2_id = AccountId::new(signer2.public_key().clone());
         let retail_key = checked_random_tx_keypair();
         let retail_id = AccountId::new(retail_key.public_key().clone());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
+        let spec = MultisigSpec::new(
+            MultisigPolicy::new(
+                2,
+                vec![
+                    MultisigMember::new(signer1.public_key().clone(), 1).expect("signer1 member"),
+                    MultisigMember::new(signer2.public_key().clone(), 1).expect("signer2 member"),
+                ],
+            )
+            .expect("multisig policy"),
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero multisig ttl"),
+        );
         let multisig_id = AccountId::new_multisig(
             MultisigPolicy::new(
                 2,
@@ -8634,8 +8664,7 @@ pub mod tests {
         config.genesis_key = signer1.clone();
         config
             .genesis_instructions
-            .push(InstructionBox::from(MultisigRegister::with_account(
-                AccountId::new(checked_random_tx_keypair().public_key().clone()),
+            .push(InstructionBox::from(MultisigRegister::from_spec(
                 home_domain.clone(),
                 spec,
             )));
@@ -8697,12 +8726,17 @@ pub mod tests {
         let validator_id = AccountId::new(validator.public_key().clone());
         let retail_key = checked_random_tx_keypair();
         let retail_id = AccountId::new(retail_key.public_key().clone());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
+        let spec = MultisigSpec::new(
+            MultisigPolicy::new(
+                2,
+                vec![
+                    MultisigMember::new(signer1.public_key().clone(), 1).expect("signer1 member"),
+                    MultisigMember::new(signer2.public_key().clone(), 1).expect("signer2 member"),
+                ],
+            )
+            .expect("multisig policy"),
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero multisig ttl"),
+        );
         let multisig_id = AccountId::new_multisig(
             MultisigPolicy::new(
                 2,
@@ -8728,8 +8762,7 @@ pub mod tests {
         config.chain_id = chain;
         config
             .genesis_instructions
-            .push(InstructionBox::from(MultisigRegister::with_account(
-                AccountId::new(checked_random_tx_keypair().public_key().clone()),
+            .push(InstructionBox::from(MultisigRegister::from_spec(
                 home_domain.clone(),
                 spec,
             )));
@@ -9097,36 +9130,10 @@ pub mod tests {
     // the direct-signature rejection; before, the recognizer's error counted as "not an envelope".
     #[test]
     fn multisig_signer_envelope_refusal_defers_stateful_admission() {
-        use iroha_model_base::domain::DomainId;
-        let domain_id = DomainId::try_new("multisig", "universal").unwrap();
-        let signer = checked_random_tx_keypair();
-        let signer_id = AccountId::new(signer.public_key().clone());
-        let multisig_key = checked_random_tx_keypair();
-        let multisig_id = AccountId::new(multisig_key.public_key().clone());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            crate::smartcontracts::isi::multisig::spec_key(),
-            Json::new(spec),
-        );
-        let domain = Domain::new(domain_id.clone()).build(&signer_id);
-        let world = World::with(
-            [domain],
-            [
-                new_account_in_domain(&signer_id, &domain_id).build(&signer_id),
-                new_account_in_domain(&multisig_id, &domain_id)
-                    .with_metadata(metadata)
-                    .build(&multisig_id),
-            ],
-            [],
-        );
+        let (chain, policy, signer1, signer2) = registered_multisig_authority();
+        let multisig_id = AccountId::new_multisig(policy.clone());
         let tx = TransactionBuilder::new(
-            test_network_id(),
+            chain.network_id(),
             multisig_id.clone(),
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
@@ -9134,13 +9141,10 @@ pub mod tests {
             multisig_id,
             vec![Log::new(Level::INFO, "multisig signer".into()).into()],
         )])
-        .sign(multisig_key.private_key());
-        let state = State::new(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+        .sign_multisig_with_policy(&policy, [signer1.private_key(), signer2.private_key()]);
+        let mut block = chain
+            .state()
+            .block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
         let direct = |result: &Result<(), TransactionRejectionReason>| {
             matches!(result, Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)))
                 if reason == MULTISIG_DIRECT_SIGN_REJECTION)
@@ -16902,6 +16906,73 @@ pub mod tests {
                 );
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
+        }
+    }
+    /// R3 t2 (`specs/account_id_commitment.md` section 7.1, open item 45): a transaction of
+    /// the largest policy within `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, threshold N, whose
+    /// bundle carries every member's signature, is admitted with `max_tx_bytes` at
+    /// `MAX_TX_BYTES_FLOOR_V1`: steps L, W1 to W4, A and S pass. `max_signatures` is the
+    /// separate count limit and is set to N here; a policy that needs more signers than it
+    /// allows acts through `MultisigPropose`. The flip lane re-runs this post-flip, when the
+    /// authority ID no longer embeds the policy.
+    #[test]
+    fn a_maximal_policy_signed_by_every_member_is_admitted_at_the_transaction_floor() {
+        use iroha_data_model::{
+            account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, parameter::system::MAX_TX_BYTES_FLOOR_V1,
+        };
+        use std::time::Duration;
+        let crypto_cfg =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::BlsNormal,
+                Algorithm::MlDsa87,
+                Algorithm::AigisSig2Sm3,
+            ])
+            .expect("the measured algorithms");
+        for (algorithm, largest) in [
+            (Algorithm::MlDsa87, 50_usize),
+            (Algorithm::AigisSig2Sm3, 99),
+            (Algorithm::BlsNormal, 2_361),
+        ] {
+            let pairs: Vec<KeyPair> = (0..largest)
+                .map(|index| {
+                    let mut seed = vec![0x3c; 32];
+                    seed[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                    KeyPair::from_seed(seed, algorithm)
+                })
+                .collect();
+            let policy = MultisigPolicy::new(
+                u16::try_from(largest).expect("N fits u16"),
+                pairs
+                    .iter()
+                    .map(|pair| MultisigMember::new(pair.public_key().clone(), 1).expect("member"))
+                    .collect(),
+            )
+            .expect("the largest policy within the bound");
+            assert!(policy.canonical_encoded_len() <= MULTISIG_POLICY_MAX_ENCODED_BYTES_V1);
+            let tx = TransactionBuilder::new(
+                test_network_id(),
+                AccountId::new_multisig(policy.clone()),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "maximal policy".to_string())])
+            .sign_multisig_with_policy(&policy, pairs.iter().map(KeyPair::private_key));
+            let limits = TransactionParameters::with_max_signatures(
+                NonZeroU64::new(u64::try_from(largest).expect("N")).expect("N > 0"),
+                NonZeroU64::new(10).expect("instructions"),
+                NonZeroU64::new(4096).expect("bytecode"),
+                NonZeroU64::new(MAX_TX_BYTES_FLOOR_V1).expect("floor"),
+                NonZeroU64::new(MAX_TX_BYTES_FLOOR_V1).expect("decompressed"),
+                NonZeroU16::new(8).expect("metadata depth"),
+            );
+            AcceptedTransaction::validate_with_now(
+                &tx,
+                &test_network_id(),
+                Duration::from_secs(0),
+                limits,
+                &crypto_cfg,
+                tx.creation_time(),
+            )
+            .unwrap_or_else(|error| panic!("{algorithm}: admitted at the floor: {error:?}"));
         }
     }
     /// Wrap proof attachments as transaction-level carriers without checking them.

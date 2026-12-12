@@ -43,9 +43,9 @@ def Cleaned (ctx : Context) (a : AccountId) (which : State → Option Nat) (w w'
 theorem cleanup_ok {ctx a which w w'} {u : Unit} : (cleanup ctx a which).run w = .ok (u,w') ↔
     Cleaned ctx a which w w' := by cases u; cases h : which w.fam <;> isi_ok [cleanup, Cleaned, h, refundActive_ok]
 
-def custodyAccount (ctx : Context) (dst : AccountId) : Prog State Unit := do
-  let allowed ← expect ctx.allowedAlgorithms .policy
-  require (allowed.contains ctx.ed25519) .policy
+/-- `ensure_custody_account`: the lease custody account is a protocol account, which has no
+controller, so no controller policy is checked; a missing account is registered. -/
+def custodyAccount (dst : AccountId) : Prog State Unit := do
   let w ← view
   if w.ledger.account dst then pure () else ledger (.account dst true)
 
@@ -53,8 +53,8 @@ def withCustody (dst : AccountId) (w : World State) : World State :=
   if w.ledger.account dst then w else
     {w with ledger := {w.ledger with account := fun a => if a = dst then true else w.ledger.account a}}
 
-theorem custodyAccount_ok {ctx dst w w'} {u : Unit} : (custodyAccount ctx dst).run w = .ok (u,w') ↔
-    (∃ algs, ctx.allowedAlgorithms = some algs ∧ algs.contains ctx.ed25519 = true) ∧ w' = withCustody dst w := by
+theorem custodyAccount_ok {dst w w'} {u : Unit} : (custodyAccount dst).run w = .ok (u,w') ↔
+    w' = withCustody dst w := by
   cases u
   cases h : w.ledger.account dst <;>
     isi_ok [custodyAccount, withCustody, h, Bool.false_eq_true, if_true, if_false, LedgerEvent.apply, Except.ok.injEq]
@@ -66,7 +66,7 @@ def fund (ctx : Context) (a : AccountId) (q : Quote) : Prog State Unit := do
   expectNone (w.fam.bySlot q.slot) .policy
   let tx ← expect ctx.txHash .notFound
   let dst := ctx.crypto.custody q.network q.lease q.asset
-  custodyAccount ctx dst
+  custodyAccount dst
   batch ctx .funding q.lease a [⟨a,dst,q.asset,q.tariff.fee⟩]
   store ctx.crypto (openRecord q dst tx ctx.now)
 
@@ -74,7 +74,7 @@ def Funded (ctx : Context) (a : AccountId) (q : Quote) (w w' : World State) : Pr
   let dst := ctx.crypto.custody q.network q.lease q.asset
   let m := withCustody dst w
   w.fam.byClient q.client = none ∧ w.fam.bySlot q.slot = none ∧
-  ∃ tx, ctx.txHash = some tx ∧ (∃ algs, ctx.allowedAlgorithms = some algs ∧ algs.contains ctx.ed25519 = true) ∧
+  ∃ tx, ctx.txHash = some tx ∧
     ∃ l, BatchResult ctx .funding q.lease a [⟨a,dst,q.asset,q.tariff.fee⟩] m l ∧
       let r := openRecord q dst tx ctx.now
       Storable ctx.crypto m.fam r ∧ w' = ⟨l,m.authz,write m.fam r⟩
@@ -115,7 +115,7 @@ theorem admission_within {ctx a q e} : (quoteAdmission ctx a q).Within e := by u
 theorem cleanup_within {ctx a which} : (cleanup ctx a which).Within openEffects := by
   unfold cleanup; effects [refundActive_within rfl rfl]
 
-theorem account_within {ctx a} : (custodyAccount ctx a).Within openEffects := by unfold custodyAccount; effects
+theorem account_within {a} : (custodyAccount a).Within openEffects := by unfold custodyAccount; effects
 
 theorem fund_within {ctx a q} : (fund ctx a q).Within openEffects := by
   unfold fund; effects [account_within,batch_within rfl,store_within rfl]

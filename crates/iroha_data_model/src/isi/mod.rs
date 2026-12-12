@@ -2853,7 +2853,7 @@ pub mod error {
             DefaultRoleError(AccountAdmissionDefaultRoleError),
             /// Implicit account creation quota exceeded: {0}.
             QuotaExceeded(AccountAdmissionQuotaExceeded),
-            /// Signing algorithm {0} is not permitted for implicit account creation.
+            /// Signing algorithm {0} is not permitted by the committed crypto admission policy.
             AlgorithmNotAllowed(iroha_crypto::Algorithm),
             /// Implicit account creation in the genesis domain is not permitted.
             GenesisDomainForbidden,
@@ -2861,6 +2861,22 @@ pub mod error {
             FeeUnsatisfied(AccountAdmissionFeeUnsatisfied),
             /// Receipt amount is below the minimum required to create an account implicitly.
             MinInitialAmountUnsatisfied(AccountAdmissionMinInitialAmountUnsatisfied),
+            /// The multisig account has no controller record: register it with its policy first.
+            MultisigRegistrationRequired,
+            /// The transaction's bound witness differs from the authority's controller record.
+            AccountControllerConflict,
+            /// The supplied controller does not bind to the account ID.
+            AccountControllerMismatch,
+            /// A multisig account must be registered with its controller.
+            AccountControllerRequired,
+            /// The supplied account controller is invalid: {0}.
+            InvalidAccountController(String),
+            /// Protocol accounts are registered only by the initial genesis.
+            ProtocolAccountRegistration,
+            /// The protocol account has not been created by genesis or its owning protocol.
+            ProtocolAccountNotCreated,
+            /// Curve identifier {0} is not assigned to any signing algorithm.
+            UnassignedCurve(u8),
         }
         /// Account admission policy payload is invalid: {reason}.
         #[derive(

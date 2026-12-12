@@ -32,10 +32,7 @@ use iroha_executor_data_model::isi::multisig::{
 use iroha_model_base::{domain::DomainId, state_path::StatePath};
 use iroha_primitives::numeric::{NumericSpec, Quantity};
 use mv::storage::StorageReadOnly;
-use std::{
-    collections::BTreeMap,
-    num::{NonZeroU16, NonZeroU64},
-};
+use std::num::NonZeroU64;
 // Fixed September 2026 Honiara month boundary, before the fixture runner clock.
 const START: u64 = 1_788_181_200_000;
 fn key(seed: u8) -> KeyPair {
@@ -557,14 +554,20 @@ pub fn native_retail_multisig_transfer_fixture() -> NativeRetailMultisigTransfer
             .push(Register::account(Account::new(account(seed))).into());
     }
     let mut chain = CertifiedTestChain::start(config).unwrap();
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(account(0x81), 1), (account(0x82), 1)]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    );
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        2,
+        [0x81, 0x82]
+            .map(|seed| {
+                iroha_data_model::account::MultisigMember::new(key(seed).public_key().clone(), 1)
+                    .unwrap()
+            })
+            .to_vec(),
+    )
+    .unwrap();
+    let spec = MultisigSpec::new(policy, NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap());
     let register = chain.sign(
         &genesis_key,
-        [MultisigRegister::with_account(account(0x83), domain, spec).into()],
+        [MultisigRegister::from_spec(domain, spec).into()],
         START + 1_000,
     );
     assert_eq!(chain.commit_at(START + 1_000, vec![register]), [true]);

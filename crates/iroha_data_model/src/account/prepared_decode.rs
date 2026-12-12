@@ -318,7 +318,16 @@ impl PolicyDestination {
         let mut offset = 0;
         let version = field::<u8, _>(bytes, &mut offset, scalar::<u8>)?;
         let threshold = field::<u16, _>(bytes, &mut offset, scalar::<u16>)?;
+        // Under the default layout the frame's extent is the canonical length: an
+        // over-bound policy is refused before any member key is decoded. Another
+        // layout meets the exact sum in `validate_canonical_members` below.
+        let extent = bytes.len();
         field::<Vec<MultisigMember>, _>(bytes, &mut offset, |bytes| {
+            if cached.is_none() && super::controller::default_layout_active() {
+                let (count, _) = ncore::inspect_raw_seq_len_slice(bytes)?;
+                super::controller::CanonicalPolicyValidation::shape(version, count, extent)
+                    .map_err(policy_error)?;
+            }
             self.members
                 .decode(bytes, budget, cached.map(MultisigPolicy::members))
         })?;

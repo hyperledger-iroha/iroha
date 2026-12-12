@@ -1220,6 +1220,7 @@ macro_rules! with_world_overlay_fields {
             kaigi_relay_registry,
             kaigi_account_dependencies,
             accounts,
+            account_controllers,
             uaid_accounts,
             account_aliases,
             account_aliases_by_account,
@@ -4220,6 +4221,9 @@ pub struct WorldData {
     pub(crate) kaigi_account_dependencies: Storage<AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
     pub(crate) accounts: Storage<AccountId, AccountValue>,
+    /// Controller records (`specs/account_id_commitment.md` section 7.1): the
+    /// controller each recorded ID binds to. Never overwritten or removed.
+    pub(crate) account_controllers: Storage<AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
     #[norito(skip)]
     pub(crate) uaid_accounts: Storage<UniversalAccountId, AccountId>,
@@ -5344,6 +5348,9 @@ pub struct WorldBlockFields<'world> {
         StorageField<'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
     pub(crate) accounts: StorageField<'world, AccountId, AccountValue>,
+    /// Controller records (`specs/account_id_commitment.md` section 7.1): the
+    /// controller each recorded ID binds to. Never overwritten or removed.
+    pub(crate) account_controllers: StorageField<'world, AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
     #[norito(skip)]
     pub(crate) uaid_accounts: StorageField<'world, UniversalAccountId, AccountId>,
@@ -6829,6 +6836,7 @@ impl WorldBlock<'_> {
             kaigi_relay_registry,
             kaigi_account_dependencies,
             accounts,
+            account_controllers,
             uaid_accounts,
             account_aliases,
             account_aliases_by_account,
@@ -7293,6 +7301,9 @@ pub struct WorldTransaction<'block, 'world> {
         StorageTransaction<'block, AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
     pub(crate) accounts: StorageTransaction<'block, AccountId, AccountValue>,
+    /// Controller records (`specs/account_id_commitment.md` section 7.1): the
+    /// controller each recorded ID binds to. Never overwritten or removed.
+    pub(crate) account_controllers: StorageTransaction<'block, AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
     pub(crate) uaid_accounts: StorageTransaction<'block, UniversalAccountId, AccountId>,
     /// Index from account alias to canonical I105 account id.
@@ -8510,6 +8521,27 @@ fn decrement_index_count<K: MvKey>(counts: &mut StorageTransaction<'_, K, u64>, 
         );
     }
 }
+/// Refuse a controller record whose multisig policy encodes to more than
+/// [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`](iroha_data_model::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1)
+/// canonical bytes (`WorldTransaction::record_account_controller`).
+fn policy_within_record_bound(
+    encoded_bytes: usize,
+) -> Result<(), iroha_data_model::isi::error::AccountAdmissionError> {
+    use iroha_data_model::account::{MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigPolicyError};
+    if encoded_bytes > MULTISIG_POLICY_MAX_ENCODED_BYTES_V1 {
+        return Err(
+            iroha_data_model::isi::error::AccountAdmissionError::InvalidAccountController(
+                MultisigPolicyError::PolicyTooLarge {
+                    encoded_bytes,
+                    max_bytes: MULTISIG_POLICY_MAX_ENCODED_BYTES_V1,
+                }
+                .to_string(),
+            ),
+        );
+    }
+    Ok(())
+}
+
 #[allow(single_use_lifetimes)]
 impl<'block> WorldTransaction<'block, '_> {
     fn observe_axt_authorization_identities(&mut self) {
@@ -9731,6 +9763,9 @@ pub struct WorldView<'world> {
         StorageView<'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
     pub(crate) accounts: StorageView<'world, AccountId, AccountValue>,
+    /// Controller records (`specs/account_id_commitment.md` section 7.1): the
+    /// controller each recorded ID binds to. Never overwritten or removed.
+    pub(crate) account_controllers: StorageView<'world, AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
     pub(crate) uaid_accounts: StorageView<'world, UniversalAccountId, AccountId>,
     /// Index from account alias to canonical I105 account id.
@@ -15780,13 +15815,11 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     /// The controller of `authority` as this transaction knows it, or `None`
     /// when none is known (`specs/account_id_commitment.md` section 7.1).
     ///
-    /// TODO(account-id cutover): when `authority` is the executing
-    /// transaction's authority, return the controller of its bound witness,
-    /// held in a transient field set where `current_tx_hash` is set; otherwise
-    /// read the record through [`WorldReadOnly::account_controller`]. Until
-    /// then the record lookup returns the controller the identifier embeds;
-    /// for the executing transaction's authority that is also its bound
-    /// witness's controller.
+    /// The executing transaction's authority always has a record here: the
+    /// start of execution refuses an unrecorded multisig authority, checks that
+    /// an existing record equals the bound witness, and records a single-key
+    /// authority's witness (writes 3). Any other authority, such as a trigger's
+    /// or a contract's that did not sign, is read from its record.
     pub fn authority_controller<'a>(
         &'a self,
         authority: &'a AccountId,
@@ -20770,15 +20803,22 @@ impl World {
             .map(|domain| (domain.id().clone(), domain))
             .collect();
         let mut account_pairs = BTreeMap::<AccountId, AccountValue>::new();
+        let mut controller_pairs = BTreeMap::<AccountId, AccountController>::new();
         let mut rekey_pairs = Vec::new();
         for account in accounts {
             if let Some(record) = AccountRekeyRecord::from_account(&account) {
                 rekey_pairs.push((record.label.clone(), record));
             }
             let (account_id, account_value) = account.into_key_value();
+            // A constructor-supplied account is a genesis account (write 1 of
+            // `specs/account_id_commitment.md` section 7.1).
+            // TODO(account-id cutover): the ID no longer embeds its controller; callers
+            // supply the controllers to record next to their accounts.
+            controller_pairs.insert(account_id.clone(), account_id.controller().clone());
             account_pairs.insert(account_id, account_value);
         }
         let accounts = account_pairs.into_iter().collect();
+        let account_controllers = controller_pairs.into_iter().collect();
         let account_rekey_records = rekey_pairs.into_iter().collect();
         let mut definition_pairs = BTreeMap::new();
         let mut definition_alias_bindings = BTreeMap::new();
@@ -20862,6 +20902,7 @@ impl World {
             kaigi_relay_registry: Storage::default(),
             kaigi_account_dependencies: Storage::default(),
             accounts,
+            account_controllers,
             uaid_accounts: Storage::default(),
             account_rekey_records,
             account_rekey_records_by_account: Storage::default(),
@@ -21050,6 +21091,18 @@ impl World {
     }
     fn rebuild_account_identity_indexes(&mut self) -> Result<(), String> {
         account_identity_restore::rebuild(self)
+    }
+    /// Check that every controller record binds to its account ID
+    /// (`specs/account_id_commitment.md` section 7.1), as every write requires.
+    pub(crate) fn validate_account_controller_records(&self) -> Result<(), String> {
+        for (id, controller) in self.account_controllers.view().iter() {
+            if !id.is_bound_to(controller) {
+                return Err(format!(
+                    "controller record of `{id}` does not bind to its account ID"
+                ));
+            }
+        }
+        Ok(())
     }
     fn rebuild_account_alias_index(&mut self) -> Result<(), String> {
         let mut index = BTreeMap::new();
@@ -22357,6 +22410,8 @@ macro_rules! world_ro_accessors {
             storage domain_endorsements_by_domain: DomainId => Vec<HashOf<DomainEndorsement>>;
             /// Account storage (read-only).
             storage accounts: AccountId => AccountValue;
+            /// Account controller records (read-only).
+            storage account_controllers: AccountId => AccountController;
             /// UAID to account index (read-only).
             storage uaid_accounts: UniversalAccountId => AccountId;
             /// Account alias index (read-only).
@@ -23805,12 +23860,9 @@ pub trait WorldReadOnly {
     ///
     /// It does not check that the account exists; callers that need a
     /// registered account keep their own check. Each caller maps `None` to its
-    /// own typed error.
-    ///
-    /// TODO(account-id cutover): read `world.account_controllers`. Until then
-    /// the identifier embeds its controller, which is returned for every ID.
+    /// own typed error, never to a fallback.
     fn account_controller<'a>(&'a self, id: &'a AccountId) -> Option<&'a AccountController> {
-        Some(id.controller())
+        self.account_controllers().get(id)
     }
     /// Get `Account` and pass it to closure.
     ///
@@ -26449,6 +26501,7 @@ impl WorldTransaction<'_, '_> {
             kaigi_relay_registry: _,
             kaigi_account_dependencies: _,
             accounts: _,
+            account_controllers: _,
             uaid_accounts: _,
             account_aliases: _,
             account_aliases_by_account: _,
@@ -27098,6 +27151,7 @@ impl WorldTransaction<'_, '_> {
         self.domain_asset_definitions.apply();
         self.asset_definitions.apply();
         self.accounts.apply();
+        self.account_controllers.apply();
         self.uaid_accounts.apply();
         self.account_aliases.apply();
         self.account_aliases_by_account.apply();
@@ -27169,6 +27223,46 @@ impl WorldTransaction<'_, '_> {
         self.accounts
             .get_mut(id)
             .ok_or_else(|| FindError::Account(id.clone()))
+    }
+    /// Write `controller` to the controller record of `id`
+    /// (`specs/account_id_commitment.md` section 7.1). A record is never
+    /// overwritten or removed: an equal record is kept, a different one refused.
+    ///
+    /// Returns whether a record was written.
+    ///
+    /// # Errors
+    ///
+    /// [`AccountAdmissionError::InvalidAccountController`] for a multisig
+    /// policy whose canonical encoding exceeds
+    /// [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`](iroha_data_model::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1)
+    /// (the policy value's own construction refuses it first; this re-check
+    /// keeps every stored record within the bound),
+    /// [`AccountAdmissionError::AccountControllerMismatch`] when `controller`
+    /// does not bind to `id`, and
+    /// [`AccountAdmissionError::AccountControllerConflict`] when `id` already
+    /// has a different record.
+    pub(crate) fn record_account_controller(
+        &mut self,
+        id: &AccountId,
+        controller: &AccountController,
+    ) -> Result<bool, iroha_data_model::isi::error::AccountAdmissionError> {
+        use iroha_data_model::isi::error::AccountAdmissionError;
+        if let AccountController::Multisig(policy) = controller {
+            policy_within_record_bound(policy.canonical_encoded_len())?;
+        }
+        if !id.is_bound_to(controller) {
+            return Err(AccountAdmissionError::AccountControllerMismatch);
+        }
+        if let Some(existing) = self.account_controllers.get(id) {
+            return if existing == controller {
+                Ok(false)
+            } else {
+                Err(AccountAdmissionError::AccountControllerConflict)
+            };
+        }
+        self.account_controllers
+            .insert(id.clone(), controller.clone());
+        Ok(true)
     }
     /// Add [`permission`](Permission) to the [`Account`] if the account does not have this permission yet.
     ///
@@ -47987,3 +48081,34 @@ use direct_homes::{ensure_dataspace_classes_preserved, ensure_homed_dataspaces_k
 
 #[cfg(test)]
 mod telemetry_world_owner_tests;
+
+#[cfg(any(test, feature = "iroha-core-tests"))]
+impl World {
+    /// Record `controller` for `id` without an account: the State an ID is left in once a
+    /// rekey retires it, since its record is never removed
+    /// (`specs/account_id_commitment.md` section 7.1). Returns whether a record was added.
+    ///
+    /// This is not a second write path. It opens a World transaction and calls
+    /// `WorldTransaction::record_account_controller`, the function every production write
+    /// uses, so the stored policy bound (`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, ruling R3),
+    /// the binding check and the no-overwrite rule all apply. It is compiled only for tests.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of `WorldTransaction::record_account_controller`.
+    pub fn insert_account_controller_for_testing(
+        &mut self,
+        id: &AccountId,
+        controller: &AccountController,
+    ) -> Result<bool, iroha_data_model::isi::error::AccountAdmissionError> {
+        let mut block = self.block();
+        let added = {
+            let mut transaction = block.transaction_without_telemetry(LaneConfig::default(), 0);
+            let added = transaction.record_account_controller(id, controller)?;
+            transaction.apply();
+            added
+        };
+        block.commit();
+        Ok(added)
+    }
+}

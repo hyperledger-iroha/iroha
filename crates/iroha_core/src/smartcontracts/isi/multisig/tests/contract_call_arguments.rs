@@ -49,8 +49,7 @@ fn approve_canonical_multisig_contract_call(
     execute_register(
         &mut tx,
         &owner_id,
-        MultisigRegister::with_account(
-            new_account_id(&checked_keypair()),
+        MultisigRegister::from_spec(
             None::<iroha_model_base::domain::DomainId>,
             spec(BTreeMap::from([(signer_id.clone(), 1)]), 1),
         ),

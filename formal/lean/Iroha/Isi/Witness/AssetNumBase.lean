@@ -11,7 +11,7 @@ namespace Iroha.Isi.Witness.Asset
 open Iroha Iroha.Isi.Asset Iroha.Isi.Asset.Numeric
 
 def admission0 : Admission.State :=
-  ⟨.ok none, 0, 0, fun _ => [], .ok [], ⟨0⟩, none, 0, fun _ => false, fun _ => false⟩
+  ⟨.ok none, 0, 0, fun _ => .singleKey (some 0), .ok [0], ⟨0⟩, none, 0, fun _ => false, fun _ => false⟩
 
 def uid0 : Uid.State :=
   ⟨fun _ => alice, fun _ => true, fun _ => .absent, fun _ => .absent, fun _ => .absent,

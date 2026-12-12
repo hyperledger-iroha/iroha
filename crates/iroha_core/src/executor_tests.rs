@@ -2386,7 +2386,6 @@ fn fee_sponsor_operations_preserve_every_mixed_batch_item() {
 #[test]
 fn fee_sponsor_multisig_operations_decode_variant_and_exact_target_account() {
     let target = checked_account_id();
-    let signatory = checked_account_id();
     let proposed_instructions = vec![InstructionBox::from(Log::new(
         Level::INFO,
         "multisig proposal".to_owned(),
@@ -2399,8 +2398,17 @@ fn fee_sponsor_multisig_operations_decode_variant_and_exact_target_account() {
         &nonce,
     );
     let spec = MultisigSpec::new(
-        BTreeMap::from([(signatory, 1)]),
-        nonzero!(1_u16),
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    checked_keypair().public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
         nonzero!(60_000_u64),
     );
     let instructions = [

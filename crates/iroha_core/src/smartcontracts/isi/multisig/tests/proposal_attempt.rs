@@ -33,12 +33,12 @@ fn signed_xor_transfer_retry(check_body_binding: bool) {
             let network_id = block.network_id;
             let signer = KeyPair::from_seed(vec![55; 32], Algorithm::Ed25519);
             assert_eq!(*authority, AccountId::new(signer.public_key().clone()));
-            let spec = MultisigSpec::new(
+            let spec = spec_with_ttl(
                 BTreeMap::from([(authority.clone(), 1)]),
-                nonzero!(1_u16),
+                1,
                 nonzero!(60_000_u64),
             );
-            let multisig = AccountId::new_multisig(multisig_policy_from_spec(&spec).unwrap());
+            let multisig = spec.account_id();
             let xor = iroha_data_model::parameter::system::SumeragiNposParameters::default()
                 .xor_asset_definition_id;
             let source = AssetId::new(xor.clone(), multisig.clone());
@@ -77,10 +77,20 @@ fn signed_xor_transfer_retry(check_body_binding: bool) {
                         .into_key_value()
                         .1,
                 );
+                // The policy's only stored copy is the controller record
+                // (`specs/account_id_commitment.md` section 7.3).
+                setup
+                    .world
+                    .record_account_controller(
+                        &multisig,
+                        &AccountController::multisig(spec.policy().clone()),
+                    )
+                    .unwrap();
                 persist_multisig_account_state(
                     &mut setup,
                     None,
-                    &MultisigAccountState::new(multisig.clone(), None, spec),
+                    &MultisigAccountState::new(multisig.clone(), None, spec.transaction_ttl_ms),
+                    spec.policy(),
                 )
                 .unwrap();
                 store_multisig_proposal_state(&mut setup, &original).unwrap();
@@ -395,12 +405,12 @@ fn terminal_decode_retry(expired: bool) {
             let network_id = block.network_id;
             let signer = KeyPair::from_seed(vec![55; 32], Algorithm::Ed25519);
             assert_eq!(*authority, AccountId::new(signer.public_key().clone()));
-            let spec = MultisigSpec::new(
+            let spec = spec_with_ttl(
                 BTreeMap::from([(authority.clone(), 1)]),
-                nonzero!(1_u16),
+                1,
                 nonzero!(60_000_u64),
             );
-            let account = AccountId::new_multisig(multisig_policy_from_spec(&spec).unwrap());
+            let account = spec.account_id();
             let leaf_instructions = vec![InstructionBox::from(Log::new(
                 Level::INFO,
                 "unchanged terminal target".into(),
@@ -454,10 +464,17 @@ fn terminal_decode_retry(expired: bool) {
                         .into_key_value()
                         .1,
                 );
+                tx.world
+                    .record_account_controller(
+                        &account,
+                        &AccountController::multisig(spec.policy().clone()),
+                    )
+                    .unwrap();
                 persist_multisig_account_state(
                     &mut tx,
                     None,
-                    &MultisigAccountState::new(account.clone(), None, spec),
+                    &MultisigAccountState::new(account.clone(), None, spec.transaction_ttl_ms),
+                    spec.policy(),
                 )
                 .unwrap();
                 store_multisig_proposal_state(&mut tx, &leaf).unwrap();

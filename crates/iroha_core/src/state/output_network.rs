@@ -599,9 +599,13 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
         return Err("successful Network attempt retains rejection-only penalties".into());
     }
     let block_gas_rejection = result.is_ok()
-        && !crate::gas::gas_components_fit_block_limit(gas_limit, [gas_before, work.gas]);
+        && !crate::gas::gas_components_fit_block_limit(
+            gas_limit,
+            [gas_before, work.gas, work.controller_record_gas],
+        );
     if block_gas_rejection {
-        let attempted = u128::from(gas_before) + u128::from(work.gas);
+        let attempted =
+            u128::from(gas_before) + u128::from(work.gas) + u128::from(work.controller_record_gas);
         result = Err(TransactionRejectionReason::Validation(
             ValidationFail::NotPermitted(format!(
                 "block gas limit exceeded: {attempted} > {gas_limit}"
@@ -855,7 +859,10 @@ fn complete_network_rejection<
     // Confidential work survives every completed attempt. Actual gas/fee
     // eligibility is decided from the real rejection, never its bounded row.
     let used_gas = work.gas;
+    // Reserved controller record gas follows the accountability of the work it belongs to.
+    let record_gas = work.controller_record_gas;
     work.gas = 0;
+    work.controller_record_gas = 0;
     work.account(state);
     let mut result = Err(reason);
     let mut funded_fee = None;
@@ -871,7 +878,10 @@ fn complete_network_rejection<
     }
     if !block_gas_rejection && penalty_committed {
         if rejected_transaction_gas_is_accountable(used_gas, &result) {
-            state.gas_used_in_block = state.gas_used_in_block.saturating_add(used_gas);
+            state.gas_used_in_block = state
+                .gas_used_in_block
+                .saturating_add(used_gas)
+                .saturating_add(record_gas);
         }
         let chargeable = !matches!(
             &result,

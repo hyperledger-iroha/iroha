@@ -126,7 +126,7 @@ theorem Routed.solvent {ks k sc w w'} (hs : Routed ks k sc w w') (hn : ks.Nodup)
   unfold outstanding at *
   cases hs with
   | @start a i o p run hp hi hf =>
-    obtain ⟨pp,hpp,_,_,l,hl,s,hstore,rfl⟩ := open_ok.mp run
+    obtain ⟨pp,hpp,_,l,hl,s,hstore,rfl⟩ := open_ok.mp run
     rw [hp] at hpp; cases hpp
     have ⟨habs,he,_⟩ := prepareOpen_shape hp
     have hid : p.row.id = i.id := by rw [he]; rfl

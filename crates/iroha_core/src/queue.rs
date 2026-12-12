@@ -6425,7 +6425,7 @@ pub mod tests {
             SignedSealedTransactionCommitment, compute_sealed_transaction_commitment,
         },
     };
-    use iroha_executor_data_model::isi::multisig::{MultisigPropose, MultisigSpec};
+    use iroha_executor_data_model::isi::multisig::MultisigPropose;
     use iroha_logger::Level;
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::metadata::Metadata;

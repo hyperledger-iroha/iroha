@@ -7,7 +7,15 @@
 //!
 //! Goals
 //! - Deterministic across peers and hardware.
-//! - Independent of WSV contents (only instruction payloads are considered).
+//! - Independent of WSV contents (only instruction payloads are considered),
+//!   with one named exception outside the per-instruction schedule: the
+//!   controller record a transaction writes for its single-key authority at the
+//!   start of execution, which depends on whether the authority has a record
+//!   (`specs/account_id_commitment.md` section 7.1, write 3), and the records
+//!   `AddSignatory`, `RemoveSignatory`, `SetAccountQuorum` and
+//!   `FinalizeAccountRecovery` compute from State (write 4, open item 21).
+//!   Both are transaction-level executor charges priced by
+//!   [`account_controller_record_gas`].
 //! - Conservative but simple to reason about.
 //!
 //! Non-goals
@@ -17,7 +25,8 @@ use crate::zk::VerificationRefusal;
 use crate::zk::verification_attempt::{codec_attempt, completed_result};
 use iroha_config::parameters::actual::ConfidentialGas as ActualConfidentialGas;
 use iroha_data_model::{
-    isi as dm_isi, isi::InstructionBox, proof::ProofAttachment, zk::OpenVerifyEnvelope,
+    account::AccountController, isi as dm_isi, isi::InstructionBox, proof::ProofAttachment,
+    zk::OpenVerifyEnvelope,
 };
 use norito::{codec::Encode as _, decode_canonical};
 use std::borrow::Borrow;
@@ -128,6 +137,12 @@ const PER_BYTE_SCCP: u64 = 1;
 const PER_BYTE_JSON: u64 = 1; // charge per JSON byte
 const PER_BYTE_PIN_MANIFEST: u64 = 1;
 const PER_BYTE_SEALED_COMMITMENT: u64 = 1;
+/// Base gas of one controller record write (`world.account_controllers`,
+/// `specs/account_id_commitment.md` section 7.1): the key-value write `BASE_SET_KV`.
+pub(crate) const BASE_ACCOUNT_CONTROLLER_RECORD: u64 = 64;
+/// Gas per byte of the canonical controller one record write stores, the rate of
+/// `PER_BYTE_JSON` and `PER_BYTE_SEALED_COMMITMENT`.
+pub(crate) const PER_BYTE_ACCOUNT_CONTROLLER_RECORD: u64 = 1;
 const PER_BYTE_KAIGI_RELAY_DESCRIPTOR: u64 = 1;
 const PER_KAIGI_RELAY_HOP: u64 = 16;
 /// Verification gas schedule of the protocol default ZK validity policy.
@@ -178,6 +193,15 @@ pub(crate) fn publish_confidential_gas_gauges(schedule: &ActualConfidentialGas) 
     }
     #[cfg(not(feature = "telemetry"))]
     let _ = schedule;
+}
+/// Gas of one controller record write: [`BASE_ACCOUNT_CONTROLLER_RECORD`] plus
+/// [`PER_BYTE_ACCOUNT_CONTROLLER_RECORD`] per byte of `controller`'s canonical Norito
+/// encoding (`specs/account_id_commitment.md` section 7.1, writes 2 to 4).
+#[must_use]
+pub(crate) fn account_controller_record_gas(controller: &AccountController) -> u64 {
+    let encoded_len = u64::try_from(controller.encode().len()).unwrap_or(u64::MAX);
+    BASE_ACCOUNT_CONTROLLER_RECORD
+        .saturating_add(PER_BYTE_ACCOUNT_CONTROLLER_RECORD.saturating_mul(encoded_len))
 }
 /// Deterministic cost for storing a sealed transaction commitment.
 #[must_use]
@@ -512,9 +536,15 @@ fn meter_instruction_without_proof_attachment(
     if let Some(reg) = any.downcast_ref::<dm_isi::register::RegisterBox>() {
         return match reg {
             dm_isi::register::RegisterBox::Peer(_) => BASE_REGISTER + 20,
-            dm_isi::register::RegisterBox::Account(_) => {
-                BASE_REGISTER.saturating_add(KAIGI_RECORD_READ_ESCROW)
-            }
+            // Write 2: the controller the registration reveals, from its payload.
+            dm_isi::register::RegisterBox::Account(register) => BASE_REGISTER
+                .saturating_add(KAIGI_RECORD_READ_ESCROW)
+                .saturating_add(
+                    register
+                        .object
+                        .controller()
+                        .map_or(0, account_controller_record_gas),
+                ),
             dm_isi::register::RegisterBox::Domain(register) => {
                 let allowlist_bytes = register
                     .object
@@ -613,13 +643,18 @@ fn meter_instruction_without_proof_attachment(
     // Account controller and primary-alias lifecycle instructions can validate one retained,
     // indexed Kaigi metadata value before rejecting a rekey or relay-home move. Reserve that
     // bounded read even when a particular execution does not need it; metering must remain
-    // independent of world state.
+    // independent of world state. `ReplaceAccountController` carries its new controller, so
+    // its record write (write 4) is instruction gas; the other rekeys compute the controller
+    // from State and pay its record write as a transaction-level charge (open item 21).
+    if let Some(replace) = any.downcast_ref::<dm_isi::account_recovery::ReplaceAccountController>()
+    {
+        return BASE_CUSTOM
+            .saturating_add(KAIGI_RECORD_READ_ESCROW)
+            .saturating_add(account_controller_record_gas(&replace.new_controller));
+    }
     if any.downcast_ref::<dm_isi::AddSignatory>().is_some()
         || any.downcast_ref::<dm_isi::RemoveSignatory>().is_some()
         || any.downcast_ref::<dm_isi::SetAccountQuorum>().is_some()
-        || any
-            .downcast_ref::<dm_isi::account_recovery::ReplaceAccountController>()
-            .is_some()
         || any
             .downcast_ref::<dm_isi::account_recovery::FinalizeAccountRecovery>()
             .is_some()
@@ -880,6 +915,67 @@ where
 mod tests {
     use super::*;
     use iroha_model_base::domain::DomainId;
+
+    #[test]
+    fn account_controller_record_gas_is_base_plus_canonical_bytes() {
+        let key = iroha_crypto::KeyPair::random().public_key().clone();
+        let controller = AccountController::single(key);
+        let len = u64::try_from(controller.encode().len()).expect("length fits");
+        assert_eq!(BASE_ACCOUNT_CONTROLLER_RECORD, BASE_SET_KV);
+        assert_eq!(
+            account_controller_record_gas(&controller),
+            BASE_ACCOUNT_CONTROLLER_RECORD + PER_BYTE_ACCOUNT_CONTROLLER_RECORD * len
+        );
+    }
+
+    #[test]
+    fn register_account_meters_the_revealed_controller_record() {
+        let key = iroha_crypto::KeyPair::random().public_key().clone();
+        let controller = AccountController::single(key);
+        let bare = iroha_data_model::account::NewAccount::new(controller.account_id());
+        let revealed = bare.clone().with_controller(Some(controller.clone()));
+        let bare_gas = meter_instruction(
+            &dm_isi::register::Register::account(bare).into(),
+            &DEFAULT_ZK_GAS,
+        )
+        .expect("meter bare registration");
+        let revealed_gas = meter_instruction(
+            &dm_isi::register::Register::account(revealed).into(),
+            &DEFAULT_ZK_GAS,
+        )
+        .expect("meter revealing registration");
+        assert_eq!(bare_gas, BASE_REGISTER + KAIGI_RECORD_READ_ESCROW);
+        assert_eq!(
+            revealed_gas,
+            bare_gas + account_controller_record_gas(&controller)
+        );
+    }
+
+    #[test]
+    fn replace_account_controller_meters_its_payload_record_and_signatory_rekeys_do_not() {
+        let old = iroha_crypto::KeyPair::random().public_key().clone();
+        let new = iroha_crypto::KeyPair::random().public_key().clone();
+        let account = iroha_data_model::account::AccountId::new(old.clone());
+        let controller = AccountController::single(new.clone());
+        let replace: InstructionBox = dm_isi::account_recovery::ReplaceAccountController {
+            account: account.clone(),
+            new_controller: controller.clone(),
+        }
+        .into();
+        assert_eq!(
+            meter_instruction(&replace, &DEFAULT_ZK_GAS).expect("meter replace"),
+            BASE_CUSTOM + KAIGI_RECORD_READ_ESCROW + account_controller_record_gas(&controller)
+        );
+        let add: InstructionBox = dm_isi::AddSignatory {
+            account,
+            signatory: new,
+        }
+        .into();
+        assert_eq!(
+            meter_instruction(&add, &DEFAULT_ZK_GAS).expect("meter add signatory"),
+            BASE_CUSTOM + KAIGI_RECORD_READ_ESCROW
+        );
+    }
 
     #[test]
     fn two_schedules_meter_independently_in_one_process() {
@@ -2243,10 +2339,6 @@ mod tests {
                 account.clone(),
                 NonZeroU16::new(1).expect("nonzero quorum"),
             )),
-            InstructionBox::from(ReplaceAccountController {
-                account: account.clone(),
-                new_controller: replacement.controller().clone(),
-            }),
             InstructionBox::from(FinalizeAccountRecovery {
                 request_generation: std::num::NonZeroU64::MIN,
                 alias: AccountAlias::domainless(
@@ -2267,6 +2359,18 @@ mod tests {
                 expected
             );
         }
+        // `ReplaceAccountController` carries its new controller, so its record write is
+        // instruction gas on top of the same base (write 4, open item 21).
+        let replace: InstructionBox = ReplaceAccountController {
+            account: account.clone(),
+            new_controller: replacement.controller().clone(),
+        }
+        .into();
+        assert_eq!(
+            meter_instruction(&replace, &DEFAULT_ZK_GAS)
+                .expect("gas attempt must complete in this fixture"),
+            expected.saturating_add(account_controller_record_gas(replacement.controller()))
+        );
 
         let unregister_account: InstructionBox = Unregister::account(account).into();
         assert_eq!(

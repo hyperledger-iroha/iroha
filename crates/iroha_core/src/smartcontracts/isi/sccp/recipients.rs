@@ -9,21 +9,32 @@
 //! is registered with the effect and fee classification of `Register<Account>`, and settlement
 //! then prechecks the release movement itself ([`escrow::precheck_release`]), holding the
 //! record when the movement refuses the credit now.
+//!
+//! A refund's sender differs in one case (`specs/sccp.md` §4.16): an absent multisig sender is
+//! re-registered from the controller record it kept (`specs/account_id_commitment.md` §7.1),
+//! where an inbound multisig recipient, which reveals no policy, bounces
+//! ([`classify_refund_sender`], [`ensure_refund_sender_registered`]).
 
 use super::{Error, escrow};
 use crate::execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error};
 use crate::{
     smartcontracts::{
         Execute,
-        isi::domain::isi::{ensure_account_controller_policy, precheck_register_account},
+        isi::{
+            account_admission::ensure_clear_curve_admitted,
+            domain::isi::{RegistrationRecordGas, precheck_register_account, register_account},
+        },
     },
     state::{StateTransaction, WorldReadOnly},
 };
 use iroha_data_model::{
     Registrable,
-    account::{Account, AccountAddress, AccountAddressError, AccountId},
+    account::{
+        Account, AccountAddress, AccountAddressError, AccountClass, AccountController, AccountId,
+        NewAccount,
+    },
     bridge::SccpNetworkV1,
-    isi::Register,
+    isi::{Register, error::AccountAdmissionError},
     sccp::events::{SccpBounceReasonV1, SccpEvent, SccpRecipientRegisteredV1},
 };
 
@@ -120,6 +131,45 @@ pub fn classify_account(
     state_transaction: &StateTransaction<'_, '_>,
     account: AccountId,
 ) -> Result<SccpRecipientClassV1, Error> {
+    classify(state_transaction, account, None)
+}
+
+/// Classify the sender `account` of a voided outbound message as the recipient of its refund
+/// (`specs/sccp.md` §4.16) as [`classify_account`] does, except that an absent multisig sender
+/// is checked as the registration of the controller record it kept
+/// (`specs/account_id_commitment.md` §7.1): the binding, validation, algorithm and
+/// implementation checks of a multisig registration. A member algorithm the committed policy
+/// no longer admits is `InadmissibleController`, as for a single-key sender; an algorithm
+/// this build does not implement defers.
+///
+/// # Errors
+/// Returns a missing original policy owner, or the deferral of an unimplemented algorithm.
+pub fn classify_refund_sender(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: AccountId,
+) -> Result<SccpRecipientClassV1, Error> {
+    let record = kept_multisig_record(state_transaction, &account);
+    classify(state_transaction, account, record.as_ref())
+}
+
+/// The controller record an absent multisig `account` kept, which re-registers it as a refund
+/// sender; `None` for a registered account or another class.
+fn kept_multisig_record(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Option<AccountController> {
+    let world = &*state_transaction.world;
+    (account.class() == AccountClass::Multisig && world.account(account).is_err())
+        .then(|| world.account_controller(account).cloned())
+        .flatten()
+}
+
+/// [`classify_account`], registering an absent `account` with `controller` when one is given.
+fn classify(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: AccountId,
+    controller: Option<&AccountController>,
+) -> Result<SccpRecipientClassV1, Error> {
     let policy = state_transaction
         .crypto_admission_policy()
         .map_err(|message| Error::InvariantViolation(message.into()))?;
@@ -127,21 +177,34 @@ pub fn classify_account(
     let registered = world.account(&account).is_ok();
     let reason = if escrow::is_escrow(world, &account) {
         Some(SccpBounceReasonV1::EscrowRecipient)
-    } else if ensure_account_controller_policy(world, &account, policy).is_err() {
-        // TODO(account-id cutover): a multisig or protocol recipient has no controller record,
-        // so this classifies it `InadmissibleController` from then on; replace it in the same
-        // change with the section 7.3 recipient rule (`specs/account_id_commitment.md`).
+    } else if account.class() == AccountClass::SingleKey
+        && ensure_clear_curve_admitted(&account, policy).is_err()
+    {
+        // `specs/account_id_commitment.md` section 7.3: a single-key recipient passes the
+        // clear-curve check; a registered multisig or protocol recipient is creditable
+        // without a controller check, and an unregistered one is refused by the
+        // registration precheck below. No record is read.
         Some(SccpBounceReasonV1::InadmissibleController)
-    } else if !registered
-        && precheck_register_account(
+    } else if registered {
+        None
+    } else {
+        match precheck_register_account(
             state_transaction,
             &Account::new(account.clone()).build(&account),
-        )
-        .is_err()
-    {
-        Some(SccpBounceReasonV1::UnregistrableRecipient)
-    } else {
-        None
+            controller,
+        ) {
+            Ok(()) => None,
+            // Only a refund sender's kept record reaches the revealed-controller checks.
+            Err(error) if controller.is_some() && state_transaction.is_execution_deferred() => {
+                return Err(error);
+            }
+            Err(Error::AccountAdmission(AccountAdmissionError::AlgorithmNotAllowed(_)))
+                if controller.is_some() =>
+            {
+                Some(SccpBounceReasonV1::InadmissibleController)
+            }
+            Err(_) => Some(SccpBounceReasonV1::UnregistrableRecipient),
+        }
     };
     Ok(match reason {
         Some(reason) => SccpRecipientClassV1::Uncreditable { account, reason },
@@ -171,6 +234,34 @@ pub fn ensure_registered(
         return Ok(false);
     }
     Register::account(Account::new(account.clone())).execute(account, state_transaction)?;
+    Ok(true)
+}
+
+/// Register the absent refund `sender` if it does not exist (`specs/sccp.md` §4.16),
+/// returning whether it was registered now: a multisig sender from the controller record it
+/// kept, as `Register<Account>` with that controller executed by the sender itself, and every
+/// other sender as [`ensure_registered`].
+///
+/// The multisig registration runs every check of a multisig registration, writes no record
+/// (the identical one exists) and charges no record gas, implicit-creation fee or creation
+/// count ([`RegistrationRecordGas::SccpRefund`]): the SCCP rule, not a user, authorizes it.
+///
+/// # Errors
+///
+/// Propagates the rejection of the registration.
+pub fn ensure_refund_sender_registered(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    sender: &AccountId,
+) -> Result<bool, Error> {
+    let Some(record) = kept_multisig_record(state_transaction, sender) else {
+        return ensure_registered(state_transaction, sender);
+    };
+    register_account(
+        &Register::account(NewAccount::with_revealed_controller(record)),
+        sender,
+        state_transaction,
+        RegistrationRecordGas::SccpRefund,
+    )?;
     Ok(true)
 }
 
@@ -300,7 +391,7 @@ mod tests {
         let retired = authority(3);
         retire(&mut stx, &retired);
         let built = Account::new(retired.clone()).build(&retired);
-        let precheck = precheck_register_account(&stx, &built).expect_err("retired identity");
+        let precheck = precheck_register_account(&stx, &built, None).expect_err("retired identity");
         let registration = Register::account(Account::new(retired.clone()))
             .execute(&retired, &mut stx)
             .expect_err("Register<Account> runs the same precheck");
@@ -314,10 +405,10 @@ mod tests {
         );
 
         let fresh = authority(4);
-        precheck_register_account(&stx, &Account::new(fresh.clone()).build(&fresh))
+        precheck_register_account(&stx, &Account::new(fresh.clone()).build(&fresh), None)
             .expect("a fresh identity registers");
         ensure_registered(&mut stx, &fresh).expect("register");
-        precheck_register_account(&stx, &Account::new(fresh.clone()).build(&fresh))
+        precheck_register_account(&stx, &Account::new(fresh.clone()).build(&fresh), None)
             .expect_err("an existing account is a repetition");
     }
 
@@ -360,7 +451,8 @@ mod tests {
                 reason: SccpBounceReasonV1::InadmissibleController
             }
         );
-        // A multisig recipient is judged by its controller's members.
+        // An unregistered multisig recipient cannot be registered without its policy,
+        // whatever its members' algorithms (`specs/account_id_commitment.md` section 7.3).
         let member = |seed: u8, algorithm: iroha_crypto::Algorithm| {
             let pair =
                 iroha_crypto::KeyPair::try_from_seed(vec![seed; 32], algorithm).expect("seed");
@@ -380,20 +472,17 @@ mod tests {
             classify_account(&stx, mixed.clone()).unwrap(),
             SccpRecipientClassV1::Uncreditable {
                 account: mixed,
-                reason: SccpBounceReasonV1::InadmissibleController
+                reason: SccpBounceReasonV1::UnregistrableRecipient
             }
         );
-        assert!(!matches!(
-            classify_account(
-                &stx,
-                multisig(vec![member(5, iroha_crypto::Algorithm::Ed25519)])
-            )
-            .unwrap(),
+        let allowed = multisig(vec![member(5, iroha_crypto::Algorithm::Ed25519)]);
+        assert_eq!(
+            classify_account(&stx, allowed.clone()).unwrap(),
             SccpRecipientClassV1::Uncreditable {
-                reason: SccpBounceReasonV1::InadmissibleController,
-                ..
+                account: allowed,
+                reason: SccpBounceReasonV1::UnregistrableRecipient
             }
-        ));
+        );
     }
 
     #[test]

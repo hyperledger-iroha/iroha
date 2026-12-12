@@ -20,6 +20,8 @@ use thiserror::Error;
 #[cfg(test)]
 mod borrowed_validation_tests;
 mod canonical_decode;
+#[cfg(test)]
+mod policy_bound_tests;
 /// Controller responsible for authorising account actions.
 #[derive(
     Clone,
@@ -175,6 +177,94 @@ impl fmt::Display for AccountController {
         }
     }
 }
+/// Largest canonical Norito payload of a multisig policy, in bytes (spec section 7.1).
+///
+/// It bounds every policy value and every stored controller record, and Torii's
+/// canonical-request witness policy, so every stored policy can be carried with
+/// a bundle of all its members' signatures in a transaction under every admitted
+/// `max_tx_bytes` and in a canonical-request witness. It measures
+/// [`MultisigPolicy::canonical_encoded_len`]: the policy's payload under the
+/// default encode flags, without its own length prefix. It is fixed, never
+/// derived from the `max_tx_bytes` in force, so a later parameter change cannot
+/// strand a record that was valid when written.
+pub const MULTISIG_POLICY_MAX_ENCODED_BYTES_V1: usize = 262_144;
+
+/// Canonical payload length of a policy whose member keys have these payload
+/// lengths (`PublicKey::to_bytes`, without the algorithm tag), under the
+/// default encode flags, saturating at `usize::MAX`.
+///
+/// The layout is the derived codec's: framed `version`, framed `threshold` and
+/// the framed member sequence; a member is its framed `PublicKey` (a byte
+/// sequence of the algorithm tag and the payload) and its framed `weight`. The
+/// sum reads lengths only, so no key is encoded, compared or decoded.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PolicyEncodedLen {
+    count: usize,
+    members: usize,
+}
+impl PolicyEncodedLen {
+    fn framed(len: usize) -> usize {
+        len.saturating_add(norito::core::len_prefix_len_with_flags(
+            len,
+            norito::core::default_encode_flags(),
+        ))
+    }
+    /// Add one member whose key payload is `payload` bytes long.
+    pub(crate) fn add(&mut self, payload: usize) {
+        let flags = norito::core::default_encode_flags();
+        let tagged = payload.saturating_add(1);
+        let key = norito::core::seq_len_prefix_len_with_flags(tagged, flags)
+            .saturating_add(tagged.saturating_mul(Self::framed(1)));
+        let member = Self::framed(key).saturating_add(Self::framed(2));
+        self.members = self.members.saturating_add(Self::framed(member));
+        self.count = self.count.saturating_add(1);
+    }
+    /// The policy's canonical payload length with the members added so far.
+    pub(crate) fn total(self) -> usize {
+        let sequence = norito::core::seq_len_prefix_len_with_flags(
+            self.count,
+            norito::core::default_encode_flags(),
+        )
+        .saturating_add(self.members);
+        Self::framed(1)
+            .saturating_add(Self::framed(2))
+            .saturating_add(Self::framed(sequence))
+    }
+}
+/// [`PolicyEncodedLen`] of members with these key payload lengths.
+pub(crate) fn policy_encoded_len(key_payload_lens: impl IntoIterator<Item = usize>) -> usize {
+    let mut len = PolicyEncodedLen::default();
+    key_payload_lens
+        .into_iter()
+        .for_each(|payload| len.add(payload));
+    len.total()
+}
+/// Whether the active decode uses the default layout, in which a policy
+/// frame's extent is its canonical length.
+pub(crate) fn default_layout_active() -> bool {
+    let flags = norito::core::default_encode_flags();
+    norito::core::effective_decode_flags().unwrap_or(flags) == flags
+}
+
+fn member_payload_len(key: &PublicKey) -> usize {
+    // A key that cannot expose its payload is refused by the member checks that
+    // follow the size check; it adds no length here.
+    key.borrowed_parts().map_or(0, |(_, payload)| payload.len())
+}
+/// Version, member count and canonical size of a constructed policy, in that
+/// order; returns the size. It is summed only once the count is admitted, from
+/// key lengths.
+fn check_constructed_shape<'a>(
+    version: u8,
+    keys: impl ExactSizeIterator<Item = &'a PublicKey>,
+) -> Result<usize, MultisigPolicyError> {
+    let count = keys.len();
+    CanonicalPolicyValidation::shape(version, count, 0)?;
+    let encoded_bytes = policy_encoded_len(keys.map(member_payload_len));
+    CanonicalPolicyValidation::shape(version, count, encoded_bytes)?;
+    Ok(encoded_bytes)
+}
+
 /// Multisignature authorisation policy.
 #[derive(
     Clone,
@@ -185,14 +275,14 @@ impl fmt::Display for AccountController {
     Ord,
     Hash,
     Encode,
-    Decode,
     IntoSchema,
     crate :: DeriveJsonSerialize,
 )]
 #[norito(no_fast_from_json)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::account::controller::MultisigPolicy")]
-#[norito(validate = "canonical_decode::validate_policy")]
+// The binary decoder is `canonical_decode`'s: it refuses an over-bound policy
+// from its frame before any member key is read, then validates the value.
 pub struct MultisigPolicy {
     version: u8,
     threshold: u16,
@@ -217,6 +307,11 @@ impl MultisigPolicy {
     /// Returns [`MultisigPolicyError`] if the supplied configuration is invalid.
     pub fn new(threshold: u16, members: Vec<MultisigMember>) -> Result<Self, MultisigPolicyError> {
         let mut members = members;
+        // The size is refused before the members are sorted, which compares keys.
+        check_constructed_shape(
+            Self::CURRENT_VERSION,
+            members.iter().map(MultisigMember::public_key),
+        )?;
         for member in &members {
             policy_key(member.public_key())?;
         }
@@ -270,15 +365,20 @@ impl MultisigPolicy {
     }
     /// Validate borrowed serialized members without cloning keys or normalizing their order.
     ///
+    /// The members are read twice: once for the policy's canonical length, from
+    /// key lengths only, and once for the member checks.
+    ///
     /// # Errors
-    /// Preserves the serialized constructor's version, count, threshold, key,
-    /// weight and complete-key ordering failures before any ownership transfer.
+    /// Preserves the serialized constructor's version, count, size, threshold,
+    /// key, weight and complete-key ordering failures before any ownership transfer.
     pub(crate) fn validate_canonical_members<'a>(
         version: u8,
         threshold: u16,
-        members: impl ExactSizeIterator<Item = (&'a PublicKey, u16)>,
+        members: impl ExactSizeIterator<Item = (&'a PublicKey, u16)> + Clone,
     ) -> Result<(), MultisigPolicyError> {
-        let mut validation = CanonicalPolicyValidation::new(version, threshold, members.len())?;
+        let encoded_bytes = check_constructed_shape(version, members.clone().map(|(key, _)| key))?;
+        let mut validation =
+            CanonicalPolicyValidation::new(version, threshold, members.len(), encoded_bytes)?;
         let mut previous: Option<(&'static str, &'a [u8])> = None;
         for (key, weight) in members {
             validation.member(weight, || {
@@ -295,6 +395,17 @@ impl MultisigPolicy {
     pub fn version(&self) -> u8 {
         self.version
     }
+    /// Length of the policy's canonical Norito payload under the default
+    /// encode flags, computed from its key lengths without encoding: the
+    /// quantity [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`] bounds.
+    #[must_use]
+    pub fn canonical_encoded_len(&self) -> usize {
+        policy_encoded_len(
+            self.members
+                .iter()
+                .map(|member| member_payload_len(member.public_key())),
+        )
+    }
     /// Number of approval weight required.
     #[must_use]
     pub fn threshold(&self) -> u16 {
@@ -306,7 +417,15 @@ impl MultisigPolicy {
         &self.members
     }
     /// Index of `signer` in the canonical member vector, if it is a member.
-    pub(crate) fn member_index(&self, signer: &PublicKey) -> Option<usize> {
+    ///
+    /// A binary search in the canonical member order, the one definition of
+    /// that order every reader uses.
+    ///
+    /// # Panics
+    /// Never for a constructed or decoded policy: every member key was
+    /// validated when the policy was built.
+    #[must_use]
+    pub fn member_index(&self, signer: &PublicKey) -> Option<usize> {
         let key = policy_key(signer).ok()?;
         self.members
             .binary_search_by(|member| {
@@ -542,6 +661,14 @@ pub enum MultisigPolicyError {
     /// Member count exceeds the canonical address's u16 capacity.
     #[error("multisig policy has too many members: {0}")]
     TooManyMembers(usize),
+    /// The policy's canonical payload exceeds [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`].
+    #[error("multisig policy encodes to {encoded_bytes} bytes, over the {max_bytes}-byte bound")]
+    PolicyTooLarge {
+        /// Canonical payload length of the policy.
+        encoded_bytes: usize,
+        /// [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`].
+        max_bytes: usize,
+    },
     /// Serialized members are not in canonical complete-key order.
     #[error("multisig members are not in canonical key order")]
     NonCanonicalMemberOrder,
@@ -645,11 +772,14 @@ pub(crate) struct CanonicalPolicyValidation {
     total_weight: u32,
 }
 impl CanonicalPolicyValidation {
-    pub(crate) fn new(
+    /// The checks that need no member key, in order: version, member count and
+    /// the canonical size (`encoded_bytes`: a decoder's frame extent, or the
+    /// sum of [`policy_encoded_len`] for a constructed policy).
+    pub(crate) fn shape(
         version: u8,
-        threshold: u16,
         count: usize,
-    ) -> Result<Self, MultisigPolicyError> {
+        encoded_bytes: usize,
+    ) -> Result<(), MultisigPolicyError> {
         if version != MultisigPolicy::CURRENT_VERSION {
             return Err(MultisigPolicyError::UnsupportedVersion(version));
         }
@@ -659,6 +789,21 @@ impl CanonicalPolicyValidation {
         if count > usize::from(u16::MAX) {
             return Err(MultisigPolicyError::TooManyMembers(count));
         }
+        if encoded_bytes > MULTISIG_POLICY_MAX_ENCODED_BYTES_V1 {
+            return Err(MultisigPolicyError::PolicyTooLarge {
+                encoded_bytes,
+                max_bytes: MULTISIG_POLICY_MAX_ENCODED_BYTES_V1,
+            });
+        }
+        Ok(())
+    }
+    pub(crate) fn new(
+        version: u8,
+        threshold: u16,
+        count: usize,
+        encoded_bytes: usize,
+    ) -> Result<Self, MultisigPolicyError> {
+        Self::shape(version, count, encoded_bytes)?;
         if threshold == 0 {
             return Err(MultisigPolicyError::ZeroThreshold);
         }

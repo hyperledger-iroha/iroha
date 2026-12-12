@@ -41,7 +41,7 @@ use integration_tests::{
 use iroha::{
     crypto::{Algorithm, KeyPair, PrivateKey, PublicKey},
     data_model::{
-        account::{Account, MultisigMember, MultisigPolicy},
+        account::{Account, AccountController, MultisigMember, MultisigPolicy},
         block::{consensus::SumeragiRootScope, decode_framed_signed_block},
         crypto_admission_policy::CryptoAdmissionPolicyV1,
         isi::{InstructionBox, Register, SetParameter, Transfer},
@@ -559,10 +559,12 @@ fn register_single(peer: &NetworkPeer, key: &PublicKey) -> Result<()> {
     if account_exists(peer, &account)? {
         return Ok(());
     }
-    // TODO(account-id cutover, series step 4): register with the controller record,
-    // `Account::new(id).with_controller(AccountController::Single(key))`.
+    // The registration reveals the key, so the controller record exists before the
+    // account first signs (`specs/account_id_commitment.md` section 7.3).
+    let account =
+        Account::new(account).with_controller(Some(AccountController::single(key.clone())));
     peer.client()
-        .submit(Register::account(Account::new(account)), intent())
+        .submit(Register::account(account), intent())
         .wrap_err("register the single-key account")?;
     Ok(())
 }
@@ -577,15 +579,13 @@ fn register(network: &Network, subject: &Subject) -> Result<()> {
             for member in policy.members() {
                 register_single(peer, member.public_key())?;
             }
-            let spec = MultisigSpec::from_policy(
+            let spec = MultisigSpec::new(
                 policy.clone(),
                 NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("non-zero TTL"),
-            )
-            .map_err(|error| eyre!("multisig spec: {error:?}"))?;
+            );
             let domain = DomainId::try_new("wonderland", "universal")
                 .map_err(|error| eyre!("home domain: {error:?}"))?;
-            let register = MultisigRegister::from_spec(domain, spec)
-                .map_err(|error| eyre!("multisig registration: {error:?}"))?;
+            let register = MultisigRegister::from_spec(domain, spec);
             ensure!(
                 register.account == subject.account,
                 "the registration names the policy's account"

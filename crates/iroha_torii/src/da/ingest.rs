@@ -1055,7 +1055,7 @@ pub async fn handler_post_da_ingest(
             &verified_principal,
             app.state.network_id_ref(),
             |account| world.accounts().get(account).is_some(),
-            |account| world.account_controller(account).cloned(),
+            || world.account_controller(&request.owner),
             || {
                 persistence::issued_da_commitment(
                     &app.da_ingest.manifest_store_dir,
@@ -3024,28 +3024,20 @@ fn validate_request(
     }
     Ok(())
 }
-/// Whether `signer` is a member of `account`'s controller: the key of a
-/// single-key account (`AccountId::new(signer) == account`) or a member of a
-/// multisig account's policy. A protocol account has no controller.
-fn is_controller_member(account: &AccountId, signer: &iroha_crypto::PublicKey) -> bool {
+/// Check an off-chain principal's authorization signer against the committed
+/// owner record. A single-key owner binds its signer directly.
+fn is_controller_member(
+    account: &AccountId,
+    controller: Option<&iroha_data_model::account::AccountController>,
+    signer: &iroha_crypto::PublicKey,
+) -> bool {
+    use iroha_data_model::account::AccountClass;
     match account.class() {
-        iroha_data_model::account::AccountClass::SingleKey => {
-            account.bind_signer_key(signer).is_ok()
-        }
-        // TODO(account-id cutover): the ID no longer embeds the policy. Section
-        // 6.3 of `specs/account_id_commitment.md` has canonical auth hand the
-        // verified controller to handlers, but an owner authenticated by its
-        // off-chain signing key presents no controller, so the policy source
-        // for that case must be settled before the cutover.
-        iroha_data_model::account::AccountClass::Multisig => {
-            account.multisig_policy().is_some_and(|policy| {
-                policy
-                    .members()
-                    .iter()
-                    .any(|member| member.public_key() == signer)
-            })
-        }
-        iroha_data_model::account::AccountClass::Protocol => false,
+        AccountClass::SingleKey => account.bind_signer_key(signer).is_ok(),
+        AccountClass::Multisig => controller
+            .and_then(iroha_data_model::account::AccountController::multisig_policy)
+            .is_some_and(|policy| policy.member_index(signer).is_some()),
+        AccountClass::Protocol => false,
     }
 }
 /// Proof that [`verify_da_ingest_witnesses`] accepted a request's own witnesses, carrying the
@@ -3135,12 +3127,12 @@ const INVALID_DA_PIN_SCOPE: &str = "DA pin-scope signatures are invalid or non-c
 /// against the owner's controller as Core judges it (`owner_registered`, `owner_controller`),
 /// then its own signatures. Every refusal here is completed (4xx); only a missing verifier
 /// answers 503.
-fn authenticate_da_ingest_request(
+fn authenticate_da_ingest_request<'record>(
     request: &DaIngestRequest,
     principal: &crate::app_auth::VerifiedCanonicalRequest,
     expected_network_id: &NetworkId,
     owner_registered: impl Fn(&AccountId) -> bool,
-    owner_controller: impl Fn(&AccountId) -> Option<iroha_data_model::account::AccountController>,
+    owner_controller: impl FnOnce() -> Option<&'record iroha_data_model::account::AccountController>,
     issued: impl FnOnce() -> Option<DaCommitmentRecord>,
 ) -> Result<AuthenticatedDaIngest, (StatusCode, &'static str)> {
     if &request.network_id != expected_network_id {
@@ -3159,6 +3151,14 @@ fn authenticate_da_ingest_request(
     // signing key authenticated this request with that key, which is never a controller member
     // and never signs a DA authorization, so its witness is the request's own controller
     // signatures instead of the authenticated signers.
+    // Both witness sets use the same record. Neither the principal nor the request
+    // can supply a policy missing from the committed World (sections 6.3 and 7.1).
+    let controller = match request.owner.class() {
+        iroha_data_model::account::AccountClass::Multisig => owner_controller().filter(|record| {
+            record.multisig_policy().is_some() && request.owner.is_bound_to(record)
+        }),
+        _ => None,
+    };
     let signing_key_principal = principal.offchain_signing_key;
     let mut account_witness: Vec<&iroha_crypto::PublicKey> = if signing_key_principal {
         request
@@ -3171,7 +3171,7 @@ fn authenticate_da_ingest_request(
     };
     let signer_is_authorized = |signer: &iroha_crypto::PublicKey| {
         if signing_key_principal {
-            is_controller_member(&principal.account, signer)
+            is_controller_member(&principal.account, controller, signer)
         } else {
             account_witness.contains(&signer)
         }
@@ -3213,7 +3213,7 @@ fn authenticate_da_ingest_request(
         (!request.pin_scope_signatures.is_empty())
             .then_some(request.pin_scope_signatures.as_slice()),
         owner_registered,
-        owner_controller,
+        |_| controller.cloned(),
     )
     .map_err(|refusal| {
         (

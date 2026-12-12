@@ -31,44 +31,13 @@ fn register_multisig_account(
     spec: &MultisigSpec,
     label: &str,
 ) -> AccountId {
-    let multisig_key = checked_keypair();
-    let multisig_id = new_account_id(&multisig_key);
-    let mut metadata = Metadata::default();
-    metadata.insert(spec_key(), Json::new(spec.clone()));
-    metadata.insert(
-        (*MULTISIG_HOME_DOMAIN_KEY).clone(),
-        Json::new(Some(domain_id.clone())),
-    );
-    Register::account(
-        iroha_data_model::account::NewAccount::new(multisig_id.clone()).with_metadata(metadata),
-    )
-    .execute(owner_id, state_transaction)
-    .expect(label);
-    let updated_account =
-        rekey_multisig_account(state_transaction, &multisig_id, Some(domain_id), spec)
-            .expect("rekey multisig account");
-    persist_multisig_account_state(
-        state_transaction,
-        None,
-        &MultisigAccountState::new(updated_account.clone(), domain_id.clone(), spec.clone()),
-    )
-    .expect("persist multisig account state");
-    materialize_missing_signatory_accounts(
-        state_transaction,
-        Some(domain_id),
-        &updated_account,
-        spec,
-    )
-    .expect("materialize signatory accounts");
-    configure_roles(
-        state_transaction,
-        owner_id,
-        Some(domain_id),
-        &updated_account,
-        spec,
-    )
-    .expect("configure multisig roles");
-    updated_account
+    // Registration names the ID the policy commits to (`specs/account_id_commitment.md`
+    // section 7.3); it records the policy, stores the native state, materializes the
+    // signatories and grants their roles.
+    let register = MultisigRegister::from_spec(domain_id.clone(), spec.clone());
+    let account = register.account.clone();
+    execute_register(state_transaction, owner_id, register).expect(label);
+    account
 }
 fn install_trigger_contract(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -396,15 +365,11 @@ fn initial_executor_runs_multisig_flow() {
     let signer2 = checked_keypair();
     let signer1_id = new_account_id(&signer1);
     let signer2_id = new_account_id(&signer2);
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-        quorum: NonZeroU16::new(2).unwrap(),
-        transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    };
-    let multisig_account_key = checked_keypair();
-    let multisig_id = new_account_id(&multisig_account_key);
-    let register =
-        MultisigRegister::with_account(multisig_id.clone(), domain_id.clone(), spec.clone());
+    let spec = spec(
+        BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
+        2,
+    );
+    let register = MultisigRegister::from_spec(domain_id.clone(), spec.clone());
     let instruction: InstructionBox = register.into();
     let mut config = crate::sumeragi::test_chain::TestChainConfig::new(
         World::with(
@@ -475,8 +440,7 @@ fn initial_executor_runs_multisig_flow() {
     executor
         .execute_instruction(&mut state_transaction, &signer1_id, &instruction)
         .expect("multisig register");
-    let policy = multisig_policy_from_spec(&spec).expect("policy");
-    let expected_id = AccountId::new_multisig(policy);
+    let expected_id = spec.account_id();
     state_transaction
         .world
         .account(&expected_id)
@@ -489,38 +453,18 @@ fn initial_executor_runs_multisig_flow() {
             .is_some(),
         "multisig account state must be stored on registration"
     );
-    assert!(
-        matches!(
-            state_transaction.world.account(&multisig_id),
-            Err(FindError::Account(_))
-        ),
-        "initial controller id should be rekeyed"
+    assert_eq!(
+        state_transaction.world.account_controller(&expected_id),
+        Some(&AccountController::multisig(spec.policy().clone())),
+        "registration records the policy under the ID it commits to"
     );
+    // The record supplies the policy and the native state the TTL.
     let stored_spec = multisig_spec(&state_transaction, &expected_id).expect("spec must decode");
     assert_eq!(
-        stored_spec.quorum, spec.quorum,
-        "spec quorum must roundtrip through metadata"
+        stored_spec, spec,
+        "the stored policy and TTL are the registered ones"
     );
-    assert_eq!(
-        stored_spec.transaction_ttl_ms, spec.transaction_ttl_ms,
-        "spec ttl must roundtrip through metadata"
-    );
-    assert_eq!(
-        stored_spec.signatories.len(),
-        spec.signatories.len(),
-        "stored spec must preserve signatory cardinality"
-    );
-    for (expected_signatory, expected_weight) in &spec.signatories {
-        let actual_weight = stored_spec
-            .signatories
-            .iter()
-            .find_map(|(stored_signatory, stored_weight)| {
-                (stored_signatory.subject_id() == expected_signatory.subject_id())
-                    .then_some(*stored_weight)
-            })
-            .expect("stored spec must include expected signatory subject");
-        assert_eq!(actual_weight, *expected_weight);
-    }
+    assert_eq!(stored_spec.member_accounts(), spec.member_accounts());
     drop(state_transaction);
     block
         .require_original_execution_recorder()

@@ -4731,10 +4731,14 @@ pub(crate) mod tests {
             ],
         )
         .expect("policy");
-        let admin_id = AccountId::new_multisig(policy);
-        Register::account(Account::new(admin_id.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register multisig admin");
+        let admin_id = AccountId::new_multisig(policy.clone());
+        // A multisig registration reveals its policy (`specs/account_id_commitment.md`
+        // section 7.3).
+        Register::account(Account::new(admin_id.clone()).with_controller(Some(
+            iroha_data_model::account::AccountController::multisig(policy),
+        )))
+        .execute(&ALICE_ID, &mut stx)
+        .expect("register multisig admin");
         let bls = checked_keypair_with_algorithm(Algorithm::BlsNormal);
         let peer_id = iroha_model_base::peer::PeerId::new(bls.public_key().clone());
         let pop = iroha_crypto::bls_normal_pop_prove(bls.private_key()).expect("pop");

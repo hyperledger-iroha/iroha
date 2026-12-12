@@ -97,6 +97,10 @@ use std::{
 };
 pub(crate) mod attachment_custody;
 mod attachment_direct;
+#[path = "executor_controller_record.rs"]
+mod controller_record;
+#[cfg(test)]
+pub(crate) use controller_record::simulate_for_testing as simulate_controller_record_quote_for_testing;
 mod executable_source;
 #[path = "executor_execution_fee.rs"]
 mod execution_fee;
@@ -4721,6 +4725,33 @@ impl<'a> FeeQuoteSubject<'a> {
         }
     }
 }
+/// Whether the fee quote prices `executable`'s declared gas limit `L` instead of metering
+/// its instructions (`specs/account_id_commitment.md` section 7.1, open item 21): contract
+/// code (`ContractCall`, `Ivm`, `IvmProved`, a `Batch` with a contract call) and, under
+/// `selection`, the generic carrier's original candidate (`generic_carrier::fee_bound`).
+/// Exactly these executables run nested work whose record writes the quote cannot simulate,
+/// so the fee meter bounds their recorded work and instruction-level record gas together by
+/// `L` (`StateTransaction::begin_execution_fee_meter`) and the quote adds no simulated
+/// record write (`controller_record::quoted_controller_record_gas`).
+///
+/// # Errors
+///
+/// The release catalog cannot be read.
+pub(crate) fn prices_declared_gas_limit(
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    executable: &Executable,
+) -> Result<bool, crate::runtime::CatalogError> {
+    Ok(match executable {
+        Executable::Instructions(_) => {
+            crate::runtime::generic_carriers::admission::original_candidate(selection, executable)?
+                .is_some()
+        }
+        Executable::Batch(items) => items
+            .iter()
+            .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_))),
+        Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => true,
+    })
+}
 fn fee_bound_for_admission_payload(
     subject: FeeQuoteSubject<'_>,
     zk_gas: &ConfidentialGas,
@@ -4982,6 +5013,12 @@ fn evaluate_nexus_fee_admission_payload(
     }
     let (tx_bytes_len, instruction_count, gas_used) =
         generic_carrier::fee_bound(world, subject, zk_gas)?;
+    // Transaction-level record gas (`specs/account_id_commitment.md` section 7.1, open
+    // item 21) joins the charged gas, so the quote bounds it too.
+    let record_gas =
+        controller_record::quoted_controller_record_gas(world, subject, observation_time_ms)
+            .map_err(|error| NexusFeeAdmissionError::ConfigInvalid(error.to_string()))?;
+    let gas_used = gas_used.saturating_add(record_gas);
     let mut charges = Vec::with_capacity(2);
     let fee = compute_nexus_fee_amount(captured_fees, tx_bytes_len, instruction_count, gas_used)
         .map_err(validation_fail_to_nexus_fee_admission_error)?;
@@ -5657,13 +5694,13 @@ fn live_batch_overlay_byte_size(instructions: &[InstructionBox]) -> u64 {
 fn live_batch_contract_execution_limit(
     signed_gas_limit: Option<u64>,
     direct_gas_used: u64,
-    block_remaining_at_start: u64,
+    block_remaining: u64,
     accountable_gas_used: u64,
 ) -> u64 {
     signed_gas_limit
         .unwrap_or(u64::MAX)
         .saturating_sub(direct_gas_used)
-        .min(block_remaining_at_start.saturating_sub(accountable_gas_used))
+        .min(block_remaining.saturating_sub(accountable_gas_used))
 }
 fn is_reserved_multisig_role_id(role_id: &RoleId) -> bool {
     const MULTISIG_SIGNATORY_NAMESPACE: &str = "MULTISIG_SIGNATORY";
@@ -5709,6 +5746,17 @@ impl Executor {
             let total = u128::from(used_in_block) + u128::from(gas_used);
             return Err(ValidationFail::NotPermitted(format!(
                 "block gas limit exceeded: {total} > {limit}"
+            )));
+        }
+        // The controller record gas this transaction reserved is a separate component
+        // (`specs/account_id_commitment.md` section 7.1, open item 21); it is zero when
+        // record gas is left out of the block (`CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK`).
+        let record_gas = state_transaction.block_controller_record_gas();
+        if !crate::gas::gas_components_fit_block_limit(limit, [used_in_block, gas_used, record_gas])
+        {
+            let total = u128::from(used_in_block) + u128::from(gas_used) + u128::from(record_gas);
+            return Err(ValidationFail::NotPermitted(format!(
+                "block gas limit exceeded by controller record gas: {total} > {limit}"
             )));
         }
         Ok(())
@@ -5953,6 +6001,10 @@ impl Executor {
         gas_used: u64,
         fee_sponsor: Option<&FeeSponsorProgramId>,
     ) -> Result<(), ValidationFail> {
+        // The open meter's transaction-level controller record gas (section 7.1); a
+        // rejection settlement has taken the meter and passes that gas in `gas_used`.
+        let gas_used =
+            gas_used.saturating_add(state_transaction.execution_fee_controller_record_gas());
         Self::validate_root_fee_policy(state_transaction)?;
         let gas_rate = state_transaction
             .pipeline
@@ -6082,6 +6134,10 @@ impl Executor {
         instruction_count: usize,
         gas_used: u64,
     ) -> Result<(), ValidationFail> {
+        // The open meter's transaction-level controller record gas (section 7.1); a
+        // rejection settlement has taken the meter and passes that gas in `gas_used`.
+        let gas_used =
+            gas_used.saturating_add(state_transaction.execution_fee_controller_record_gas());
         let original_parameters = root_fees::execution_parameters(state_transaction).clone();
         let cfg = root_fees::captured_execution_policy(
             &original_parameters,
@@ -8019,6 +8075,14 @@ impl Executor {
         state_transaction.bind_governance_ballot_entrypoint_v1(governance_ballot_binding);
         state_transaction.bind_kagemusha_load_entrypoint_v1(Some(transaction));
         state_transaction.begin_execution_fee_meter(transaction, tx_bytes_len, fee_exemption)?;
+        // `specs/account_id_commitment.md` section 7.1: the authority's controller record,
+        // read once, after the fee meter opens (write 3 is a transaction-level charge) and
+        // before the effect budget does.
+        controller_record::ensure_authority_controller_record(
+            state_transaction,
+            authority,
+            transaction,
+        )?;
         state_transaction.begin_execution_effect_budget(transaction)?;
         // Multisig participation is signed by individual signatories. Approved
         // inner instructions execute separately under the multisig account.
@@ -8315,13 +8379,8 @@ impl Executor {
                         "missing gas limit in fee payment intent".to_owned(),
                     )
                 })?;
-                let block_remaining = if state_transaction.gas_limit_per_block == 0 {
-                    u64::MAX
-                } else {
-                    state_transaction
-                        .gas_limit_per_block
-                        .saturating_sub(state_transaction.gas_used_in_block_so_far)
-                };
+                // Reserved controller record gas leaves less for work (open item 21).
+                let block_remaining = state_transaction.block_gas_remaining_for_work();
                 let effective_limit = gas_limit.min(block_remaining);
                 let attachment_frame = attachment_custody
                     .as_mut()
@@ -8397,18 +8456,14 @@ impl Executor {
                         "out of gas: used {explicit_gas} > limit {limit}"
                     )));
                 }
-                let block_remaining = if state_transaction.gas_limit_per_block == 0 {
-                    u64::MAX
-                } else {
-                    state_transaction
-                        .gas_limit_per_block
-                        .saturating_sub(state_transaction.gas_used_in_block_so_far)
-                };
+                // Reserved controller record gas leaves less for work (open item 21).
+                let block_remaining = state_transaction.block_gas_remaining_for_work();
                 if explicit_gas > block_remaining {
                     return Err(ValidationFail::NotPermitted(format!(
                         "block gas limit exceeded: {} > {}",
                         state_transaction
                             .gas_used_in_block_so_far
+                            .saturating_add(state_transaction.block_controller_record_gas())
                             .saturating_add(explicit_gas),
                         state_transaction.gas_limit_per_block
                     )));
@@ -8510,12 +8565,8 @@ impl Executor {
                             state_transaction.current_direct_final_promotion_operation_origin =
                                 None;
                             state_transaction.current_direct_musubi_pin_outbox_origin = None;
-                            let remaining = live_batch_contract_execution_limit(
-                                gas_limit,
-                                gas_used,
-                                block_remaining,
-                                state_transaction.last_tx_gas_used,
-                            );
+                            let remaining = state_transaction
+                                .batch_contract_call_gas_limit(gas_limit, gas_used);
                             let root_index = u32::try_from(index).map_err(|_| {
                                 ValidationFail::NotPermitted(
                                     "attachment root index overflow".into(),
@@ -8610,13 +8661,8 @@ impl Executor {
         let gas_limit_md = gas_limit_md.ok_or_else(|| {
             ValidationFail::NotPermitted("missing gas limit in fee payment intent".to_owned())
         })?;
-        let block_remaining = if state_transaction.gas_limit_per_block == 0 {
-            u64::MAX
-        } else {
-            state_transaction
-                .gas_limit_per_block
-                .saturating_sub(state_transaction.gas_used_in_block_so_far)
-        };
+        // Reserved controller record gas leaves less for work (open item 21).
+        let block_remaining = state_transaction.block_gas_remaining_for_work();
         let effective_limit = gas_limit_md.min(block_remaining);
         let admitted = ivm_cache
             .summarize_executable_in_world(&state_transaction.world, bytes.as_ref())

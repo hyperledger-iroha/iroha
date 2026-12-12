@@ -6,7 +6,10 @@
 use iroha_crypto::{MAX_PUBLIC_KEY_PAYLOAD_BYTES, PreparedPublicKeyDecode, PublicKey};
 use norito::core::{self as ncore, DecodeIntoError, Error};
 
-use super::{MultisigMember, MultisigPolicy, controller::CanonicalPolicyValidation};
+use super::{
+    MultisigMember, MultisigPolicy,
+    controller::{CanonicalPolicyValidation, PolicyEncodedLen, default_layout_active},
+};
 
 fn flatten(error: DecodeIntoError<Error>) -> Error {
     match error {
@@ -66,10 +69,15 @@ fn policy(bytes: &[u8]) -> Result<(), Error> {
     let mut offset = 0;
     let version = ncore::framed_field::<u8>(bytes, &mut offset)?.decode_owned()?;
     let threshold = ncore::framed_field::<u16>(bytes, &mut offset)?.decode_owned()?;
+    // Under the default layout the frame's extent is the canonical length, refused
+    // before any key is read; in another layout the exact sum is checked below.
+    let extent = default_layout_active().then_some(bytes.len());
     field::<Vec<MultisigMember>, _>(bytes, &mut offset, |members| {
         let (count, mut offset) = ncore::read_seq_len_slice(members)?;
         let mut validation =
-            CanonicalPolicyValidation::new(version, threshold, count).map_err(policy_error)?;
+            CanonicalPolicyValidation::new(version, threshold, count, extent.unwrap_or(0))
+                .map_err(policy_error)?;
+        let mut encoded = PolicyEncodedLen::default();
         let mut previous = [0; MAX_PUBLIC_KEY_PAYLOAD_BYTES];
         let mut previous_key: Option<(&'static str, usize)> = None;
         for _ in 0..count {
@@ -89,6 +97,7 @@ fn policy(bytes: &[u8]) -> Result<(), Error> {
                                 });
                                 previous[..payload.len()].copy_from_slice(payload);
                                 previous_key = Some((algorithm.as_static_str(), payload.len()));
+                                encoded.add(payload.len());
                                 Ok::<_, Error>(order)
                             },
                         )
@@ -103,6 +112,10 @@ fn policy(bytes: &[u8]) -> Result<(), Error> {
             })?;
         }
         finish(members, offset)?;
+        if extent.is_none() {
+            CanonicalPolicyValidation::shape(version, count, encoded.total())
+                .map_err(policy_error)?;
+        }
         validation.finish().map_err(policy_error)
     })?;
     finish(bytes, offset)

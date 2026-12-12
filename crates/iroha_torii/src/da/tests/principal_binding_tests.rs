@@ -1,11 +1,7 @@
 //! DA principal-binding tests for canonical authenticated HTTP envelopes.
 
 use super::*;
-/// [`authenticate_da_ingest_request`] against a World in which every account is registered
-/// with the controller its ID embeds.
-///
-/// TODO(account-id cutover): the World records controllers apart from the commitment IDs;
-/// these fixtures then register their owners and controllers explicitly.
+/// Single-key fixtures have no controller lookup, even for off-chain authentication.
 fn authenticate(
     request: &DaIngestRequest,
     principal: &crate::app_auth::VerifiedCanonicalRequest,
@@ -16,7 +12,7 @@ fn authenticate(
         principal,
         expected_network_id,
         |_| true,
-        |account| Some(account.controller().clone()),
+        || panic!("a single-key principal needs no controller record"),
         || panic!("no deferred primary signature"),
     )
 }
@@ -203,9 +199,9 @@ fn controller_membership_follows_the_account_class() {
     let member = checked_fixture_ed25519_keypair(0x52);
     let outsider = checked_fixture_ed25519_keypair(0x53);
     let single = AccountId::new(member.public_key().clone());
-    assert!(is_controller_member(&single, member.public_key()));
-    assert!(!is_controller_member(&single, outsider.public_key()));
-    let multisig = AccountId::new_multisig(
+    assert!(is_controller_member(&single, None, member.public_key()));
+    assert!(!is_controller_member(&single, None, outsider.public_key()));
+    let record = iroha_data_model::account::AccountController::Multisig(
         iroha_data_model::account::MultisigPolicy::new(
             1,
             vec![
@@ -215,8 +211,104 @@ fn controller_membership_follows_the_account_class() {
         )
         .expect("multisig policy"),
     );
-    assert!(is_controller_member(&multisig, member.public_key()));
-    assert!(!is_controller_member(&multisig, outsider.public_key()));
+    let multisig = AccountId::new_multisig(record.multisig_policy().unwrap().clone());
+    assert!(is_controller_member(
+        &multisig,
+        Some(&record),
+        member.public_key()
+    ));
+    assert!(!is_controller_member(
+        &multisig,
+        Some(&record),
+        outsider.public_key()
+    ));
+    assert!(!is_controller_member(&multisig, None, member.public_key()));
+}
+
+fn multisig_policy_of(members: &[&KeyPair]) -> iroha_data_model::account::MultisigPolicy {
+    iroha_data_model::account::MultisigPolicy::new(
+        1,
+        members
+            .iter()
+            .map(|key| {
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .expect("multisig member")
+            })
+            .collect(),
+    )
+    .expect("multisig policy")
+}
+/// A DA request of the multisig account `policy` binds, signed by the fixture key `0x42`, and
+/// the principal its off-chain signing key authenticates.
+fn multisig_owner_request(
+    policy: &iroha_data_model::account::MultisigPolicy,
+) -> (DaIngestRequest, crate::app_auth::VerifiedCanonicalRequest) {
+    let mut request = sample_request();
+    request.owner = AccountId::new_multisig(policy.clone());
+    resign_sample_request(&mut request);
+    let signing_key = checked_fixture_ed25519_keypair(0x54);
+    let principal = crate::app_auth::VerifiedCanonicalRequest {
+        account: request.owner.clone(),
+        signer: signing_key.public_key().clone(),
+        verified_signers: vec![signing_key.public_key().clone()],
+        offchain_signing_key: true,
+    };
+    (request, principal)
+}
+#[test]
+fn a_multisig_owner_is_authorized_from_its_record_in_committed_state() {
+    use iroha_data_model::account::AccountController;
+    // Open item 22: a multisig owner's members come from its controller record, never from the
+    // account ID.
+    let signer = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let other = checked_fixture_ed25519_keypair(0x55);
+    let refused = (
+        StatusCode::FORBIDDEN,
+        "DA ingest authorization includes a signer outside the authenticated account witness",
+    );
+
+    let policy = multisig_policy_of(&[&signer, &other]);
+    let (request, principal) = multisig_owner_request(&policy);
+    let record = AccountController::multisig(policy);
+    let mut reads = 0;
+    let owner = authenticate_da_ingest_request(
+        &request,
+        &principal,
+        &crate::signed_query_test_network_id(),
+        |_| true,
+        || {
+            reads += 1;
+            Some(&record)
+        },
+        || panic!("no deferred primary signature"),
+    )
+    .expect("a member of the recorded policy signs the DA authorization")
+    .owner;
+    assert_eq!(owner, request.owner);
+    assert_eq!(reads, 1);
+    let foreign = AccountController::multisig(multisig_policy_of(&[&other]));
+
+    let error = authenticate_da_ingest_request(
+        &request,
+        &principal,
+        &crate::signed_query_test_network_id(),
+        |_| true,
+        || Some(&foreign),
+        || panic!("no deferred primary signature"),
+    )
+    .expect_err("a signer outside the recorded policy is refused");
+    assert_eq!(error, refused);
+
+    let error = authenticate_da_ingest_request(
+        &request,
+        &principal,
+        &crate::signed_query_test_network_id(),
+        |_| true,
+        || None,
+        || panic!("no deferred primary signature"),
+    )
+    .expect_err("a multisig owner without a record admits no signer");
+    assert_eq!(error, refused);
 }
 
 /// A 2-of-2 owner whose two members both authenticate the request and sign the pin scope,
@@ -230,7 +322,8 @@ fn a_multisig_owner_needs_its_threshold_on_both_witness_sets_before_anything_is_
         checked_fixture_ed25519_keypair(0x61),
         checked_fixture_ed25519_keypair(0x62),
     ];
-    let owner = AccountId::new_multisig(
+    use iroha_data_model::account::AccountController;
+    let record = AccountController::Multisig(
         iroha_data_model::account::MultisigPolicy::new(
             2,
             members
@@ -243,6 +336,11 @@ fn a_multisig_owner_needs_its_threshold_on_both_witness_sets_before_anything_is_
         )
         .expect("2-of-2 policy"),
     );
+    let owner = AccountId::new_multisig(record.multisig_policy().unwrap().clone());
+    let controller = |account: &AccountId| {
+        assert_eq!(account, &owner);
+        Some(record.clone())
+    };
     let signed = |authorization_signers: &[&KeyPair], scope_signers: &[&KeyPair]| {
         let mut request = sample_request();
         request.owner = owner.clone();
@@ -280,9 +378,20 @@ fn a_multisig_owner_needs_its_threshold_on_both_witness_sets_before_anything_is_
         offchain_signing_key: false,
     };
     let network = crate::signed_query_test_network_id();
+    let read = |request: &DaIngestRequest,
+                principal: &crate::app_auth::VerifiedCanonicalRequest| {
+        authenticate_da_ingest_request(
+            request,
+            principal,
+            &network,
+            |_| true,
+            || Some(&record),
+            || panic!("no deferred primary signature"),
+        )
+    };
     let all = [&members[0], &members[1]];
     let short = signed(&[&members[0]], &all);
-    let err = authenticate(&short, &principal, &network)
+    let err = read(&short, &principal)
         .expect_err("an authorization below the owner's threshold is refused at ingest");
     assert_eq!(
         err,
@@ -297,14 +406,14 @@ fn a_multisig_owner_needs_its_threshold_on_both_witness_sets_before_anything_is_
             &short.signatures,
             Some(&short.pin_scope_signatures),
             |_| true,
-            |account| Some(account.controller().clone()),
+            controller,
         ),
         Err(iroha_core::da::PinOwnerWitnessRefusal::UnauthorizedOwner),
         "Core's owner rule refuses the same sets"
     );
     let full = signed(&all, &all);
     assert_eq!(
-        authenticate(&full, &principal, &network)
+        read(&full, &principal)
             .expect("both members on both sets meet the threshold")
             .owner,
         owner
@@ -314,7 +423,7 @@ fn a_multisig_owner_needs_its_threshold_on_both_witness_sets_before_anything_is_
         &principal,
         &network,
         |_| false,
-        |account| Some(account.controller().clone()),
+        || Some(&record),
         || panic!("no deferred primary signature"),
     )
     .expect_err("an unregistered owner is refused at ingest");
@@ -336,15 +445,45 @@ fn a_multisig_owner_needs_its_threshold_on_both_witness_sets_before_anything_is_
     };
     let one_member = signed(&[&members[0]], &[&members[0]]);
     assert_eq!(
-        authenticate(&one_member, &signing_key_principal, &network)
+        read(&one_member, &signing_key_principal)
             .expect_err("one member of a 2-of-2 owner is below its threshold"),
         (
             StatusCode::FORBIDDEN,
             "DA ingest authorization witnesses do not satisfy the owner's controller"
         )
     );
-    authenticate(&full, &signing_key_principal, &network)
+    read(&full, &signing_key_principal)
         .expect("both members meet the threshold for a signing-key principal");
+    // No off-chain signer, even on a threshold-satisfying request, supplies
+    // a missing, single-key or unrelated record. Check both principal paths.
+    let wrong_kind = AccountController::Single(members[0].public_key().clone());
+    let wrong_policy = AccountController::Multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            record.multisig_policy().unwrap().members().to_vec(),
+        )
+        .unwrap(),
+    );
+    for caller in [&principal, &signing_key_principal] {
+        for stored in [None, Some(&wrong_kind), Some(&wrong_policy)] {
+            let error = authenticate_da_ingest_request(
+                &full,
+                caller,
+                &network,
+                |_| true,
+                || stored,
+                || panic!("a missing controller cannot enter deferred verification"),
+            )
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::FORBIDDEN);
+        }
+    }
+    let outsider = checked_fixture_ed25519_keypair(0x67);
+    let outside = [&members[0], &outsider];
+    for request in [signed(&outside, &outside), signed(&all, &outside)] {
+        let error = read(&request, &signing_key_principal).unwrap_err();
+        assert_eq!(error.0, StatusCode::FORBIDDEN);
+    }
     // A stored intent of the short authorization, such as one stored before Torii applied the
     // rule at ingest, fails the owner's rule and is released by a retry; the full one does not,
     // and an unknown owner is no verdict (second review of B3, stored owner binding).
@@ -357,7 +496,6 @@ fn a_multisig_owner_needs_its_threshold_on_both_witness_sets_before_anything_is_
         );
         build_da_pin_intent(request, request.pin_scope_authorization(scope))
     };
-    let controller = |account: &AccountId| Some(account.controller().clone());
     assert!(pin_intent_fails_owner_rule(
         &stored(&short),
         |_| true,
@@ -390,11 +528,12 @@ fn a_multisig_owner_needs_its_threshold_on_both_witness_sets_before_anything_is_
 /// ML-DSA member of the primary set. A good scope never clears the deferral.
 #[test]
 fn a_deferred_primary_still_refuses_a_bad_issued_scope() {
-    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    use iroha_data_model::account::{AccountController, MultisigMember, MultisigPolicy};
     let ed = checked_fixture_ed25519_keypair(0x89);
     let ml = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
     let mut request = sample_request();
-    request.owner = AccountId::new_multisig(
+    // The off-chain principal's members come from the owner's committed record.
+    let owner_record = AccountController::Multisig(
         MultisigPolicy::new(
             2,
             [&ed, &ml]
@@ -404,6 +543,7 @@ fn a_deferred_primary_still_refuses_a_bad_issued_scope() {
         )
         .unwrap(),
     );
+    request.owner = AccountId::new_multisig(owner_record.multisig_policy().unwrap().clone());
     request.signatures.clear();
     for key in [&ed, &ml] {
         request.try_add_signature(key).unwrap();
@@ -430,7 +570,15 @@ fn a_deferred_primary_still_refuses_a_bad_issued_scope() {
         verified_signers: vec![offchain.public_key().clone()],
         offchain_signing_key: true,
     };
-    authenticate(&request, &principal, &request.network_id).unwrap();
+    authenticate_da_ingest_request(
+        &request,
+        &principal,
+        &request.network_id,
+        |_| true,
+        || Some(&owner_record),
+        || panic!("no deferred primary signature"),
+    )
+    .unwrap();
     let missing =
         iroha_crypto::Error::UnsupportedImplementation(iroha_crypto::UnsupportedImplementation {
             algorithm: Algorithm::MlDsa,

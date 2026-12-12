@@ -495,14 +495,9 @@ fn account_identity_birth_multisig_instruction(
         vec![MultisigMember::new(member.try_signatory().unwrap().clone(), 1).unwrap()],
     )
     .unwrap();
-    let account = AccountId::new_multisig(policy);
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(member.clone(), 1)]),
-        quorum: std::num::NonZeroU16::new(1).unwrap(),
-        transaction_ttl_ms: std::num::NonZeroU64::new(3_600_000).unwrap(),
-    };
+    let spec = MultisigSpec::new(policy, std::num::NonZeroU64::new(3_600_000).unwrap());
     // This conversion is the API's actual signed CustomInstruction wrapper.
-    MultisigRegister::with_account(account, home_domain, spec)
+    MultisigRegister::from_spec(home_domain, spec)
         .with_uaid(Some(UniversalAccountId::from_hash(Hash::new(
             b"company-account-identity-birth",
         ))))

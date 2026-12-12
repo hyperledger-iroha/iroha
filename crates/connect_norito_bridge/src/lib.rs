@@ -8031,9 +8031,8 @@ mod accel_tests {
     use iroha_crypto::KeyPair;
     use iroha_data_model::prelude::TransferBox;
     use std::{
-        collections::BTreeMap,
         ffi::CString,
-        num::{NonZeroU16, NonZeroU32, NonZeroU64},
+        num::{NonZeroU32, NonZeroU64},
         ptr, slice,
     };
     const AUTHORITY_FEE_PAYMENT_JSON: &[u8] =
@@ -9994,21 +9993,26 @@ mod accel_tests {
         let _guard = chain_guard();
         let chain = network_id_cstring("multisig-register");
         let (authority, private) = sample_account("default", 0);
-        let scoped_account = cstring(authority.to_str().unwrap());
-        let member_a_str = sample_destination("default", 2);
-        let member_b_str = sample_destination("default", 3);
-        let member_a =
-            AccountId::parse_encoded(member_a_str.to_str().unwrap()).expect("member A account id");
-        let member_b =
-            AccountId::parse_encoded(member_b_str.to_str().unwrap()).expect("member B account id");
-        let mut members = BTreeMap::new();
-        members.insert(member_a, 2);
-        members.insert(member_b, 1);
-        let spec = MultisigSpec::new(
-            members,
-            NonZeroU16::new(2).unwrap(),
-            NonZeroU64::new(60_000).unwrap(),
-        );
+        let policy = iroha_data_model::account::MultisigPolicy::new(
+            2,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    fixture_key_pair(2).public_key().clone(),
+                    2,
+                )
+                .expect("member A"),
+                iroha_data_model::account::MultisigMember::new(
+                    fixture_key_pair(3).public_key().clone(),
+                    1,
+                )
+                .expect("member B"),
+            ],
+        )
+        .expect("multisig policy");
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).unwrap());
+        // The registered account is the one the spec's policy derives
+        // (`specs/account_id_commitment.md` section 7.3).
+        let scoped_account = cstring(&spec.account_id().to_string());
         let spec_json = norito::json::to_string(
             &norito::json::value::to_value(&spec).expect("spec json value"),
         )

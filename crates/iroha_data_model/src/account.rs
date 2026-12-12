@@ -47,7 +47,10 @@ pub use commitment::{
     AccountAlgorithmError, AccountClass, AccountIdBytes, AccountIdBytesError, CommitmentInputError,
     CommitmentMember,
 };
-pub use controller::{AccountController, MultisigMember, MultisigPolicy, MultisigPolicyError};
+pub use controller::{
+    AccountController, MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigMember, MultisigPolicy,
+    MultisigPolicyError,
+};
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::{error::ParseError, name::Name};
 pub use protocol_domains::ProtocolDomain;
@@ -120,6 +123,13 @@ mod model {
     pub struct NewAccount {
         /// Canonical domainless account identity.
         pub id: AccountId,
+        /// The controller the registration reveals, written to the controller
+        /// record (`world.account_controllers`, `specs/account_id_commitment.md`
+        /// sections 7.1 and 7.3). It must bind to `id`; a multisig account must
+        /// carry it, a protocol account never does, and a single-key account
+        /// registered without it is recorded when it first signs.
+        #[norito(required)]
+        pub controller: Option<AccountController>,
         /// Metadata supplied during registration.
         pub metadata: Metadata,
         /// Stable alias under which the account is addressed (if provided).
@@ -310,6 +320,7 @@ impl norito::json::JsonDeserialize for NewAccount {
         use norito::json::MapVisitor;
         let mut visitor = MapVisitor::new(parser)?;
         let mut id: Option<AccountId> = None;
+        let mut controller: Option<Option<AccountController>> = None;
         let mut metadata: Option<Metadata> = None;
         let mut label: Option<Option<AccountAlias>> = None;
         let mut uaid: Option<Option<UniversalAccountId>> = None;
@@ -321,6 +332,12 @@ impl norito::json::JsonDeserialize for NewAccount {
                         return Err(norito::json::Error::duplicate_field("id"));
                     }
                     id = Some(visitor.parse_value::<AccountId>()?);
+                }
+                "controller" => {
+                    if controller.is_some() {
+                        return Err(norito::json::Error::duplicate_field("controller"));
+                    }
+                    controller = Some(visitor.parse_value::<Option<AccountController>>()?);
                 }
                 "metadata" => {
                     if metadata.is_some() {
@@ -353,6 +370,8 @@ impl norito::json::JsonDeserialize for NewAccount {
         let id = id.ok_or_else(|| norito::json::Error::missing_field("id"))?;
         Ok(Self {
             id,
+            controller: controller
+                .ok_or_else(|| norito::json::Error::missing_field("controller"))?,
             metadata: metadata.ok_or_else(|| norito::json::Error::missing_field("metadata"))?,
             label: label.ok_or_else(|| norito::json::Error::missing_field("label"))?,
             uaid: uaid.ok_or_else(|| norito::json::Error::missing_field("uaid"))?,
@@ -909,7 +928,8 @@ impl Account {
 }
 #[cfg(feature = "transparent_api")]
 impl NewAccount {
-    /// Convert into [`Account`].
+    /// Convert into [`Account`]. The account row stores no controller: the
+    /// registration writes [`Self::controller`] to the controller record.
     pub fn into_account(self) -> Account {
         Account {
             id: self.id,
@@ -926,11 +946,31 @@ impl NewAccount {
     pub fn new(id: AccountId) -> Self {
         Self {
             id,
+            controller: None,
             metadata: Metadata::default(),
             label: None,
             uaid: None,
             opaque_ids: Vec::new(),
         }
+    }
+    /// Create a registration builder that reveals `controller`, the account
+    /// `controller.account_id()` (`specs/account_id_commitment.md` section 7.3).
+    ///
+    /// TODO(account-id cutover): the ID becomes `controller`'s commitment.
+    #[must_use]
+    pub fn with_revealed_controller(controller: AccountController) -> Self {
+        Self::new(controller.account_id()).with_controller(Some(controller))
+    }
+    /// Assign or clear the controller this registration reveals.
+    #[must_use]
+    pub fn with_controller(mut self, controller: Option<AccountController>) -> Self {
+        self.controller = controller;
+        self
+    }
+    /// Borrow the controller this registration reveals, if any.
+    #[must_use]
+    pub fn controller(&self) -> Option<&AccountController> {
+        self.controller.as_ref()
     }
     /// Replace metadata on this builder.
     #[must_use]
@@ -993,6 +1033,8 @@ impl Registered for Account {
 }
 impl Registrable for NewAccount {
     type Target = Account;
+    /// The account row; `Register<Account>` takes [`NewAccount::controller`]
+    /// for the controller record before building it.
     fn build(self, _authority: &AccountId) -> Self::Target {
         Self::Target {
             id: self.id,
@@ -1977,6 +2019,7 @@ mod json_tests {
         let uaid = UniversalAccountId::from_hash(Hash::prehashed([0xAB; 32]));
         let new_account = NewAccount {
             id: id.clone(),
+            controller: Some(AccountController::single(keypair.public_key().clone())),
             metadata: metadata.clone(),
             label: Some(label.clone()),
             uaid: Some(uaid),
@@ -1985,6 +2028,7 @@ mod json_tests {
         let json = norito::json::to_json(&new_account).expect("serialize new account");
         let decoded: NewAccount = norito::json::from_json(&json).expect("deserialize new account");
         assert_eq!(decoded, new_account);
+        assert_eq!(decoded.controller, new_account.controller);
         assert_eq!(decoded.label, Some(label));
         assert_eq!(decoded.uaid, Some(uaid));
         assert_eq!(decoded.metadata, metadata);
@@ -1997,6 +2041,7 @@ mod json_tests {
         let account = NewAccount::new(id);
         let value = norito::json::to_value(&account).expect("serialize current new account");
         let object = value.as_object().expect("new account JSON object");
+        assert_eq!(object.get("controller"), Some(&norito::json::Value::Null));
         assert_eq!(object.get("label"), Some(&norito::json::Value::Null));
         assert_eq!(object.get("uaid"), Some(&norito::json::Value::Null));
         assert_eq!(
@@ -2006,7 +2051,7 @@ mod json_tests {
                 .map(Vec::len),
             Some(0)
         );
-        for field in ["metadata", "label", "uaid", "opaque_ids"] {
+        for field in ["controller", "metadata", "label", "uaid", "opaque_ids"] {
             let mut missing = value.clone();
             missing
                 .as_object_mut()
@@ -2042,6 +2087,46 @@ mod json_tests {
         let bytes = encode_adaptive(&new_account);
         let decoded: NewAccount = decode_adaptive(&bytes).expect("decode new account");
         assert_eq!(decoded, new_account);
+        assert_eq!(decoded.controller, None);
+    }
+    #[test]
+    fn new_account_with_revealed_multisig_controller_roundtrips() {
+        let _guard = guard_chain_discriminant();
+        let first = checked_random_keypair();
+        let second = checked_random_keypair();
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(first.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(second.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let controller = AccountController::multisig(policy);
+        let new_account = NewAccount::with_revealed_controller(controller.clone());
+        assert_eq!(new_account.id, controller.account_id());
+        assert_eq!(new_account.controller(), Some(&controller));
+        assert!(new_account.id.is_bound_to(&controller));
+        let bytes = encode_adaptive(&new_account);
+        let decoded: NewAccount = decode_adaptive(&bytes).expect("decode new account");
+        assert_eq!(decoded.controller(), Some(&controller));
+        let json = norito::json::to_json(&new_account).expect("serialize new account");
+        let decoded: NewAccount = norito::json::from_json(&json).expect("deserialize new account");
+        assert_eq!(decoded.controller(), Some(&controller));
+        let cleared = decoded.with_controller(None);
+        assert_eq!(cleared.controller(), None);
+    }
+    #[test]
+    fn new_account_json_rejects_duplicate_controller() {
+        let _guard = guard_chain_discriminant();
+        let keypair = checked_random_keypair();
+        let id = AccountId::new(keypair.public_key().clone());
+        let i105 = id.canonical_i105().expect("i105 encoding");
+        let payload = format!(
+            "{{\"id\":\"{i105}\",\"controller\":null,\"controller\":null,\"metadata\":{{}},\"label\":null,\"uaid\":null,\"opaque_ids\":[]}}"
+        );
+        let err = norito::json::from_json::<NewAccount>(&payload).expect_err("duplicate field");
+        assert!(format!("{err}").contains("controller"), "{err}");
     }
     #[test]
     fn register_account_norito_roundtrip_matches_kagami_genesis_shape() {

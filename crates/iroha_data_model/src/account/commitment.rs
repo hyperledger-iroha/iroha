@@ -238,6 +238,12 @@ pub enum CommitmentInputError {
     /// The policy has no members or more than 65,535.
     #[error("multisig policy must have 1 to 65,535 members")]
     MemberCount,
+    /// The policy's canonical payload as a `MultisigPolicy` exceeds
+    /// [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`](super::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1).
+    /// The length itself is reported by `MultisigPolicyError::PolicyTooLarge`; this
+    /// error stays `Copy` and as small as the other shape refusals.
+    #[error("multisig policy encodes to more than 262,144 bytes")]
+    PolicyTooLarge,
     /// A member has weight 0.
     #[error("multisig member weight must be non-zero")]
     ZeroWeight,
@@ -680,12 +686,15 @@ fn write_single_key(
 /// The policy shape rules of `MultisigPolicy::validate_canonical_members`,
 /// without key decoding. Returns the member count.
 ///
-/// The members are read once, in order, and nothing is collected, so a
-/// witness's borrowed members are checked in place (step W3).
+/// The members are read twice, in order, and nothing is collected, so a
+/// witness's borrowed members are checked in place (step W3): first their key
+/// lengths, for the policy's canonical length as a `MultisigPolicy` (the
+/// quantity [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`](super::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1)
+/// bounds), refused before any key is compared; then the member rules.
 pub(super) fn check_multisig<'m>(
     version: u8,
     threshold: u16,
-    members: impl ExactSizeIterator<Item = CommitmentMember<'m>>,
+    members: impl ExactSizeIterator<Item = CommitmentMember<'m>> + Clone,
 ) -> Result<u16, CommitmentInputError> {
     if version != MULTISIG_POLICY_VERSION {
         return Err(CommitmentInputError::UnsupportedPolicyVersion(version));
@@ -694,6 +703,11 @@ pub(super) fn check_multisig<'m>(
         .ok()
         .filter(|count| *count != 0)
         .ok_or(CommitmentInputError::MemberCount)?;
+    let encoded_bytes =
+        super::controller::policy_encoded_len(members.clone().map(|member| member.key.len()));
+    if encoded_bytes > super::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1 {
+        return Err(CommitmentInputError::PolicyTooLarge);
+    }
     let mut total_weight = 0_u32;
     let mut previous: Option<CommitmentMember<'m>> = None;
     for member in members {
@@ -1262,14 +1276,18 @@ mod tests {
 
     #[test]
     fn multisig_member_count_and_key_length_bounds() {
-        // 65,535 distinct members are accepted; one more is refused before
-        // any member is read.
+        // 65,536 members are refused by the count before any member is read.
+        // 65,535 members pass the count, and their canonical length (even with
+        // two-byte keys) is then refused by the policy bound (open item 45).
         let keys: Vec<[u8; 2]> = (0..=u16::MAX).map(u16::to_be_bytes).collect();
         let members: Vec<CommitmentMember<'_>> = keys
             .iter()
             .map(|key| CommitmentMember::new(Algorithm::Ed25519, key, 1))
             .collect();
-        assert!(AccountIdBytes::multisig(1, 1, &members[..usize::from(u16::MAX)]).is_ok());
+        assert_eq!(
+            AccountIdBytes::multisig(1, 1, &members[..usize::from(u16::MAX)]),
+            Err(CommitmentInputError::PolicyTooLarge)
+        );
         assert_eq!(
             AccountIdBytes::multisig(1, 1, &members),
             Err(CommitmentInputError::MemberCount)

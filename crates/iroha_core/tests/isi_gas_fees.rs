@@ -1170,6 +1170,134 @@ fn ivm_syscall_charges_fees() {
     assert_eq!(payer_balance_after, init - fee);
     assert_eq!(payee_balance_after, fee);
 }
+/// t1 (`specs/account_id_commitment.md` section 7.1, ruling R1): the first IVM transaction of
+/// an authority without a controller record quotes its declared gas limit `L` and write 3's
+/// record gas `w`. A pipeline-gas cap of `L × rate` is refused before execution and writes no
+/// record; a cap of `(L + w) × rate` is admitted, charges `(gas used + w) × rate` and keeps
+/// the record.
+#[test]
+fn an_ivm_transaction_without_a_record_quotes_its_gas_limit_and_write_3() {
+    let (alice_id, alice_kp) = gen_account_in("wonderland");
+    let (gas_id, _gas_kp) = gen_account_in("ivm");
+    let dom_w: Domain =
+        Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&alice_id);
+    let dom_i: Domain = Domain::new(DomainId::try_new("ivm", "universal").unwrap()).build(&gas_id);
+    let alice = new_account_in_domain(&alice_id, "wonderland");
+    let tech = new_account_in_domain(&gas_id, "ivm");
+    let asset_def_id: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "xor".parse().unwrap(),
+        );
+    let ad: AssetDefinition = AssetDefinition::numeric(
+        asset_def_id.clone(),
+        "xor".to_owned(),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
+    )
+    .build(&alice_id);
+    let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
+    let rate: u64 = 10;
+    let gas_bound = 1_000_000_u64;
+    let record_gas = crate::gas::account_controller_record_gas(
+        &iroha_data_model::account::AccountController::single(alice_kp.public_key().clone()),
+    );
+    let quoted = u128::from(gas_bound + record_gas) * u128::from(rate);
+    let init = quoted + 100;
+    let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
+    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    // The constructor records every account's controller: Alice signs for the first time.
+    {
+        let mut block = world.block();
+        block.account_controllers.remove(alice_id.clone());
+        block.commit();
+    }
+    let kura = Kura::blank_kura_for_testing();
+    let query_handle = query::store::LiveQueryStore::start_test();
+    let chain: ChainId = "test-chain".parse().unwrap();
+    let mut state = new_state(world, kura, query_handle, chain.clone());
+    let mut pipeline = state.installed_pipeline().clone();
+    pipeline.gas.tech_account_id = gas_id.to_string();
+    pipeline.gas.accepted_assets = vec![asset_def_id.to_string()];
+    pipeline.gas.units_per_gas = vec![iroha_config::parameters::actual::GasRate {
+        asset: asset_def_id.to_string(),
+        units_per_gas: rate,
+        twap_local_per_xor: Numeric::one(),
+        liquidity: GasLiquidity::Tier2,
+        volatility: GasVolatility::Stable,
+    }];
+    install_pipeline_gas_fixture(&mut state, pipeline);
+    let native_chain = signed_gas_chain(state);
+    let state = native_chain.state();
+    assert!(state.view().world().account_controller(&alice_id).is_none());
+    let scall = crate::ivm_test_support::baseline_syscall(ivm_sys::SYSCALL_DEBUG_PRINT);
+    let mut program = crate::ivm_test_support::baseline_header(ProgramMetadata {
+        max_cycles: 1_000,
+        ..ProgramMetadata::default()
+    });
+    program.extend_from_slice(&scall.to_le_bytes());
+    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
+    let signed = |cap: u128| {
+        iroha_data_model::transaction::TransactionBuilder::new(
+            *state.network_id_ref(),
+            alice_id.clone(),
+            FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::PipelineGas,
+                    asset_def_id.clone(),
+                    Quantity::from(cap),
+                )],
+                NonZeroU64::new(gas_bound),
+            ),
+        )
+        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(program.clone())))
+        .sign(alice_kp.private_key())
+    };
+    let executor = Executor::default();
+    let block_header = BlockHeader::new(
+        nonzero!(2_u64),
+        state.view().latest_block_hash(),
+        None,
+        0,
+        0,
+    );
+    let mut block = state.block(block_header);
+    let balance = |state_tx: &iroha_core::state::StateTransaction<'_, '_>, owner: &AccountId| {
+        state_tx
+            .world
+            .assets()
+            .get(&AssetId::of(asset_def_id.clone(), owner.clone()))
+            .map_or(0, |asset| asset.0.as_numeric().try_mantissa_u128().unwrap())
+    };
+    let contract_route = iroha_model_base::topology::DataSpaceId::new(10);
+    for (cap, admitted) in [
+        (u128::from(gas_bound) * u128::from(rate), false),
+        (quoted, true),
+    ] {
+        let tx = signed(cap);
+        let mut state_tx =
+            block.transaction_for_fastpq_testing(iroha_crypto::Hash::from(tx.hash_as_entrypoint()));
+        state_tx.current_dataspace_id = Some(contract_route);
+        state_tx.world.current_dataspace_id = Some(contract_route);
+        let mut ivm_cache = iroha_core::smartcontracts::ivm::cache::IvmCache::new();
+        let result = executor.execute_transaction(&mut state_tx, &alice_id, &tx, &mut ivm_cache);
+        assert_eq!(result.is_ok(), admitted, "cap {cap}: {result:?}");
+        assert_eq!(
+            state_tx.world.account_controller(&alice_id).is_some(),
+            admitted,
+            "write 3"
+        );
+        if admitted {
+            let scall_cost = ivm::gas::baseline::cost_of(scall).expect("SCALL gas");
+            let work = scall_cost + 16;
+            let fee = u128::from(work + record_gas) * u128::from(rate);
+            assert_eq!(balance(&state_tx, &alice_id), init - fee);
+            assert_eq!(balance(&state_tx, &gas_id), fee);
+        } else {
+            assert_eq!(balance(&state_tx, &alice_id), init);
+        }
+    }
+}
 #[test]
 fn legacy_gas_limit_metadata_string_is_rejected() {
     let (alice_id, alice_kp) = gen_account_in("wonderland");

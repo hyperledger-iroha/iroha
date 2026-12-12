@@ -31684,13 +31684,11 @@ fn governance_restore_uses_exact_retained_parameter_predecessor_without_touching
     world.validate_retained_mandatory_sources().unwrap();
 }
 
-state_test! { sync account_controller_lookup_returns_the_embedded_controller_before_the_cutover
-    // TODO(account-id cutover): an unrecorded ID gives `None` and a recorded
-    // one its `world.account_controllers` entry.
+state_test! { sync account_controller_lookup_reads_the_controller_record
     let state = blank_test_state();
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
     let mut block = state.block(header);
-    let transaction = block.transaction();
+    let mut transaction = block.transaction();
     let policy = MultisigPolicy::new(
         2,
         vec![
@@ -31703,20 +31701,78 @@ state_test! { sync account_controller_lookup_returns_the_embedded_controller_bef
     // Neither account is registered: the lookup does not check existence.
     assert!(transaction.world().account(&ALICE_ID).is_err());
     assert!(transaction.world().account(&multisig).is_err());
+    // An unrecorded ID has no controller, whatever its class.
     for id in [&*ALICE_ID, &multisig] {
-        assert_eq!(
-            transaction.authority_controller(id),
-            transaction.world().account_controller(id)
-        );
+        assert_eq!(transaction.world().account_controller(id), None);
+        assert_eq!(transaction.authority_controller(id), None);
     }
+    let alice = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let multisig_controller = AccountController::multisig(policy);
     assert_eq!(
-        transaction.world().account_controller(&ALICE_ID),
-        Some(&AccountController::single(ALICE_KEYPAIR.public_key().clone()))
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(true)
     );
     assert_eq!(
-        transaction.world().account_controller(&multisig),
-        Some(&AccountController::multisig(policy))
+        transaction
+            .world
+            .record_account_controller(&multisig, &multisig_controller),
+        Ok(true)
     );
+    for (id, controller) in [(&*ALICE_ID, &alice), (&multisig, &multisig_controller)] {
+        assert_eq!(transaction.world().account_controller(id), Some(controller));
+        assert_eq!(transaction.authority_controller(id), Some(controller));
+    }
+}
+
+state_test! { sync controller_records_bind_and_are_never_overwritten
+    let state = blank_test_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
+    let mut block = state.block(header);
+    let mut transaction = block.transaction();
+    let alice = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let other = AccountController::single(KeyPair::random().public_key().clone());
+    // A controller that does not bind to the ID is refused before any read.
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &other),
+        Err(iroha_data_model::isi::error::AccountAdmissionError::AccountControllerMismatch)
+    );
+    assert_eq!(transaction.world().account_controller(&ALICE_ID), None);
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(true)
+    );
+    // Writing the same record again keeps it.
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(false)
+    );
+    // A different record for a recorded ID is refused and the record kept
+    // (reached only by a record that a test inserts without binding).
+    let bob = AccountId::new(KeyPair::random().public_key().clone());
+    transaction
+        .world
+        .account_controllers
+        .insert(bob.clone(), other.clone());
+    let bob_controller = AccountController::single(bob.controller().single_signatory().unwrap().clone());
+    assert_eq!(
+        transaction.world.record_account_controller(&bob, &bob_controller),
+        Err(iroha_data_model::isi::error::AccountAdmissionError::AccountControllerConflict)
+    );
+    assert_eq!(transaction.world().account_controller(&bob), Some(&other));
+}
+
+#[test]
+fn world_constructor_records_the_controllers_of_its_accounts() {
+    let alice = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
+    let world = World::with([], [alice], []);
+    let view = world.view();
+    assert_eq!(
+        view.account_controller(&ALICE_ID),
+        Some(&AccountController::single(
+            ALICE_KEYPAIR.public_key().clone()
+        ))
+    );
+    assert!(world.validate_account_controller_records().is_ok());
 }
 
 state_test! { sync manifest_validator_accounts_resolve_to_the_present_peer_their_key_binds

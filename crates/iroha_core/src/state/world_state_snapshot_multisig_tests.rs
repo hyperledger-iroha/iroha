@@ -13,7 +13,7 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, HashOf, KeyPair};
 use iroha_data_model::{
-    account::{Account, AccountId},
+    account::{Account, AccountId, MultisigMember, MultisigPolicy},
     asset::{AssetBalancePolicy, AssetDefinition, AssetId},
     domain::Domain,
     isi::{Burn, InstructionBox, Mint, Register},
@@ -27,10 +27,7 @@ use iroha_executor_data_model::isi::multisig::{
 };
 use iroha_model_base::{domain::DomainId, state_path::StatePath};
 use iroha_primitives::numeric::Quantity;
-use std::{
-    collections::BTreeMap,
-    num::{NonZeroU16, NonZeroU64},
-};
+use std::num::NonZeroU64;
 
 struct ExecutedMultisig {
     chain: CertifiedTestChain,
@@ -49,11 +46,6 @@ fn executed_multisig() -> ExecutedMultisig {
     let second = KeyPair::from_seed(vec![0x82; 32], Algorithm::Ed25519);
     let first_id = AccountId::new(first.public_key().clone());
     let second_id = AccountId::new(second.public_key().clone());
-    let anchor = AccountId::new(
-        KeyPair::from_seed(vec![0x83; 32], Algorithm::Ed25519)
-            .public_key()
-            .clone(),
-    );
     let domain = DomainId::try_new("multisig_snapshot", "universal").unwrap();
     let definition =
         AssetDefinitionId::derive_from_components(domain.clone(), "coin".parse().unwrap());
@@ -72,14 +64,18 @@ fn executed_multisig() -> ExecutedMultisig {
         .into(),
     ];
     let mut chain = CertifiedTestChain::start(config).unwrap();
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(first_id, 1), (second_id, 1)]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    );
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(first.public_key().clone(), 1).unwrap(),
+            MultisigMember::new(second.public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let spec = MultisigSpec::new(policy, NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap());
     let register = chain.sign(
         &genesis_key,
-        [MultisigRegister::with_account(anchor, domain, spec).into()],
+        [MultisigRegister::from_spec(domain, spec).into()],
         2_000,
     );
     assert_eq!(chain.commit_at(2_000, vec![register]), [true]);

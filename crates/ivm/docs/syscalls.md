@@ -311,11 +311,15 @@ Accounts
 - 0x1A SET_ACCOUNT_DETAIL — Args: `r10=&AccountId, r11=&Name, r12=&Json` → 0 — Gas: G_set_detail + bytes(val)
 
 Notes:
-- Signatory/quorum syscalls update the multisig spec stored in account metadata key `multisig/spec`.
-  The target account is selected by canonical `AccountId`; signatory accounts must exist and the
-  resulting spec must remain acyclic with quorum reachable.
-- These syscalls update multisig roles and metadata and rekey the account controller to the
-  canonical multisig id derived from the spec (signatories must be single-key accounts).
+- Signatory/quorum syscalls queue `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` for
+  the multisig account named by its canonical `AccountId`. The handler reads the account's
+  policy from its controller record, never from account metadata: an added key joins at
+  weight 1, a removed key leaves, and the quorum becomes the new threshold. The new policy
+  must be valid (threshold reachable), admitted by the committed crypto policy, and keep the
+  multisig membership graph acyclic, and the account must have no outstanding proposals.
+- A changed policy rekeys the account to the ID that policy derives and writes that ID's
+  controller record; the old ID keeps its record (`specs/account_id_commitment.md` sections 7.1
+  and 7.3). The record write is charged as transaction-level record gas.
 
 Assets (FT)
 - 0x20 REGISTER_ASSET — Args: `r10=&AssetDefinitionId, r11=&Blob(UTF-8 display name), r12=numeric_spec:u64, r13=mintability:u64, r14=&DomainId(owning domain)` → 0 — Gas: G_reg_asset

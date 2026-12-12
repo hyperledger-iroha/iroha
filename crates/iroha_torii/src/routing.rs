@@ -18197,7 +18197,6 @@ attempt_created_at_ms: NonZeroU64,
     .map_err(conversion_error)?;
     Ok((call.instructions, call.instructions_hash))
 }
-const MULTISIG_SPEC_METADATA_KEY: &str = "multisig/spec";
 fn multisig_account_state_contract_key(
     multisig_account_id: &iroha_data_model::account::AccountId,
 ) -> StatePath {
@@ -18451,7 +18450,7 @@ fn load_multisig_spec_from_world(
     world: &impl WorldReadOnly,
     multisig_account_id: &iroha_data_model::account::AccountId,
 ) -> Result<iroha_executor_data_model::isi::multisig::MultisigSpec> {
-    let account = world.account(multisig_account_id).map_err(|_| {
+    world.account(multisig_account_id).map_err(|_| {
         multisig_selector_not_found_error(
             "multisig_account_not_found",
             format!("multisig account not found: {multisig_account_id}"),
@@ -18483,18 +18482,38 @@ fn load_multisig_spec_from_world(
             account_state.account_id
         )));
     }
-    validate_multisig_spec_account_binding(multisig_account_id, &account_state.spec)?;
-    let metadata_key =
-        Name::from_str(MULTISIG_SPEC_METADATA_KEY).expect("static multisig spec metadata key");
-    if let Some(value) = account.metadata().get(&metadata_key).cloned() {
-        let metadata_spec = decode_multisig_spec_from_metadata(&(value))?;
-        if metadata_spec != account_state.spec {
-            return Err(conversion_error(format!(
-                "multisig/spec metadata disagrees with canonical native account state for {multisig_account_id}"
-            )));
-        }
+    // The policy's only stored copy is the account's controller record, and the TTL is the
+    // native state's (`specs/account_id_commitment.md` section 7.3). Metadata is never read.
+    let Some(iroha_data_model::account::AccountController::Multisig(policy)) =
+        world.account_controller(multisig_account_id)
+    else {
+        return Err(conversion_error(format!(
+            "native multisig account {multisig_account_id} has no multisig controller record"
+        )));
+    };
+    let spec = iroha_executor_data_model::isi::multisig::MultisigSpec::new(
+        policy.clone(),
+        account_state.transaction_ttl_ms,
+    );
+    validate_multisig_spec_account_binding(multisig_account_id, &spec)?;
+    Ok(spec)
+}
+/// Refuse a specification whose policy does not commit to the requested account
+/// (`specs/account_id_commitment.md` section 7.3: Torii's spec binding is
+/// `spec.account_id() == account`). Registration and rekeys bind every record to its ID, and
+/// restore re-checks them; this read-side check keeps a record that does not bind from ever
+/// being served as the policy clients sign and approve under.
+fn validate_multisig_spec_account_binding(
+    multisig_account_id: &iroha_data_model::account::AccountId,
+    spec: &iroha_executor_data_model::isi::multisig::MultisigSpec,
+) -> Result<()> {
+    let derived = spec.account_id();
+    if derived != *multisig_account_id {
+        return Err(conversion_error(format!(
+            "native multisig spec derives `{derived}`, not `{multisig_account_id}`"
+        )));
     }
-    Ok(account_state.spec)
+    Ok(())
 }
 /// Return whether `signer_account_id` is a direct member of the requested live multisig
 /// controller, validating its canonical native account state from the caller's exact snapshot.
@@ -18512,41 +18531,7 @@ pub fn is_live_multisig_signatory_in_world(
         return Ok(false);
     }
     let spec = load_multisig_spec_from_world(world, multisig_account_id)?;
-    let signer_subject = signer_account_id.subject_id();
-    Ok(spec
-        .signatories
-        .keys()
-        .any(|signatory| signatory.subject_id() == signer_subject))
-}
-fn validate_multisig_spec_account_binding(
-    multisig_account_id: &iroha_data_model::account::AccountId,
-    spec: &iroha_executor_data_model::isi::multisig::MultisigSpec,
-) -> Result<()> {
-    // TODO(account-id cutover): `MultisigSpec::account_id()` becomes infallible
-    // (`specs/account_id_commitment.md` section 7.3) and the error mapping goes.
-    let derived = spec.account_id().map_err(|error| match error {
-        iroha_executor_data_model::isi::multisig::MultisigSpecAccountError::Signatory(signatory) => {
-            conversion_error(format!(
-                "native multisig spec signatory `{signatory}` is not a single-key account"
-            ))
-        }
-        iroha_executor_data_model::isi::multisig::MultisigSpecAccountError::Policy(error) => {
-            conversion_error(error.to_string())
-        }
-    })?;
-    if derived != *multisig_account_id {
-        return Err(conversion_error(format!(
-            "native multisig spec derives `{derived}`, not `{multisig_account_id}`"
-        )));
-    }
-    Ok(())
-}
-fn decode_multisig_spec_from_metadata(
-    value: &IrohaJson,
-) -> Result<iroha_executor_data_model::isi::multisig::MultisigSpec> {
-    value.try_into_any_norito().map_err(|err| {
-        conversion_error(format!("invalid multisig spec metadata on account: {err}"))
-    })
+    Ok(spec.member_accounts().contains_key(signer_account_id))
 }
 fn resolve_multisig_account_and_spec(
     state: &CoreState,
@@ -18633,22 +18618,21 @@ fn approvals_reach_quorum(
     approvals: &BTreeSet<iroha_data_model::account::AccountId>,
 ) -> bool {
     let approved_weight: u16 = spec
-        .signatories
-        .iter()
-        .filter_map(|(account_id, weight)| {
-            approvals.contains(account_id).then_some(u16::from(*weight))
-        })
+        .member_accounts()
+        .into_iter()
+        .filter_map(|(account_id, weight)| approvals.contains(&account_id).then_some(weight))
         .fold(0_u16, u16::saturating_add);
-    approved_weight >= u16::from(spec.quorum)
+    approved_weight >= spec.policy().threshold()
 }
 fn validate_multisig_proposal_approvals(
     spec: &iroha_executor_data_model::isi::multisig::MultisigSpec,
     proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
 ) -> Result<()> {
+    let members = spec.member_accounts();
     if proposal
         .approvals
         .iter()
-        .any(|account_id| !spec.signatories.contains_key(account_id))
+        .any(|account_id| !members.contains_key(account_id))
     {
         return Err(conversion_error(
             "multisig proposal contains an approval outside the active specification".to_owned(),
@@ -21661,7 +21645,7 @@ mod multisig_selector_tests {
     };
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
     use iroha_primitives::const_vec::ConstVec;
-    use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+    use std::num::{NonZeroU32, NonZeroU64};
     fn checked_multisig_selector_keypair(seed: u8, context: &'static str) -> KeyPair {
         super::checked_routing_fixture_keypair(seed, iroha_crypto::Algorithm::Ed25519, context)
     }
@@ -21679,32 +21663,53 @@ mod multisig_selector_tests {
         }
     }
     routing_test! { sync multisig_spec_binding_compares_the_spec_derived_account
-        let signer_one = checked_multisig_selector_account_id(0x60, "derive spec binding signer one key");
-        let signer_two = checked_multisig_selector_account_id(0x61, "derive spec binding signer two key");
-        let ttl = NonZeroU64::new(60_000).expect("ttl");
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_one.clone(), 1_u8), (signer_two.clone(), 1_u8)]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: ttl,
-        };
-        let account = spec.account_id().expect("the spec derives its multisig account");
-        validate_multisig_spec_account_binding(&account, &spec).expect("the spec binds its account");
-        let mismatch = validate_multisig_spec_account_binding(&signer_one, &spec)
+        // Torii's spec binding is `spec.account_id() == account`
+        // (`specs/account_id_commitment.md` section 7.3).
+        let signer_one =
+            checked_multisig_selector_keypair(0x60, "derive spec binding signer one key");
+        let signer_two =
+            checked_multisig_selector_keypair(0x61, "derive spec binding signer two key");
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(signer_one.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(signer_two.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
+        let account = spec.account_id();
+        validate_multisig_spec_account_binding(&account, &spec)
+            .expect("the spec binds its account");
+        let member = dm::AccountId::new(signer_one.public_key().clone());
+        let mismatch = validate_multisig_spec_account_binding(&member, &spec)
             .expect_err("the spec does not bind another account");
         assert_eq!(
             expect_conversion(mismatch),
-            format!("native multisig spec derives `{account}`, not `{signer_one}`")
+            format!("native multisig spec derives `{account}`, not `{member}`")
         );
-        let nested = MultisigSpec {
-            signatories: BTreeMap::from([(account.clone(), 1_u8)]),
-            quorum: NonZeroU16::new(1).expect("quorum"),
-            transaction_ttl_ms: ttl,
-        };
-        let not_single = validate_multisig_spec_account_binding(&account, &nested)
-            .expect_err("a multisig signatory has no single key");
+    }
+    routing_test! { sync multisig_spec_requires_a_multisig_controller_record
+        // The policy's only stored copy is the controller record
+        // (`specs/account_id_commitment.md` section 7.3): native state on an account whose
+        // record is a single key yields no specification.
+        let (mut world, _multisig_account_id, signer_one, _signer_two, _alias, _active) =
+            multisig_test_world();
+        world.smart_contract_state_mut_for_testing().insert(
+            multisig_account_state_contract_key(&signer_one),
+            norito::to_bytes(&MultisigAccountState::new(
+                signer_one.clone(),
+                None,
+                NonZeroU64::new(60_000).expect("ttl"),
+            ))
+            .expect("encode native multisig account state"),
+        );
+        let view = world.view();
+        let error = load_multisig_spec_from_world(&view, &signer_one)
+            .expect_err("a single-key controller record carries no multisig policy");
         assert_eq!(
-            expect_conversion(not_single),
-            format!("native multisig spec signatory `{account}` is not a single-key account")
+            expect_conversion(error),
+            format!("native multisig account {signer_one} has no multisig controller record")
         );
     }
     routing_test! { sync historical_approvals_are_checked_against_the_recorded_policy
@@ -21917,7 +21922,7 @@ dataspace_catalog,
             norito::to_bytes(&MultisigAccountState::new(
                 multisig_account_id.clone(),
                 home_domain,
-                spec.clone(),
+                spec.transaction_ttl_ms,
             ))
             .expect("encode native multisig account state"),
         );
@@ -21947,30 +21952,16 @@ dataspace_catalog,
             ],
         )
         .expect("policy");
-        let multisig_id = dm::AccountId::new_multisig(policy);
+        let multisig_id = dm::AccountId::new_multisig(policy.clone());
         let multisig_account_id: dm::AccountId = multisig_id.clone();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
-                (signer_one_id.clone(), 1_u8),
-                (signer_two_id.clone(), 1_u8),
-            ]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
-        let mut multisig_metadata = Metadata::default();
-        multisig_metadata.insert(
-            Name::from_str(MULTISIG_SPEC_METADATA_KEY).expect("spec key"),
-            IrohaJson::new(spec.clone()),
-        );
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let active_instructions = vec![dm::Log::new(dm::Level::INFO, "active".to_owned()).into()];
         let active_hash = HashOf::new(&active_instructions);
         let expired_instructions = vec![dm::Log::new(dm::Level::INFO, "expired".to_owned()).into()];
         let expired_hash = HashOf::new(&expired_instructions);
         let authority = signer_one_id.account().clone();
         let domain = Domain::new(domain_id.clone()).build(&authority);
-        let multisig_account = Account::new(multisig_id.account().clone())
-            .with_metadata(multisig_metadata)
-            .build(&authority);
+        let multisig_account = Account::new(multisig_id.account().clone()).build(&authority);
         let signer_one_account = Account::new(signer_one_id.account().clone()).build(&authority);
         let signer_two_account = Account::new(signer_two_id.account().clone()).build(&authority);
         let mut world = World::with(
@@ -22031,23 +22022,12 @@ dataspace_catalog,
             vec![MultisigMember::new(signer.public_key().clone(), 1).expect("member")],
         )
         .expect("policy");
-        let multisig_id = dm::AccountId::new_multisig(policy);
+        let multisig_id = dm::AccountId::new_multisig(policy.clone());
         let multisig_account_id: dm::AccountId = multisig_id.clone();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1_u8)]),
-            quorum: NonZeroU16::new(1).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
-        let mut multisig_metadata = Metadata::default();
-        multisig_metadata.insert(
-            Name::from_str(MULTISIG_SPEC_METADATA_KEY).expect("spec key"),
-            IrohaJson::new(spec.clone()),
-        );
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let authority = signer_id.account().clone();
         let domain = Domain::new(domain_id.clone()).build(&authority);
-        let multisig_account = Account::new(multisig_id.account().clone())
-            .with_metadata(multisig_metadata)
-            .build(&authority);
+        let multisig_account = Account::new(multisig_id.account().clone()).build(&authority);
         let signer_account = Account::new(signer_id.account().clone()).build(&authority);
         let mut world = World::with([domain], [multisig_account, signer_account], []);
         bind_universal_account_alias_on_world_for_test(
@@ -22103,26 +22083,12 @@ dataspace_catalog,
             ],
         )
         .expect("policy");
-        let multisig_id = dm::AccountId::new_multisig(policy);
+        let multisig_id = dm::AccountId::new_multisig(policy.clone());
         let multisig_account_id: dm::AccountId = multisig_id.clone();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
-                (signer_one_id.clone(), 1_u8),
-                (signer_two_id.clone(), 1_u8),
-            ]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
-        let mut multisig_metadata = Metadata::default();
-        multisig_metadata.insert(
-            Name::from_str(MULTISIG_SPEC_METADATA_KEY).expect("spec key"),
-            IrohaJson::new(spec.clone()),
-        );
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let authority = signer_one_id.account().clone();
         let domain = Domain::new(domain_id.clone()).build(&authority);
-        let multisig_account = Account::new(multisig_id.account().clone())
-            .with_metadata(multisig_metadata)
-            .build(&authority);
+        let multisig_account = Account::new(multisig_id.account().clone()).build(&authority);
         let signer_one_account = Account::new(signer_one_id.account().clone()).build(&authority);
         let signer_two_account = Account::new(signer_two_id.account().clone()).build(&authority);
         let mut world = World::with(
@@ -22691,15 +22657,21 @@ None,
         }
     }
     routing_test! { sync active_proposal_with_quorum_is_not_reported_as_finalized
-        let signer_one =
-            checked_multisig_selector_account_id(0x73, "derive active-quorum signer one key");
-        let signer_two =
-            checked_multisig_selector_account_id(0x74, "derive active-quorum signer two key");
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_one.clone(), 1_u8), (signer_two.clone(), 1_u8)]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
+        let signer_one_key =
+            checked_multisig_selector_keypair(0x73, "derive active-quorum signer one key");
+        let signer_two_key =
+            checked_multisig_selector_keypair(0x74, "derive active-quorum signer two key");
+        let signer_one = dm::AccountId::new(signer_one_key.public_key().clone());
+        let signer_two = dm::AccountId::new(signer_two_key.public_key().clone());
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(signer_one_key.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(signer_two_key.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let proposal = occurrence_fixture_value(Vec::new(), 1, 10_000, BTreeSet::from([signer_one, signer_two]));
         assert_eq!(
             classify_active_multisig_proposal_status(&spec, &proposal, 2),
@@ -23553,16 +23525,9 @@ None,
             ],
         )
         .expect("policy");
-        let multisig_id = dm::AccountId::new_multisig(policy);
+        let multisig_id = dm::AccountId::new_multisig(policy.clone());
         let multisig_account_id: dm::AccountId = multisig_id.clone();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
-                (signer_one_id.clone(), 1_u8),
-                (signer_two_id.clone(), 1_u8),
-            ]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let authority = signer_one_id.account().clone();
         let domain = Domain::new(domain_id.clone()).build(&authority);
         let multisig_account = Account::new(multisig_id.account().clone()).build(&authority);
@@ -23573,8 +23538,11 @@ None,
             [multisig_account, signer_one_account, signer_two_account],
             [],
         );
-        let account_state =
-            MultisigAccountState::new(multisig_account_id.clone(), domain_id.clone(), spec.clone());
+        let account_state = MultisigAccountState::new(
+            multisig_account_id.clone(),
+            domain_id.clone(),
+            spec.transaction_ttl_ms,
+        );
         world.smart_contract_state_mut_for_testing().insert(
             multisig_account_state_contract_key(&multisig_account_id),
             norito::to_bytes(&account_state).expect("encode account state"),
@@ -23595,7 +23563,7 @@ None,
         assert_eq!(response.resolved_multisig_account_id, multisig_account_id);
         assert_eq!(response.spec, spec);
     }
-    routing_test! { async multisig_spec_rejects_metadata_without_native_account_state
+    routing_test! { async multisig_spec_rejects_controller_record_without_native_account_state
         let (mut world, multisig_account_id, _signer_one, _signer_two, _alias, _active_hash) =
             multisig_test_world();
         let mut smart_contract_state = world.smart_contract_state_mut_for_testing().block();
@@ -23613,34 +23581,34 @@ None,
             }),
         )
         .await
-        .expect_err("metadata alone must not fabricate a native multisig spec");
+        .expect_err("the controller record alone must not fabricate a native multisig spec");
         let message = expect_app_conflict(error, "multisig_account_not_authority");
         assert!(message.contains("not a multisig authority"));
     }
-    routing_test! { async multisig_spec_rejects_metadata_native_state_disagreement
-        let (mut world, multisig_account_id, signer_one, signer_two, _alias, _active_hash) =
+    routing_test! { async multisig_spec_takes_policy_from_record_and_ttl_from_native_state
+        let (mut world, multisig_account_id, _signer_one, _signer_two, _alias, _active_hash) =
             multisig_test_world();
-        let divergent_spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_one, 1_u8), (signer_two, 1_u8)]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(120_000).expect("ttl"),
+        let ttl = NonZeroU64::new(120_000).expect("ttl");
+        let policy = match world.view().account_controller(&multisig_account_id) {
+            Some(iroha_data_model::account::AccountController::Multisig(policy)) => policy.clone(),
+            other => panic!("fixture must record a multisig controller, got {other:?}"),
         };
         insert_native_multisig_account_state(
             &mut world,
             &multisig_account_id,
             Some(DomainId::try_new("banka", "universal").expect("domain")),
-            &divergent_spec,
+            &MultisigSpec::new(policy.clone(), ttl),
         );
-        let error = handle_post_multisig_spec(
+        let JsonBody(response) = handle_post_multisig_spec(
             build_state(world),
             NoritoJson(MultisigSpecRequestDto {
-                selector: concrete_selector(multisig_account_id),
+                selector: concrete_selector(multisig_account_id.clone()),
             }),
         )
         .await
-        .expect_err("metadata/native spec disagreement must fail closed");
-        let message = expect_conversion(error);
-        assert!(message.contains("disagrees with canonical native account state"));
+        .expect("record and native state resolve the spec");
+        assert_eq!(response.spec, MultisigSpec::new(policy, ttl));
+        assert_eq!(response.spec.account_id(), multisig_account_id);
     }
     routing_test! { sync multisig_status_filters_are_canonical_and_fail_closed
         let statuses = requested_multisig_statuses(&[
@@ -24048,14 +24016,25 @@ None,
         assert_eq!(resolve_response.proposal, canceled_value);
     }
     routing_test! { async multisig_terminal_history_is_read_only_under_retired_controller_identity
-        let (_, old_account, old_signer, _, _, _) = multisig_test_world();
+        let (old_world, old_account, old_signer, _, _, _) = multisig_test_world();
         assert_eq!(old_account.class(), iroha_data_model::account::AccountClass::Multisig);
+        let old_controller = old_world
+            .view()
+            .account_controller(&old_account)
+            .cloned()
+            .expect("the fixture records the original policy");
         let instructions = vec![dm::Log::new(dm::Level::INFO, "retired canceled quote".into()).into()];
         let hash = HashOf::new(&instructions);
         let terminal = occurrence_fixture_terminal(old_account.clone(), hash, occurrence_fixture_value(instructions.clone(), 1_700_000_000_222, 4_000_000_000_000, BTreeSet::from([old_signer])), iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Canceled, 1_700_000_000_333);
         let id = terminal.proposal_id;
         let history_world = || {
             let mut world = World::new();
+            // A rekey retires the ID: the account moves to its new ID and the retired ID keeps
+            // its controller record (`specs/account_id_commitment.md` section 7.1), against
+            // which the terminal history's approvals are checked.
+            world
+                .insert_account_controller_for_testing(&old_account, &old_controller)
+                .expect("record the retired ID's policy");
             world.smart_contract_state_mut_for_testing().insert(
                 multisig_proposal_terminal_state_contract_key(&old_account, &id),
                 norito::to_bytes(&terminal).expect("original terminal evidence"),
@@ -25949,7 +25928,7 @@ pub async fn handle_post_contract_call_multisig_propose(
     reject_unverified_multisig_alias_selector(&selector)?;
     let (multisig_account_id, spec) =
         resolve_multisig_account_and_spec(&state, &selector, Some(&signer_account_id))?;
-    if !spec.signatories.contains_key(&signer_account_id) {
+    if !spec.member_accounts().contains_key(&signer_account_id) {
         iroha_logger::warn!(
             selector_alias = ?selector_alias_literal,
             resolved_multisig_account_id = %multisig_account_id,
