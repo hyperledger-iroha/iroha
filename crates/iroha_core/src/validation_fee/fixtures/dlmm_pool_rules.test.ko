@@ -4,76 +4,97 @@ module DlmmPoolRules {
     fixture pool_actor {
         actor(
             "owner",
-            AccountId::parse("sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX"),
+            AccountId::parse(
+                "soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99",
+            ),
             "0x0909090909090909090909090909090909090909090909090909090909090909",
         );
         actor(
             "public_trader",
-            AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            AccountId::parse(
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+            ),
         );
-        actor("vault", AccountId::parse("sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF"));
+        actor(
+            "vault",
+            AccountId::parse(
+                "soraQｹｺﾀ1ﾕﾏoﾆｸﾅQｻﾆuﾇjxﾙｺzﾔGｺﾉevKFtdｴgKﾚZﾏXHuﾎVﾗqSsｸmN5ﾁﾕﾕｶﾒhEｳ9GBSGCX",
+            ),
+        );
         grant_seiyaku_permission("vault", "AssetOps");
         grant_permission(
             "owner",
-            "read_assets:sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF",
+            "read_assets:soraQｹｺﾀ1ﾕﾏoﾆｸﾅQｻﾆuﾇjxﾙｺzﾔGｺﾉevKFtdｴgKﾚZﾏXHuﾎVﾗqSsｸmN5ﾁﾕﾕｶﾒhEｳ9GBSGCX",
         );
         grant_seiyaku_lifecycle_permission("owner", "hajimari");
-        caller(AccountId::parse("sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX"));
+        caller(
+            AccountId::parse(
+                "soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99",
+            ),
+        );
         grant_seiyaku_permission("owner", "AssetOps");
         grant_seiyaku_permission("owner", "Admin");
         grant_seiyaku_permission("owner", "OperatePool");
         grant_seiyaku_permission("public_trader", "AssetOps");
         grant_permission(
             "owner",
-            "read_assets:sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "read_assets:soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         );
         grant_seiyaku_effect_permission(
             Json::parse(
-                "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"}",
+                "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"}",
             ),
         );
         grant_seiyaku_effect_permission(
             Json::parse(
-                "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"}",
+                "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"}",
             ),
         );
         grant_seiyaku_effect_permission(
             Json::parse(
-                "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX\"}",
+                "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99\"}",
             ),
         );
         set_balance(
-            AccountId::parse("sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX"),
+            AccountId::parse(
+                "soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99",
+            ),
             AssetDefinitionId::parse("6pEP9RjNoZ7beWkT3pLfKoM1dyfi"),
             100000,
         );
         grant_seiyaku_effect_permission(
             Json::parse(
-                "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF\"}",
+                "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#soraQｹｺﾀ1ﾕﾏoﾆｸﾅQｻﾆuﾇjxﾙｺzﾔGｺﾉevKFtdｴgKﾚZﾏXHuﾎVﾗqSsｸmN5ﾁﾕﾕｶﾒhEｳ9GBSGCX\"}",
             ),
         );
         grant_seiyaku_effect_permission(
             Json::parse(
-                "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF\"}",
+                "{\"type\":\"CanTransferAsset\",\"asset\":\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｹｺﾀ1ﾕﾏoﾆｸﾅQｻﾆuﾇjxﾙｺzﾔGｺﾉevKFtdｴgKﾚZﾏXHuﾎVﾗqSsｸmN5ﾁﾕﾕｶﾒhEｳ9GBSGCX\"}",
             ),
         );
         grant_seiyaku_effect_permission(
             Json::parse(
-                "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX\"}",
+                "{\"type\":\"CanTransferAsset\",\"asset\":\"6pEP9RjNoZ7beWkT3pLfKoM1dyfi#soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99\"}",
             ),
         );
         set_balance(
-            AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            AccountId::parse(
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+            ),
             AssetDefinitionId::parse("6pEP9RjNoZ7beWkT3pLfKoM1dyfi"),
             100000,
         );
         set_balance(
-            AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            AccountId::parse(
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+            ),
             AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
             100000,
         );
         set_balance(
-            AccountId::parse("sorauﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX"),
+            AccountId::parse(
+                "soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99",
+            ),
             AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
             100000,
         );
@@ -87,7 +108,7 @@ module DlmmPoolRules {
                 base_asset: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
                 quote_asset: AssetDefinitionId::parse("6pEP9RjNoZ7beWkT3pLfKoM1dyfi"),
                 vault_account: AccountId::parse(
-                    "sorauﾛ1PﾈﾈｲPｹﾙﾄﾒﾜｻヱﾉBﾅQUﾅｹcDﾂPbﾂｵsyZﾘｻﾉcﾂYDｼﾇヱRW66MF",
+                    "soraQｹｺﾀ1ﾕﾏoﾆｸﾅQｻﾆuﾇjxﾙｺzﾔGｺﾉevKFtdｴgKﾚZﾏXHuﾎVﾗqSsｸmN5ﾁﾕﾕｶﾒhEｳ9GBSGCX",
                 ),
                 fee_pips: 3000,
                 bin_step: step,

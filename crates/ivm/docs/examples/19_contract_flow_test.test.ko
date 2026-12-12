@@ -4,7 +4,9 @@ module ContractFlowTests {
     fixture actors {
         actor(
             "issuer",
-            AccountId::parse("soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99"),
+            AccountId::parse(
+                "soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99",
+            ),
             "0x0909090909090909090909090909090909090909090909090909090909090909",
         );
         grant_seiyaku_permission("issuer", "Entry");
@@ -15,7 +17,10 @@ module ContractFlowTests {
     fn actor_helpers_roundtrip() {
         let acct = test::actor_account("issuer");
         test::assert(
-            acct == AccountId::parse("soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99"),
+            acct
+                == AccountId::parse(
+                    "soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99",
+                ),
         );
         test::actor_public_key("issuer");
         test::actor_sign(actor: "issuer", payload: b"native-flow");
@@ -29,7 +34,9 @@ module ContractFlowTests {
         test::invoke_kotoage_as(actor: "issuer", kotoage: "remember_caller", arguments: {});
         test::assert(
             last_actor
-                == AccountId::parse("soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99"),
+                == AccountId::parse(
+                    "soraQｹtWEYLﾋyj8ﾐﾊﾄﾄヰﾍX7t3aﾔG3dｳuhﾆDﾃ5AsKｳﾁF6YMDﾊﾈN3hﾁLﾖｳﾀﾌｺGUbQNFKP99",
+                ),
         );
     }
 
