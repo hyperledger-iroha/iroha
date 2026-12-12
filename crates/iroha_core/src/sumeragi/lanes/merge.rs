@@ -34,7 +34,7 @@ use crate::{
         State, StateReadOnly, StateReadOnlyWithTransactions, StateView, WorldReadOnly,
         is_stable_state_view_generation,
     },
-    tx::AcceptedTransaction,
+    tx::{AcceptedTransaction, HeldBlockInputs},
 };
 
 /// A committed lane block as the node's lane store holds it.
@@ -241,6 +241,8 @@ pub struct Expansion<'state> {
     entrypoints: Vec<TransactionEntrypoint>,
     contexts: Vec<ExternalExecutionContext>,
     step: LaneStepInput,
+    // Refused global inputs prevent both duplicate hashing and root materialization.
+    held: HeldBlockInputs,
 }
 impl std::fmt::Debug for Expansion<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -272,16 +274,18 @@ impl Expansion<'_> {
     }
     /// Consume the original expansion after native proposal-wire validation, preserving
     /// the original proposal on refusal and moving the exact lane step into execution.
+    /// A held input leaves the original proposal intact. Its refusal must go to the
+    /// static gate before execution and can never stand for an empty lane suffix.
     #[expect(
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     pub(crate) fn apply(
-        self,
+        mut self,
         proposal: SignedBlock,
         state: &State,
         generation: u64,
-    ) -> Result<(SignedBlock, LaneStepInput), (SignedBlock, MergeError)> {
+    ) -> Result<(SignedBlock, LaneStepInput, HeldBlockInputs), (SignedBlock, MergeError)> {
         if let Err(error) = self.validate_publication(state) {
             return Err((proposal, error));
         }
@@ -310,10 +314,61 @@ impl Expansion<'_> {
                     MergeError::Invalid("expansion invents an unsigned merge".into()),
                 ));
             }
-            return Ok((proposal, self.step));
+            return Ok((proposal, self.step, self.held));
+        }
+        // Recheck the borrowed inputs of the exact consuming proposal. The expansion
+        // owns no transferable permission to hash. with_merged_entrypoints hashes the
+        // entire prefix and replaces its original Merkle root, even for an empty suffix.
+        if self.held.is_empty() {
+            let view = state.query_view();
+            let Some(checked) = crate::block::ValidBlock::gate_inputs_before_validation(
+                &proposal,
+                &view,
+                state.pipeline_parallelism().pool().as_deref(),
+            ) else {
+                return Err((
+                    proposal,
+                    MergeError::RoutingDeferred(
+                        ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+                    ),
+                ));
+            };
+            if proposal.header().height().get() > 2
+                && let Err(reason) =
+                    crate::block::ValidBlock::validate_proposal_commitments_after_gate(
+                        &proposal,
+                        Some(&checked),
+                    )
+            {
+                return Err((proposal, MergeError::Invalid(reason)));
+            }
+            self.held = checked.into_refusals();
+        }
+        if !self.held.is_empty() {
+            // Preserve the structural failures of with_merged_entrypoints. All lane
+            // candidates and reads have already been checked, but no execution may run.
+            if !proposal.is_resultless_proposal() {
+                return Err((
+                    proposal,
+                    MergeError::Invalid(
+                        "only a resultless proposal takes merged entrypoints".into(),
+                    ),
+                ));
+            }
+            if proposal.execution_context().is_none_or(|context| {
+                context.external.len() != proposal.external_entrypoint_count()
+            }) {
+                return Err((
+                    proposal,
+                    MergeError::Invalid(
+                        "existing contexts do not align with the entrypoints".into(),
+                    ),
+                ));
+            }
+            return Ok((proposal, self.step, self.held));
         }
         match proposal.with_merged_entrypoints(self.entrypoints, self.contexts) {
-            Ok(executed) => Ok((executed, self.step)),
+            Ok(executed) => Ok((executed, self.step, self.held)),
             Err((proposal, _merged, _contexts, reason)) => {
                 Err((proposal, MergeError::Invalid(reason.to_owned())))
             }
@@ -348,12 +403,34 @@ pub fn expand<'state>(
     wait: Duration,
     request: &mut ProposalReadScope,
 ) -> Result<Expansion<'state>, MergeError> {
+    expand_for_validation(
+        state,
+        proposal,
+        source,
+        wait,
+        request,
+        HeldBlockInputs::default(),
+    )
+}
+
+/// Preserve the driver's original gate refusals through every lane check, without
+/// imposing them before any independent source, routing, capacity or timing check.
+pub(crate) fn expand_for_validation<'state>(
+    state: &'state State,
+    proposal: &SignedBlock,
+    source: &dyn LaneBlockSource,
+    wait: Duration,
+    request: &mut ProposalReadScope,
+    held: HeldBlockInputs,
+) -> Result<Expansion<'state>, MergeError> {
     let budget = state.ivm_execution_budget();
     budget.with_deferred_refund_notifications(|_| {
         let publication = state.view_publication_release();
         let generation = state.state_view_generation();
         let view = state.try_view_once()?;
-        let expanded = expand_from_view(state, generation, &view, proposal, source, wait, request);
+        let expanded = expand_from_view(
+            state, generation, &view, proposal, source, wait, request, held,
+        );
         drop(view);
         if !is_stable_state_view_generation(generation, state.state_view_generation()) {
             return Err(MergeError::StateView(crate::state::StateViewError::Busy(
@@ -364,6 +441,7 @@ pub fn expand<'state>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_from_view<'state>(
     state: &'state State,
     generation: u64,
@@ -372,6 +450,7 @@ fn expand_from_view<'state>(
     source: &dyn LaneBlockSource,
     wait: Duration,
     request: &mut ProposalReadScope,
+    mut held: HeldBlockInputs,
 ) -> Result<Expansion<'state>, MergeError> {
     let height = proposal.header().height().get();
     let time_ms = u64::try_from(proposal.header().creation_time().as_millis()).unwrap_or(u64::MAX);
@@ -405,6 +484,7 @@ fn expand_from_view<'state>(
             entrypoints: Vec::new(),
             contexts: Vec::new(),
             step,
+            held,
         });
     };
     if section.merged_count != 0 {
@@ -454,8 +534,32 @@ fn expand_from_view<'state>(
             section.time_floor_ms
         )));
     }
-    let mut identities = MergeIdentityIndex::new(own, &candidates, &state.ivm_execution_budget())?;
+    // Certified lane candidates are independent of the proposed global prefix.
+    // Keep the full original scratch charge and all candidate checks, even when
+    // the prefix is refused. No candidate in that case can ever be materialized.
+    let checked = if held.is_empty() {
+        crate::block::ValidBlock::gate_inputs_before_validation(
+            proposal,
+            view,
+            state.pipeline_parallelism().pool().as_deref(),
+        )
+    } else {
+        None
+    };
+    let mut identities = MergeIdentityIndex::new(
+        own,
+        &candidates,
+        &state.ivm_execution_budget(),
+        checked.as_ref(),
+    )?;
     let admission = Admissibility::of(view)?;
+    if let Some(inputs) = checked {
+        held = inputs.into_refusals();
+    } else if held.is_empty() {
+        return Err(MergeError::RoutingDeferred(
+            ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+        ));
+    }
     let mut expansion = Expansion {
         state,
         generation,
@@ -463,6 +567,7 @@ fn expand_from_view<'state>(
         entrypoints: Vec::new(),
         contexts: Vec::new(),
         step,
+        held,
     };
     for (index, (lane, tx)) in candidates.into_iter().enumerate() {
         // A signerless ballot routes to lane zero of the global chain only, so one a lane
@@ -557,6 +662,7 @@ impl MergeIdentityIndex {
         own: &[TransactionEntrypoint],
         candidates: &[(LaneId, TransactionEntrypoint)],
         budget: &AllocationBudget,
+        prefix: Option<&crate::tx::BlockInputsChecked<'_>>,
     ) -> Result<Self, MergeError> {
         let count = own.len().checked_add(candidates.len()).ok_or_else(|| {
             MergeError::ResourceDeferred(iroha_allocation::AllocationRefusal::DemandOverflow.into())
@@ -565,7 +671,17 @@ impl MergeIdentityIndex {
         let mut cached =
             ChargedBuffer::new(candidates.len(), budget).map_err(merge_buffer_refusal)?;
         for entrypoint in own {
-            rows.push_reserved((MergeWorkIdentity::of(entrypoint), true));
+            let covered = match entrypoint {
+                TransactionEntrypoint::External(tx) => prefix.is_some_and(|gate| gate.covers(tx)),
+                TransactionEntrypoint::SealedReveal(reveal) => {
+                    prefix.is_some_and(|gate| gate.covers(reveal.signed_transaction()))
+                }
+                TransactionEntrypoint::SealedCommitment(_)
+                | TransactionEntrypoint::AnonymousBallot(_) => true,
+            };
+            if covered {
+                rows.push_reserved((MergeWorkIdentity::of(entrypoint), true));
+            }
         }
         for (_, entrypoint) in candidates {
             let identity = MergeWorkIdentity::of(entrypoint);

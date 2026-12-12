@@ -340,7 +340,7 @@ fn merge_identity_index_preserves_first_admitted_work_without_rehashing_carriers
     let rows = std::alloc::Layout::array::<(MergeWorkIdentity, bool)>(candidates.len()).unwrap();
     let cached = std::alloc::Layout::array::<MergeCandidateIdentity>(candidates.len()).unwrap();
     let demand = rows.size().checked_add(cached.size()).unwrap();
-    let mut index = MergeIdentityIndex::new(&[], &candidates, &budget).unwrap();
+    let mut index = MergeIdentityIndex::new(&[], &candidates, &budget, None).unwrap();
     assert_eq!(budget.reserved_bytes(), before + demand);
     for (row, (_, expected)) in index.candidates.as_slice().iter().zip(&candidates) {
         assert_eq!(row.carrier, expected.hash());
@@ -366,8 +366,19 @@ fn merge_identity_index_preserves_first_admitted_work_without_rehashing_carriers
     drop(index);
     assert_eq!(budget.reserved_bytes(), before);
     for prefix in [external, reveal] {
-        let mut index =
-            MergeIdentityIndex::new(std::slice::from_ref(&prefix), &candidates, &budget).unwrap();
+        let signed = match &prefix {
+            TransactionEntrypoint::External(tx) => tx,
+            TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
+            _ => unreachable!(),
+        };
+        let checked = crate::tx::BlockInputsChecked::for_test(vec![signed]);
+        let mut index = MergeIdentityIndex::new(
+            std::slice::from_ref(&prefix),
+            &candidates,
+            &budget,
+            Some(&checked),
+        )
+        .unwrap();
         assert!(!index.admit(MergeWorkIdentity::of(&changed_reveal)));
         assert!(index.admit(MergeWorkIdentity::of(&first)));
     }

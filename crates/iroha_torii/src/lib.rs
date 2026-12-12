@@ -29815,28 +29815,27 @@ async fn admit_signed_transaction_for_ingress(
         compute_permit,
         "transaction_admission_worker_failed",
         move || {
-            let submitted_signed_transaction_hash = transaction.hash();
             let transaction_bytes =
                 <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
                     &transaction,
                 );
-            let transaction = decode_signed_transaction_for_ingress(&transaction_bytes)?;
-            if transaction.hash() != submitted_signed_transaction_hash {
+            let decoded = decode_signed_transaction_for_ingress(&transaction_bytes)?;
+            // Identities are read only after the checks before step S (spec 9.4, D4), so a
+            // decode or an admission that changed the transaction is found by comparing
+            // values over the whole envelope (signature, payload, multisig signatures and
+            // witness): this handler takes no hash of the submission.
+            if decoded.signed() != &transaction {
                 return Err(Error::AppServiceUnavailable {
                     code: "transaction_identity_changed",
-                    message: "canonical transaction decoding changed the signed transaction hash"
+                    message: "canonical transaction decoding changed the signed transaction"
                         .to_owned(),
                 });
             }
 
             let accepted_tx = routing::accept_decoded_signed_transaction_for_ingress(
-                &state,
-                transaction,
-                &telemetry,
+                &state, decoded, &telemetry,
             )?;
-            if accepted_tx.external().map(SignedTransaction::hash)
-                != Some(submitted_signed_transaction_hash)
-            {
+            if accepted_tx.external() != Some(&transaction) {
                 return Err(Error::AppServiceUnavailable {
                     code: "transaction_identity_changed",
                     message: "transaction admission changed the caller-signed transaction identity"

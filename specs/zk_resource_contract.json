@@ -475,12 +475,12 @@
         {
           "stage": "queue",
           "path": "crates/iroha_core/src/gossiper.rs",
-          "contains": "AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata( candidate.entrypoint, Arc::clone(&candidate.payload), candidate.entrypoint_hash, self.state.network_id_ref(), max_clock_drift, tx_limits, crypto_policy, candidate.prepared.as_ref(), at, signature_check, )"
+          "contains": "candidate.input.accept( self.state.network_id_ref(), max_clock_drift, tx_limits, crypto_policy, at, signature_check, )"
         },
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/tx.rs",
-          "contains": "if tx_encoded_len > max_tx_bytes {"
+          "contains": "if u64::try_from(tx_encoded_len).map_or(true, |len| len > max_tx_bytes) {"
         },
         {
           "stage": "follower",
@@ -28277,6 +28277,12 @@
               "sites": {
                 "target < 2": 1,
                 "height.get() < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/lanes/merge.rs",
+              "sites": {
+                "proposal.header().height().get() > 2": 1
               }
             },
             {

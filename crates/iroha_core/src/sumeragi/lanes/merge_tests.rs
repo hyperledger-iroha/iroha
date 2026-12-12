@@ -851,7 +851,7 @@ fn expansion_consumes_only_the_exact_original_proposal() {
     )
     .unwrap();
     let expected = proposal.canonical_proposal_wire_hash().unwrap();
-    let (retained, input) = expansion
+    let (retained, input, held) = expansion
         .apply(
             proposal,
             fixture.chain.state(),
@@ -860,6 +860,7 @@ fn expansion_consumes_only_the_exact_original_proposal() {
         .unwrap();
     assert_eq!(retained.canonical_proposal_wire_hash().unwrap(), expected);
     assert!(input.merges.is_empty());
+    assert!(held.is_empty());
 }
 
 #[test]
@@ -926,6 +927,222 @@ fn expansion_refuses_equivalent_foreign_state_and_changed_publication() {
         if authenticated_generation == state.state_view_generation() && observed_generation == captured)
     );
     assert_eq!(returned.canonical_proposal_wire_hash().unwrap(), expected);
+}
+
+/// A denied global input must not enter the merge duplicate index or the
+/// complete Merkle derivation, even with a genuine nonempty lane suffix.
+#[test]
+fn merge_never_hashes_a_refused_global_input() {
+    use iroha_data_model::transaction::signed::identity_probe::Watch;
+
+    let mut fixture = Fixture::start();
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    fixture.certify(
+        1,
+        3,
+        vec![fixture.log(&lane_user(), "lane work", GENESIS_MS - 7)],
+    );
+    let original = fixture.chain.proposal(
+        None,
+        vec![fixture.log(&other_user(), "original", GENESIS_MS - 1)],
+    );
+    assert_eq!(original.lane_merge().unwrap().merges.len(), 1);
+    let state = fixture.chain.state();
+    for (algorithm, denied) in [(Algorithm::MlDsa, true), (Algorithm::Ed25519, false)] {
+        let key = KeyPair::random_with_algorithm(algorithm);
+        let input = fixture.log(&key, "global input", GENESIS_MS - 1);
+        let authority = input.authority().clone();
+        let mut proposal = original.clone();
+        let mut context = proposal.execution_context().unwrap().clone();
+        context.external[0].entrypoint_hash = input.hash_as_entrypoint();
+        proposal.set_external_entrypoints(vec![TransactionEntrypoint::External(input)]);
+        proposal.set_execution_context(Some(context));
+        let original_header = proposal.header();
+        let raw = Watch::new(&authority);
+        let expansion = expand(
+            state,
+            &proposal,
+            &*fixture.stores,
+            Duration::ZERO,
+            &mut ProposalReadScope::new(),
+        )
+        .unwrap();
+        assert_eq!(raw.hashes() == 0, denied, "merge duplicate index");
+        let block = expansion
+            .apply(proposal, state, state.state_view_generation())
+            .unwrap()
+            .0;
+        assert_eq!(raw.hashes() == 0, denied, "merge root materialization");
+        if denied {
+            assert_eq!(block.header(), original_header);
+            assert_eq!(block.merged_entrypoint_count(), 0);
+        } else {
+            assert_eq!(block.merged_entrypoint_count(), 1);
+        }
+    }
+}
+
+/// A complete retry must compare the original proposal before installing new
+/// execution roots. A genuine merge cannot repair a foreign global Merkle root.
+#[test]
+fn merge_cannot_replace_a_foreign_original_root() {
+    let mut fixture = Fixture::start();
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    fixture.certify(
+        1,
+        3,
+        vec![fixture.log(&lane_user(), "certified", GENESIS_MS - 3)],
+    );
+    let original = fixture.chain.proposal(
+        None,
+        vec![fixture.log(&other_user(), "global", GENESIS_MS - 1)],
+    );
+    let mut payload = original.payload().clone();
+    payload.header.merkle_root = Some(HashOf::from_untyped_unchecked(Hash::new(b"foreign root")));
+    let proposal = SignedBlock::unsigned_with_payload(payload);
+    let state = fixture.chain.state();
+    let expansion = expand(
+        state,
+        &proposal,
+        &*fixture.stores,
+        Duration::ZERO,
+        &mut ProposalReadScope::new(),
+    )
+    .unwrap();
+    let (returned, error) = expansion
+        .apply(proposal.clone(), state, state.state_view_generation())
+        .unwrap_err();
+    assert!(
+        matches!(error, MergeError::Invalid(reason) if reason.contains("proposal header commitments"))
+    );
+    assert_eq!(returned.header(), proposal.header());
+    assert_eq!(returned.merged_entrypoint_count(), 0);
+}
+
+/// A caller's transient gate refusal survives the handoff into an actual lane merge.
+/// On retry the original alignment fault rejects, with the same successor custody.
+#[test]
+fn merge_retries_the_original_alignment_fault_after_a_local_refusal() {
+    use crate::{
+        block::{BlockValidationError, ValidBlock},
+        sumeragi::{certified_chain::SuccessorContextPreparation, network_topology::Topology},
+    };
+    use iroha_data_model::{
+        parameter::system::ConsensusMode, transaction::signed::identity_probe::Watch,
+    };
+
+    let mut fixture = Fixture::start();
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    fixture.certify(
+        1,
+        3,
+        vec![fixture.log(&lane_user(), "certified", GENESIS_MS - 5)],
+    );
+    let key = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+    let input = fixture.log(&key, "global", GENESIS_MS - 1);
+    let authority = input.authority().clone();
+    let mut proposal = fixture.chain.proposal(None, vec![input]);
+    let mut context = proposal.execution_context().unwrap().clone();
+    context.external[0].entrypoint_hash =
+        HashOf::from_untyped_unchecked(Hash::new(b"another input"));
+    proposal.set_execution_context(Some(context));
+    let available = fixture.chain.author_proposal(
+        proposal.clone(),
+        iroha_sumeragi::types::ControlWitness::empty(),
+    );
+    let state = fixture.chain.state();
+    let pool = state.ivm_execution_budget();
+    let height = proposal.header().height().get();
+    let cadence = Duration::from_millis(
+        state
+            .view()
+            .world()
+            .consensus_schedule()
+            .ready(height)
+            .unwrap()
+            .params
+            .block_time_ms,
+    );
+    let topology = Topology::new(
+        fixture
+            .chain
+            .validators()
+            .iter()
+            .map(|(peer, _)| peer.clone()),
+    );
+    let bindings =
+        crate::state::asset_uid::binding_custody::retry::BindingPreparations::try_new(&pool)
+            .unwrap();
+    let controls = crate::execution_attempt::PolicyDecodeControls::try_new(&pool).unwrap();
+    let mut successor = SuccessorContextPreparation::default();
+    let mut validate = |held| {
+        let expansion = expand_for_validation(
+            state,
+            &proposal,
+            &*fixture.stores,
+            Duration::ZERO,
+            &mut ProposalReadScope::new(),
+            held,
+        )
+        .unwrap();
+        ValidBlock::validate_sumeragi_block(
+            proposal.clone(),
+            &topology,
+            fixture.chain.genesis_account(),
+            cadence,
+            ConsensusMode::Permissioned,
+            fixture.chain.root_scope(),
+            expansion,
+            available.header(),
+            available.payload().as_slice(),
+            state,
+            None,
+            &bindings,
+            None,
+            &mut successor,
+            &controls,
+        )
+        .unpack(|_| {})
+        .err()
+        .expect("the original fault prevents acceptance")
+    };
+    let raw = Watch::new(&authority);
+    let held = {
+        let view = state.view();
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: 64,
+            max_operations: 1 << 20,
+            max_depth: 64,
+        };
+        let mut checked = None;
+        let _ = norito::core::with_bounded_encode_work(limits, || {
+            checked = ValidBlock::gate_inputs_before_validation(&proposal, &view, None);
+            Ok(())
+        });
+        checked.unwrap().into_refusals()
+    };
+    assert!(!held.is_empty());
+    let (returned, error) = validate(held);
+    assert!(
+        matches!(*error, BlockValidationError::ExecutionDeferred(_)),
+        "{error:?}"
+    );
+    assert_eq!(raw.hashes(), 0);
+    assert_eq!(returned.header(), proposal.header());
+    assert_eq!(returned.merged_entrypoint_count(), 0);
+    let (returned, error) = validate(HeldBlockInputs::default());
+    assert!(
+        matches!(&*error, BlockValidationError::ExecutionContextInvalid(reason)
+        if reason.contains("execution context entrypoint hash mismatch at index 0")),
+        "{error:?}"
+    );
+    assert!(raw.hashes() > 0);
+    assert_eq!(returned.merged_entrypoint_count(), 1);
+    assert_eq!(state.view().height(), 3);
 }
 
 #[test]

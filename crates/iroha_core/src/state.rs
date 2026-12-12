@@ -12629,7 +12629,7 @@ fn stateless_validation_cache_warm_entry(
     max_clock_drift_ms: u128,
 ) -> Option<StatelessValidationCacheWarmEntry> {
     let prepared = tx.stateless_cache_metadata()?;
-    prepared.single_ed25519_key.decoded_key()?;
+    prepared.decoded_key_for_test()?;
     let expires_at_ms = tx
         .time_to_live()
         .and_then(|ttl| tx.creation_time().checked_add(ttl))
@@ -12639,7 +12639,9 @@ fn stateless_validation_cache_warm_entry(
         .as_millis()
         .saturating_sub(max_clock_drift_ms);
     Some(StatelessValidationCacheWarmEntry {
-        key: prepared.stateless_cache_key,
+        key: prepared
+            .identities_for_test(tx.external()?)
+            .stateless_cache_key,
         expires_at_ms,
         not_before_ms,
     })
@@ -42534,10 +42536,7 @@ mod committed_transaction_context_tests {
             transaction.tx_call_hash,
             Some(iroha_crypto::Hash::from(signed.hash_as_entrypoint()))
         );
-        assert_eq!(
-            transaction.current_tx_hash,
-            Some(crate::tx::AcceptedTransaction::prepare_signed_metadata(&signed).signed_hash)
-        );
+        assert_eq!(transaction.current_tx_hash, Some(signed.hash()));
         assert_eq!(transaction.current_entrypoint_index, Some(7));
     }
 

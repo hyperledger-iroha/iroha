@@ -1326,14 +1326,20 @@ impl ParentServicePreparation {
         check_parent_service_original(parent, original)
     }
     /// Prepare the original QC and complete paid signer graph before a disposable overlay.
+    ///
+    /// Its first check, the header's commitments, is the node driver's first read of an
+    /// input's identity (the Merkle root over the external entrypoints). It reads them only
+    /// when `inputs`, the block's gate over this proposal's signed inputs, covers every one
+    /// (`specs/account_id_commitment.md` section 9.4, D2); otherwise it compares every other
+    /// commitment and hashes no input.
     pub(crate) fn prepare_proposal_qc(
         &mut self,
         view: &(impl StateReadOnly + ?Sized),
         proposal: &SignedBlock,
+        inputs: Option<&crate::tx::BlockInputsChecked<'_>>,
     ) -> Result<(), ParentServiceError> {
-        proposal
-            .validate_proposal_commitments()
-            .map_err(|error| ParentServiceError::Invalid(error.clone()))?;
+        crate::block::ValidBlock::validate_proposal_commitments_after_gate(proposal, inputs)
+            .map_err(ParentServiceError::Invalid)?;
         let height = proposal
             .header()
             .height()

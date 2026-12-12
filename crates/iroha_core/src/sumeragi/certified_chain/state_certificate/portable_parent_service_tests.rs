@@ -23,7 +23,16 @@ fn portable_resume_parent_service_preserves_exact_quorum_refusal_and_native_prod
                 let mut prepared = ParentServicePreparation::default();
                 prepared.prepare(&view, 2).unwrap();
                 assert!(prepared.native_current().is_err());
-                prepared.prepare_proposal_qc(&view, &proposal).unwrap();
+                prepared
+                    .prepare_proposal_qc(
+                        &view,
+                        &proposal,
+                        crate::block::ValidBlock::gate_inputs_before_validation(
+                            &proposal, &view, None,
+                        )
+                        .as_ref(),
+                    )
+                    .unwrap();
                 let service = prepared.authenticate(&view, &proposal).unwrap().unwrap();
                 assert_eq!(service.signer_keys().count(), 3);
                 let source = prepared.original_pointers();
@@ -67,7 +76,14 @@ fn portable_resume_parent_service_preserves_exact_quorum_refusal_and_native_prod
                 let mut changed = ParentServicePreparation::default();
                 changed.prepare(&view, 2).unwrap();
                 assert!(matches!(
-                    changed.prepare_proposal_qc(&view, &foreign),
+                    changed.prepare_proposal_qc(
+                        &view,
+                        &foreign,
+                        crate::block::ValidBlock::gate_inputs_before_validation(
+                            &foreign, &view, None
+                        )
+                        .as_ref(),
+                    ),
                     Err(ParentServiceError::Invalid(_))
                 ));
             }
@@ -95,7 +111,14 @@ fn portable_resume_parent_service_preserves_exact_quorum_refusal_and_native_prod
                 &*prepared.proposal_original(&view, &parent).unwrap(),
                 parent.commit_certificate().unwrap().commit_qc()
             );
-            prepared.prepare_proposal_qc(&view, &proposal).unwrap();
+            prepared
+                .prepare_proposal_qc(
+                    &view,
+                    &proposal,
+                    crate::block::ValidBlock::gate_inputs_before_validation(&proposal, &view, None)
+                        .as_ref(),
+                )
+                .unwrap();
             assert_eq!(
                 prepared
                     .authenticate(&view, &proposal)
