@@ -1,8 +1,8 @@
 //! Finite-state entropy tables used by deterministic Zstd sequence coding.
 
-#[cfg(any(test, feature = "test-fixtures"))]
-use crate::bitstream::BitWriter;
 use crate::bitstream::BitstreamError;
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::bitstream::{BitWriter, ReverseBitReader};
 /// Invalid entropy tables, symbols or encoded bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FseError {
@@ -20,7 +20,6 @@ impl From<BitstreamError> for FseError {
 }
 const MAX_SYMBOLS: usize = 256;
 const MAX_TABLE_LOG: u8 = 12;
-#[derive(Clone)]
 pub(crate) struct FseCTable {
     pub(crate) table_log: u8,
     pub(crate) state_table: Vec<u16>,
@@ -31,7 +30,6 @@ pub(crate) struct SymbolTransform {
     pub(crate) delta_find_state: i32,
     pub(crate) delta_nb_bits: u32,
 }
-#[derive(Clone)]
 pub(crate) struct FseDTable {
     pub(crate) table_log: u8,
     pub(crate) decode: Vec<DecodeEntry>,
@@ -246,12 +244,7 @@ pub(crate) fn encode_symbols(symbols: &[u16], ct: &FseCTable) -> Result<Vec<u8>,
         total_bits = total_bits
             .checked_add(nb_bits_out)
             .ok_or(FseError::InvalidTable)?;
-        let mask = if nb_bits_out == 0 {
-            0
-        } else {
-            (1u64 << nb_bits_out) - 1
-        };
-        writer.write_bits((state as u64) & mask, nb_bits_out)?;
+        writer.write_low_bits(state.into(), nb_bits_out)?;
         let next = (state >> nb_bits_out) as i32 + tt.delta_find_state;
         if next < 0 || next as usize >= ct.state_table.len() {
             return Err(FseError::InvalidTable);
@@ -262,12 +255,7 @@ pub(crate) fn encode_symbols(symbols: &[u16], ct: &FseCTable) -> Result<Vec<u8>,
     total_bits = total_bits
         .checked_add(flush_bits)
         .ok_or(FseError::InvalidTable)?;
-    let flush_mask = if flush_bits == 0 {
-        0
-    } else {
-        (1u64 << flush_bits) - 1
-    };
-    writer.write_bits((state as u64) & flush_mask, flush_bits)?;
+    writer.write_low_bits(state.into(), flush_bits)?;
     let payload = writer.finish()?;
     let mut out = Vec::with_capacity(payload.len().saturating_add(4));
     out.extend_from_slice(&total_bits.to_le_bytes());
@@ -292,7 +280,7 @@ pub(crate) fn decode_symbols(
     if bit_len > payload.len().saturating_mul(8) as u32 {
         return Err(FseError::InvalidTable);
     }
-    let mut reader = BitReaderRev::new(payload, bit_len);
+    let mut reader = ReverseBitReader::new(payload, bit_len);
     let table_size = 1u32 << dt.table_log;
     let mut state = reader.read_bits(dt.table_log as u32)? as u32 + table_size;
     let mut output = Vec::with_capacity(out_len);
@@ -306,41 +294,6 @@ pub(crate) fn decode_symbols(
         state = entry.new_state + bits + table_size;
     }
     Ok(output)
-}
-#[cfg(any(test, feature = "test-fixtures"))]
-struct BitReaderRev<'a> {
-    data: &'a [u8],
-    bit_pos: u32,
-}
-#[cfg(any(test, feature = "test-fixtures"))]
-impl<'a> BitReaderRev<'a> {
-    fn new(data: &'a [u8], bit_len: u32) -> Self {
-        Self {
-            data,
-            bit_pos: bit_len,
-        }
-    }
-    fn read_bits(&mut self, bits: u32) -> Result<u64, BitstreamError> {
-        if bits > 56 {
-            return Err(BitstreamError::InvalidBits);
-        }
-        if bits == 0 {
-            return Ok(0);
-        }
-        if bits > self.bit_pos {
-            return Err(BitstreamError::UnexpectedEof);
-        }
-        let mut value = 0u64;
-        for i in 0..bits {
-            self.bit_pos -= 1;
-            let idx = self.bit_pos;
-            let byte = self.data[(idx >> 3) as usize];
-            let bit = (byte >> (idx & 7)) & 1;
-            let shift = bits - 1 - i;
-            value |= (bit as u64) << shift;
-        }
-        Ok(value)
-    }
 }
 fn highbit(value: u32) -> u32 {
     31 - value.leading_zeros()
@@ -358,6 +311,7 @@ mod tests {
         let norm = normalize_counts(&counts, 5).expect("normalize");
         let (ct, dt) = build_tables(&norm, 3, 5).expect("tables");
         let encoded = encode_symbols(&symbols, &ct).expect("encode");
+        assert_eq!(encoded, [27, 0, 0, 0, 0x38, 0xe4, 0xb0, 0x02]);
         let decoded = decode_symbols(&encoded, symbols.len(), &dt).expect("decode");
         assert_eq!(decoded, symbols);
     }

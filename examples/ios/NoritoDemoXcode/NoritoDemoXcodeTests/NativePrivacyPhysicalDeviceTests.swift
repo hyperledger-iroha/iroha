@@ -23,7 +23,7 @@ final class NativePrivacyPhysicalDeviceTests: XCTestCase {
     #endif
   }
 
-  func testLoadedAbi33AndConfidentialRevision() async throws {
+  func testLoadedAbiAndConfidentialRevision() async throws {
     let abi = try nativeRevision("connect_norito_bridge_abi_version")
     let revision = try nativeRevision("connect_norito_confidential_prover_revision_v1")
     XCTAssertEqual(abi, 33)

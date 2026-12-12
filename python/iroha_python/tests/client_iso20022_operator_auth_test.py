@@ -154,12 +154,12 @@ def test_iso_rejects_retrying_adapter_before_signing_or_dispatch() -> None:
 
 
 def test_iso_status_polls_use_fresh_operator_nonces() -> None:
-    accepted = {"message_id": "poll-1", "status": "Accepted", "transaction_hash": "11" * 32}
+    accepted = {"message_id": "poll-1", "status": "Accepted", "payload_hash": "ab" * 32}
     session = RecordingSession(
         [
             response(200, {"message_id": "poll-1", "status": "Pending", "pacs002_code": "PDNG"}),
-            response(200, {**accepted, "pacs002_code": "ACSP"}),
-            response(200, {**accepted, "pacs002_code": "ACSC"}),
+            response(200, {**accepted, "transaction_hash": "11" * 32, "pacs002_code": "ACSP"}),
+            response(200, {**accepted, "transaction_hash": "33" * 32, "pacs002_code": "ACSC"}),
         ]
     )
     client = ToriiClient(
@@ -177,6 +177,7 @@ def test_iso_status_polls_use_fresh_operator_nonces() -> None:
 
     assert result.status == "Accepted"
     assert result.pacs002_code == "ACSC"
+    assert result.transaction_hash == "33" * 32
     assert len(session.calls) == 3
     nonces = [call["headers"]["x-iroha-operator-nonce"] for call in session.calls]
     assert len(set(nonces)) == 3
@@ -231,6 +232,48 @@ def test_iso_wait_rejects_another_message_before_notifying_the_caller() -> None:
         )
     assert observed == []
     assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("submit", "pin_at_submit"),
+    [
+        (ToriiClient.submit_iso_pacs008_and_wait, True),
+        (ToriiClient.submit_iso_pacs009_and_wait, True),
+        (ToriiClient.submit_iso_pacs008_and_wait, False),
+        (None, False),
+    ],
+)
+@pytest.mark.parametrize("replacement", [{"payload_hash": "cd" * 32}, {}, {"payload_hash": None}])
+def test_iso_wait_rejects_changed_or_missing_payload_hash_before_callback(
+    submit: Any, pin_at_submit: bool, replacement: dict[str, Any]
+) -> None:
+    pending = {"message_id": "reused", "status": "Pending"}
+    original = {**pending, "payload_hash": "ab" * 32}
+    responses = []
+    if submit:
+        responses.append(response(202, original if pin_at_submit else pending))
+    if not pin_at_submit:
+        responses.append(response(200, original))
+    settled = {"message_id": "reused", "status": "Accepted", "pacs002_code": "ACSC"}
+    responses.append(response(200, {**settled, **replacement}))
+    client = ToriiClient(
+        "https://torii.example",
+        session=RecordingSession(responses),
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    observed: list[str] = []
+    wait: dict[str, Any] = {
+        "max_attempts": 2,
+        "poll_interval": 0,
+        "on_poll": lambda record, _: observed.append(record.status),
+    }
+    with pytest.raises(RuntimeError, match="payload_hash"):
+        if submit:
+            submit(client, b"<Document/>", wait=wait)
+        else:
+            client.wait_for_iso_message_status("reused", **wait)
+    assert observed == ([] if pin_at_submit else ["Pending"])
 
 
 @pytest.mark.parametrize(

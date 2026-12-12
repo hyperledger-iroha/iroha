@@ -839,6 +839,45 @@ def test_rotation_deadline_is_anchored_at_t_eff():
     assert (dest.state.generation, dest.state.start, dest.state.until_ms) == (6, 1101, T0 + 10 + 1000)
 
 
+@pytest.mark.parametrize("flavor", ["evm", "ton"])
+@pytest.mark.parametrize("rotation", ["heartbeat", "key"])
+def test_cached_rotation_repeats_only_its_authenticated_checkpoint(flavor, rotation):
+    """Both installation paths must carry the same adjacent X and successor (§5.1.2)."""
+    sim, k0, dest = _destination(flavor)
+    successor = k0 if rotation == "heartbeat" else Committee("K1", (44, 45, 46, 47))
+    block = sim.block(
+        1060, T0, [sim.control(1, 2, 0, T0 + 500, rep(1), rep(2))],
+        rotate=rotation, next_committee=successor,
+    )
+    cert = sim.certify(block.header, k0)
+    checkpoint = {"event": "SccpCheckpointed", "height": 1060, "header": "0x" + keccak256(cert.header).hex()}
+    keys = [successor.keys] if rotation == "key" else [None]
+    fresh = copy.deepcopy(dest).submit_checkpoints([cert], T0 + 100, keys)
+    assert fresh["outcome"] == "ok" and fresh["events"][-2] == checkpoint
+    assert fresh["events"][-1]["event"] == "SccpCommitteeRotated"
+    assert fresh["events"].count(checkpoint) == 1
+
+    inline = dest.apply_control(("inline", cert), sim.control_proof(1060, 0, block.header), T0)
+    assert inline["outcome"] == "ok" and inline["events"].count(checkpoint) == 1
+    assert (dest.state.generation, dest.state.high) == (5, 1060)
+    checkpoints = dict(dest.state.checkpoints)
+    assert checkpoints == {1060: keccak256(cert.header)}
+    pause = dest.pause_state(T0)
+    before = list(dest.events)
+    if flavor == "ton" and rotation == "key":
+        assert dest.submit_checkpoints([cert], T0 + 100, [k0.keys])["outcome"] == "BadCommittee"
+        assert dest.events == before and dest.state.checkpoints == checkpoints
+
+    cached = dest.submit_checkpoints([cert], T0 + 100, keys)
+    assert cached["outcome"] == "ok" and cached["events"] == fresh["events"][-2:]
+    assert dest.state.checkpoints == checkpoints and dest.pause_state(T0) == pause
+    assert (dest.state.generation, dest.state.root) == (6, successor.root)
+    installed = copy.deepcopy(dest.state)
+    before = list(dest.events)
+    assert dest.submit_checkpoints([cert], T0 + 200, keys)["outcome"] == "CommitteeNotAccepted"
+    assert dest.state == installed and dest.events == before
+
+
 def test_ton_rotation_needs_next_keys():
     sim, k0, dest = _destination("ton")
     k1 = Committee("K1", (44, 45, 46, 47))

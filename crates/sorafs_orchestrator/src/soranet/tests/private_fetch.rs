@@ -302,10 +302,13 @@ fn missing_bond_or_shared_infrastructure_denies_the_only_path() {
 
 #[test]
 fn shared_signed_keys_or_addresses_override_distinct_operator_labels() {
-    for violation in 0..5 {
+    for violation in 0..6 {
         let mut entry = None::<RelayCertificateV2>;
         let (head, bytes, _) = publication_with_endpoints(now() - 60, |index, cert| {
             if index == 1 {
+                if violation == 5 {
+                    cert.endpoints[0].quic_multiaddr = "/ip4/8.8.8.8/udp/443/quic".into();
+                }
                 entry = Some(cert.clone());
             } else if index == 3 {
                 let first = entry.as_ref().unwrap();
@@ -319,6 +322,9 @@ fn shared_signed_keys_or_addresses_override_distinct_operator_labels() {
                     3 => {
                         cert.endpoints[0].quic_multiaddr =
                             "/dns6/relay1.example/udp/443/quic".into()
+                    }
+                    5 => {
+                        cert.endpoints[0].quic_multiaddr = "/ip6/::ffff:8.8.8.8/udp/443/quic".into()
                     }
                     _ => cert.endpoints[0]
                         .quic_multiaddr

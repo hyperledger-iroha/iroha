@@ -662,10 +662,10 @@ pub enum ServiceCommand {
     UpgradeWorkspace(WorkspaceMutationArgs),
     /// Recompute Soracloud manifest hashes after local edits or bundle rebuilds.
     SyncManifests(SyncManifestsArgs),
-    /// Qualify exact Inrou artifacts in offline validator stores and emit a durable receipt.
+    /// Export a signed service plan or qualify the artifacts in offline validator stores.
     #[command(name = "preseed")]
     Preseed(InrouServicePreseedArgs),
-    /// Ingest one signed app or service plan in this validator's offline store.
+    /// Ingest a signed plan on this validator, using --online for a running daemon.
     PreseedHost(InrouPreseedHostArgs),
     /// Validate manifests and register a new service deployment.
     Deploy(DeployArgs),
@@ -796,7 +796,7 @@ pub enum AppCommand {
     BuildAndSync(AppBuildAndSyncArgs),
     /// Simulate a prod-like release locally without live Torii mutation.
     Simulate(AppSimulateArgs),
-    /// Qualify every hosted Inrou artifact offline and emit one durable app receipt.
+    /// Export a signed app plan or qualify the hosted artifacts in offline validator stores.
     #[command(name = "preseed")]
     Preseed(InrouAppPreseedArgs),
     /// Build, validate, deploy, and live-verify every service referenced by an app manifest.
@@ -2429,7 +2429,7 @@ impl AppReleaseMutationArgs {
             }
             if !published_inrou_guest_images.is_empty() {
                 notes.push(
-                    "Inrou bundle, guest-image, and discovery bytes were operator-preseeded into every selected offline SoraFS replica before pin registration"
+                    "Inrou bundle, guest-image, and discovery bytes were qualified on every selected SoraFS host before pin registration"
                         .to_owned(),
                 );
             }
@@ -3134,7 +3134,7 @@ struct InrouPreseedQualificationOutput {
     receipt: Option<OperatorPreseedSessionReceiptV1>,
 }
 
-/// Arguments for the separate offline `soracloud service preseed` phase.
+/// Arguments for the `soracloud service preseed` phase.
 #[derive(clap::Args, Debug)]
 pub struct InrouServicePreseedArgs {
     /// Path to an unpublished Soracloud container workspace JSON document.
@@ -3230,7 +3230,7 @@ impl InrouServicePreseedArgs {
     }
 }
 
-/// Arguments for the separate offline `soracloud app preseed` phase.
+/// Arguments for the `soracloud app preseed` phase.
 #[derive(clap::Args, Debug)]
 pub struct InrouAppPreseedArgs {
     /// Path to a `SoracloudAppManifestV1` JSON document.
@@ -3276,7 +3276,7 @@ impl InrouAppPreseedArgs {
             dry_run: false,
         }
         .run()
-        .wrap_err("build and synchronize exact app artifacts before offline Inrou preseed")?;
+        .wrap_err("build and synchronize exact app artifacts before Inrou preseed")?;
         let release_identity = SorafsReleaseIdentityV1::new(self.sorafs_retention_epoch);
         let manifest: SoracloudAppManifestV1 = load_json(&self.manifest)?;
         manifest.validate()?;
@@ -3338,7 +3338,7 @@ impl InrouAppPreseedArgs {
                 .map(|path| resolve_manifest_path(&manifest_dir, path))
                 .ok_or_else(|| {
                     eyre!(
-                        "app service `{}` must declare bundle_file for offline Inrou preseed",
+                        "app service `{}` must declare bundle_file for Inrou preseed",
                         service.service_name
                     )
                 })?;
@@ -8938,6 +8938,7 @@ fn expected_taira_inrou_validator_config(
     let slot = taira_inrou_validator_slot(peer_index)?;
     Ok(actual::SoracloudRuntimeInrou {
         enabled: true,
+        live_preseed: defaults::soracloud_runtime::INROU_LIVE_PRESEED,
         portable_vm_uid: Some(slot),
         portable_vm_gid: Some(slot),
         trusted_guest_artifact: Some(SoraPublishedInrouGuestImageArtifactV1 {
@@ -15170,7 +15171,7 @@ fn parse_canonical_inrou_validator_account(value: &str) -> std::result::Result<A
     Ok(account)
 }
 
-/// One CLI-supplied validator/peer/store binding for offline Inrou preseed.
+/// One CLI-supplied validator/peer/store binding for Inrou preseed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InrouOperatorPreseedTargetArg {
     validator_account_id: String,

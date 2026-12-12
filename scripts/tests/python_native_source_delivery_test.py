@@ -186,6 +186,87 @@ def test_regular_reader_preserves_binary_bytes_and_noninheritance(tmp_path):
     assert observed == raw and seal.sha256 == hashlib.sha256(raw).hexdigest()
 
 
+def _redirect_directory(link, foreign):
+    """Use a real NTFS junction on Windows and a directory symlink on Unix."""
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(foreign)],
+                       cwd=link.parent, capture_output=True, check=True)
+        assert link.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    else:
+        link.symlink_to(foreign, target_is_directory=True)
+
+
+@pytest.mark.parametrize("name", ["nested", "__pycache__"])
+def test_source_inventory_refuses_indirect_directories_before_enumeration(tmp_path, name, monkeypatch):
+    """A junction cannot stand in for an ordinary source or cache directory."""
+    root = tmp_path.resolve()
+    source = root / "python/iroha_native/src/iroha_native"
+    source.mkdir(parents=True)
+    foreign = root / "foreign"
+    foreign.mkdir()
+    link = source / name
+    _redirect_directory(link, foreign)
+
+    original = Path.iterdir
+
+    def inspect_directory(path):
+        assert path != link, "a linked directory was enumerated before admission"
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", inspect_directory)
+    with pytest.raises(delivery.DeliveryError, match="symbolic link|reparse point"):
+        delivery.inspect_source(root)
+
+
+def test_source_inventory_uses_canonical_member_order_and_ignores_real_cache(tmp_path):
+    root = tmp_path.resolve()
+    source = root / "python/iroha_native/src/iroha_native"
+    (source / "nested").mkdir(parents=True)
+    (source / "__pycache__").mkdir()
+    (source / "__pycache__/module.pyc").write_bytes(b"generated cache")
+    names = ["Z.py", "a.py", "nested-1.py", "nested/module.py"]
+    for name in names:
+        (source / name).write_bytes(b"source")
+    snapshot = delivery.inspect_source(root)
+    assert [entry["name"] for entry in snapshot["files"]] == names
+    assert delivery._state(snapshot) == snapshot
+
+
+@pytest.mark.parametrize("change", ["redirect", "extra"])
+def test_import_directories_revalidate_original_dependency_tree(tmp_path, change):
+    """Recheck sources between initial admission and importer construction."""
+    wheel = delivery.wheel
+    root = tmp_path.resolve()
+    norito = root / "python/norito_py/src"
+    torii = root / "python/iroha_torii_client"
+    for package in (norito / "norito", torii):
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_bytes(b"# inert")
+    dependencies = wheel.authenticate_dependency_roots(
+        environment_root=root / "venv", norito_root=norito, torii_root=torii,
+    )
+    source = root / "venv/site-packages/iroha_native"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_bytes(b"# inert")
+    (source / "_loader.py").write_bytes(b"# inert")
+    path = make_wheel(root / "fixture.whl", source, b"inert")
+    archive = wheel.preflight_wheel(path, wheel.seal_wheel(path))
+    layout = wheel.InstalledLayout(
+        source.parent, source, source / "__init__.py", source / NATIVE_NAME,
+        source.parent / archive.dist_info_root, wheel.NATIVE_OWNER,
+    )
+    assert set(wheel._authenticated_source_directories(archive, layout, dependencies)) == {
+        source, norito, norito / "norito", torii,
+    }
+    if change == "redirect":
+        (norito / "norito").rename(root / "foreign")
+        _redirect_directory(norito / "norito", root / "foreign")
+    else:
+        (norito / "norito/extra.py").write_bytes(b"# inert")
+    with pytest.raises(wheel.VerificationError, match="symbolic link|reparse point|changed before"):
+        wheel._authenticated_source_directories(archive, layout, dependencies)
+
+
 @pytest.mark.parametrize("has_original", [True, False])
 def test_retained_native_exact_delivery_and_receipt(originals, retained_native_helper, has_original):
     values = list(originals)

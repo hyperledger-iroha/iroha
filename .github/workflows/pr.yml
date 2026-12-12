@@ -249,6 +249,8 @@ jobs:
           cargo test --locked -p iroha_core --lib -- \
             resource_coherence:: \
             state::deserialize::state_snapshot_decode_error_tests::resource_restore_ \
+            keyed_snapshot_checks_x509_transport_at_the_current_and_undo_limits \
+            signed_prepare_registration_binds_barrier_fee_and_complete_transaction \
             gossiper::tests::shipped_gossip_frames_carry_the_maximum_admitted_signed_transaction \
             gossiper::tests::ordinary_gossip_exact_frame_boundary_preserves_original_body_on_requeue \
             queue::tests::default_limits_admit_and_select_the_largest_includable_transaction \
@@ -259,6 +261,8 @@ jobs:
             sumeragi::driver::serve::tests::admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame \
             sumeragi::driver::serve::tests::generic_maximum_control_frames_fit_the_control_topic \
             privacy::tests::privacy_block_counts_and_actual_aggregate_bytes_are_independent
+      - name: Private settlement Register admission at the signed continuation limit
+        run: cargo test --locked -p iroha_torii --lib -- bundle_submit_enforces_the_register_continuation_reservation
 
   norito_rpc_verify:
     needs: ci_image

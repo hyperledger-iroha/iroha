@@ -1691,6 +1691,7 @@ fn soracloud_runtime_defaults_apply() {
         runtime.prepared_runtime_cache_capacity => defaults::soracloud_runtime::PREPARED_RUNTIME_CACHE_CAPACITY,
         runtime.cache_budgets.bundle_bytes => defaults::soracloud_runtime::BUNDLE_CACHE_BUDGET_BYTES,
         inrou.enabled => defaults::soracloud_runtime::INROU_ENABLED,
+        inrou.live_preseed => defaults::soracloud_runtime::INROU_LIVE_PRESEED,
         inrou.guest_image_max_bytes => defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES,
         inrou.max_cpu_millis => defaults::soracloud_runtime::INROU_MAX_CPU_MILLIS,
         inrou.max_memory_bytes => defaults::soracloud_runtime::INROU_MAX_MEMORY_BYTES,
@@ -1974,6 +1975,7 @@ fn soracloud_runtime_first_release_accepts_exact_portable_vm_v1() {
     let actual = load_root(production_soracloud_runtime_table(Some(true), true));
     let inrou = actual.soracloud_runtime.inrou;
     assert!(inrou.enabled);
+    assert!(!inrou.live_preseed);
     assert_eq!(inrou.portable_vm_uid.expect("PortableVM uid").get(), 70_000);
     assert_eq!(inrou.portable_vm_gid.expect("PortableVM gid").get(), 70_000);
     let trusted_guest = inrou
@@ -1984,6 +1986,31 @@ fn soracloud_runtime_first_release_accepts_exact_portable_vm_v1() {
         trusted_guest.content_cid,
         "bafyr6ibrgeytcmjrgeytcmjrgeytcmjrgeytcmjrgeytcmjrgeytcmjrge"
     );
+}
+#[test]
+fn soracloud_runtime_live_preseed_requires_explicit_host_authority() {
+    let mut table = production_soracloud_runtime_table(Some(true), true);
+    table
+        .get_mut("soracloud_runtime")
+        .and_then(Value::as_table_mut)
+        .and_then(|runtime| runtime.get_mut("inrou"))
+        .and_then(Value::as_table_mut)
+        .expect("production Inrou table")
+        .insert("live_preseed".into(), Value::Boolean(true));
+    let result = actual::Root::from_toml_source(TomlSource::inline(table));
+    if cfg!(unix) {
+        assert!(
+            result
+                .expect("qualified Unix host")
+                .soracloud_runtime
+                .inrou
+                .live_preseed
+        );
+    } else {
+        assert!(result.is_err());
+    }
+    let disabled = table_with_soracloud_runtime("[inrou]\nlive_preseed = true\n");
+    assert!(actual::Root::from_toml_source(TomlSource::inline(disabled)).is_err());
 }
 #[test]
 fn soracloud_runtime_inrou_requires_the_complete_trusted_guest_artifact() {

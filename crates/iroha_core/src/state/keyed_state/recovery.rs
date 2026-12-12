@@ -411,6 +411,128 @@ mod tests {
         (chain, snapshot)
     }
 
+    #[test]
+    fn keyed_snapshot_checks_x509_transport_at_the_current_and_undo_limits() {
+        use iroha_data_model::{
+            Registrable as _,
+            account::Account,
+            isi::{SetParameter, privacy::SchedulePrivacyConsensusPolicyUpdateV1},
+            parameter::{Parameter, system::TransactionParameter},
+            privacy::PrivacyConsensusLimitsV1,
+        };
+        use iroha_executor_data_model::permission::{
+            governance::CanEnactGovernance, parameter::CanSetParameters,
+        };
+        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+        use std::num::NonZeroU64;
+
+        // Policy reserves 10,169 bytes of framing and 17,085 per signer beyond the
+        // measured X.509 charge. Distinct exact caps identify each serialized cut.
+        const ACTION: u32 = 9_521_195;
+        const CURRENT: u64 = 9_804_724;
+        const UNDO: u64 = CURRENT - 17_085;
+        let limits = PrivacyConsensusLimitsV1 {
+            max_action_bytes: ACTION,
+            max_privacy_bytes_per_transaction: ACTION,
+            ..PrivacyConsensusLimitsV1::taira_default()
+        };
+        let caps = |signers, bytes| {
+            [
+                Parameter::Transaction(TransactionParameter::MaxSignatures(
+                    NonZeroU64::new(signers).unwrap(),
+                )),
+                Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                    NonZeroU64::new(bytes).unwrap(),
+                )),
+            ]
+        };
+        let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+        world.account_permissions.insert(
+            ALICE_ID.clone(),
+            [CanSetParameters.into(), CanEnactGovernance.into()]
+                .into_iter()
+                .collect(),
+        );
+        runtime::keyed_state::install_for_test(&mut world);
+        let mut config = TestChainConfig::new(world, 1000);
+        config.genesis_key = ALICE_KEYPAIR.clone();
+        config.genesis_parameters.extend(caps(15, UNDO));
+        config
+            .genesis_instructions
+            .push(SchedulePrivacyConsensusPolicyUpdateV1::new(2, limits).into());
+        let mut chain = CertifiedTestChain::start(config).unwrap();
+        let update = chain.sign(
+            &ALICE_KEYPAIR,
+            caps(16, CURRENT).map(|parameter| SetParameter::new(parameter).into()),
+            1001,
+        );
+        assert_eq!(chain.commit(vec![update]), vec![true]);
+        let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        // The certified successor commits the numeric rejection as part of its result.
+        // Replaying it must reproduce that result, even though the policy is unchanged.
+        let short = chain.sign(
+            &ALICE_KEYPAIR,
+            caps(16, CURRENT - 1).map(|parameter| SetParameter::new(parameter).into()),
+            1002,
+        );
+        assert_eq!(chain.commit(vec![short]), vec![false]);
+        let failure = format!("{:?}", chain.committed(3).block().output_error(0));
+        assert!(
+            failure.contains("requires 9804724 transaction bytes"),
+            "{failure}"
+        );
+        let restored: Arc<State> =
+            Arc::from(decode(&chain, snapshot.as_json()).expect("both exact caps fit"));
+        let policy = &restored.world.privacy_consensus_policy;
+        assert_eq!(policy.view().get().current_limits, limits);
+        assert_eq!(
+            policy
+                .predecessor_view()
+                .get()
+                .as_ref()
+                .unwrap()
+                .pending_update
+                .unwrap()
+                .next_limits,
+            limits
+        );
+
+        // Refuse the exact offending cut during decode, before root authentication.
+        for (cap, height, field) in [
+            (CURRENT, 3, "state.world.resource_policy"),
+            (UNDO, 2, "state.world.resource_policy.revert"),
+        ] {
+            let original = format!(r#""max_tx_bytes":{cap}"#);
+            assert_eq!(snapshot.as_json().matches(&original).count(), 1);
+            let short = snapshot
+                .as_json()
+                .replace(&original, &format!(r#""max_tx_bytes":{}"#, cap - 1));
+            let error = decode(&chain, &short).err().expect("one byte short");
+            let StateRestoreError::Serialization(norito::json::Error::InvalidField {
+                field: actual,
+                message,
+            }) = error
+            else {
+                panic!("expected a resource policy rejection, got {error:?}");
+            };
+            assert_eq!(actual, field);
+            assert!(
+                message.contains(&format!("at height {height}:")),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("requires {cap} transaction bytes")),
+                "{message}"
+            );
+        }
+        let _prepared = replay_successors(&chain, &restored);
+        assert_eq!(restored.committed_height(), 3);
+        assert_eq!(
+            restored.verify_replayed_state_commitment().unwrap(),
+            chain.state().verify_replayed_state_commitment().unwrap()
+        );
+    }
+
     fn header_after(chain: &CertifiedTestChain, height: u64) -> BlockHeader {
         let parent = chain.committed(height);
         BlockHeader::new(
@@ -466,6 +588,20 @@ mod tests {
         assert!(restored.try_block(header_after(&chain, 2)).is_ok());
     }
 
+    fn replay_successors(
+        chain: &CertifiedTestChain,
+        restored: &Arc<State>,
+    ) -> crate::sumeragi::node::Prepared {
+        crate::sumeragi::node::prepare(crate::sumeragi::node::PrepareInputs {
+            state: Arc::clone(restored),
+            events: tokio::sync::broadcast::channel(16).0,
+            genesis: None,
+            genesis_account: chain.genesis_account().clone(),
+            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+        })
+        .expect("authenticate complete State before replaying its certified successors")
+    }
+
     #[test]
     fn keyed_snapshot_successor_replay_reproduces_original_publication() {
         let (mut chain, snapshot) = keyed_chain_with_snapshot();
@@ -475,14 +611,7 @@ mod tests {
         let original_snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
         let restored: Arc<State> = Arc::from(decode(&chain, snapshot.as_json()).unwrap());
         assert_eq!(restored.committed_height(), 2);
-        let prepared = crate::sumeragi::node::prepare(crate::sumeragi::node::PrepareInputs {
-            state: Arc::clone(&restored),
-            events: tokio::sync::broadcast::channel(16).0,
-            genesis: None,
-            genesis_account: chain.genesis_account().clone(),
-            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
-        })
-        .expect("authenticate complete State before replaying its certified successors");
+        let prepared = replay_successors(&chain, &restored);
         assert_eq!(restored.committed_height(), 4);
         assert_eq!(restored.view().native_execution_tip(), Some(original_tip));
         assert_eq!(

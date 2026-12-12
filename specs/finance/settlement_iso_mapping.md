@@ -356,10 +356,9 @@ they finance a securities settlement.
 | Norito metadata (account ids, FX data)         | `CdtTrfTxInf/SplmtryData`                           | Carries full AccountId, FX timestamps, execution plan hints. |
 | Instruction identifier / lifecycle linking     | `CdtTrfTxInf/PmtId/InstrId`, `CdtTrfTxInf/RmtInf`   | Matches `settlement_id.reference`; reconciliation also binds the payer account. |
 
-The JavaScript SDK’s ISO bridge aligns with this requirement by defaulting the
-`pacs.009` category purpose to `SECU`; callers may override it with another
-valid ISO code when emitting non-securities credit transfers, but invalid
-values are rejected up front.
+The JavaScript builder emits `CdtTrfTxInf/Purp/Cd` with `SECU` by default.
+Torii requires `SECU` when this purpose is present. Structured SDK submissions
+check the purpose before signing.
 
 If an infrastructure requires an explicit securities confirmation, the bridge
 continues to emit `sese.025`, but that confirmation reflects the securities leg
@@ -457,6 +456,10 @@ iroha app settlement dvp \
   automation can convert structured settlement metadata (BIC/LEI, IBANs,
   purpose codes, supplementary Norito fields) into deterministic pacs XML
   without reimplementing the mapping rules from this guide.
+- Both emit a `DataPDU` with a business application header and a single payment
+  document. The participant BICs in `AppHdr/Fr` and `AppHdr/To` default to the
+  transfer agents. Set `fromBic` and `toBic` for separately routed participants.
+  The rail's `businessService` is independent of the signed profile query.
 - Both helpers require an explicit `creationDateTime` (ISO‑8601 with timezone)
   so operators must thread a deterministic timestamp from their workflow instead
   of letting the SDK default to wall-clock time.

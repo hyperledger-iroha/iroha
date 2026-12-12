@@ -692,8 +692,8 @@ export interface IsoBridgeParty {
 
 export interface IsoBridgeAmount {
   currency: string;
-  value?: string | number;
-  amount?: string | number;
+  /** Use decimal text to retain every digit of a payment. */
+  value: string | number;
 }
 
 export interface DefiOracleAttestationQuery {
@@ -727,7 +727,18 @@ export interface IsoNexusSettlement {
   assetDefinitionId: string;
 }
 
-export interface BuildPacs008Options {
+interface IsoPaymentHeader {
+  /** BIC of the authenticated sender. Defaults to the instructing agent's BIC. */
+  fromBic?: string;
+  /** BIC of the receiving participant. Defaults to the instructed agent's BIC. */
+  toBic?: string;
+  /** AppHdr/BizMsgIdr defaults to the group message ID. */
+  businessMessageId?: string;
+  /** AppHdr/BizSvc required by the selected rail, if any. */
+  businessService?: string;
+}
+
+export interface BuildPacs008Options extends IsoPaymentHeader {
   /** Payer-retained UUID, canonicalized to lowercase; never a gateway MsgId. */
   uetr: string;
   nexusSettlement: IsoNexusSettlement;
@@ -751,12 +762,11 @@ export interface BuildPacs008Options {
   supplementaryData?: Record<string, unknown>;
 }
 
-export interface BuildPacs009Options {
+export interface BuildPacs009Options extends IsoPaymentHeader {
   /** Payer-retained UUID, canonicalized to lowercase; never a gateway MsgId. */
   uetr: string;
   nexusSettlement: IsoNexusSettlement;
   messageId?: string;
-  businessMessageId?: string;
   messageDefinitionId?: string;
   creationDateTime: string | Date;
   instructionId: string;
@@ -7100,6 +7110,13 @@ export interface SubmitIsoMessageOptions {
   wait?: IsoMessageWaitOptions;
 }
 
+/** Torii checks both IBAN bindings against the explicit settlement accounts. */
+interface IsoPaymentBindings {
+  settlementDate: string | Date;
+  debtorAccount: IsoBridgeAccount & { iban: string };
+  creditorAccount: IsoBridgeAccount & { iban: string };
+}
+
 type ContractRequiredAliasPair<
   CamelCase extends string,
   SnakeCase extends string,
@@ -11477,8 +11494,20 @@ export declare class ToriiClient {
     },
   ): Promise<IsoMessageStatusResponse>;
   submitIsoMessage(
-    message: BuildPacs008Options | BuildPacs009Options,
-    options?: SubmitIsoMessageOptions,
+    message: BuildPacs008Options & IsoPaymentBindings & {
+      debtorAgent: IsoBridgeAgent;
+      creditorAgent: IsoBridgeAgent;
+    },
+    options?: SubmitIsoMessageOptions & { kind?: "pacs.008"; messageKind?: "pacs.008" },
+  ): Promise<
+    IsoMessageSubmissionResponseBase | IsoMessageStatusResponse | null
+  >;
+  submitIsoMessage(
+    message: BuildPacs009Options & IsoPaymentBindings,
+    options: SubmitIsoMessageOptions & (
+      | { kind: "pacs.009"; messageKind?: "pacs.009" }
+      | { kind?: "pacs.009"; messageKind: "pacs.009" }
+    ),
   ): Promise<
     IsoMessageSubmissionResponseBase | IsoMessageStatusResponse | null
   >;

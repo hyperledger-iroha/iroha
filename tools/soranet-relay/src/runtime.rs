@@ -859,43 +859,111 @@ fn record_authenticated_constant_rate_metrics(
     metrics.set_constant_rate_dummy_ratio(cover_ratio);
 }
 
+struct StrictDatagramReceiver {
+    opener: ConstantRateOpener,
+    lifecycle: iroha_crypto::soranet::constant_rate::MuxLifecycle,
+    pacing: ConstantRateReceivePacer,
+    inbound: mpsc::Sender<MuxFrame>,
+    first_cell_at: Option<TokioInstant>,
+    expires: TokioInstant,
+    receive_deadline: Duration,
+}
+
+impl StrictDatagramReceiver {
+    fn new(
+        opener: ConstantRateOpener,
+        inbound: mpsc::Sender<MuxFrame>,
+        maximum_lanes: usize,
+        tick_duration: Duration,
+        receive_deadline: Duration,
+        now: TokioInstant,
+    ) -> Self {
+        Self {
+            opener,
+            lifecycle: iroha_crypto::soranet::constant_rate::MuxLifecycle::new(maximum_lanes),
+            pacing: ConstantRateReceivePacer::new(tick_duration)
+                .expect("strict profile tick is non-zero"),
+            inbound,
+            first_cell_at: None,
+            expires: now + receive_deadline,
+            receive_deadline,
+        }
+    }
+
+    // The supervisor closes both directions on any error. No asynchronous
+    // suspension separates authentication, lane validation and queue admission.
+    fn receive(
+        &mut self,
+        datagram: &[u8],
+        arrived_at: TokioInstant,
+    ) -> Result<(), StrictConstantRateRuntimeError> {
+        // timeout_at can return an already-ready datagram when the reactor
+        // resumes after the deadline. A backlog must not revive a silent peer.
+        if arrived_at >= self.expires {
+            return Err(StrictConstantRateRuntimeError::ReceiveTickMissing {
+                deadline: self.receive_deadline,
+            });
+        }
+        let first_cell_at = *self.first_cell_at.get_or_insert(arrived_at);
+        if !self
+            .pacing
+            .admit(arrived_at.saturating_duration_since(first_cell_at))
+        {
+            return Err(StrictConstantRateRuntimeError::ReceiveRateExceeded);
+        }
+        let ready = match self.opener.open(datagram) {
+            Err(ConstantRateError::Replay) => return Ok(()),
+            other => other?,
+        };
+        self.expires = arrived_at + self.receive_deadline;
+        if ready.is_empty() {
+            return Ok(());
+        }
+        // A repair may release an entire window. Check every transition and
+        // reserve all queue slots before making its first byte visible.
+        for frame in &ready {
+            self.lifecycle.accept(frame)?;
+        }
+        let permits = self
+            .inbound
+            .try_reserve_many(ready.len())
+            .map_err(|_| StrictConstantRateRuntimeError::IncomingQueueUnavailable)?;
+        for (permit, frame) in permits.zip(ready) {
+            permit.send(frame);
+        }
+        Ok(())
+    }
+}
+
 async fn run_strict_constant_rate_receiver(
     connection: Connection,
-    mut opener: ConstantRateOpener,
+    opener: ConstantRateOpener,
     inbound: mpsc::Sender<MuxFrame>,
     maximum_lanes: usize,
     tick_duration: Duration,
     receive_deadline: Duration,
 ) -> Result<(), StrictConstantRateRuntimeError> {
-    let mut lifecycle = iroha_crypto::soranet::constant_rate::MuxLifecycle::new(maximum_lanes);
-    let mut pacing =
-        ConstantRateReceivePacer::new(tick_duration).expect("strict profile tick is non-zero");
-    let mut first_cell_at = None;
-    let mut expires = TokioInstant::now() + receive_deadline;
+    let mut receiver = StrictDatagramReceiver::new(
+        opener,
+        inbound,
+        maximum_lanes,
+        tick_duration,
+        receive_deadline,
+        TokioInstant::now(),
+    );
     loop {
-        let datagram = tokio::time::timeout_at(expires, connection.read_datagram())
+        let datagram = tokio::time::timeout_at(receiver.expires, connection.read_datagram())
             .await
             .map_err(|_| StrictConstantRateRuntimeError::ReceiveTickMissing {
                 deadline: receive_deadline,
             })??;
-        let arrived_at = Instant::now();
-        let first_cell_at = *first_cell_at.get_or_insert(arrived_at);
-        if !pacing.admit(arrived_at.saturating_duration_since(first_cell_at)) {
-            return Err(StrictConstantRateRuntimeError::ReceiveRateExceeded);
-        }
-        let ready = match opener.open(&datagram) {
-            Err(ConstantRateError::Replay) => continue,
-            other => other?,
-        };
-        expires = TokioInstant::now() + receive_deadline;
-        for frame in ready {
-            lifecycle.accept(&frame)?;
-            inbound
-                .try_send(frame)
-                .map_err(|_| StrictConstantRateRuntimeError::IncomingQueueUnavailable)?;
-        }
+        receiver.receive(&datagram, TokioInstant::now())?;
     }
 }
+
+#[cfg(test)]
+mod strict_datagram_tests;
+
 fn strict_constant_rate_receive_deadline(tick_duration: Duration) -> Duration {
     tick_duration.saturating_mul(STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS)
 }

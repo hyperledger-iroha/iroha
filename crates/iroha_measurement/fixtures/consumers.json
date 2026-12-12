@@ -29,6 +29,10 @@
           "use": "Test-only genuine joined and streaming commitment controls for explicit phase ownership, root and frontier parity, worker error and unwind joins, and clearing of original private allocations."
         },
         {
+          "path": "crates/iroha_core_privacy/src/privacy_engines/private_swap/tests.rs",
+          "use": "The serial APX1 test harness samples process CPU time before and after the timed operation. Production proof generation and validation do not read the samples."
+        },
+        {
           "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine.rs",
           "use": "Test-only credential producer control: asserts the original failed observation outcome and reached preflight phase after witness rejection. No production measurement access."
         },

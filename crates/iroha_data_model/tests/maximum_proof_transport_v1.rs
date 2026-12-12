@@ -42,7 +42,8 @@ use iroha_data_model::{
         Parameters,
         system::resource_coherence::{
             MAX_TRANSACTION_SIGNER_BYTES, MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES,
-            maximal_action_transaction_bytes,
+            ResourceCoherenceError, maximal_action_transaction_bytes,
+            validate_privacy_action_context,
         },
     },
     privacy::{
@@ -210,12 +211,12 @@ fn transport_builder(
     }
 }
 
-/// Measure the complete signed frame beyond the action charge used by admission.
-fn multisig_context_bytes(
+/// Measure the action charge and complete signed frame of the same transaction.
+fn multisig_transport_bytes(
     envelope: &PrivacyRuntimeProofEnvelopeV1,
     algorithm: Algorithm,
     count: usize,
-) -> u64 {
+) -> (u32, u64) {
     let keys: Vec<_> = (0..count)
         .map(|index| {
             let seed = u16::try_from(index + 1).expect("signer seed");
@@ -247,6 +248,9 @@ fn multisig_context_bytes(
     assert_flag_required_metadata(&signed);
     let charged = if signed.attachments().is_some() {
         // The builder bound the request's wallet account to this exact multisig authority.
+        signed
+            .validate_signed_attachments_v1()
+            .expect("signed X.509 occurrence");
         submit_bytes
     } else {
         envelope
@@ -257,7 +261,20 @@ fn multisig_context_bytes(
         .expect("signed frame")
         .len();
     assert_eq!(signed.canonical_frame_len().unwrap(), total);
-    u64::try_from(total - charged).expect("context fits u64")
+    (
+        u32::try_from(charged).expect("action fits u32"),
+        u64::try_from(total).expect("signed frame fits u64"),
+    )
+}
+
+/// Measure the complete signed frame beyond the action charge used by admission.
+fn multisig_context_bytes(
+    envelope: &PrivacyRuntimeProofEnvelopeV1,
+    algorithm: Algorithm,
+    count: usize,
+) -> u64 {
+    let (charged, total) = multisig_transport_bytes(envelope, algorithm, count);
+    total - u64::from(charged)
 }
 
 /// A complete signed transaction carrying `envelope` from a single-key authority of `algorithm`,
@@ -291,6 +308,24 @@ fn fixture_envelope(envelope_norito: &[u8]) -> PrivacyRuntimeProofEnvelopeV1 {
     norito::decode_canonical::<PrivacyProofEnvelopeV1>(envelope_norito)
         .expect("fixture envelope")
         .into()
+}
+
+/// The X.509 fixture with a ceiling-sized proof, before binding the signer roster.
+fn ceiling_x509_envelope(limits: &PrivacyConsensusLimitsV1) -> PrivacyRuntimeProofEnvelopeV1 {
+    let mut x509 = privacy_exact12_fixture_bundle_v1()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| fixture_envelope(&row.envelope_norito))
+        .find(|envelope| {
+            matches!(
+                envelope.statement,
+                PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(_)
+            )
+        })
+        .expect("X.509 fixture");
+    x509.proof.bytes_mut().bytes = vec![0x5a; limits.max_proof_bytes_per_action as usize];
+    x509
 }
 
 /// The PQ-MASP fixture envelope with its statement saturated to the aggregate statement cap.
@@ -741,20 +776,12 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
     // At sixteen ML-DSA-87 members the bound wallet account puts the request above
     // 16 KiB, so its enclosing field lengths use all three bytes allowed by the
     // statement cap. The 9 MiB proof uses four. Subtract identical signer costs.
-    let mut x509 = privacy_exact12_fixture_bundle_v1()
-        .unwrap()
-        .rows
-        .iter()
-        .map(|row| fixture_envelope(&row.envelope_norito))
-        .find(|envelope| {
-            matches!(
-                envelope.statement,
-                PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(_)
-            )
-        })
-        .expect("X.509 fixture");
-    x509.proof.bytes_mut().bytes = vec![0x5a; limits.max_proof_bytes_per_action as usize];
-    let attached = multisig_context_bytes(&x509, Algorithm::MlDsa87, 16);
+    let x509 = ceiling_x509_envelope(&limits);
+    let (charged, signed) = multisig_transport_bytes(&x509, Algorithm::MlDsa87, 16);
+    // Core uses these measured inputs in
+    // `final_and_restored_policies_reserve_the_signed_x509_context_at_the_same_height`.
+    assert_eq!((charged, signed), (9_521_195, 9_804_688));
+    let attached = signed - u64::from(charged);
     let inline = multisig_context_bytes(&ceiling, Algorithm::MlDsa87, 16);
     let attachment_framing = attached - inline;
     assert_eq!(attachment_framing, 317, "direct X.509 attachment framing");
@@ -776,4 +803,61 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
         "ACTION_CONTEXT signer={signer} framing={framing} required_at_defaults={required} transaction_cap={}",
         defaults.transaction().max_tx_bytes()
     );
+}
+
+/// Check actual signed X.509 frames across the request's compact-length transition
+/// and both sides of the maximum signer cap a default-sized action can reserve.
+#[test]
+fn signed_x509_mldsa87_covers_compact_prefix_and_policy_boundaries() {
+    let limits = PrivacyConsensusLimitsV1::taira_default();
+    let envelope = ceiling_x509_envelope(&limits);
+    let cap = Parameters::default().transaction().max_tx_bytes();
+    let measure = |count: u64| {
+        let (charged, signed) = multisig_transport_bytes(
+            &envelope,
+            Algorithm::MlDsa87,
+            usize::try_from(count).unwrap(),
+        );
+        assert!(charged <= limits.max_action_bytes);
+        let bound =
+            maximal_action_transaction_bytes(charged, NonZeroU64::new(count).unwrap()).unwrap();
+        assert!(
+            signed <= bound,
+            "{count} signers require {signed} bytes, bound {bound}"
+        );
+        charged - limits.max_proof_bytes_per_action
+    };
+
+    // The request includes the wallet account. The proof stays at 9 MiB while
+    // the request grows across the two- to three-byte prefix boundary at 16 KiB.
+    let widths = [1, 2, 3, 4].map(|count| {
+        norito::core::len_prefix_len_with_flags(
+            measure(count) as usize,
+            norito::core::default_encode_flags(),
+        )
+    });
+    assert_eq!((widths[0], widths[3]), (2, 3));
+
+    // Even when a concrete request uses less than the statement allowance,
+    // policy must reserve the full action cap for every permitted signer count.
+    for count in [45, 46] {
+        measure(count);
+        let signers = NonZeroU64::new(count).unwrap();
+        let result = validate_privacy_action_context(cap, signers, &limits);
+        if count == 45 {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(
+                result,
+                Err(
+                    ResourceCoherenceError::PrivacyActionContextExceedsTransaction {
+                        max_action_bytes: limits.max_action_bytes,
+                        max_signatures: count,
+                        required_transaction_bytes: 10_495_919,
+                        max_transaction_bytes: cap.get(),
+                    }
+                )
+            );
+        }
+    }
 }

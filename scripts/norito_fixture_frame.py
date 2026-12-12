@@ -80,7 +80,9 @@ def iroha_hash_hex(data: bytes) -> str:
     return digest.hex()
 
 
-def _compact_length(value: int) -> bytes:
+def compact_length(value: int) -> bytes:
+    """Encode a fixture field length as canonical unsigned LEB128."""
+
     if value < 0:
         raise ValueError("compact length must be non-negative")
     encoded = bytearray()
@@ -103,14 +105,16 @@ def _decode_compact_length(data: bytes, offset: int) -> tuple[int, int]:
         offset += 1
         value |= (byte & 0x7F) << shift
         if byte & 0x80 == 0:
-            if data[start:offset] != _compact_length(value):
+            if data[start:offset] != compact_length(value):
                 raise ValueError("non-canonical compact field length")
             return value, offset
         shift += 7
     raise ValueError("truncated or overflowing compact field length")
 
 
-def _read_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
+def read_norito_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
+    """Read one compact-length field and return the next field's offset."""
+
     length, payload_offset = _decode_compact_length(data, offset)
     end = payload_offset + length
     if end > len(data):
@@ -118,12 +122,28 @@ def _read_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
     return data[payload_offset:end], end
 
 
+def transaction_domain_network_id(domain: bytes, context: str) -> bytes:
+    """Extract the 32-byte network identity from a TransactionDomain field."""
+
+    if len(domain) < 4:
+        raise ValueError(f"{context} has a truncated transaction domain")
+    tag = int.from_bytes(domain[:4], "little")
+    if tag == 1:
+        raise ValueError(f"{context} uses the genesis-only transaction domain")
+    if tag != 0:
+        raise ValueError(f"{context} has an unknown transaction domain tag {tag}")
+    network_id, offset = read_norito_field(domain, 4, f"{context}.domain.network_id")
+    if offset != len(domain) or len(network_id) != 32:
+        raise ValueError(f"{context} has a malformed transaction network_id")
+    return network_id
+
+
 def signed_transaction_payload(data: bytes) -> bytes:
     """Extract the payload from the exact first-release signed envelope."""
 
-    _, offset = _read_field(data, 0, "SignedTransaction.signature")
-    payload, offset = _read_field(data, offset, "SignedTransaction.payload")
-    _, offset = _read_field(data, offset, "SignedTransaction.multisig_signatures")
+    _, offset = read_norito_field(data, 0, "SignedTransaction.signature")
+    payload, offset = read_norito_field(data, offset, "SignedTransaction.payload")
+    _, offset = read_norito_field(data, offset, "SignedTransaction.multisig_signatures")
     if offset != len(data):
         raise ValueError("SignedTransaction has trailing or legacy envelope fields")
     return payload
@@ -133,5 +153,5 @@ def signed_transaction_entrypoint_hash_hex(data: bytes) -> str:
     """Hash the signed transaction's payload in the compact External domain."""
 
     payload = signed_transaction_payload(data)
-    preimage = b"\x00\x00\x00\x00" + _compact_length(len(payload)) + payload
+    preimage = b"\x00\x00\x00\x00" + compact_length(len(payload)) + payload
     return iroha_hash_hex(preimage)

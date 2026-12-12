@@ -768,6 +768,24 @@ fn configuration_json_reports_selected_http_transport_policy() {
 }
 #[test]
 fn incentives_signing_requires_real_client_configuration() {
+    let mut status = vec![
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "service",
+        "submission-status",
+        "--state",
+        "ledger.json",
+    ];
+    assert!(
+        Args::try_parse_from(&status)
+            .unwrap()
+            .command
+            .allows_fallback_config()
+    );
+    status.push("--submit-transfer");
+    assert!(Args::try_parse_from(status).is_err());
     let digest = "11".repeat(32);
     let proposal = Args::try_parse_from([
         "iroha",

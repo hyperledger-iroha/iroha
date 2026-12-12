@@ -328,7 +328,10 @@ the POST body. Media sequence numbers have a separate scope.
 
 The durable `taikai-ready-<base_id>.ok` marker contains exactly
 `fragment-v1\n` or `window-v1\n` (one final LF). A checkpoint missing its
-TRM or lineage hint stays pending even if both files disappear.
+TRM or lineage hint stays pending even if both files disappear. Before
+posting, the worker verifies the signed envelope and checks that the
+matching pin recovery pointer has been durably cleared. This keeps
+acknowledgement cleanup from retiring files still needed for recovery.
 
 At each poll the worker selects ready envelopes in ascending `base_id` order
 up to the highest identifier observed on the first scan. It selects up to
@@ -490,6 +493,22 @@ segment in memory for its own slot. Missing predecessors prevent lineage
 advancement and the publisher can retry once they are pinned. The anchor
 worker reconstructs the window exclusively from durable slots, including
 the closing segment, before posting.
+
+Torii checks coverage and installs the publisher's signed pin intent under
+the same stream lock. A late signature for a closed window returns HTTP 409
+without installing the intent. Before installation Torii writes one recovery
+pointer at `taikai/pending-pins/<opening-hash>`. The filename uses the full
+lowercase transaction hash. The file holds the 172 ASCII bytes of the
+artifact base ID. Torii removes it after writing the anchor readiness marker.
+
+At startup and before processing the next authenticated ingest on the stream,
+Torii checks the pointer against the signed operator assignment, receipt and
+full opening hash. If installation never wrote the intent, Torii drops the
+pointer and leaves the proposal unconfirmed. Otherwise Torii verifies the
+publisher's request and pin signatures, rechecks retained shards and resumes
+publication. Damaged evidence stops recovery. After finalized retirement,
+recovery can finish historical routing and anchor delivery without restoring
+shards or the local pin confirmation.
 
 `window_seal` contains `version` (1), `trm_hash`, `root`, and `records`.
 Each array element contains a `digest` and a `record` object with `slot`,

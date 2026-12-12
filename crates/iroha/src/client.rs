@@ -47,9 +47,9 @@ mod reserve;
 mod resource_names_state;
 mod sorafs_authority;
 mod sorafs_recovery;
-pub use sorafs_recovery::SorafsRecoveryPlan;
 pub use authority_originals::NativeAuthorityOriginalsReadV1;
 pub use resource_names_state::NativeReadHttpError;
+pub use sorafs_recovery::SorafsRecoveryPlan;
 mod runtime_governance_client_auth;
 /// Public SCCP v1 read API.
 pub mod sccp;

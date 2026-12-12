@@ -128,7 +128,7 @@ def fixture(harness, temporary):
         for name in ("RECORD", "direct_url.json"):
             member = wheel.dist_info_root + "/" + name
             members["installed-metadata/" + member] = environment[a.SITE + member]
-    members.update({"inputs/runtime.json": runtime_raw, "inputs/dependencies.json": dep_raw, "inputs/native-abi33.json": native_raw, "inputs/child.json": input_raw,
+    members.update({"inputs/runtime.json": runtime_raw, "inputs/dependencies.json": dep_raw, "inputs/native-abi.json": native_raw, "inputs/child.json": input_raw,
         "inputs/requirements.txt": a.pinned_requirements([(p, a.verifier.FileSeal.parse(s).sha256) for p, s in zip(paths, seals, strict=True)] + [(dep_paths[x.wheel.module], x.wheel.file.sha256) for x in archives]), "child-report.json": canonical_json(report)})
     catalog = a.execution_commands(source_root=WORK.parent.parent, work=WORK, runtime=runtime, pip_filename="pip.whl", native_filename="_crypto.abi3.so")
     commands = []

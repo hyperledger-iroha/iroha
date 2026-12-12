@@ -172,6 +172,20 @@ does not reserve capacity, guarantee a reachable source or submit a transaction.
 Issuance rechecks the ledger rules and the worker verifies both peers' current
 admissions and the actual bytes during transfer.
 
+The optional [daemon recovery issuer](sorafs_node_storage.md#automatic-replacement-issuance)
+uses the same planner on certified state. It requires a failed or escalated
+ticket for a completed original replica, a surviving eligible source and an
+independent spare with capacity through retention. A separate account with
+`CanIssueSorafsReplicationOrder` signs the ordinary instruction and pays its
+transaction fee. Enabling the worker changes no consensus rules and creates
+no new provider payout. Issuance reserves capacity. The spare still needs
+verified ingest and finalized completion before it can serve the pin.
+
+An expired replacement needs fresh manual assessment. The original ticket's
+order ID stays occupied, and a new ticket cannot reset the issuer's automatic
+dispatch limit. Loss of a completed spare also requires operator intervention
+because the planner only replaces original assignments.
+
 ## Contract Implementation
 
 | Task | Owner(s) | Notes |

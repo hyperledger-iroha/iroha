@@ -934,7 +934,7 @@ manifest through the Node/N-API client with an HTTPS origin and immutable
 `LocalSigningContext`. Explicit custom fetch implementations are trusted transport
 dependencies and must preserve HTTPS authentication, response URL, and redirect semantics.
 Public archive decoding is inspection-only; copying or re-decoding transport
-bytes loses admission authority. The authenticated ABI33 binding applies
+bytes loses admission authority. The authenticated native binding applies
 the bounded canonical decoder; transaction construction must then call
 `requirePrivacyExact12CapabilityAdmissionV1`, which requires a supported canonical
 implementation under committed resource policy and byte-exact equality with the
@@ -3762,10 +3762,8 @@ const operatorSigningContext = new OperatorSigningContext(
   },
 );
 const torii = new ToriiClient(toriiUrl, { operatorSigningContext });
-const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08">
-  <!-- ... -->
-</Document>`;
+// Retain the exact DataPDU with its AppHdr, Document and native settlement terms.
+const xml = retainedPaymentXml;
 
 const status = await torii.submitIsoPacs008AndWait(xml, {
   profile: "swift-cbpr-plus",
@@ -3802,7 +3800,10 @@ monetary settlement.
 If you already have a message identifier, call
 `waitForIsoMessageStatus(messageId, waitOptions)` directly or use
 `getIsoMessageStatus(id, { signal })` for a single fetch. Both reject a response
-for another message. Polls inherit the submission's `signal` and `retryProfile`
+for another message. Once a submission or poll reports a `payload_hash`, every
+subsequent status must carry that same hash. Each `onPoll` call receives a copy
+so that the observer cannot change the outcome. Polls inherit the submission's
+`signal` and `retryProfile`
 unless overridden inside `wait`. An `AbortSignal` can cancel a pending poll.
 Unknown fields inside `wait` options are rejected up front so mis-configured
 automation fails before any network traffic is sent. Non-zero `pollIntervalMs`
@@ -3936,6 +3937,13 @@ local clocks never replace it or derive expiry. Retain the UETR and every native
 term unchanged when another gateway retries the same instruction. IBAN/currency
 mappings validate the explicit identities; they do not choose them.
 
+Both builders return a `DataPDU` containing `AppHdr` and `Document`. The sender
+and recipient BICs default to `instigatingAgent.bic` and `instructedAgent.bic`.
+For intermediated transfers, set `fromBic` and `toBic` to the configured
+participants. `businessMessageId` defaults to the group message ID. Supply
+`businessService` for rails requiring `BizSvc` and select the rail separately
+through the submission's `profile` option.
+
 Canonical account validation uses the authenticated native SDK artifact. IBANs
 must pass mod-97, and creation timestamps must include a timezone offset (`Z` or
 `±HH:MM`). Debtor and creditor IBANs must match the bridge's configured bindings.
@@ -3971,14 +3979,12 @@ or permission to credit a customer. Verify the original successful native effect
 against the retained intent before crediting it; a rejected retry carrier remains
 rejected even when that original business effect succeeded.
 
-For advanced flows, supply optional `debtorAgent`/`creditorAgent` (additional BIC/LEI pairs)
-and `debtor`/`creditor` party metadata (legal name, LEI, proprietary IDs with custom scheme
-codes). The builders insert those records as `DbtrAgt`/`CdtrAgt` and `Dbtr`/`Cdtr` elements so
-PvP/RFQ pipelines can mirror the ISO 20022 guidance in
-[`settlement_iso_mapping.md`](../../specs/finance/settlement_iso_mapping.md) without hand
-crafting XML. Both builders also accept optional debtor/creditor accounts, purpose codes, and
-structured supplementary JSON. That metadata cannot substitute for the required
-owned native settlement extension.
+Torii submissions require a settlement date, the two linked IBANs and a
+network matching the operator signing context. Customer payments (`pacs.008`)
+also require separate `debtorAgent` and `creditorAgent` BICs. The structured
+`submitIsoMessage` helper checks these fields before signing. The standalone
+builders also support drafts. Optional party details and supplementary JSON
+are separate from the [required settlement terms](../../specs/finance/settlement_iso_mapping.md).
 Accounts may also carry proxy aliases (for example, phone-number or email handles) via
 `proxy: { id, typeCode?, typeProprietary? }`. When present, the proxy is emitted under `Prxy`
 alongside the IBAN, enforcing `Max2048Text` for the identifier and requiring either a 1-4
@@ -3987,15 +3993,16 @@ character type code or a proprietary label (but not both).
 message identifiers are provided and defaults `MsgDefIdr` to `pacs.009.001.08`, matching the
 bridge’s canonical profile. When callers override `messageDefinitionId`, the helper uses the same
 concrete value for both `MsgDefIdr` and the `Document` XSD namespace.
-The `pacs.009` helper defaults `Purp` to `SECU` (the securities funding category purpose) but
-accepts any valid ISO code when callers intentionally emit non-securities transfers; invalid
-values still throw before submission.
+The `pacs.009` builder defaults `Purp` to `SECU`. Torii accepts only that
+purpose when present.
 
-Cash amounts are normalised to the correct ISO 4217 minor units before emission (for example,
-`JPY` rejects fractional values, while `BHD` pads to three decimals). The helpers pad shorter
-values with zeros and reject excess precision for both numbers and decimal strings.
-Payments require a positive amount. Account reports can show zero balances.
-Check that the selected rail profile permits the currency's precision.
+Specify amounts as `{ currency: "USD", value: "1.50" }`. Payments require
+positive amounts. Account reports can show zero balances. Both enforce ISO
+4217 precision for numbers and decimal strings. For example, JPY rejects
+fractions and BHD pads to three digits. For IQD, JOD, LYD, OMR, TND and UYW
+payments, the SDK omits extra zero padding when the amount fits the generic
+rail's two decimal places. Significant extra digits are preserved and require
+a rail configured for that precision.
 Use decimal strings to preserve exact input, especially for amounts above
 `Number.MAX_SAFE_INTEGER`, where strings are required.
 
@@ -5049,9 +5056,9 @@ file; selecting the live suite without `IROHA_TORII_INTEGRATION_URL` fails.
 - `IROHA_TORII_INTEGRATION_ACCOUNT_ID` / `IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX` — optional overrides for the default signer (`defaults/client.toml`); the defaults target the canonical encoded account id derived from `account.public_key`.
 - `IROHA_TORII_INTEGRATION_MUTATE` — set to `1` to enable mutation tests (registering disposable domains via the builder helpers). The docker harness described below enables this flag automatically.
 - `IROHA_TORII_INTEGRATION_STREAM_ENABLED` — set to `1` (alongside `IROHA_TORII_INTEGRATION_MUTATE=1`) to exercise the event-stream coverage that waits for a `Pipeline.Block` SSE and asserts the typed payload mirrors Torii’s stream schema. Leave unset when SSE endpoints are disabled or proxied away.
-- `IROHA_TORII_INTEGRATION_ISO_ENABLED` — set to `1` to exercise the ISO bridge smoke test (submits a tiny `pacs.008` payload and fetches its status). Leave unset/`0` to skip the ISO coverage when the bridge runtime is disabled.
-- `IROHA_TORII_INTEGRATION_ISO_PACS008` — JSON fields required when exercising pacs.008 integration: retain explicit `uetr` and all five `nexusSettlement` terms (networkId as a canonical string), plus the configured IBAN bindings.
-- `IROHA_TORII_INTEGRATION_ISO_PACS009` — the corresponding explicit retained pacs.009 intent and configured payment fields; no business reference, network, or expiry is generated by the harness.
+- `IROHA_TORII_INTEGRATION_ISO_ENABLED` — set to `1` to enable live ISO submissions and status checks. A full run submits eight distinct payments. Supply a separate retained payment for each selected test. Filtered runs need only the selected cases.
+- `IROHA_TORII_INTEGRATION_ISO_PACS008` — JSON object keyed by `submit`, `poll`, `wait` and `structured`. Each entry contains the complete customer payment, including a distinct UETR, decimal-string `amount.value`, IBANs, settlement date, agents and all five native terms. Use a canonical network ID string matching the operator.
+- `IROHA_TORII_INTEGRATION_ISO_PACS009` — analogous bank payments keyed by `submit`, `wait`, `structured` and `defaultHeaders`. Omit `messageId`, `businessMessageId` and `messageDefinitionId` in `defaultHeaders` to exercise the defaults. Keep message IDs, business IDs and UETRs distinct across payments.
 - `IROHA_TORII_INTEGRATION_ISO_ALIAS` — optional ISO alias (for example, `GB82 WEST 1234 5698 7654 32`) used by the alias-resolution integration test. Set alongside `IROHA_TORII_INTEGRATION_ISO_ENABLED=1` when the ISO runtime is active.
 - `IROHA_TORII_INTEGRATION_ISO_ALIAS_INDEX` — optional deterministic index (integer) for exercising `resolveAliasByIndex`. Provide this when the target node exposes indexed alias metadata so the integration suite can cover both alias endpoints.
 - `IROHA_TORII_INTEGRATION_SORAFS_ENABLED` — set to `1` to run the SoraFS registry/storage, payload-range, and PoR tests. An enabled SoraFS lane fails unless the payload manifest, positive range length, and PoR week inputs are all supplied and the endpoints respond.

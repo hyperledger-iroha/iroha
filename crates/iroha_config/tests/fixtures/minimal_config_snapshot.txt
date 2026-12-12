@@ -671,6 +671,7 @@ Root {
         },
         inrou: SoracloudRuntimeInrou {
             enabled: false,
+            live_preseed: false,
             portable_vm_uid: None,
             portable_vm_gid: None,
             trusted_guest_artifact: None,

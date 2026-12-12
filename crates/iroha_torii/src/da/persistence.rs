@@ -172,9 +172,8 @@ impl DaIngestServerAssignmentV1 {
     }
 }
 
-fn validate_da_ingest_server_assignment(
+fn verify_da_assignment_signature(
     assignment: &DaIngestServerAssignmentV1,
-    request: &DaIngestRequest,
     trusted_operator_key: &PublicKey,
 ) -> std::io::Result<()> {
     if assignment.version != DA_INGEST_SERVER_ASSIGNMENT_VERSION {
@@ -213,6 +212,15 @@ fn validate_da_ingest_server_assignment(
             "DA ingest server assignment is not attested by the configured receipt signer",
         ));
     }
+    Ok(())
+}
+
+fn validate_da_ingest_server_assignment(
+    assignment: &DaIngestServerAssignmentV1,
+    request: &DaIngestRequest,
+    trusted_operator_key: &PublicKey,
+) -> std::io::Result<()> {
+    verify_da_assignment_signature(assignment, trusted_operator_key)?;
     let request_identity_matches = assignment.request_digest == request.signing_digest()
         && assignment.network_id == request.network_id
         && assignment.lane_id == request.lane_id
@@ -227,6 +235,12 @@ fn validate_da_ingest_server_assignment(
             "DA ingest server assignment does not match the signed request identity",
         ));
     }
+    validated_assignment_manifest(assignment).map(drop)
+}
+
+fn validated_assignment_manifest(
+    assignment: &DaIngestServerAssignmentV1,
+) -> std::io::Result<DaManifestV1> {
     if assignment.manifest_bytes.len() > DaManifestV1::MAX_ENCODED_BYTES {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
@@ -264,7 +278,7 @@ fn validate_da_ingest_server_assignment(
             "assigned DA manifest does not match its durable request identity and policy",
         ));
     }
-    Ok(())
+    Ok(manifest)
 }
 
 fn decode_da_ingest_server_assignment(
@@ -279,6 +293,15 @@ fn decode_da_ingest_server_assignment_with_link_policy(
     path: &Path,
     request: &DaIngestRequest,
     trusted_operator_key: &PublicKey,
+    allow_publish_hard_link: bool,
+) -> std::io::Result<DaIngestServerAssignmentV1> {
+    let assignment = read_canonical_da_assignment(path, allow_publish_hard_link)?;
+    validate_da_ingest_server_assignment(&assignment, request, trusted_operator_key)?;
+    Ok(assignment)
+}
+
+fn read_canonical_da_assignment(
+    path: &Path,
     allow_publish_hard_link: bool,
 ) -> std::io::Result<DaIngestServerAssignmentV1> {
     let bytes = read_regular_spool_artifact_with_link_policy(
@@ -314,7 +337,6 @@ fn decode_da_ingest_server_assignment_with_link_policy(
             ),
         ));
     }
-    validate_da_ingest_server_assignment(&assignment, request, trusted_operator_key)?;
     Ok(assignment)
 }
 
@@ -745,21 +767,14 @@ fn decode_da_ingest_signed_receipt_assignment(
 }
 
 fn validate_signed_receipt_against_server_assignment(
-    request: &DaIngestRequest,
     assignment: &DaIngestServerAssignmentV1,
+    manifest: &DaManifestV1,
     receipt: &DaIngestReceipt,
 ) -> std::io::Result<()> {
-    let manifest =
-        decode_from_bytes::<DaManifestV1>(&assignment.manifest_bytes).map_err(|err| {
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                format!("failed to decode manifest from DA ingest server assignment: {err}"),
-            )
-        })?;
     let manifest_hash = BlobDigest::from_hash(blake3::hash(&assignment.manifest_bytes));
-    if receipt.client_blob_id != request.client_blob_id
-        || receipt.lane_id != request.lane_id
-        || receipt.epoch != request.epoch
+    if receipt.client_blob_id != assignment.client_blob_id
+        || receipt.lane_id != assignment.lane_id
+        || receipt.epoch != assignment.epoch
         || receipt.blob_hash != manifest.blob_hash
         || receipt.chunk_root != manifest.chunk_root
         || receipt.manifest_hash != manifest_hash
@@ -811,7 +826,14 @@ pub(super) fn load_or_create_da_ingest_signed_receipt(
                 )
             },
         )?;
-    validate_signed_receipt_against_server_assignment(request, &server_assignment, candidate)?;
+    let manifest =
+        decode_from_bytes::<DaManifestV1>(&server_assignment.manifest_bytes).map_err(|err| {
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("failed to decode manifest from DA ingest server assignment: {err}"),
+            )
+        })?;
+    validate_signed_receipt_against_server_assignment(&server_assignment, &manifest, candidate)?;
     let expected = DaIngestSignedReceiptAssignmentV2 {
         version: DA_INGEST_SIGNED_RECEIPT_ASSIGNMENT_VERSION,
         request_digest: request.signing_digest(),
@@ -2170,6 +2192,73 @@ pub struct DaReceiptLog {
     index: Arc<NonPoisoningMutex<ReceiptIndex>>,
 }
 impl DaReceiptLog {
+    /// Recover the operator-attested SSM and optional TRM for an interrupted paid pin.
+    ///
+    /// Bind the published assignment to the durable receipt and proposed scope.
+    /// The caller must also authenticate the producer's intent against that
+    /// scope before publication. A temporary assignment alone is insufficient.
+    #[cfg(feature = "app_api")]
+    pub(super) fn load_taikai_pin_assignment(
+        &self,
+        spool_dir: &Path,
+        scope: &DaPinScopeV1,
+        receipt: &DaIngestReceipt,
+    ) -> std::io::Result<(DaIngestServerAssignmentV1, DaManifestV1)> {
+        let invalid = |message| std::io::Error::new(ErrorKind::InvalidData, message);
+        validate_receipt_resource_bounds(receipt)
+            .map_err(|_| invalid("Taikai receipt exceeds resource bounds"))?;
+        receipt
+            .verify_operator_signature(scope.sequence, &self.signer_public_key)
+            .map_err(|_| invalid("Taikai pin receipt operator signature is invalid"))?;
+        if receipt.lane_id != scope.lane_id
+            || receipt.epoch != scope.epoch
+            || receipt.storage_ticket != scope.storage_ticket
+            || receipt.manifest_hash.as_bytes() != scope.manifest_hash.as_bytes()
+            || scope.alias.is_some()
+        {
+            return Err(invalid("Taikai pin scope disagrees with the paid receipt"));
+        }
+        let assignment = {
+            let _guard = DA_INGEST_SERVER_ASSIGNMENT_LOCK
+                .get_or_init(|| NonPoisoningMutex::new(()))
+                .lock();
+            let (target, temp) = da_ingest_server_assignment_paths(
+                spool_dir,
+                &scope.network_id,
+                scope.lane_id,
+                scope.epoch,
+                scope.sequence,
+            )?;
+            if !validate_existing_da_ingest_server_assignment_dirs(&target)? {
+                return Err(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    "missing Taikai pin assignment directory",
+                ));
+            }
+            let linked = assignment_target_has_recoverable_temp_link(&target, &temp)?;
+            read_canonical_da_assignment(&target, linked)?
+        };
+        verify_da_assignment_signature(&assignment, &self.signer_public_key)?;
+        if assignment.network_id != scope.network_id
+            || assignment.lane_id != scope.lane_id
+            || assignment.epoch != scope.epoch
+            || assignment.sequence != scope.sequence
+            || assignment.request_digest != *scope.request_authorization_digest.as_bytes()
+        {
+            return Err(invalid(
+                "Taikai assignment does not match the signed pin scope",
+            ));
+        }
+        let manifest = validated_assignment_manifest(&assignment)?;
+        if manifest.blob_class != BlobClass::TaikaiSegment {
+            return Err(invalid(
+                "paid pin assignment does not carry a Taikai segment",
+            ));
+        }
+        validate_signed_receipt_against_server_assignment(&assignment, &manifest, receipt)?;
+        Ok((assignment, manifest))
+    }
+
     /// Open (or create) a receipt log rooted at `dir`.
     pub fn open(
         dir: PathBuf,
@@ -3313,6 +3402,165 @@ mod temp_artifact_tests {
             .expect("test receipt encodes");
         receipt.operator_signature = checked_signature(signer.private_key(), &unsigned);
         receipt
+    }
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn taikai_pin_assignment_requires_the_signed_operator_receipt_scope_and_media() {
+        use iroha_data_model::{account::AccountId, sorafs::pin_registry::ManifestDigest};
+        use sorafs_car::{ChunkStore, da_payload};
+
+        let dir = tempdir().unwrap();
+        let spool = dir.path();
+        let operator = checked_ed25519_keypair("Taikai receipt operator");
+        let log = DaReceiptLog::in_memory(
+            Arc::new(ReplayCursorStore::open(spool.join("cursors")).unwrap()),
+            operator.public_key().clone(),
+        );
+        let mut request = crate::da::ingest::tests::sample_request();
+        let bytes = hex::decode(
+            include_str!(
+                "../../../../fixtures/da/ingest/manifests/taikai_segment/manifest.norito.hex"
+            )
+            .trim(),
+        )
+        .unwrap();
+        let manifest = DaManifestV1::decode_canonical(&bytes).unwrap();
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let publisher = checked_ed25519_keypair("Taikai publisher");
+        request.owner = AccountId::new(publisher.public_key().clone());
+        request.norito_manifest = Some(bytes.clone());
+        request.signatures = vec![DaIngestSignatureV1 {
+            signer: publisher.public_key().clone(),
+            signature: checked_signature(publisher.private_key(), &request.signing_digest()),
+        }];
+        request.verify_signatures().unwrap();
+        let scope = DaPinScopeV1::new(
+            &request.authorization(),
+            manifest.storage_ticket,
+            ManifestDigest::new(digest),
+            None,
+        );
+        let mut chunks =
+            ChunkStore::with_profile(da_payload::chunk_profile_for_request(request.chunk_size));
+        chunks.ingest_bytes(&request.payload).unwrap();
+        let queued = manifest.issued_at_unix;
+        let pdp = da_payload::pdp_commitment(&chunks, digest, 1, queued).unwrap();
+        let mut receipt = DaIngestReceipt {
+            client_blob_id: manifest.client_blob_id,
+            lane_id: manifest.lane_id,
+            epoch: manifest.epoch,
+            blob_hash: manifest.blob_hash,
+            chunk_root: manifest.chunk_root,
+            manifest_hash: BlobDigest::new(digest),
+            storage_ticket: manifest.storage_ticket,
+            pdp_commitment: Some(to_bytes(&pdp).unwrap()),
+            stripe_layout: DaStripeLayout {
+                total_stripes: manifest.total_stripes,
+                shards_per_stripe: manifest.shards_per_stripe,
+                row_parity_stripes: manifest.erasure_profile.row_parity_stripes,
+            },
+            queued_at_unix: queued,
+            retention_policy: manifest.retention_policy.clone(),
+            rent_quote: manifest.rent_quote.clone(),
+            operator_signature: DaIngestReceipt::signature_placeholder(),
+        };
+        let sign = |receipt: &mut DaIngestReceipt| {
+            receipt.operator_signature = checked_signature(
+                operator.private_key(),
+                &receipt.operator_signing_bytes(scope.sequence).unwrap(),
+            );
+        };
+        sign(&mut receipt);
+        let assignment = DaIngestServerAssignmentV1::try_new(
+            &request,
+            queued,
+            request.metadata.clone(),
+            DaProofScheme::SorafsPorBlake3,
+            (manifest.retention_policy, false),
+            bytes,
+            &operator,
+        )
+        .unwrap();
+        let (target, temp) = da_ingest_server_assignment_paths(
+            spool,
+            &scope.network_id,
+            scope.lane_id,
+            scope.epoch,
+            scope.sequence,
+        )
+        .unwrap();
+        create_da_ingest_server_assignment_dirs(&target).unwrap();
+        let load = |scope: &DaPinScopeV1, receipt: &DaIngestReceipt| {
+            log.load_taikai_pin_assignment(spool, scope, receipt)
+        };
+        fs::write(&temp, to_bytes(&assignment).unwrap()).unwrap();
+        assert!(
+            load(&scope, &receipt).is_err(),
+            "temporary assignment alone"
+        );
+        fs::rename(&temp, &target).unwrap();
+        assert_eq!(load(&scope, &receipt).unwrap().0, assignment);
+        assert_eq!(
+            load_da_ingest_server_assignment(spool, &request, operator.public_key())
+                .unwrap()
+                .unwrap(),
+            assignment
+        );
+
+        let mut changed = scope.clone();
+        changed.request_authorization_digest = BlobDigest::default();
+        assert!(load(&changed, &receipt).is_err());
+        changed = scope.clone();
+        changed.storage_ticket = StorageTicketId::default();
+        assert!(load(&changed, &receipt).is_err());
+        changed = scope.clone();
+        changed.manifest_hash = ManifestDigest::new([0; 32]);
+        assert!(load(&changed, &receipt).is_err());
+        let mut other = receipt.clone();
+        other.operator_signature = DaIngestReceipt::signature_placeholder();
+        assert!(load(&scope, &other).is_err());
+        other.queued_at_unix += 1;
+        sign(&mut other);
+        assert!(
+            load(&scope, &other).is_err(),
+            "signed but different queue time"
+        );
+
+        let replace = |mut value: DaIngestServerAssignmentV1| {
+            value.assignment_signature =
+                checked_signature(operator.private_key(), &value.signing_bytes().unwrap());
+            fs::write(&target, to_bytes(&value).unwrap()).unwrap();
+        };
+        let mut misplaced = assignment.clone();
+        misplaced.sequence += 1;
+        replace(misplaced);
+        assert!(load(&scope, &receipt).is_err(), "different signed sequence");
+        let mut non_media = assignment.clone();
+        non_media.manifest_bytes = hex::decode(
+            include_str!(
+                "../../../../fixtures/da/ingest/manifests/nexus_lane_sidecar/manifest.norito.hex"
+            )
+            .trim(),
+        )
+        .unwrap();
+        replace(non_media);
+        assert!(
+            load(&scope, &receipt)
+                .unwrap_err()
+                .to_string()
+                .contains("does not carry a Taikai segment")
+        );
+
+        let mut altered = assignment;
+        altered.transformed_metadata.items.clear();
+        fs::write(&target, to_bytes(&altered).unwrap()).unwrap();
+        assert!(load(&scope, &receipt).is_err(), "modified metadata");
+        let impostor = checked_ed25519_keypair("other operator");
+        altered.operator_public_key = impostor.public_key().clone();
+        altered.assignment_signature =
+            checked_signature(impostor.private_key(), &altered.signing_bytes().unwrap());
+        fs::write(&target, to_bytes(&altered).unwrap()).unwrap();
+        assert!(load(&scope, &receipt).is_err(), "self-attested replacement");
     }
     #[test]
     fn signed_receipt_assignment_verifies_the_exact_sequence_and_declared_frame() {

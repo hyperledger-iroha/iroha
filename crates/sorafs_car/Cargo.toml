@@ -31,7 +31,6 @@ da_harness = [
     "dep:iroha_crypto",
 ]
 cli = [
-    "da-ipa",
     "dep:iroha_model_base",
     "manifest",
     "sorafs_manifest/pqc",

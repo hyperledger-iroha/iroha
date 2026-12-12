@@ -400,6 +400,23 @@ fn metrics_log_read_policy_is_validated_before_path_access() {
 }
 
 #[test]
+fn metrics_log_distinguishes_missing_paths_from_non_directory_ancestors() {
+    let temp = tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    let path = parent.join("nested").join("metrics.log");
+    assert!(
+        read_metrics_log(&path, log_test_limits())
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::write(&parent, []).unwrap();
+    assert!(matches!(
+        read_metrics_log(&path, log_test_limits()),
+        Err(MetricsLogError::Open { path: failed, .. }) if failed == path
+    ));
+}
+
+#[test]
 fn metrics_log_batch_enforces_exact_full_frame_and_record_limits() {
     let entries = log_test_entries();
     let frames: Vec<_> = entries

@@ -4,6 +4,8 @@
 //! signer lineages and membership epoch before a handshake and throughout the
 //! call. Never take these inputs from a peer. A public call summary alone is
 //! insufficient. Drop sessions whenever trusted state becomes unavailable.
+//! On keyed State networks, [`certified::CertifiedKaigiMediaRoster`] checks
+//! private rosters with original single-key signers against certified rows.
 //!
 //! The account key (including ML-DSA) certifies a one-use Ed25519 streaming
 //! update. Streaming derives directional keys from ephemeral X25519. This gives
@@ -12,6 +14,7 @@
 //! Media frames and session secrets stay off the ledger. The ledger exposes
 //! original participant account IDs in either proof mode.
 
+pub mod certified;
 pub mod group;
 pub mod receipt;
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { spawn } from "node:child_process";
+import { npmCommand } from "./npm-command.mjs";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -89,9 +90,9 @@ async function main() {
   let composeRunning = false;
 
   try {
-    await runProcess("npm", ["ci", "--no-audit", "--prefer-offline"], { cwd: JS_DIR });
+    await runProcess(...npmCommand(["ci", "--no-audit", "--prefer-offline"]), { cwd: JS_DIR });
 
-    await runProcess("npm", ["run", "build:native"], { cwd: JS_DIR });
+    await runProcess(...npmCommand(["run", "build:native"]), { cwd: JS_DIR });
 
     if (shouldStart && composeCommand) {
       await runCompose(composeCommand, composeUpArgs(composeFile, composeService));

@@ -13,7 +13,9 @@
 //! Full transaction-details checks separately fund a finite 24 MiB HTTP query phase
 //! and its derived local aggregate reservation. This includes cumulative decoding,
 //! projection and response encoding; defaults and committed byte/gas caps are unchanged.
-//! Validators restart onto the same policy. A validator refuses to start with a local sync budget
+//! Validators restart onto the same policy, including the exact minimum transaction cap
+//! that reserves the signed X.509 context for sixteen ML-DSA-87 signers. A validator
+//! refuses to start with a local sync budget
 //! below the committed payload plus `FRAME_OVERHEAD`, a block-sync topic cap below the P2P frame of
 //! its largest sync response, or a control topic cap below the longest consensus control frame
 //! (`specs/zk_resource_contract.json`).
@@ -853,6 +855,46 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
             .ok_or_else(|| eyre!("height {} was reached without a committed filler", tip + 2))?;
         headers_agree(&rt, &network, &clients, tip + 2, &filler)?;
         ensure!(parameters_on_all(&clients)? == tightened);
+
+        // The signed X.509 attachment is outside the action charge. Check both ends of
+        // the 317-byte interval the inline-only calculation would have admitted. Pin
+        // the numeric boundary independently of the policy code under test.
+        const MIN_CAP: u64 = 9_983_369;
+        ensure!(tight.max_action_bytes == 9_699_840);
+        ensure!(tightened.transaction().max_signatures().get() == 16);
+        let set_cap = |bytes| {
+            SetParameter::new(Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                std::num::NonZeroU64::new(bytes).unwrap(),
+            )))
+            .into()
+        };
+        for bytes in [MIN_CAP - 317, MIN_CAP - 1] {
+            let proposal = signed(&clients[0], vec![set_cap(bytes)], nonces.next())?;
+            assert_identically_rejected(
+                &clients,
+                &proposal,
+                &format!(
+                    "a maximal privacy action of 9699840 bytes with 16 signers requires \
+                     {MIN_CAP} transaction bytes, exceeding transaction cap {bytes}"
+                ),
+                deadline,
+            )?;
+        }
+        let exact_context = signed(&clients[0], vec![set_cap(MIN_CAP)], nonces.next())?;
+        assert_identically_applied(&clients, &exact_context, deadline)?;
+        let minimum = parameters_on_all(&clients)?;
+        ensure!(minimum.transaction().max_tx_bytes().get() == MIN_CAP);
+        let height = status_height(&rt, &network.validators()[0])?;
+        rt.block_on(network.shutdown());
+        rt.block_on(network.start_all())?;
+        advance_to(&rt, &network, &clients, height, &mut nonces, deadline)?;
+        headers_agree(&rt, &network, &clients, height, &exact_context)?;
+        ensure!(parameters_on_all(&clients)? == minimum);
+        ensure!(privacy_limits_on_all(&clients)? == tight);
+        // Recovery must also replay the earlier 10 MiB transaction at its own height.
+        let successor = advance_to(&rt, &network, &clients, height + 1, &mut nonces, deadline)?
+            .ok_or_else(|| eyre!("expected a committed successor at the exact context limit"))?;
+        headers_agree(&rt, &network, &clients, height + 1, &successor)?;
         Ok(())
     })();
     rt.block_on(network.shutdown_and_release());

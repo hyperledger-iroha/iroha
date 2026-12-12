@@ -8,7 +8,15 @@
 //! remain enabled. The only resource override is one GiB of ordinary local storage per validator.
 //! TODO: Run against the exact retained release daemon before claiming deployment evidence.
 
+#[path = "kaigi_privacy_network/clock.rs"]
+mod clock;
+#[path = "kaigi_privacy_network/expiry.rs"]
+mod expiry;
+#[path = "kaigi_privacy_network/relay.rs"]
+mod relay;
+
 use super::privacy_exact12_network_support::{run_network_case, wait_for_transaction_on_peers};
+use clock::LedgerClock;
 use eyre::{Result, WrapErr as _, ensure, eyre};
 use integration_tests::sandbox;
 use iroha::{
@@ -333,7 +341,7 @@ async fn rejected_unchanged(
     Ok(())
 }
 
-async fn common_commit(clients: &[Client]) -> Result<()> {
+async fn common_commit(clients: &[Client]) -> Result<u64> {
     let deadline = Instant::now() + CONVERGENCE_TIMEOUT;
     loop {
         let mut subjects = Vec::new();
@@ -346,7 +354,7 @@ async fn common_commit(clients: &[Client]) -> Result<()> {
         }
         if subjects.len() == clients.len() && subjects.iter().all(|subject| *subject == subjects[0])
         {
-            return Ok(());
+            return Ok(subjects[0]);
         }
         ensure!(
             Instant::now() < deadline,
@@ -393,7 +401,8 @@ async fn restart_persisted(
     ensure!(old_pid != new_pid, "restart reused the original process");
     wait_for_transaction_on_peers(clients, &barrier, label, CONVERGENCE_TIMEOUT).await?;
     identical_records(clients, call, Some(expected)).await?;
-    common_commit(clients).await
+    common_commit(clients).await?;
+    Ok(())
 }
 
 fn invitation(call: &KaigiId, participant: &AccountId) -> InstructionBox {
@@ -406,29 +415,6 @@ fn invitation(call: &KaigiId, participant: &AccountId) -> InstructionBox {
         proof: None,
     }
     .into()
-}
-
-/// The local test peers have settled the previous submission and are idle.
-/// Use the exact committed header's clock, independent of the HTTP response time.
-async fn media_clock(client: &Client, network: &sandbox::SerializedNetwork) -> Result<u64> {
-    let scope = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
-        .sumeragi_context
-        .root_scope;
-    let client = client.clone();
-    read_on_dedicated_thread(move || {
-        let status = client.client().get_sumeragi_status()?;
-        let height = std::num::NonZeroU64::new(status.committed_height)
-            .ok_or_else(|| eyre!("media check requires a committed height"))?;
-        let proof = client.client().get_sumeragi_finality_proof(height, scope)?;
-        let block = iroha_data_model::block::decode_framed_signed_block(&proof.block_wire)
-            .map_err(|err| eyre!("invalid Kaigi media clock block {err:?}"))?;
-        ensure!(
-            block.header().height() == height,
-            "wrong block in Kaigi media clock"
-        );
-        Ok(u64::try_from(block.header().creation_time().as_millis())?)
-    })
-    .await
 }
 
 /// This fixture has no account rekeys. Check the actual three-party encrypted
@@ -492,7 +478,7 @@ async fn authenticated_admission(
     member: &Client,
     other_member: &Client,
     domain: &DomainId,
-    network: &sandbox::SerializedNetwork,
+    clock: &LedgerClock,
     listeners: [&KeyPair; 2],
 ) -> Result<(KaigiRecord, JoinKaigi)> {
     let host = &clients[0];
@@ -659,12 +645,7 @@ async fn authenticated_admission(
         )?;
     }
 
-    let (mut sender, mut receivers) = open_group(
-        network_id,
-        &both,
-        media_clock(host, network).await?,
-        listeners,
-    )?;
+    let (mut sender, mut receivers) = open_group(network_id, &both, clock.now().await?, listeners)?;
     let eviction = LeaveKaigi {
         call_id: call.clone(),
         participant: participant.clone(),
@@ -685,7 +666,7 @@ async fn authenticated_admission(
     identical_records(clients, &call, Some(&expected)).await?;
     let remaining =
         KaigiMediaRoster::from_private_record(network_id, &expected, |id| Some(id.clone()))?;
-    let view = remaining.at(media_clock(host, network).await?);
+    let view = remaining.at(clock.now().await?);
     ensure!(
         sender.seal(view, b"after eviction") == Err(KaigiMediaError::Rekey),
         "sender retained the old group key"
@@ -897,6 +878,8 @@ async fn lifecycle() -> Result<()> {
     for registration in registrations {
         builder = builder.with_genesis_instruction(registration);
     }
+    let (builder, historical) = expiry::provision(builder, &domain)?;
+    let (builder, operators) = relay::provision(builder, &domain)?;
     let builder = builder.with_config_layer(move |layer| {
         layer.write(
             ["nexus", "storage", "local_budget_bytes"],
@@ -947,6 +930,9 @@ async fn lifecycle() -> Result<()> {
             ],
         )
         .await?;
+        let clock = LedgerClock::new(&network, &host)?;
+        let expired = historical.finalize(&network, &clock, &clients, &member).await?;
+        let mut route = operators.exercise(&network, &clock, &clients, &domain, &historical.relay).await?;
         let mut call = NewKaigi::with_defaults(
             KaigiId::new(domain.clone(), "private_lifecycle".parse()?),
             ALICE_ID.clone(),
@@ -1190,8 +1176,11 @@ async fn lifecycle() -> Result<()> {
         ensure_standing(&standing(&other_member, call.id()).await?, false, true, 2, None, &departed)?;
         ensure_standing(&standing(&member, call.id()).await?, false, true, 2, None, &departed)?;
         let (evicted, previous_join) =
-            authenticated_admission(&clients, &member, &other_member, &domain, &network, [&participant_key, &other_key]).await?;
+            authenticated_admission(&clients, &member, &other_member, &domain, &clock, [&participant_key, &other_key]).await?;
+        route.retire(&clock, &clients).await?;
         restart_persisted(&network, &clients, call.id(), &departed, "departed-restart").await?;
+        route.verify_after_restart(&clients).await?;
+        historical.check_projection(&clients, &expired).await?;
         let authenticated_terminal =
             authenticated_rejoin(&clients, &member, &evicted, previous_join).await?;
         rejected_unchanged(
@@ -1276,6 +1265,8 @@ async fn lifecycle() -> Result<()> {
             "terminal identity or privacy projection differs"
         );
         restart_persisted(&network, &clients, call.id(), &terminal, "terminal-restart").await?;
+        route.verify_after_restart(&clients).await?;
+        historical.check_projection(&clients, &expired).await?;
         identical_records(&clients, &authenticated_terminal.id, Some(&authenticated_terminal)).await?;
         for (signer, sequence) in [(&host, 0), (&member, 2), (&other_member, 1)] {
             ensure_standing(
@@ -1315,7 +1306,8 @@ async fn lifecycle() -> Result<()> {
             CONVERGENCE_TIMEOUT,
         )
         .await?;
-        common_commit(&clients).await?;
+        let height = common_commit(&clients).await?;
+        ensure!(clock.tip().await?.height() == height, "verified history differs from the four-peer tip");
         // Hash the canonical Json metadata frame used by the ledger record owner.
         eprintln!(
             "KAIGI_PRIVACY_FOUR_VALIDATOR_V1:{TEST_NAME}:passed canonical_record_hash={}",

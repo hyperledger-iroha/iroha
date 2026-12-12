@@ -49,6 +49,162 @@ fn rolling_preseed_preserves_replica_and_pin_minima() {
     );
 }
 
+fn exercise_online_host(
+    plan: &Path,
+    publisher: &PublicKey,
+    network: &str,
+    target: &InrouOperatorPreseedTargetArg,
+    capacity: NonZeroU64,
+) -> PathBuf {
+    use sorafs_manifest::operator_preseed::live::{
+        LivePreseedChannel, LivePreseedRequestV1, SOCKET_NAME,
+    };
+    use std::{
+        io::Read as _,
+        os::unix::{fs::PermissionsExt as _, net::UnixListener},
+    };
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let receipt = test_inrou_preseed_receipt_output(plan.ancestors().nth(2).unwrap(), "online");
+    let binding = format!(
+        "{},{},{}",
+        target.validator_account_id,
+        target.peer_id,
+        root.display()
+    );
+    let publisher = publisher.to_string();
+    let capacity = capacity.to_string();
+    let parse = |extra: &[&str]| {
+        ServiceParser::try_parse_from(
+            [
+                "service",
+                "preseed-host",
+                "--publisher",
+                &publisher,
+                "--plan",
+                plan.to_str().unwrap(),
+                "--inrou-preseed-target",
+                &binding,
+                "--inrou-preseed-max-capacity-bytes",
+                &capacity,
+                "--receipt-out",
+                receipt.to_str().unwrap(),
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+    };
+    for args in [
+        &[][..],
+        &["--inrou-preseed-helper", "helper"],
+        &["--inrou-preseed-helper-sha256", "digest"],
+        &["--online", "--inrou-preseed-helper", "helper"],
+        &["--online", "--inrou-preseed-helper-sha256", "digest"],
+    ] {
+        assert!(parse(args).is_err());
+    }
+    let submit = |seed| {
+        let ServiceCommand::PreseedHost(args) =
+            parse(&["--online", "--timeout-secs", "1"]).unwrap().command
+        else {
+            unreachable!()
+        };
+        args.run(&soracloud_fixture_key_pair(seed), network)
+            .unwrap_err()
+    };
+    assert!(submit(0x71).to_string().contains("host signer"));
+    assert!(submit(0x70).to_string().contains("socket"));
+    let endpoint = root.join(SOCKET_NAME);
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    // No challenge or acknowledgement. Keep the socket open longer than the
+    // client deadline, but close it eventually even on a timeout regression.
+    let (stop, wait) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(8));
+        drop(listener);
+    });
+    let start = Instant::now();
+    let error = submit(0x70);
+    let elapsed = start.elapsed();
+    let _ = stop.send(());
+    server.join().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("live Inrou preseed session failed"),
+        "{error:#}"
+    );
+    assert!(elapsed < Duration::from_secs(7));
+    assert!(!receipt.exists());
+    fs::remove_file(&endpoint).unwrap();
+
+    // Complete a real framed session and return the exact durable receipt.
+    // The daemon owns storage. Here the fixture verifies what crossed the socket.
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let ServiceCommand::PreseedHost(args) = parse(&["--online"]).unwrap().command else {
+        unreachable!()
+    };
+    let key = soracloud_fixture_key_pair(0x70);
+    let public_key = key.public_key();
+    thread::scope(|scope| {
+        let host = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept live preseed: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut channel = LivePreseedChannel::new(&mut stream, deadline, &|| false);
+            let challenge = [0x38_u8; 32];
+            channel.send(&challenge).unwrap();
+            let request: LivePreseedRequestV1 = channel.receive().unwrap();
+            let (expected, files) = request.verify(&challenge, network, public_key).unwrap();
+            assert_eq!(expected.targets.len(), 1);
+            assert_eq!(expected.targets[0].store_root, root.to_str().unwrap());
+            assert_eq!(files.len(), expected.artifacts.len());
+            channel.send(&challenge).unwrap();
+            for (index, artifact) in expected.artifacts.iter().enumerate() {
+                let manifest = channel
+                    .read_frame(sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES)
+                    .unwrap();
+                let dir = plan.parent().unwrap();
+                assert_eq!(
+                    manifest,
+                    fs::read(dir.join(format!("{index}.norito"))).unwrap()
+                );
+                let bytes = fs::read(dir.join(format!("{index}.bin"))).unwrap();
+                assert_eq!(bytes.len() as u64, artifact.content_length);
+                let mut body = vec![0; bytes.len()];
+                channel.read_exact(&mut body).unwrap();
+                assert_eq!(body, bytes);
+            }
+            channel.require_eof().unwrap();
+            channel.send(&expected).unwrap();
+        });
+        args.run(&key, network).unwrap();
+        host.join().unwrap();
+    });
+    assert!(
+        !fs::read_to_string(&receipt)
+            .unwrap()
+            .contains(root.to_str().unwrap())
+    );
+    receipt
+}
+
 #[test]
 fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy() {
     let (dir, _) = service_fixture("rolling_preseed", InitTemplate::HttpService);
@@ -99,6 +255,13 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
     };
     let plan = export("release", test_sorafs_retention_epoch().get());
     let alternate = export("alternate", test_sorafs_retention_epoch().get() + 1);
+    let online_receipt = exercise_online_host(
+        &plan,
+        publisher.public_key(),
+        &network,
+        &targets[0],
+        capacity,
+    );
     let (helper, digest) = test_inrou_preseed_helper(&dir);
     let ingest = |plan: &Path, index: usize, seed, network: &str, name: &str| -> Result<PathBuf> {
         let host = &targets[index];
@@ -145,6 +308,9 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
     let merge = |paths: &[PathBuf]| {
         load_publication_qualification(Some(3), None, paths, publisher.public_key())
     };
+    let mut mixed = paths.clone();
+    mixed[1] = online_receipt;
+    merge(&mixed).unwrap().unwrap().revalidate().unwrap();
     assert!(merge(&paths[..2]).is_err());
     let mut bad = paths.clone();
     bad[0] = paths[1].clone();
@@ -208,7 +374,7 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
         initial_secrets: None,
         inrou_preseed_receipt: None,
         receipt_out: Some(release.clone()),
-        inrou_host_receipts: paths,
+        inrou_host_receipts: mixed,
         torii_url: Some(server.base_url.clone()),
         api_token: Some("token".to_owned()),
         timeout_secs: 5,

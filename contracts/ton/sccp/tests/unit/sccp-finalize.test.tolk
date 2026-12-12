@@ -663,6 +663,7 @@ get fun `test inline finalize under a handoff installs no successor`() {
     expectEvents(
         installed,
         [
+            eventCheckpointed(x.height, x.id()),
             eventRotated(
                 env.generation + 1,
                 next.root(),
@@ -674,6 +675,17 @@ get fun `test inline finalize under a handoff installs no successor`() {
     state = env.minter.getSccpState();
     expect(state.generation).toEqual(env.generation + 1);
     expect(state.totalSupply).toEqual(250);
+    expect(jettonBalanceOf(env, alice)).toEqual(250);
+    replayExpectCheckpoints(
+        env,
+        1,
+        x.height,
+        x.id(),
+        0,
+        0,
+        0,
+        0,
+    );
 }
 
 get fun `test finalize proves an old block through the history root`() {

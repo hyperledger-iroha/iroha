@@ -1,6 +1,9 @@
 //! Loopback-only ordered QUIC streams for the three-hop private read contract.
 
-use super::{Hop, PublicReadSource, RelayTarget, install, now, plan, publication_with_endpoints};
+use super::{
+    DirectoryChain, Hop, PublicReadSource, ReadRelay, ReadRequest, RelayTarget, ReplayLedgerLimits,
+    install, now, plan, publication_with_endpoints,
+};
 use crate::{OrchestratorConfig, TransportPolicy};
 use futures::future::{BoxFuture, join_all};
 use iroha_crypto::{sha256, soranet::handshake::SORANET_QUIC_ALPN};
@@ -9,16 +12,16 @@ use quinn::{
     crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig},
 };
 use rcgen::PublicKeyData;
-use std::{cell::RefCell, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{cell::RefCell, io, net::Ipv4Addr, num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio_rustls::rustls::{
     self,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
 
-fn ordered_transport() -> Arc<TransportConfig> {
+fn ordered_transport(local: quinn::Side) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
-        .max_concurrent_bidi_streams(1_u32.into())
+        .max_concurrent_bidi_streams(u32::from(local == quinn::Side::Server).into())
         .max_concurrent_uni_streams(0_u32.into())
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0);
@@ -48,9 +51,12 @@ impl Leaf {
         .unwrap();
         tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
         tls.max_early_data_size = 0;
+        tls.send_tls13_tickets = 0;
         let mut server =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-        server.transport_config(ordered_transport());
+        server
+            .migration(false)
+            .transport_config(ordered_transport(quinn::Side::Server));
         Self {
             server,
             certificate,
@@ -69,9 +75,11 @@ impl Leaf {
         .with_root_certificates(roots)
         .with_no_client_auth();
         tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
+        tls.enable_early_data = false;
+        tls.resumption = rustls::client::Resumption::disabled();
         let mut client =
             quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-        client.transport_config(ordered_transport());
+        client.transport_config(ordered_transport(quinn::Side::Client));
         client
     }
 }
@@ -177,7 +185,10 @@ struct Drains(RefCell<Vec<BoxFuture<'static, Connection>>>);
 impl Drains {
     fn track(&self, connection: Connection, (send, recv): (SendStream, RecvStream)) -> Stream {
         assert_eq!(send.id(), recv.id());
-        assert_eq!(send.id().index(), 0);
+        assert_eq!(
+            send.id(),
+            quinn::StreamId::new(quinn::Side::Client, quinn::Dir::Bi, 0)
+        );
         assert!(!recv.is_0rtt());
         let acknowledged = send.stopped();
         self.0.borrow_mut().push(Box::pin(async move {
@@ -189,8 +200,54 @@ impl Drains {
     }
 }
 
+const CHUNK_RESET: u32 = 0x4348;
+
+// Preserve the real receive path and retain the QUIC sender until the exit
+// has authenticated the entire request. Copy the handshake and SCR1 out of
+// the pipe without propagating FIN. The callback never produces a response,
+// so the reset cannot race a successful write.
+async fn reset_chunk_reply(
+    chain: &DirectoryChain,
+    exit: &ReadRelay<'_>,
+    stream: Stream,
+    expected: ReadRequest,
+) {
+    let (recv, mut send) = stream.into_inner();
+    let (writer, mut pipe) = tokio::io::duplex(16 * 1024);
+    let mut requested = false;
+    let serve = chain.serve_hop(
+        Hop::Exit,
+        exit,
+        tokio::io::join(recv, writer),
+        |_| std::future::ready(Err::<Stream, _>(io::Error::other("exit dial"))),
+        |request| {
+            assert_eq!(request, expected);
+            requested = true;
+            std::future::ready(Err(io::ErrorKind::ConnectionReset.into()))
+        },
+    );
+    let (result, copied) = tokio::join!(serve, tokio::io::copy(&mut pipe, &mut send));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert!(requested && copied.unwrap() > 0);
+    send.reset(CHUNK_RESET.into()).unwrap();
+}
+
+enum Fault {
+    SubstitutedLeaf,
+    ResetFirstChunk,
+}
+
 #[tokio::test]
 async fn private_fetch_over_three_pinned_quic_hops_rejects_a_substituted_leaf() {
+    exercise_private_fetch(Fault::SubstitutedLeaf).await;
+}
+
+#[tokio::test]
+async fn private_fetch_quic_chunk_reset_aborts_and_releases_all_hop_slots() {
+    exercise_private_fetch(Fault::ResetFirstChunk).await;
+}
+
+async fn exercise_private_fetch(fault: Fault) {
     tokio::time::timeout(Duration::from_secs(30), async {
         let client = Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         let listeners = [1, 2, 3].map(Listener::new);
@@ -217,7 +274,22 @@ async fn private_fetch_over_three_pinned_quic_hops_rejects_a_substituted_leaf() 
         assert_ne!(entry.leaf.pin, middle.leaf.pin);
         assert_ne!(entry.leaf.pin, exit.leaf.pin);
         assert_ne!(middle.leaf.pin, exit.leaf.pin);
-        let (_root, nodes) = super::relays(&keys);
+        // A leaked permit on any hop would deny the subsequent fresh fetch.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let nodes: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                ReadRelay::create(
+                    key,
+                    &path.join(format!("quic-{index}.nrt")),
+                    ReplayLedgerLimits::new(64, 300_000).unwrap(),
+                    NonZeroUsize::MIN,
+                )
+                .unwrap()
+            })
+            .collect();
         let chain = install(head, &bytes);
         let manager = plan(&chain).unwrap();
         let route = &manager.planned_routes()[0];
@@ -237,88 +309,137 @@ async fn private_fetch_over_three_pinned_quic_hops_rejects_a_substituted_leaf() 
             PublicReadSource::new(id, manifest.encode().unwrap(), &car, payload.to_vec()).unwrap();
         let config =
             OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetStrict);
-        let drains = Drains::default();
+        if matches!(fault, Fault::SubstitutedLeaf) {
+            let drains = Drains::default();
 
-        // Even a TLS-trusted replacement for the same DNS name and port must
-        // fail the signed SPKI check before an application stream is opened.
-        let original = std::mem::replace(&mut entry.leaf, Leaf::new(&entry.name));
-        entry
-            .socket
-            .set_server_config(Some(entry.leaf.server.clone()));
-        let rejected = chain.fetch_private(&manager, route.id, &config, &car, id, |d| {
-            entry.dial(&client, d, &drains)
-        });
-        let reject_peer = async {
-            if let Ok(connection) = entry.socket.accept().await.unwrap().await {
-                assert!(connection.accept_bi().await.is_err());
-            }
-        };
-        let (result, ()) = tokio::join!(rejected, reject_peer);
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert!(drains.0.borrow().is_empty());
-        entry.leaf = original;
-        entry
-            .socket
-            .set_server_config(Some(entry.leaf.server.clone()));
+            // Even a TLS-trusted replacement for the same DNS name and port must
+            // fail the signed SPKI check before an application stream is opened.
+            let original = std::mem::replace(&mut entry.leaf, Leaf::new(&entry.name));
+            entry
+                .socket
+                .set_server_config(Some(entry.leaf.server.clone()));
+            let rejected = chain.fetch_private(&manager, route.id, &config, &car, id, |d| {
+                entry.dial(&client, d, &drains)
+            });
+            let reject_peer = async {
+                if let Ok(connection) = entry.socket.accept().await.unwrap().await {
+                    assert!(connection.accept_bi().await.is_err());
+                }
+            };
+            let (result, ()) = tokio::join!(rejected, reject_peer);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert!(drains.0.borrow().is_empty());
+            entry.leaf = original;
+            entry
+                .socket
+                .set_server_config(Some(entry.leaf.server.clone()));
+        }
 
-        let exchange = chain.fetch_private(&manager, route.id, &config, &car, id, |d| {
-            assert_eq!(d.relay_id, route.entry.relay_id);
-            entry.dial(&client, d, &drains)
-        });
-        let relays = async {
-            for _ in 0..=car.chunks.len() {
-                let transit = |_| async { panic!("content request reached a transit hop") };
-                let first = async {
-                    chain
-                        .serve_hop(
-                            Hop::Entry,
-                            &nodes[0],
-                            entry.accept(&drains).await,
-                            |d| {
-                                assert_eq!(d.relay_id, route.middle.relay_id);
-                                middle.dial(&entry.socket, d, &drains)
-                            },
-                            transit,
-                        )
-                        .await
-                        .unwrap();
-                };
-                let second = async {
-                    chain
-                        .serve_hop(
-                            Hop::Middle,
-                            &nodes[1],
-                            middle.accept(&drains).await,
-                            |d| {
-                                assert_eq!(d.relay_id, route.exit.relay_id);
-                                exit.dial(&middle.socket, d, &drains)
-                            },
-                            transit,
-                        )
-                        .await
-                        .unwrap();
-                };
-                let last = async {
-                    chain
-                        .serve_hop(
-                            Hop::Exit,
-                            &nodes[2],
-                            exit.accept(&drains).await,
-                            |_| std::future::ready(Err::<Stream, _>(io::Error::other("exit dial"))),
-                            |q| std::future::ready(source.read(q)),
-                        )
-                        .await
-                        .unwrap();
-                };
-                tokio::join!(first, second, last);
+        let mut interrupt = matches!(fault, Fault::ResetFirstChunk);
+        loop {
+            let drains = Drains::default();
+            // Retain this sender's connection until the middle observes RESET_STREAM.
+            // The only stream exempted from the normal FIN/ACK check is the reset one.
+            let reset_stream = Drains::default();
+            let circuits = if interrupt { 2 } else { 1 + car.chunks.len() };
+            let mut dials = 0;
+            let exchange = chain.fetch_private(&manager, route.id, &config, &car, id, |d| {
+                dials += 1;
+                assert!(dials <= circuits, "unexpected retry after chunk failure");
+                assert_eq!(d.relay_id, route.entry.relay_id);
+                entry.dial(&client, d, &drains)
+            });
+            let relays = async {
+                for index in 0..circuits {
+                    let reset = interrupt && index == 1;
+                    let transit = |_| async { panic!("content request reached a transit hop") };
+                    let first = async {
+                        chain
+                            .serve_hop(
+                                Hop::Entry,
+                                &nodes[0],
+                                entry.accept(&drains).await,
+                                |d| {
+                                    assert_eq!(d.relay_id, route.middle.relay_id);
+                                    middle.dial(&entry.socket, d, &drains)
+                                },
+                                transit,
+                            )
+                            .await
+                            .unwrap();
+                    };
+                    let second = async {
+                        chain
+                            .serve_hop(
+                                Hop::Middle,
+                                &nodes[1],
+                                middle.accept(&drains).await,
+                                |d| {
+                                    assert_eq!(d.relay_id, route.exit.relay_id);
+                                    exit.dial(&middle.socket, d, &drains)
+                                },
+                                transit,
+                            )
+                            .await
+                    };
+                    let last = async {
+                        if reset {
+                            let expected = ReadRequest::Chunk {
+                                manifest: id,
+                                digest: car.chunks[0].digest,
+                            };
+                            reset_chunk_reply(
+                                &chain,
+                                &nodes[2],
+                                exit.accept(&reset_stream).await,
+                                expected,
+                            )
+                            .await;
+                            return;
+                        }
+                        chain
+                            .serve_hop(
+                                Hop::Exit,
+                                &nodes[2],
+                                exit.accept(&drains).await,
+                                |_| {
+                                    std::future::ready(Err::<Stream, _>(io::Error::other(
+                                        "exit dial",
+                                    )))
+                                },
+                                |q| std::future::ready(source.read(q)),
+                            )
+                            .await
+                            .unwrap();
+                    };
+                    let ((), middle_result, ()) = tokio::join!(first, second, last);
+                    if reset {
+                        let error = middle_result.unwrap_err();
+                        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                        assert!(matches!(
+                            error.get_ref().and_then(|e| e.downcast_ref::<quinn::ReadError>()),
+                            Some(quinn::ReadError::Reset(code)) if *code == CHUNK_RESET.into()
+                        ));
+                    } else {
+                        middle_result.unwrap();
+                    }
+                }
+            };
+            let (received, ()) = tokio::join!(exchange, relays);
+            assert_eq!(dials, circuits);
+            let connections = join_all(drains.0.into_inner()).await;
+            assert_eq!(reset_stream.0.borrow().len(), usize::from(interrupt));
+            assert_eq!(connections.len(), 2 * 3 * circuits - usize::from(interrupt));
+            if interrupt {
+                // The entry may see an ordinary FIN when the middle drops its
+                // sender. A missing authenticated response still fails the read.
+                assert_eq!(received.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                interrupt = false;
+            } else {
+                assert_eq!(received.unwrap(), payload);
+                break;
             }
-        };
-        let (received, ()) = tokio::join!(exchange, relays);
-        assert_eq!(received.unwrap(), payload);
-        // Keep every connection alive until both directions of every single-use
-        // circuit have reached EOF and all transmitted bytes have been ACKed.
-        let connections = join_all(drains.0.into_inner()).await;
-        assert_eq!(connections.len(), 2 * 3 * (1 + car.chunks.len()));
+        }
         let endpoints = [&client, &entry.socket, &middle.socket, &exit.socket];
         for endpoint in endpoints {
             endpoint.close(0_u32.into(), b"test complete");

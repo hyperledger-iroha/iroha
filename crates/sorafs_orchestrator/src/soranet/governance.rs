@@ -126,12 +126,22 @@ pub(super) struct Publication {
     policy: DirectoryPolicy,
     shared: HashSet<(RelayId, RelayId)>,
 }
-// SRCv2 already validates canonical hosts, ports and transports. A generic
-// DNS name can select either the IPv4 or the IPv6 destination for that name.
+// SRCv2 validates canonical hosts, ports and transports. Rust formats IPv4-mapped
+// IPv6 addresses as ::ffff:a.b.c.d, so comparing the suffix keeps the signed
+// port in the comparison and needs no address parsing in the pairwise loop.
 fn endpoints_overlap(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
+    fn ipv4(address: &str) -> Option<&str> {
+        address
+            .strip_prefix("/ip4/")
+            .or_else(|| address.strip_prefix("/ip6/::ffff:"))
+    }
+    if let Some(socket) = ipv4(a) {
+        return ipv4(b) == Some(socket);
+    }
+    // A generic DNS name can select either address family.
     match (a.strip_prefix("/dns/"), b.strip_prefix("/dns/")) {
         (Some(address), _) => {
             b.strip_prefix("/dns4/")
@@ -145,6 +155,19 @@ fn endpoints_overlap(a: &str, b: &str) -> bool {
         }
         _ => false,
     }
+}
+#[test]
+fn signed_socket_overlap_respects_the_transport_port_and_dns_family() {
+    let v4 = "/ip4/8.8.8.8/udp/443/quic";
+    let mapped = "/ip6/::ffff:8.8.8.8/udp/443/quic";
+    assert!(endpoints_overlap(v4, mapped));
+    assert!(endpoints_overlap(mapped, v4));
+    assert!(!endpoints_overlap(v4, "/ip6/::ffff:8.8.8.8/udp/444/quic"));
+    assert!(!endpoints_overlap(v4, "/ip6/::ffff:8.8.4.4/udp/443/quic"));
+    let dns4 = "/dns4/relay.example/udp/443/quic";
+    let dns6 = "/dns6/relay.example/udp/443/quic";
+    assert!(!endpoints_overlap(dns4, dns6));
+    assert!(endpoints_overlap(dns6, "/dns/relay.example/udp/443/quic"));
 }
 /// Compare signed material once at admission. Governance labels cannot override
 /// direct evidence that two hops share an identity key or transport endpoint.

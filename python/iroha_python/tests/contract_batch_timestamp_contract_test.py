@@ -7,6 +7,7 @@ These checks do not qualify the native encoder, cryptography, or a live transact
 from __future__ import annotations
 
 import ast
+import math
 import sys
 import types
 from dataclasses import dataclass
@@ -88,14 +89,15 @@ def boundary(monkeypatch):
     client_module = types.ModuleType(f"{PACKAGE}.client")
     client_module.__package__ = PACKAGE
     client_module.__dict__.update(
-        Mapping=Mapping, requests=requests,
+        Mapping=Mapping, requests=requests, math=math,
         _require_exact_non_empty_string=tx._require_exact_non_empty_string,
         _normalize_contract_call_metadata=lambda metadata, **kwargs: dict(metadata or {}),
         _extract_pipeline_status_kind=lambda value: value["kind"],
     )
+    _load_source(client_module, "torii_client_pipeline_status.py", {"_validate_transaction_wait_options"})
     _load_source(client_module, "client.py", set(), {"ToriiClient": {
         "_transaction_draft", "_submit_transaction_draft_result", "_sign_transaction_draft",
-        "call_contract_batch_and_wait", "_require_chain_discriminant",
+        "call_contract_batch_and_wait", "_require_chain_discriminant", "submit_transaction_envelope_and_wait",
     }})
     client = client_module.ToriiClient()
     client._chain_discriminant = 753
@@ -120,6 +122,22 @@ def boundary(monkeypatch):
         clock_calls=clock_calls, submissions=submissions, polls=polls, envelope=envelope,
         binding=binding, network_id=network_id,
     )
+
+
+@pytest.mark.parametrize("options", [
+    {"interval": float("nan")}, {"timeout": -1}, {"max_attempts": 0}, {"on_status": "callback"},
+])
+def test_invalid_wait_options_stop_before_signing_or_submitting(boundary, options):
+    with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
+        boundary.client.submit_transaction_envelope_and_wait(boundary.envelope, **options)
+    with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
+        boundary.client._submit_transaction_draft_result(
+            boundary.client._transaction_draft(authority="exact-account"),
+            private_key=b"\x11" * 32, **options,
+        )
+    assert boundary.signing_calls == []
+    assert boundary.submissions == []
+    assert boundary.polls == []
 
 
 @pytest.mark.parametrize("creation_time_ms", [None, 0, 1_725_000_000_123])

@@ -16,6 +16,30 @@ function report(currency, value) {
   });
 }
 
+test("amounts require one explicit numeric value and never coerce objects or arrays", () => {
+  for (const value of [[1.5], { toString: () => "1.50" }, null, undefined]) {
+    assert.throws(() => report("USD", value), {
+      code: ValidationErrorCode.INVALID_NUMERIC,
+      path: "entries[0].amount.value",
+    });
+  }
+  for (const build of [buildPacs008Message, buildPacs009Message]) {
+    for (const amount of [
+      { currency: "USD", amount: "1.50" },
+      { currency: "USD", amount: "1.50", value: "100.00" },
+    ]) {
+      assert.throws(() => build({
+        ...header,
+        ...ISO_PAYMENT_INTENT,
+        instructionId: "instr",
+        instigatingAgent: { bic: "DEUTDEFF" },
+        instructedAgent: { bic: "COBADEFF" },
+        amount,
+      }), { code: ValidationErrorCode.INVALID_OBJECT, path: "amount.amount" });
+    }
+  }
+});
+
 test("payment builders reject zero and sub-cent amounts while reports allow zero", () => {
   for (const build of [buildPacs008Message, buildPacs009Message]) {
     for (const value of [0.001, 0, "0.00", "00.0"]) {

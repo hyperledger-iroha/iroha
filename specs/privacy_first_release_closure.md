@@ -44,9 +44,10 @@ resource limits and source-bound deployment qualification remain mandatory.
   signatures, and four-validator deployment record while retaining explicit
   sequence, allocation, field, and depth ceilings. Catalog cardinality is checked
   separately from the nested sequence budget.
-- The C bridge has six privacy symbols: compiled-profile getter and validator,
-  Exact12 fixture getter and validator, capability-manifest validator, and buffer
-  free. The capability validator accepts supplied bytes and returns the shared
+- The C bridge exports seven privacy functions covering the compiled-profile
+  getter and validator, Exact12 fixture getter and validator, capability-manifest
+  validator, Exact12 submit proof construction validator, and buffer release.
+  The capability validator accepts supplied bytes and returns the shared
   Rust validation status. It does not obtain or synthesize network state.
   Swift and C# must call it before projecting a manifest or issuing admission;
   an old library without the symbol is unavailable. No managed validation

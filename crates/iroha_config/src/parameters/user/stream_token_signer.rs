@@ -519,6 +519,16 @@ pub struct SorafsStreamTokenNativeConfig {
     /// Bounded full native transaction observation timeout, in milliseconds.
     pub timeout_ms: Option<u64>,
 }
+/// Decode and validate the exact native transaction fee intent before applying role policy.
+pub(super) fn parse_native_fee_payment(
+    json: &str,
+) -> Option<iroha_data_model::transaction::FeePaymentIntent> {
+    let intent: iroha_data_model::transaction::FeePaymentIntent =
+        norito::json::from_str(json).ok()?;
+    intent.validate().ok()?;
+    Some(intent)
+}
+
 impl SorafsStreamTokenNativeConfig {
     fn is_configured(&self) -> bool {
         self.signer_credential.is_some()
@@ -554,9 +564,7 @@ impl SorafsStreamTokenNativeConfig {
             if operator.class() != iroha_data_model::account::AccountClass::SingleKey {
                 return None;
             }
-            let fee_payment: iroha_data_model::transaction::FeePaymentIntent =
-                norito::json::from_str(self.fee_payment_json.as_deref()?).ok()?;
-            fee_payment.validate().ok()?;
+            let fee_payment = parse_native_fee_payment(self.fee_payment_json.as_deref()?)?;
             let timeout_ms = self
                 .timeout_ms
                 .unwrap_or(defaults::sorafs::storage::tokens::NATIVE_TRANSACTION_TIMEOUT_MS);

@@ -414,7 +414,7 @@ pub(super) fn verify_lease(
     manifest: &DaManifestV1,
     digest: &[u8; 32],
     assigned: u64,
-) -> io::Result<Lease> {
+) -> io::Result<Option<Lease>> {
     let root = OwnerDirectory::open(spool)?;
     let lock = root.open_existing_lock(ROOT_LOCK)?;
     lock.lock_shared()?;
@@ -425,10 +425,9 @@ pub(super) fn verify_lease(
     let nominal = Reservation::new(manifest, *digest, assigned)?;
     let ticket = nominal.ticket;
     if nominal.expires <= index.retired_through {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "DA source retention has expired",
-        ));
+        // A signed, already committed pin may still need its historical
+        // routing evidence. No operation may restore local custody here.
+        return Ok(None);
     }
     let i = rows
         .binary_search_by_key(&ticket, |r| r.ticket)
@@ -443,9 +442,9 @@ pub(super) fn verify_lease(
     let guard = staging.open_existing_lock(LOCK)?;
     guard.try_lock_shared().map_err(lock_error)?;
     staging.require_same_lock(LOCK, &guard)?;
-    Ok(Lease {
+    Ok(Some(Lease {
         staging,
         _guard: guard,
         expires: row.expires,
-    })
+    }))
 }

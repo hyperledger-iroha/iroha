@@ -3651,8 +3651,8 @@ fn ton_parse_sccp_event_body_with(
     body.exhausted().then_some(event)
 }
 
-/// Read the adjacent external-out pair from a single proven transaction. An isolated
-/// rotation, a cached handoff, or a checkpoint from a different minter cannot qualify.
+/// Read the adjacent external-out pair from a single proven transaction. Every
+/// installation, including a cached handoff, must carry its own minter's checkpoint.
 fn ton_parse_sccp_rotation(
     boc: &TonBoc,
     transaction: TonParsedTransaction,

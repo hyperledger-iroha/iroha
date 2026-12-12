@@ -14,6 +14,7 @@ use iroha_data_model::{
     block::consensus::NexusFeeSettlementV1,
     da::{
         ingest::{DaIngestReceipt, DaIngestRequest, DaIngestRequestIntentV1, DaPinScopeProposalV1},
+        pin_intent::DaPinIntent,
         types::{
             BlobClass, BlobCodec, BlobDigest, Compression, DaRentPolicyV1, ErasureProfile,
             ExtraMetadata, GovernanceTag, MetadataEntry, MetadataVisibility, RetentionPolicy,
@@ -45,6 +46,8 @@ use norito::json;
 use reqwest::{Client, Response, StatusCode};
 use sorafs_car::taikai_publication::prepare_publication;
 use std::{
+    fs,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -105,7 +108,7 @@ fn streaming_network() -> Result<NetworkBuilder> {
         }))
 }
 
-async fn open_stream(network: &Network) -> Result<TaikaiStreamBindingV1> {
+async fn open_stream(network: &Network) -> Result<(TaikaiStreamBindingV1, u64)> {
     network.ensure_blocks(1).await?;
     let client = network.client();
     let (hash, height) = read_on_dedicated_thread(move || {
@@ -144,7 +147,7 @@ async fn open_stream(network: &Network) -> Result<TaikaiStreamBindingV1> {
     })
     .await?;
     network.ensure_blocks(height).await?;
-    Ok(TaikaiStreamBindingV1::new(hash))
+    Ok((TaikaiStreamBindingV1::new(hash), height))
 }
 
 #[derive(Debug, norito::JsonDeserialize)]
@@ -271,7 +274,7 @@ async fn taikai_paid_stream_publication_is_authenticated_and_idempotent() -> Res
     let Some(network) = start_network_async_or_skip(builder, "taikai_paid_stream").await? else {
         return Ok(());
     };
-    let stream = open_stream(&network).await?;
+    let (stream, _) = open_stream(&network).await?;
     reject_invalid_metadata(&network, stream).await?;
     let request = build_taikai_request(&network, stream, 0, base_taikai_metadata(0));
     let mut missing = request.clone();
@@ -359,7 +362,7 @@ fn live_pair(
     network: &Network,
     stream: TaikaiStreamBindingV1,
     sequence: u64,
-    retention: u64,
+    short_retention: Option<u64>,
 ) -> Result<[DaIngestRequest; 2]> {
     let fragment = |index: u64| -> Result<_> {
         let mut metadata = base_taikai_metadata(sequence);
@@ -373,8 +376,10 @@ fn live_pair(
             }
         }
         let mut request = build_taikai_request(network, stream, sequence * 2 + index, metadata);
-        request.retention_policy.hot_retention_secs = 1;
-        request.retention_policy.cold_retention_secs = retention;
+        if let Some(retention) = short_retention {
+            request.retention_policy.hot_retention_secs = 1;
+            request.retention_policy.cold_retention_secs = retention;
+        }
         let envelope = sign_segment(&mut request, stream)?;
         Ok((request, envelope))
     };
@@ -433,7 +438,7 @@ async fn reject_incomplete_checkpoint(network: &Network, closing: &DaIngestReque
     Ok(())
 }
 
-async fn confirm_live_fragment(
+async fn prepare_live_fragment(
     network: &Network,
     mut request: DaIngestRequest,
 ) -> Result<(DaIngestRequest, DaIngestReceipt, DaPinScopeProposalV1)> {
@@ -450,13 +455,31 @@ async fn confirm_live_fragment(
     receipt.verify_operator_signature(request.sequence, receipt_operator()?.public_key())?;
     assert_eq!(receipt.retention_policy, request.retention_policy);
     request.try_add_pin_scope_signature(&scope, &ALICE_KEYPAIR)?;
+    Ok((request, receipt, scope))
+}
+
+async fn assert_published_duplicate(
+    network: &Network,
+    request: &DaIngestRequest,
+    receipt: &DaIngestReceipt,
+    scope: &DaPinScopeProposalV1,
+) -> Result<()> {
+    let published = post_valid(network, request).await?;
+    assert_eq!(published.status, "published");
+    assert!(published.duplicate);
+    assert_eq!(published.pin_scope.as_ref(), Some(scope));
+    assert_eq!(published.receipt.as_ref(), Some(receipt));
+    Ok(())
+}
+
+async fn confirm_live_fragment(
+    network: &Network,
+    request: DaIngestRequest,
+) -> Result<(DaIngestRequest, DaIngestReceipt, DaPinScopeProposalV1)> {
+    let (request, receipt, scope) = prepare_live_fragment(network, request).await?;
     // A producer may crash after Torii publishes the fragment but before observing the reply.
     for _ in 0..2 {
-        let published = post_valid(network, &request).await?;
-        assert_eq!(published.status, "published");
-        assert!(published.duplicate);
-        assert_eq!(published.pin_scope.as_ref(), Some(&scope));
-        assert_eq!(published.receipt.as_ref(), Some(&receipt));
+        assert_published_duplicate(network, &request, &receipt, &scope).await?;
     }
     Ok((request, receipt, scope))
 }
@@ -485,6 +508,116 @@ async fn read_committed_manifest(network: &Network, receipt: &DaIngestReceipt) -
         BlobDigest::from_hash(blake3_hash(&bytes)),
         receipt.manifest_hash
     );
+    Ok(())
+}
+
+fn live_pin_paths(spool: &Path, scope: &DaPinScopeProposalV1) -> [PathBuf; 3] {
+    // The storage ticket is the canonical replay fingerprint for this assignment.
+    let ticket = hex::encode(scope.storage_ticket.as_bytes());
+    let base = format!(
+        "{:08x}-{:016x}-{:016x}-{ticket}-{ticket}",
+        scope.lane_id.as_u32(),
+        scope.epoch,
+        scope.sequence,
+    );
+    [
+        spool.join(format!("da-pin-intent-{base}.norito")),
+        spool.join("taikai-published").join(ticket),
+        spool.join("taikai").join(format!("taikai-ready-{base}.ok")),
+    ]
+}
+
+#[tokio::test]
+async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
+    let builder = streaming_network()?;
+    let Some(network) = start_network_async_or_skip(builder, "taikai_pin_restart").await? else {
+        return Ok(());
+    };
+    let (stream, opening_height) = open_stream(&network).await?;
+    let [first, closing] = live_pair(&network, stream, 0, None)?;
+    let (first, receipt, scope) = prepare_live_fragment(&network, first).await?;
+    // network.client() connects to the first validator. Keep its original
+    // storage, receipt signer, ports and committed stream opening on restart.
+    let peer = &network.peers()[0];
+    let spool = peer.kura_store_dir().join("da_manifests");
+    let pending = spool.join("taikai/pending-pins").join(stream.alias_binding().name);
+    let [intent, published, ready] = live_pin_paths(&spool, &scope);
+    assert!(!intent.try_exists()?);
+    // Only final slot publication opens this directory. Obstruct it after
+    // the proposal so the producer authorization becomes durable first.
+    let blocker = spool.join("taikai/window-staging");
+    drop(fs::File::create_new(&blocker)?);
+    let interrupted = post_ingest(&network, &first).await?;
+    let status = interrupted.status();
+    let reason = interrupted.text().await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reason}");
+    let saved: DaPinIntent = norito::decode_from_bytes(&fs::read(&intent)?)?;
+    assert_eq!(
+        saved,
+        DaPinIntent::new(
+            first.authorization(),
+            first.pin_scope_authorization(scope.scope())
+        )
+    );
+    assert!(!published.try_exists()?);
+    assert!(!ready.try_exists()?);
+    assert!(pending.try_exists()?);
+
+    peer.shutdown().await;
+    fs::remove_file(&blocker)?;
+    peer.start(network.config_layers_for_peer(peer), None)
+        .await?;
+    network.ensure_blocks(opening_height).await?;
+    // Recovery must finish before Torii accepts new work. No client retry
+    // or checkpoint request may be necessary to install either marker.
+    assert_eq!(fs::read(&published)?.len(), 32);
+    assert_eq!(fs::read(&ready)?, b"fragment-v1\n");
+    assert!(!pending.try_exists()?);
+    reject_incomplete_checkpoint(&network, &closing).await?;
+    assert_published_duplicate(&network, &first, &receipt, &scope).await?;
+
+    // Reserve contiguous DA sequences 1 and 2 for the checkpoint and an
+    // extra rendition. Only the checkpoint is confirmed before closure.
+    let (closing, receipt, scope) = prepare_live_fragment(&network, closing).await?;
+    let mut metadata = base_taikai_metadata(0);
+    for entry in &mut metadata {
+        match entry.key.as_str() {
+            META_SEGMENT_SEQUENCE => entry.value = b"0".to_vec(),
+            META_RENDITION_ID => entry.value = b"360p".to_vec(),
+            META_TRACK_RESOLUTION => entry.value = b"640x360".to_vec(),
+            META_TRACK_BITRATE => entry.value = b"800".to_vec(),
+            _ => {}
+        }
+    }
+    let mut late = build_taikai_request(&network, stream, 2, metadata);
+    sign_segment(&mut late, stream)?;
+    let (late, _, late_scope) = prepare_live_fragment(&network, late).await?;
+    // Stop after committing the checkpoint but before delivery. The next
+    // request must finish this checkpoint without rotating the stream twice.
+    let [_, confirmation, ready] = live_pin_paths(&spool, &scope);
+    fs::create_dir(&ready)?;
+    let interrupted = post_ingest(&network, &closing).await?;
+    let status = interrupted.status();
+    let reason = interrupted.text().await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reason}");
+    assert_eq!(fs::read(&confirmation)?.len(), 32);
+    assert!(pending.try_exists()?);
+    fs::remove_dir(&ready)?;
+    let rejected = post_ingest(&network, &late).await?;
+    let status = rejected.status();
+    let reason = rejected.text().await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{reason}");
+    assert!(reason.contains("closed routing window"), "{reason}");
+    assert_eq!(fs::read(&ready)?, b"window-v1\n");
+    assert!(!pending.try_exists()?);
+    assert_published_duplicate(&network, &closing, &receipt, &scope).await?;
+    for path in live_pin_paths(&spool, &late_scope) {
+        assert!(
+            !path.try_exists()?,
+            "unexpected late pin evidence at {path:?}"
+        );
+    }
+    network.shutdown_and_release().await;
     Ok(())
 }
 
@@ -517,7 +650,7 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
     let Some(network) = start_network_async_or_skip(builder, "taikai_source_expiry").await? else {
         return Ok(());
     };
-    let stream = open_stream(&network).await?;
+    let (stream, _) = open_stream(&network).await?;
     let spool = network
         .peers()
         .first()
@@ -537,7 +670,7 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
     };
     let mut previous: Vec<(DaIngestRequest, DaIngestReceipt)> = Vec::new();
     for sequence in 0..3 {
-        let [first, second] = live_pair(&network, stream, sequence, RETENTION)?;
+        let [first, second] = live_pair(&network, stream, sequence, Some(RETENTION))?;
         if !previous.is_empty() {
             // The same signed bytes must succeed when the clock advances. An idle
             // chain produces no blocks, so local time cannot release old sources.

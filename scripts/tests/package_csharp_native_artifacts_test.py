@@ -6,12 +6,17 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import os
 import re
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -79,6 +84,20 @@ def snapshot(root: Path) -> dict[str, bytes]:
     }
 
 
+def link_directory(link: Path, target: Path) -> None:
+    """Use an actual NTFS junction without requiring Windows symlink privilege."""
+
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+            cwd=link.parent,
+            check=True,
+            capture_output=True,
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 def write_package(path: Path, payloads: dict[str, bytes], *, extra_runtime: bool = False) -> None:
     """Write a minimal NuGet-shaped ZIP containing the requested native bytes."""
 
@@ -134,6 +153,180 @@ class CSharpNativePackageTests(unittest.TestCase):
                 packager.verify_stage(first, root, source_state=clean_source_state),
                 first_manifest,
             )
+
+    def test_copy_preserves_crlf_lf_and_binary_data_after_control_z(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = b"MZ\x00\r\n\n\x1a\xff\x80\r\n"
+            source = root / "bridge.dll"
+            source.write_bytes(data)
+            destination = root / "new" / "native" / source.name
+            packager._copy_authenticated_file(
+                source,
+                destination,
+                expected_sha256=hashlib.sha256(data).hexdigest(),
+                expected_size=len(data),
+            )
+            self.assertEqual(destination.read_bytes(), data)
+            manifest = root / "new" / "evidence.json"
+            packager._write_fresh(manifest, b"{}\n")
+            self.assertEqual(manifest.read_bytes(), b"{}\n")
+
+    def test_windows_copy_requires_stable_ctime_within_each_metadata_channel(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.dll"
+            source.write_bytes(b"original")
+            original = source.lstat()
+            digest = hashlib.sha256(b"original").hexdigest()
+
+            def observation(ctime: int) -> SimpleNamespace:
+                return SimpleNamespace(
+                    st_dev=original.st_dev,
+                    st_ino=original.st_ino,
+                    st_size=original.st_size,
+                    st_mode=original.st_mode,
+                    st_mtime_ns=original.st_mtime_ns,
+                    st_ctime_ns=ctime,
+                    st_nlink=1,
+                )
+
+            for changed in ("neither", "descriptor", "path"):
+                named = [observation(1), observation(3 if changed == "path" else 1)]
+                opened = [observation(2), observation(3 if changed == "descriptor" else 2)]
+                destination = root / changed
+                with (
+                    self.subTest(changed=changed),
+                    patch.object(artifact_checker, "_windows_host_semantics", return_value=True),
+                    patch.object(packager, "_regular_file_metadata", side_effect=[*named, original]),
+                    patch.object(os, "fstat", side_effect=opened),
+                    patch.object(artifact_checker, "stable_artifact_identity", return_value=(digest, 8)),
+                ):
+                    def copy() -> None:
+                        packager._copy_authenticated_file(
+                            source, destination, expected_sha256=digest, expected_size=8
+                        )
+
+                    if changed == "neither":
+                        copy()
+                        self.assertEqual(destination.read_bytes(), b"original")
+                    else:
+                        with self.assertRaisesRegex(
+                            packager.CSharpNativePackageError, "changed while it was staged"
+                        ):
+                            copy()
+
+    def test_regular_file_mode_does_not_admit_a_reparse_point(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "package.nupkg"
+            path.write_bytes(b"payload")
+            original = Path.lstat
+
+            def metadata(candidate: Path) -> os.stat_result:
+                if candidate == path:
+                    return SimpleNamespace(
+                        st_mode=stat.S_IFREG | 0o644,
+                        st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                        st_nlink=1,
+                        st_size=7,
+                    )
+                return original(candidate)
+
+            with patch.object(Path, "lstat", metadata), self.assertRaisesRegex(
+                packager.CSharpNativePackageError, "regular file"
+            ):
+                packager._regular_file_metadata(path, "NuGet")
+
+    def test_input_and_staged_directory_links_are_rejected_before_descent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs = root / "inputs"
+            write_inputs(inputs)
+            stage = root / "stage"
+            packager.stage_package(inputs, stage, root, source_state=clean_source_state)
+            target = inputs / packager.NATIVE_ASSETS[0].target
+            target.rename(root / "foreign-input")
+            link_directory(target, root / "foreign-input")
+            with self.assertRaisesRegex(packager.CSharpNativePackageError, "non-linked"):
+                packager.stage_package(
+                    inputs, root / "other", root, source_state=clean_source_state
+                )
+            evidence = stage / "evidence"
+            evidence.rename(root / "foreign-evidence")
+            link_directory(evidence, root / "foreign-evidence")
+            with self.assertRaisesRegex(packager.CSharpNativePackageError, "symlink or reparse"):
+                packager.verify_stage(stage, root, source_state=clean_source_state)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction ancestors")
+    def test_windows_junction_ancestors_cannot_redirect_inputs_or_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            original = root / "original"
+            original.mkdir()
+            inputs = original / "inputs"
+            payloads = write_inputs(inputs)
+            stage = original / "stage"
+            packager.stage_package(inputs, stage, root, source_state=clean_source_state)
+            write_package(original / "valid.nupkg", payloads)
+            alias = root / "junction"
+            link_directory(alias, original)
+            before = snapshot(original)
+            asset = packager.NATIVE_ASSETS[0]
+            payload = payloads[asset.package_path]
+            cases = {
+                "source": lambda: packager.verify_stage(
+                    stage, alias / "inputs", source_state=clean_source_state
+                ),
+                "input": lambda: packager.stage_package(
+                    alias / "inputs", root / "other", root, source_state=clean_source_state
+                ),
+                "stage": lambda: packager.verify_stage(
+                    alias / "stage", root, source_state=clean_source_state
+                ),
+                "output": lambda: packager.stage_package(
+                    inputs, alias / "nested" / "stage", root, source_state=clean_source_state
+                ),
+                "copy": lambda: packager._copy_authenticated_file(
+                    inputs / asset.target / asset.library_name,
+                    alias / "nested" / asset.library_name,
+                    expected_sha256=hashlib.sha256(payload).hexdigest(),
+                    expected_size=len(payload),
+                ),
+                "manifest": lambda: packager._write_fresh(alias / "nested" / "file", b"{}\n"),
+                "package": lambda: packager.verify_package(
+                    alias / "valid.nupkg", stage, root, source_state=clean_source_state
+                ),
+            }
+            for label, operation in cases.items():
+                with self.subTest(label=label), self.assertRaisesRegex(
+                    packager.CSharpNativePackageError, "non-linked"
+                ):
+                    operation()
+            self.assertEqual(snapshot(original), before)
+            self.assertFalse((original / "nested").exists())
+
+    def test_matching_zip_bytes_cannot_disguise_native_reparse_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs = root / "inputs"
+            payloads = write_inputs(inputs)
+            stage = root / "stage"
+            packager.stage_package(inputs, stage, root, source_state=clean_source_state)
+            package = root / "linked.nupkg"
+            for attribute in (stat.FILE_ATTRIBUTE_REPARSE_POINT, stat.S_IFLNK << 16):
+                with self.subTest(attribute=attribute):
+                    with zipfile.ZipFile(package, "w") as archive:
+                        for name, payload in payloads.items():
+                            entry = zipfile.ZipInfo(name)
+                            if name.endswith(".dll"):
+                                entry.external_attr = attribute
+                            archive.writestr(entry, payload)
+                    with self.assertRaisesRegex(
+                        packager.CSharpNativePackageError, "regular unencrypted"
+                    ):
+                        packager.verify_package(
+                            package, stage, root, source_state=clean_source_state
+                        )
 
     def test_missing_extra_and_stale_inputs_fail_closed(self) -> None:
         for mutation in ("missing", "extra", "stale"):

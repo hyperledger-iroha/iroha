@@ -191,8 +191,30 @@ An export is an instruction file. Downstream systems must deduplicate by
 network, budget, relay and epoch and retain files while exports are pending.
 Explicit CLI submission requires a treasury client matching the approved
 chain, network and account. Piped instruction input and emit-only mode are
-rejected. The ledger is saved before network submission.
-Reconcile uncertain submissions with the chain before authorizing any retries.
+rejected. For a payable batch both commands obtain the selected fee quote
+and sign the exact transfers before publishing the ledger. The quote must
+match the certified tip's next height and ledger time. The signed TTL is
+bounded by both the configured lifetime and the remaining authorization
+window. A failed preflight leaves the epochs available for processing.
+
+Each submission atomically saves the payout rows, authorization checkpoint
+and an `Unresolved` entry in `submissions` before dispatch. The entry holds
+the signed transaction hash, expiry in Unix milliseconds and half-open
+payout range `[first_payout, end_payout)`. The ledger stores no signed
+transaction bytes. Zero-only batches and offline exports have no submission.
+The CLI submits at most once and records the outcome before printing a
+receipt. `NotDispatched` means the window closed during publication and
+the CLI skipped submission. `Applied`, `Rejected` and `Expired` require
+matching Global state results from the client. An interrupted or ambiguous
+attempt remains `Unresolved`, even after the local expiry time passes.
+
+`iroha app sorafs incentives service submission-status --state <file>`
+reports these local observations and the corresponding nonzero relay
+epochs offline. For an uncertain result, use
+`iroha tx status --hash <transaction_hash> --wait` on the same network.
+The local report is a snapshot and does not update from that query.
+`service reconcile` compares ledger amounts. Neither a missing result
+nor any recorded outcome unlocks an epoch for reissue.
 
 ## Epoch Scoring & Reward Calculation
 

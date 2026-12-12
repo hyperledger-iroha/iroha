@@ -53,7 +53,7 @@ KR2 has two distinct scheduling prerequisites before the phone journey:
   on physical phones cover activity changes during a synchronous fold, close
   failures, teardown and reopen without stale callbacks reaching a new owner.
   Source review alone does not qualify OS notification timing or fold progress.
-- Qualify the implemented Core admission, Native source barrier and ABI33 C/JNI/SDK
+- Qualify the implemented Core admission, Native source barrier and current-ABI C/JNI/SDK
   integration around the [deferred ArchiveSent queue](../crates/iroha_core_zk/src/kagemusha_wallet_state_v1/deferred_archive.rs)
   required by §5.3. Exact Credited originals enter custody before verification;
   first verified receipt and age observations remain bound to their actual Send.
@@ -79,7 +79,7 @@ KR2 has two distinct scheduling prerequisites before the phone journey:
   requery Native source and time. Qualify this automatic progress, event/park
   races, explicit retry of observed failures and close ownership; source
   integration alone does not establish runtime liveness.
-  Rebuild matching ABI33 consumers and execute authored queue, admission,
+  Rebuild matching current-ABI consumers and execute authored queue, admission,
   recovery, cancellation and lifecycle regressions, genuine native fixtures,
   four-validator journeys and phone probes. Source checks and read-only delivery
   projections do not establish runtime durability, liveness or phone timing.

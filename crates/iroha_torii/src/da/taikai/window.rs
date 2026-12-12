@@ -319,18 +319,38 @@ pub(crate) fn store_segment(
     if check_slot(&position, &name, &bytes)? {
         return Ok(());
     }
+    write_evidence(
+        &spool.join(SLOT_STAGING),
+        stored.record.slot.as_bytes()[0],
+        &position,
+        &name,
+        &bytes,
+    )
+}
+
+/// Publish a bounded immutable record under the caller's stream lock.
+pub(super) fn write_evidence(
+    staging_root: &Path,
+    stripe: u8,
+    position: &PrivateDirectory,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if bytes.len() > MAX_SLOT_BYTES {
+        return Err(invalid("oversized Taikai evidence"));
+    }
     // Keep interrupted writes out of the occupancy index. The stream lock
     // protects the destination. One of 256 staging locks protects the single
     // unpublished extent, even when different streams share a stripe.
-    let staging = PrivateDirectory::open_or_create(spool.join(SLOT_STAGING))?
-        .ensure_child(format!("{:02x}", stored.record.slot.as_bytes()[0]))?;
+    let staging =
+        PrivateDirectory::open_or_create(staging_root)?.ensure_child(format!("{stripe:02x}"))?;
     let lock = staging.open_lock("writer")?;
     lock.lock()?;
     staging.require_same_lock("writer", &lock)?;
     staging.reconcile_atomic_staging(&["writer"], 1, 1, MAX_SLOT_BYTES)?;
-    match position.write_atomic_from_staging(&staging, &name, &bytes, PublishMode::CreateNew) {
+    match position.write_atomic_from_staging(&staging, name, bytes, PublishMode::CreateNew) {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            check_replay(&position.read(&name, MAX_SLOT_BYTES)?, &bytes)
+            check_replay(&position.read(name, MAX_SLOT_BYTES)?, bytes)
         }
         result => result,
     }

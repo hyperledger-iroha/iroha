@@ -80,7 +80,7 @@ import {
 } from "./sorafs.js";
 import { normalizeIsoWeekLabel } from "./sorafsPorWeek.js";
 import { createSorafsPinDetailNormalizer, normalizeSorafsPinU64 } from "./sorafsPinDetail.js";
-import { buildPacs008Message, buildPacs009Message } from "./isoBridge.js";
+import { buildPacs008Message, buildPacs009Message, requireIsoPaymentFields } from "./isoBridge.js";
 import { looksLikeIban, normalizeIban } from "./identifiers.js";
 import {
   KOTODAMA_V1_DYNAMIC_ACCESS_MAX_KEYS,
@@ -9292,17 +9292,24 @@ export class ToriiClient {
     return { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll };
   }
 
-  async _pollIsoMessageStatus(normalizedId, options) {
+  async _pollIsoMessageStatus(normalizedId, options, submittedHash = null) {
     const { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll } = options;
+    let payloadHash = submittedHash;
     let lastStatus = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       throwIfAborted(signal);
       const status = await this.getIsoMessageStatus(normalizedId, { signal, retryProfile });
+      // A message ID can be reused after retention. The payload stays fixed
+      // even when a later transaction carries the same payment.
+      if (status && payloadHash != null && status.payload_hash !== payloadHash) {
+        throw new TypeError("ISO status response.payload_hash must match the original payment");
+      }
+      payloadHash ??= status?.payload_hash;
       lastStatus = status ?? null;
       if (onPoll) {
-        // Allow async callbacks for telemetry/logging hooks.
+        // Observers may annotate their copy without changing the outcome or its history.
         // eslint-disable-next-line no-await-in-loop
-        await onPoll({ attempt, status: lastStatus });
+        await onPoll({ attempt, status: structuredClone(lastStatus) });
       }
       if (ToriiClient._isIsoStatusTerminal(lastStatus, resolveOnAccepted)) {
         return lastStatus;
@@ -9351,7 +9358,7 @@ export class ToriiClient {
     if (!messageId) {
       rejectError(`ISO ${kind} submission did not return a message_id`);
     }
-    return this._pollIsoMessageStatus(messageId, polling);
+    return this._pollIsoMessageStatus(messageId, polling, submission.payload_hash);
   }
 
   /**
@@ -9406,6 +9413,7 @@ export class ToriiClient {
         );
     const normalizedFields =
       fields === undefined || fields === null ? {} : { ...fields };
+    requireIsoPaymentFields(normalizedFields, kind, this._operatorSigningContext?.networkId);
     const xml =
       kind === "pacs.009"
         ? buildPacs009Message(normalizedFields)
@@ -11870,7 +11878,9 @@ function normalizeIsoSubmissionResponse(payload, context, options = {}) {
       `${context}.business_message_id`,
     ),
     uetr: normalizeIsoOptionalString(record.uetr, `${context}.uetr`),
-    payload_hash: normalizeIsoOptionalString(record.payload_hash, `${context}.payload_hash`),
+    payload_hash: record.payload_hash == null
+      ? null
+      : requireExactNonEmptyString(record.payload_hash, `${context}.payload_hash`),
     reference_snapshot_id: normalizeIsoOptionalString(
       record.reference_snapshot_id,
       `${context}.reference_snapshot_id`,

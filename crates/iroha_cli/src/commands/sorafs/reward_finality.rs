@@ -87,20 +87,22 @@ fn require_exact_tip(quorum: &AttestationQuorum) -> Result<()> {
 pub(super) struct AuthorizedSubmission {
     transfers: Vec<InstructionBox>,
     deadline: Instant,
+    certified_height: u64,
+    ledger_time_ms: u64,
 }
 
 impl AuthorizedSubmission {
-    pub(super) fn submit<C: RunContext>(self, context: &mut C) -> Result<()> {
+    pub(super) fn into_parts(self) -> Result<(Vec<InstructionBox>, Instant, u64, u64)> {
         ensure!(
             Instant::now() < self.deadline,
-            "reward authority observation expired before submission"
+            "reward authority observation expired before preparation"
         );
-        if !self.transfers.is_empty() {
-            context
-                .finish(self.transfers)
-                .wrap_err("failed to submit payout transfer")?;
-        }
-        Ok(())
+        Ok((
+            self.transfers,
+            self.deadline,
+            self.certified_height,
+            self.ledger_time_ms,
+        ))
     }
 }
 
@@ -224,6 +226,8 @@ impl RewardFinalityArgs {
         Ok(AuthorizedSubmission {
             transfers,
             deadline,
+            certified_height: tip.height(),
+            ledger_time_ms: world.block_time_ms(),
         })
     }
 }
@@ -235,13 +239,47 @@ mod tests {
     use iroha_deploy::verify::finality::AttestedTip;
 
     #[test]
-    fn incentives_finality_expires_during_ledger_publication() {
+    fn incentives_finality_expires_before_signing() {
         let expired = AuthorizedSubmission {
             transfers: Vec::new(),
             deadline: Instant::now(),
+            certified_height: 2,
+            ledger_time_ms: 1,
         };
-        let mut context = crate::commands::sorafs::tests::TestContext::new();
-        assert!(expired.submit(&mut context).is_err());
+        assert!(expired.into_parts().is_err());
+    }
+
+    #[test]
+    fn incentives_submission_requires_treasury_and_explicit_fees_before_preparation() {
+        use crate::commands::sorafs::tests::{TestContext, incentives_submission_fixture};
+        let context = TestContext::new();
+        let mut state = incentives_submission_fixture();
+        let service =
+            build_clean_payout_service(&state, state.payouts[0].budget_approval_id.unwrap())
+                .unwrap();
+        let transfer = service
+            .payout_ledger()
+            .to_transfer(&state.payouts[0])
+            .unwrap();
+        let grant = |transfers| AuthorizedSubmission {
+            transfers,
+            deadline: Instant::now() + Duration::from_secs(30),
+            certified_height: 2,
+            ledger_time_ms: 1,
+        };
+        assert!(reward_submission::prepare(&context, &state, grant(Vec::new())).is_err());
+        state.treasury_account = context.config().account.clone();
+        assert!(
+            reward_submission::prepare(&context, &state, grant(Vec::new()))
+                .unwrap()
+                .is_none()
+        );
+        // TestContext has no fee payment and must stop before opening a client.
+        let error = reward_submission::prepare(&context, &state, grant(vec![transfer]))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("fee payment"));
+        assert!(state.submissions.is_empty());
     }
 
     #[test]

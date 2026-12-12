@@ -677,7 +677,7 @@ local-only: `KagemushaWalletExchangeCallV1.installBlacklist` stores it on the ph
 version must increase), and Native then refuses to pay a listed receiver or
 accept a Payment from a listed payer with `KagemushaWalletExceptionV1.BLOCKED` (-15). No proof,
 wallet state or peer message carries it.
-ABI33 wallet mutations require an explicit logical exchange. Call
+Wallet mutations through the bridge require an explicit logical exchange. Call
 `wallet.beginExchange()` synchronously before UI or worker enqueue, then
 `exchange.admit()` for each accepted task and finish that task after its last
 result. Keep the exchange across confirmation and carrier waits. Fence it with

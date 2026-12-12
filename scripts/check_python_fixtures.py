@@ -5,9 +5,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
-import json
-import re
 import sys
 from pathlib import Path
 from typing import Iterable, List, Tuple
@@ -24,152 +21,22 @@ from norito_fixture_frame import (
     signed_transaction_entrypoint_hash_hex,
     signed_transaction_payload,
 )
+from norito_fixture_validation import (
+    EXECUTABLE_VARIANTS,
+    MANIFEST_FILE,
+    PAYLOAD_ENTRY_FIELDS,
+    PAYLOAD_FIELDS,
+    PAYLOADS_FILE,
+    changed_descriptors,
+    collect_descriptor_pairs,
+    load_json_strict,
+    print_mirror_drift,
+    require_exact_fields,
+    validate_authority_fee_value,
+)
 
 DEFAULT_SOURCE = Path("fixtures/norito_rpc")
 DEFAULT_TARGET = Path("python/iroha_python/tests/fixtures")
-MANAGED_FIXTURES = (
-    Path("transaction_payloads.json"),
-    Path("transaction_fixtures.manifest.json"),
-)
-MAX_U64 = 0xFFFF_FFFF_FFFF_FFFF
-MAX_QUANTITY_SCALE = 28
-MAX_QUANTITY_TEXT_LENGTH = 155
-MAX_QUANTITY_MANTISSA_TEXT = str((1 << 511) - 1)
-QUANTITY_LITERAL = re.compile(r"(0|[1-9][0-9]*)(?:\.([0-9]*[1-9]))?")
-FEE_CHARGE_KIND_ORDER = {"nexus": 0, "pipeline_gas": 1}
-PAYLOAD_ENTRY_FIELDS = frozenset(
-    {
-        "authority",
-        "creation_time_ms",
-        "name",
-        "network_id",
-        "nonce",
-        "payload",
-        "payload_base64",
-        "payload_hash",
-        "signed_base64",
-        "signed_hash",
-        "time_to_live_ms",
-    }
-)
-PAYLOAD_FIELDS = frozenset(
-    {
-
-        "authority",
-        "creation_time_ms",
-        "executable",
-        "fee_payment",
-        "metadata",
-        "network_id",
-        "nonce",
-        "time_to_live_ms",
-    }
-)
-EXECUTABLE_VARIANTS = frozenset({"Batch", "ContractCall", "Instructions", "Ivm"})
-
-
-class DuplicateJsonKeyError(ValueError):
-    """Raised before a last-wins JSON decoder can hide duplicate fields."""
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict:
-    result: dict = {}
-    for key, value in pairs:
-        if key in result:
-            raise DuplicateJsonKeyError(f"duplicate JSON object key {key!r}")
-        result[key] = value
-    return result
-
-
-def parse_json_strict(path: Path) -> object:
-    try:
-        return json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_json_keys,
-        )
-    except (DuplicateJsonKeyError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid JSON in {path}: {exc}") from exc
-
-
-def require_exact_fields(record: dict, expected: frozenset[str], context: str) -> None:
-    actual = set(record)
-    missing = sorted(expected - actual)
-    unexpected = sorted(actual - expected)
-    if missing or unexpected:
-        raise ValueError(
-            f"{context} has invalid fields: missing={missing}, unexpected={unexpected}"
-        )
-
-
-def require_positive_canonical_quantity(value: object, context: str) -> str:
-    """Require the exact positive Quantity spelling accepted by Numeric V1."""
-    if not isinstance(value, str) or len(value) > MAX_QUANTITY_TEXT_LENGTH:
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    match = QUANTITY_LITERAL.fullmatch(value)
-    if match is None:
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    fractional = match.group(2) or ""
-    mantissa = (match.group(1) + fractional).lstrip("0")
-    if (
-        len(fractional) > MAX_QUANTITY_SCALE
-        or not mantissa
-        or len(mantissa) > len(MAX_QUANTITY_MANTISSA_TEXT)
-        or (
-            len(mantissa) == len(MAX_QUANTITY_MANTISSA_TEXT)
-            and mantissa > MAX_QUANTITY_MANTISSA_TEXT
-        )
-    ):
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    return value
-
-
-def validate_charge_limits(value: object, context: str) -> None:
-    """Validate the canonical authority fee limits shared with Rust."""
-    if not isinstance(value, list):
-        raise ValueError(f"{context} must be an array")
-    seen_kinds: set[str] = set()
-    previous_kind_order: int | None = None
-    for index, limit in enumerate(value):
-        limit_context = f"{context}[{index}]"
-        if not isinstance(limit, dict):
-            raise ValueError(f"{limit_context} must be an object")
-        require_exact_fields(
-            limit,
-            frozenset({"asset_definition_id", "kind", "max_amount"}),
-            limit_context,
-        )
-        asset_definition_id = limit["asset_definition_id"]
-        if not isinstance(asset_definition_id, str) or not asset_definition_id.strip():
-            raise ValueError(
-                f"{limit_context}.asset_definition_id must be a non-empty string"
-            )
-        require_positive_canonical_quantity(
-            limit["max_amount"], f"{limit_context}.max_amount"
-        )
-        kind = limit["kind"]
-        if not isinstance(kind, dict):
-            raise ValueError(f"{limit_context}.kind must be an object")
-        require_exact_fields(
-            kind, frozenset({"kind", "value"}), f"{limit_context}.kind"
-        )
-        kind_name = kind["kind"]
-        if (
-            not isinstance(kind_name, str)
-            or kind_name not in FEE_CHARGE_KIND_ORDER
-            or kind["value"] is not None
-        ):
-            raise ValueError(
-                f"{limit_context}.kind must be exactly nexus/null or pipeline_gas/null"
-            )
-        if kind_name in seen_kinds:
-            raise ValueError(f"{context} contains duplicate kind {kind_name!r}")
-        kind_order = FEE_CHARGE_KIND_ORDER[kind_name]
-        if previous_kind_order is not None and kind_order < previous_kind_order:
-            raise ValueError(f"{context} is not in canonical fee-component order")
-        seen_kinds.add(kind_name)
-        previous_kind_order = kind_order
-
-
 
 
 def validate_fee_payment(value: object, context: str) -> int | None:
@@ -178,28 +45,7 @@ def validate_fee_payment(value: object, context: str) -> int | None:
     require_exact_fields(value, frozenset({"payer", "value"}), context)
     if value["payer"] != "authority":
         raise ValueError(f"{context}.payer must be exactly 'authority'")
-    fee_value = value["value"]
-    if not isinstance(fee_value, dict):
-        raise ValueError(f"{context}.value must be an object")
-    require_exact_fields(
-        fee_value,
-        frozenset({"charge_limits", "gas_limit"}),
-        f"{context}.value",
-    )
-    validate_charge_limits(
-        fee_value["charge_limits"], f"{context}.value.charge_limits"
-    )
-    gas_limit = fee_value["gas_limit"]
-    if gas_limit is not None and (
-        not isinstance(gas_limit, int)
-        or isinstance(gas_limit, bool)
-        or gas_limit < 1
-        or gas_limit > MAX_U64
-    ):
-        raise ValueError(
-            f"{context}.value.gas_limit must be null or an integer in 1..={MAX_U64}"
-        )
-    return gas_limit
+    return validate_authority_fee_value(value["value"], f"{context}.value")
 
 
 def executable_requires_gas_limit(value: object, context: str) -> bool:
@@ -238,7 +84,7 @@ def executable_requires_gas_limit(value: object, context: str) -> bool:
 
 
 def validate_payload_descriptors(path: Path) -> None:
-    document = parse_json_strict(path)
+    document = load_json_strict(path)
     if not isinstance(document, list):
         raise ValueError(f"payload descriptor at {path} must be an array")
     seen_names: set[str] = set()
@@ -282,14 +128,8 @@ def validate_payload_descriptors(path: Path) -> None:
                 raise ValueError(f"{context}.{field} does not match payload.{field}")
 
 
-def fingerprint(path: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(path.read_bytes())
-    return digest.hexdigest()
-
-
 def validate_canonical_frames(manifest_path: Path) -> None:
-    document = parse_json_strict(manifest_path)
+    document = load_json_strict(manifest_path)
     fixtures = document.get("fixtures") if isinstance(document, dict) else None
     if not isinstance(fixtures, list):
         raise ValueError(f"invalid fixture manifest: {manifest_path}")
@@ -327,41 +167,20 @@ def validate_canonical_frames(manifest_path: Path) -> None:
 def compare(
     source: Path, target: Path
 ) -> Tuple[List[Path], List[Path], List[Tuple[Path, Path]]]:
-    for root in (source, target):
-        if not root.is_dir():
-            raise FileNotFoundError(f"missing directory: {root}")
+    missing, pairs = collect_descriptor_pairs(source, target)
+    validate_payload_descriptors(source / PAYLOADS_FILE)
+    validate_canonical_frames(source / MANIFEST_FILE)
 
-    source_map = {}
-    target_map = {}
-    for relative in MANAGED_FIXTURES:
-        source_path = source / relative
-        if not source_path.is_file():
-            raise FileNotFoundError(f"missing canonical fixture: {source_path}")
-        source_map[relative] = source_path
-        target_path = target / relative
-        if target_path.is_file():
-            target_map[relative] = target_path
-
-    validate_payload_descriptors(source / "transaction_payloads.json")
-    validate_canonical_frames(source / "transaction_fixtures.manifest.json")
-
-    missing = sorted(rel for rel in source_map if rel not in target_map)
     extra = sorted(
         path.relative_to(target)
         for path in target.rglob("*.norito")
         if path.is_file()
     )
 
-    diffs: List[Tuple[Path, Path]] = []
-    for rel, src_path in source_map.items():
-        tgt_path = target_map.get(rel)
-        if tgt_path is None:
-            continue
-        if fingerprint(src_path) != fingerprint(tgt_path):
-            diffs.append((src_path, tgt_path))
+    diffs = changed_descriptors(pairs)
     if not missing and not diffs:
-        validate_payload_descriptors(target / "transaction_payloads.json")
-        validate_canonical_frames(target / "transaction_fixtures.manifest.json")
+        validate_payload_descriptors(target / PAYLOADS_FILE)
+        validate_canonical_frames(target / MANIFEST_FILE)
     return missing, extra, diffs
 
 
@@ -392,25 +211,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(f"[error] {exc}", file=sys.stderr)
         return 1
 
-    has_error = False
-    if missing:
-        has_error = True
-        print("[error] missing files in target:")
-        for rel in missing:
-            print(f"    {rel}")
-    if extra:
-        has_error = True
-        print("[error] unexpected files in target:")
-        for rel in extra:
-            print(f"    {rel}")
-    if diffs:
-        has_error = True
-        print("[error] content mismatches:")
-        for src, tgt in diffs:
-            rel = tgt.relative_to(args.target)
-            print(f"    {rel} (source={src}, target={tgt})")
-
-    if has_error:
+    if missing or extra or diffs:
+        print_mirror_drift(args.target, missing, extra, diffs)
         return 1
 
     if not args.quiet:

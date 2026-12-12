@@ -1523,8 +1523,9 @@ mod tests {
             },
         };
         use iroha_model_base::topology::LaneId;
-        use sorafs_car::taikai::{
-            IngestMetadataParams, build_ingest_metadata, prepare_publication,
+        use sorafs_car::{
+            taikai::{IngestMetadataParams, build_ingest_metadata},
+            taikai_publication::prepare_publication,
         };
 
         let key = KeyPair::try_from_seed(vec![41; 32], Algorithm::Ed25519).unwrap();

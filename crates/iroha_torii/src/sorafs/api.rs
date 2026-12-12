@@ -13495,11 +13495,8 @@ mod orderbook_signature_authority_tests {
         let relay = &*iroha_test_samples::BOB_ID;
         ensure_orderbook_receipt_authority(world.view().runtime_selection(), relay, buyer)
             .expect("the predecessor accepts a provider-signed receipt through a relayer");
-        iroha_core::runtime::activate_additions_for_testing(
-            &world,
-            "iroha.sorafs.reliability.v1",
-        )
-        .unwrap();
+        iroha_core::runtime::activate_additions_for_testing(&world, "iroha.sorafs.reliability.v1")
+            .unwrap();
         let view = world.view();
         ensure_orderbook_receipt_authority(view.runtime_selection(), buyer, buyer).unwrap();
         let denial = ensure_orderbook_receipt_authority(view.runtime_selection(), relay, buyer)

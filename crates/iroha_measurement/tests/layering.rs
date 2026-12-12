@@ -12,8 +12,6 @@ use std::{
 const PERMITTED_WORKSPACE_CLOSURE: &[&str] = &[
     "iroha_allocation",
     "iroha_audio",
-    "iroha_derive",
-    "iroha_derive_primitives",
     "iroha_measurement",
     "iroha_schema",
     "iroha_schema_derive",

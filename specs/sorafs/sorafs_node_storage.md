@@ -955,6 +955,30 @@ predecessor CAS under an owner-only directory, bounded canonical records,
 writers and process crashes. Restored state must still reconcile with authenticated
 finalized ledger replay; filesystem persistence is not a hardware rollback seal.
 
+### Automatic replacement issuance
+
+On Unix and Windows, `irohad` supervises an optional issuer configured by
+[`[sorafs.repair.recovery]`](../references/configuration.md). It runs independently
+of `sorafs.repair.enabled`, local storage and provider identity. Flat node
+configurations require `--sora`. Emergency Fast startup skips the issuer.
+Provision a separate signing account and an existing owner-only `journal_dir`.
+Use one durable journal per issuer and a single issuer for each authorized copy.
+
+Each interval scans one page of up to 16 repair tasks and considers at most
+one candidate for [replacement planning](pin_registry_plan.md#planning-a-replacement).
+Certified ledger time and host UTC must both lie in the authorized window.
+The signed transaction lives at most two minutes and must expire strictly
+before both the authorization end and the order deadline.
+
+The journal records dispatch before queue submission. With an intact journal
+the issuer dispatches at most once per network, issuer, manifest digest and
+original provider, even across ticket changes. It marks the operation applied
+only after verifying the exact native transaction result and the current
+order record on certified state. Reconcile ambiguous submissions, rejections
+and expired prepared transactions manually. Independent issuers can submit
+duplicates. After journal rollback or loss of the journal root, stop issuance
+and reconcile against the ledger. Software custody cannot reconstruct the
+dispatch history or safely authorize a retry.
 
 ### Authenticated remote repair sources
 

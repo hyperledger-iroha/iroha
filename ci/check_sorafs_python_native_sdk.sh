@@ -150,7 +150,7 @@ export PYTHONPATH
 
 NATIVE_TARGET="$(capture_python "${VENV_PYTHON}" -I -c \
   'import platform, sys; print(f"{platform.system().lower()}-{platform.machine().lower()}-python{sys.version_info.major}{sys.version_info.minor}")')"
-NATIVE_MANIFEST="${SDK_SESSION}/python-native-abi33.json"
+NATIVE_MANIFEST="${SDK_SESSION}/python-native-abi.json"
 "${VENV_PYTHON}" -I "${ROOT_DIR}/scripts/check_native_sdk_artifact.py" \
   record \
   --artifact "${NATIVE_EXTENSION}" \

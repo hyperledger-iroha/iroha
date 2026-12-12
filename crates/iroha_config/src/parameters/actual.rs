@@ -752,6 +752,8 @@ impl_default!(SoracloudRuntimeCacheBudgets => {
 pub struct SoracloudRuntimeInrou {
     /// Whether this node advertises and materializes local Inrou workloads.
     pub enabled: bool,
+    /// Accept signed local preseed sessions on the private Unix socket of a qualified store.
+    pub live_preseed: bool,
     /// Canonical slot uid of the locked local `iroha-inrou-{slot}` service account.
     pub portable_vm_uid: Option<NonZeroU32>,
     /// Canonical slot gid of the locked local `iroha-inrou-{slot}` primary group.
@@ -788,6 +790,7 @@ pub struct SoracloudRuntimeInrou {
 impl_default!(SoracloudRuntimeInrou => {
         Self {
             enabled: defaults::soracloud_runtime::INROU_ENABLED,
+            live_preseed: defaults::soracloud_runtime::INROU_LIVE_PRESEED,
             portable_vm_uid: defaults::soracloud_runtime::INROU_PORTABLE_VM_UID,
             portable_vm_gid: defaults::soracloud_runtime::INROU_PORTABLE_VM_GID,
             trusted_guest_artifact: None,
@@ -811,6 +814,10 @@ impl_default!(SoracloudRuntimeInrou => {
 });
 impl SoracloudRuntimeInrou {
     fn assert_portable_vm_v1_shape(&self) {
+        assert!(
+            !self.live_preseed || (self.enabled && cfg!(unix)),
+            "soracloud_runtime.inrou.live_preseed requires enabled Inrou hosting on Unix"
+        );
         assert!(
             self.guest_image_max_bytes.get()
                 <= defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES_LIMIT,
@@ -8274,6 +8281,8 @@ pub enum SorafsPublishBaseUrlError {
 pub struct SorafsRepair {
     /// Optional authenticated remote source reader for finalized native repair leases.
     pub source: Option<SorafsRepairSource>,
+    /// Independent opt-in issuer for explicitly authorized lost replica replacements.
+    pub recovery: Option<SorafsRecoveryIssuer>,
     /// Enable native repair processing.
     pub enabled: bool,
     /// Lease duration requested by native repair claims (seconds).
@@ -8288,6 +8297,7 @@ pub struct SorafsRepair {
 impl_default!(SorafsRepair => {
         Self {
             source: None,
+            recovery: None,
             enabled: defaults::sorafs::repair::ENABLED,
             claim_ttl_secs: defaults::sorafs::repair::CLAIM_TTL_SECS,
             heartbeat_interval_secs: defaults::sorafs::repair::HEARTBEAT_INTERVAL_SECS,
@@ -8295,6 +8305,26 @@ impl_default!(SorafsRepair => {
             worker_concurrency: defaults::sorafs::repair::WORKER_CONCURRENCY,
         }
 });
+/// Narrow local policy for a dedicated account issuing supplemental replication orders.
+#[derive(Debug, Clone)]
+pub struct SorafsRecoveryIssuer {
+    /// Canonical single-key Ed25519 issuer account.
+    pub authority: AccountId,
+    /// Absolute path to the issuer's owner-only runtime credential.
+    pub credential: PathBuf,
+    /// Absolute directory for durable submission and reconciliation records.
+    pub journal_dir: PathBuf,
+    /// Authorized pairs of manifest digest and failed original provider ID.
+    pub copies: BTreeSet<([u8; 32], [u8; 32])>,
+    /// Inclusive start of authorization in finalized Unix milliseconds.
+    pub valid_from_unix_ms: u64,
+    /// Exclusive end of authorization in finalized Unix milliseconds.
+    pub valid_until_unix_ms: u64,
+    /// Seconds between checks of finalized repair outcomes.
+    pub interval_secs: u64,
+    /// Explicit authority-paid per-transaction fee limits.
+    pub fee_payment: FeePaymentIntent,
+}
 /// Account-authenticated remote repair source configuration.
 #[derive(Debug, Clone)]
 pub struct SorafsRepairSource {

@@ -28,6 +28,7 @@ for (const [name, mutate] of [
   ["oversize native", (v) => { v.native.size = 1024 ** 3 + 1; }],
   ["boolean native size", (v) => { v.native.size = true; }],
   ["source code substitution", (v) => { v.source.find((row) => row.path.endsWith("cancelAssetLockV1.js")).sha256 = "f".repeat(64); }],
+  ["package recipe substitution", (v) => { v.source.find((row) => row.path === "javascript/iroha_js/package.json").sha256 = "f".repeat(64); }],
   ["source selector substitution", (v) => { v.source[0].path += ".extra"; }],
   ["missing source", (v) => { v.source.pop(); }],
   ["source fixture mode", (v) => { v.source[0].mode = 0o755; }],

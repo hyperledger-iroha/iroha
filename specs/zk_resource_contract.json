@@ -1011,6 +1011,13 @@
         {
           "path": "crates/iroha_core/src/private_settlement/carrier.rs",
           "name": "signed_prepare_registration_binds_barrier_fee_and_complete_transaction"
+        },
+        {
+          "path": "crates/iroha_torii/src/private_settlement.rs",
+          "name": "bundle_submit_enforces_the_register_continuation_reservation",
+          "features": [
+            "app_api"
+          ]
         }
       ]
     },
@@ -1045,6 +1052,21 @@
           "features": [
             "privacy-exact12-conformance"
           ]
+        },
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "signed_x509_mldsa87_covers_compact_prefix_and_policy_boundaries",
+          "features": [
+            "privacy-exact12-conformance"
+          ]
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "final_and_restored_policies_reserve_the_signed_x509_context_at_the_same_height"
+        },
+        {
+          "path": "crates/iroha_core/src/state/keyed_state/recovery.rs",
+          "name": "keyed_snapshot_checks_x509_transport_at_the_current_and_undo_limits"
         }
       ]
     },
@@ -19475,7 +19497,7 @@
             "exprs": {
               "SORAFS_CAPACITY_DECLARATION_PAYLOAD_MAX_BYTES": "256 * 1024",
               "SORAFS_CAPACITY_DECLARATION_DECODE_LIMITS": "norito::core::DecodeLimits::new( sorafs_manifest::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES, SORAFS_CAPACITY_DECLARATION_PAYLOAD_MAX_BYTES, 131_072, SORAFS_CAPACITY_DECLARATION_PAYLOAD_MAX_BYTES * 4, 32, )",
-              "POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1": "canonical_padded_base64_len(POR_PROOF_MAX_CANONICAL_BYTES_V1) + b\"{\\\"proof_b64\\\":\\\"\\\"}\".len()",
+              "POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1": "canonical_padded_base64_len(POR_PROOF_MAX_CANONICAL_BYTES_V1) + canonical_padded_base64_len(sorafs_node::por::witness::POR_WITNESSES_MAX_BYTES_V1) + br#\"{\"proof_b64\":\"\",\"witnesses_b64\":\"\"}\"#.len()",
               "POR_VERDICT_SUBMISSION_MAX_HTTP_BODY_BYTES_V1": "canonical_padded_base64_len(AUDIT_VERDICT_MAX_CANONICAL_BYTES_V1) + b\"{\\\"verdict_b64\\\":\\\"\\\"}\".len()",
               "SORAFS_PIN_ALIAS_SEGMENT_MAX_BYTES": "128",
               "SORAFS_PIN_ALIAS_PROOF_MAX_BYTES": "1024 * 1024"
@@ -20611,7 +20633,7 @@
             ],
             "exprs": {
               "SCCP_MESSAGES_MAX_PER_BLOCK_V1": "512",
-              "SCCP_MAX_OUTBOUND_TTL_MS_V1": "7_776_000_000",
+              "SCCP_MAX_OUTBOUND_TTL_MS_V1": "SCCP_MAX_VALIDITY_MS_V1 - SCCP_MIN_HEARTBEAT_MS_V1 - SCCP_PIN_MARGIN_MS_V1",
               "SCCP_MAX_MIN_OUTBOUND_AMOUNT_V1": "1_000_000_000_000_000",
               "SCCP_MAX_INBOUND_SELF_CLAIM_FEE_V1": "10_000_000_000",
               "SCCP_MAX_EXEMPT_TRANSACTIONS_PER_BLOCK_V1": "1_024"
@@ -21217,6 +21239,26 @@
             }
           }
         ]
+      },
+      {
+        "path": "crates/iroha_data_model/src/account/adoption_rekey/sora2_claim.rs",
+        "reason": "The SORA 2 block at which burns start reserving Minamoto XOR (account_id_commitment.md §9.3.5). Earlier burns need eligibility review. This historical threshold determines which claims need review and has no role in transaction or block sizing.",
+        "symbols": [
+          "RESERVATION_START_BLOCK"
+        ],
+        "exprs": {
+          "RESERVATION_START_BLOCK": "25_867_650"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/account/adoption_rekey/sora2_claim/remark_v1.rs",
+        "reason": "The version 1 SORA 2 claim reader bounds the retired I105 payload after the chain sentinel before quadratic decoding. It sends longer remarks to review during adoption. The node does not run this predecessor reader on submitted transactions or blocks.",
+        "symbols": [
+          "MAX_PAYLOAD_SYMBOLS"
+        ],
+        "exprs": {
+          "MAX_PAYLOAD_SYMBOLS": "1 << 16"
+        }
       },
       {
         "path": "crates/iroha_data_model/src/bech32.rs",
@@ -22274,14 +22316,13 @@
             }
           },
           {
-            "path": "crates/iroha_torii/src/da/rs16.rs",
+            "path": "crates/sorafs_car/src/da_commitments.rs",
             "symbols": [
               "MAX_DATA_SHARDS",
               "MAX_PARITY_SHARDS",
               "MAX_ROW_PARITY_STRIPES",
               "MAX_ROW_PARITY_SOURCE_STRIPES",
               "MAX_ERASURE_GENERATED_BYTES",
-              "MAX_ERASURE_WORKSPACE_BYTES",
               "MAX_MANIFEST_CHUNK_COMMITMENTS"
             ],
             "exprs": {
@@ -22290,7 +22331,6 @@
               "MAX_ROW_PARITY_STRIPES": "64",
               "MAX_ROW_PARITY_SOURCE_STRIPES": "64",
               "MAX_ERASURE_GENERATED_BYTES": "128 * 1024 * 1024",
-              "MAX_ERASURE_WORKSPACE_BYTES": "128 * 1024 * 1024",
               "MAX_MANIFEST_CHUNK_COMMITMENTS": "16 * 1024"
             }
           },
@@ -22306,7 +22346,8 @@
               "TAIKAI_ANCHOR_SSM_MAX_BYTES",
               "TAIKAI_ANCHOR_TRM_MAX_BYTES",
               "TAIKAI_ANCHOR_LINEAGE_MAX_BYTES",
-              "TAIKAI_ANCHOR_REQUEST_MAX_BYTES"
+              "TAIKAI_ANCHOR_REQUEST_MAX_BYTES",
+              "ANCHOR_SCAN_LIMIT"
             ],
             "exprs": {
               "TAIKAI_ANCHOR_BATCH_MAX": "16",
@@ -22318,7 +22359,8 @@
               "TAIKAI_ANCHOR_SSM_MAX_BYTES": "4 * 1024 * 1024",
               "TAIKAI_ANCHOR_TRM_MAX_BYTES": "4 * 1024 * 1024",
               "TAIKAI_ANCHOR_LINEAGE_MAX_BYTES": "64 * 1024",
-              "TAIKAI_ANCHOR_REQUEST_MAX_BYTES": "16 * 1024 * 1024"
+              "TAIKAI_ANCHOR_REQUEST_MAX_BYTES": "16 * 1024 * 1024",
+              "ANCHOR_SCAN_LIMIT": "1_024"
             }
           },
           {
@@ -22387,6 +22429,17 @@
               "MAX_TICKETS": "4096",
               "INDEX_BYTES": "2 << 20",
               "BLOCK": "4096"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/taikai/window.rs",
+            "symbols": [
+              "MAX_RENDITIONS",
+              "MAX_SLOT_BYTES"
+            ],
+            "exprs": {
+              "MAX_RENDITIONS": "32",
+              "MAX_SLOT_BYTES": "1024"
             }
           }
         ]
@@ -24712,10 +24765,17 @@
           {
             "path": "crates/sorafs_manifest/src/por.rs",
             "symbols": [
-              "POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1"
+              "POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1",
+              "POR_PROOF_MAX_SAMPLES_V1"
             ],
             "exprs": {
-              "POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1": "1_000"
+              "POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1": "1_000",
+              "POR_PROOF_MAX_SAMPLES_V1": "500"
+            },
+            "term_of": {
+              "POR_PROOF_MAX_SAMPLES_V1": [
+                "crates/sorafs_node/src/por/witness.rs: POR_WITNESSES_MAX_BYTES_V1"
+              ]
             }
           },
           {
@@ -24801,6 +24861,25 @@
             ],
             "exprs": {
               "SORAFS_MODERATION_DEAD_LETTER_RESOLUTION_MAX_CANONICAL_BYTES_V1": "4 * 1024"
+            }
+          },
+          {
+            "path": "crates/sorafs_node/src/por/witness.rs",
+            "symbols": [
+              "POR_WITNESS_ROW_MAX_BYTES_V1",
+              "POR_WITNESSES_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "POR_WITNESS_ROW_MAX_BYTES_V1": "18 * 1024",
+              "POR_WITNESSES_MAX_BYTES_V1": "(POR_WITNESS_ROW_MAX_BYTES_V1 + 1) * POR_PROOF_MAX_SAMPLES_V1 - 1"
+            },
+            "term_of": {
+              "POR_WITNESS_ROW_MAX_BYTES_V1": [
+                "crates/sorafs_node/src/por/witness.rs: POR_WITNESSES_MAX_BYTES_V1"
+              ],
+              "POR_WITNESSES_MAX_BYTES_V1": [
+                "crates/iroha_torii/src/routing.rs: POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1"
+              ]
             }
           }
         ]
@@ -26591,7 +26670,8 @@
               "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1",
               "SCCP_MIN_FAST_PAUSE_SEAT_ACCEPT_WINDOW_MS_V1",
               "SCCP_MIN_FAST_PAUSE_ENDORSE_WINDOW_MS_V1",
-              "SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1"
+              "SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1",
+              "SCCP_PIN_MARGIN_MS_V1"
             ],
             "exprs": {
               "SCCP_MAX_VALIDITY_MS_V1": "crate::sumeragi_finality::certified_result::MAX_VALIDITY_MS",
@@ -26605,7 +26685,13 @@
               "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "2 + super::registry::SCCP_ROUTE_NETWORKS_V1.len() as u32",
               "SCCP_MIN_FAST_PAUSE_SEAT_ACCEPT_WINDOW_MS_V1": "600_000",
               "SCCP_MIN_FAST_PAUSE_ENDORSE_WINDOW_MS_V1": "300_000",
-              "SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1": "86_400_000"
+              "SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1": "86_400_000",
+              "SCCP_PIN_MARGIN_MS_V1": "86_400_000"
+            },
+            "term_of": {
+              "SCCP_PIN_MARGIN_MS_V1": [
+                "crates/iroha_data_model/src/sccp/params.rs: SCCP_MAX_OUTBOUND_TTL_MS_V1"
+              ]
             }
           }
         ]
@@ -27086,12 +27172,12 @@
       },
       {
         "path": "crates/iroha_core/src/smartcontracts/isi/sccp/hook.rs",
-        "reason": "Deterministic SCCP post-execution light-client deletion count: at most1024 records are removed under the product protocol. The hook mutates committed State; this is not local scheduling or a deferral rule. The limit bounds deletions, not all visited records or total scanning work. It replaces the retired prune-module owner and grants no generation/anchor retirement authority, which remains unfinished.",
+        "reason": "The deterministic SCCP post-execution pruning hook budgets light-client row visits, including retained rows. It bounds product-specific maintenance work independently of proof and transaction bytes.",
         "symbols": [
-          "MAX_PRUNE_DELETIONS_PER_BLOCK"
+          "MAX_PRUNE_VISITS_PER_BLOCK"
         ],
         "exprs": {
-          "MAX_PRUNE_DELETIONS_PER_BLOCK": "1_024"
+          "MAX_PRUNE_VISITS_PER_BLOCK": "1_024"
         }
       },
       {
@@ -28136,6 +28222,58 @@
             }
           }
         ]
+      },
+      {
+        "path": "crates/iroha_data_model/src/da/mod.rs",
+        "reason": "The data availability manifest sample window bounds how many pieces of the stored blob a verifier samples. It does not select the transaction carrier or block payload size.",
+        "symbols": [
+          "MIN_SAMPLES",
+          "MAX_SAMPLES"
+        ],
+        "exprs": {
+          "MIN_SAMPLES": "32",
+          "MAX_SAMPLES": "256"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/kaigi.rs",
+        "reason": "Elapsed time from call creation bounds the Kaigi session lifetime independently of transaction admission.",
+        "symbols": [
+          "KAIGI_CALL_LIFETIME_MS_V1"
+        ],
+        "exprs": {
+          "KAIGI_CALL_LIFETIME_MS_V1": "24 * 60 * 60 * 1_000"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/sorafs/pricing.rs",
+        "reason": "The orderbook and pricing code use the same gibibyte conversion factor for storage fees. This unit conversion sets no carrier limit.",
+        "symbols": [
+          "BYTES_PER_GIB"
+        ],
+        "exprs": {
+          "BYTES_PER_GIB": "sorafs_manifest::orderbook::BYTES_PER_GIB as u128"
+        }
+      },
+      {
+        "path": "crates/sorafs_manifest/src/orderbook.rs",
+        "reason": "The orderbook and pricing code use the same gibibyte conversion factor for storage fees. This unit conversion sets no carrier limit.",
+        "symbols": [
+          "BYTES_PER_GIB"
+        ],
+        "exprs": {
+          "BYTES_PER_GIB": "1_073_741_824"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs",
+        "reason": "Each SCCP source network has checkpoint and validator-set cursors. This count divides the fixed pruning budget among them.",
+        "symbols": [
+          "STREAMS"
+        ],
+        "exprs": {
+          "STREAMS": "2 * SCCP_LC_PROFILE_NETWORKS_V1.len()"
+        }
       }
     ],
     "literals": {
@@ -28712,6 +28850,13 @@
               "sites": {
                 "change.effective_height < 2": 1
               }
+            },
+            {
+              "path": "crates/iroha_core/src/state/sccp_snapshot_state.rs",
+              "sites": {
+                "pin.generation < 2": 1,
+                "pin.start_height < 2": 1
+              }
             }
           ]
         },
@@ -29156,6 +29301,13 @@
               "sites": {
                 "prng.next_below(1_000) < u64::from(self.cover_to_data_per_mille)": 1
               }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/sorafs.rs",
+              "sites": {
+                "record.uptime_bps > 10_000": 1,
+                "record.por_success_bps > 10_000": 1
+              }
             }
           ]
         },
@@ -29487,12 +29639,6 @@
               "sites": {
                 "(0x21..=0x7e).contains(&byte)": 1,
                 "(0x21..=0x7e).contains(byte)": 1
-              }
-            },
-            {
-              "path": "crates/iroha_torii/src/da/taikai.rs",
-              "sites": {
-                "bits >= 5": 1
               }
             },
             {
@@ -30203,6 +30349,12 @@
               "path": "crates/iroha_data_model/src/isi/sorafs_authority.rs",
               "sites": {
                 "self.epoch_length_blocks < 3": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs",
+              "sites": {
+                "(4..=31).contains(&count)": 1
               }
             }
           ]
@@ -31478,6 +31630,13 @@
               "path": "crates/iroha_core/src/state/world_state_snapshot/retained_provider.rs",
               "sites": {
                 "view .authenticated_query_ledger_time_ms() .ok_or(\"missing authenticated provider expiry clock\")? / 1000 >= expires": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
+              "sites": {
+                "outcome.finalized_at_unix_ms / 1000 > order.issued_at": 1,
+                "ReplicationOrderStatus::Completed(at) if at <= outcome.finalized_at_unix_ms / 1000": 1
               }
             }
           ]

@@ -65,6 +65,9 @@ pub mod sorafs_por_replay_archive_runtime;
 pub mod sorafs_provider_ingest_finalized_query;
 /// Supervised finalized-ledger `SoraFS` provider-ingest worker.
 pub mod sorafs_provider_ingest_runtime;
+/// Independent, policy-bounded issuer for finalized original-copy losses.
+#[cfg(any(unix, windows))]
+mod sorafs_recovery_issuer;
 /// Native authenticated remote repair chunk reader.
 pub mod sorafs_repair_source;
 /// Immutable finalized-ledger query adapter for the reputation runtime.
@@ -4498,6 +4501,23 @@ impl Iroha {
             })?;
             supervisor.monitor(child);
         }
+        if !emergency_fast && let Some(policy) = &config.torii.sorafs_repair.recovery {
+            #[cfg(any(unix, windows))]
+            supervisor.monitor(
+                sorafs_recovery_issuer::start(
+                    policy.clone(),
+                    &config,
+                    Arc::clone(&state),
+                    Arc::clone(&queue),
+                    supervisor.shutdown_signal(),
+                )
+                .map_err(|_| Report::new(StartError::StartTorii)
+                    .attach("invalid SoraFS recovery issuer policy, role, custody or network"))?,
+            );
+            #[cfg(not(any(unix, windows)))]
+            return Err(Report::new(StartError::StartTorii)
+                .attach("SoraFS recovery issuer requires native credential custody"));
+        }
         let sorafs_hedging_billing_runtime = if let Some(hedging_billing_config) =
             sorafs_hedging_billing_config
         {
@@ -6142,6 +6162,7 @@ fn sora_features_requiring_flag(config: &Config) -> Vec<&'static str> {
     if config.torii.sorafs_storage.enabled
         || config.torii.sorafs_discovery.discovery_enabled
         || config.torii.sorafs_repair.enabled
+        || config.torii.sorafs_repair.recovery.is_some()
         || config.torii.sorafs_gc.enabled
     {
         features.push("SoraFS");

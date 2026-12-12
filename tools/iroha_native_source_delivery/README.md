@@ -14,6 +14,13 @@ argument. The backup must be an absent direct child of an existing retained pare
 or an empty directory already satisfying exact private custody. Existing access
 permissions are never repaired. A new backup receives private access at creation.
 
+The Python source inventory rejects symbolic links and Windows reparse points
+before descending into package directories, including a redirected `__pycache__`.
+It omits ordinary generated cache directories and orders members by their exact
+slash-separated names on every host. Before installing importers, the wheel
+verifier rechecks the authenticated dependency trees and collects directories
+from that same walk. A redirected directory or changed dependency stops import.
+
 One process retains the original file and both directory ancestry chains while
 the Python owner verifies its original file seals. The ordered requests are
 `begin`, `intent`, `stage`, one or more `chunk` requests, `seal`, `backup`,

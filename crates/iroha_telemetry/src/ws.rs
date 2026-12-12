@@ -582,9 +582,8 @@ mod tests {
     async fn unavailable_collector_does_not_block_exporter_startup() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("reserve address");
+            .expect("bind unavailable collector");
         let address = listener.local_addr().expect("listener address");
-        drop(listener);
         let config = TelemetryConfig {
             url: Url::parse(&format!("ws://{address}")).expect("WebSocket URL"),
             min_retry_period: Duration::from_millis(10),
@@ -615,7 +614,14 @@ mod tests {
             started_at.elapsed() < Duration::from_millis(100),
             "start must not wait for collector"
         );
+        // Withhold the WebSocket handshake until startup has returned, then
+        // close the peer. Windows can take seconds to refuse a closed TCP port.
+        let (peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("background connection timeout")
+            .expect("accept exporter connection");
         drop(sender);
+        drop(peer);
         tokio::time::timeout(Duration::from_secs(1), handle)
             .await
             .expect("exporter shutdown timeout")

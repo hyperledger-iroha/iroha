@@ -5,6 +5,7 @@ import { canonicalRequestMessage } from "../src/canonicalRequest.js";
 import { signEd25519, verifyEd25519 } from "../src/crypto.js";
 import { NetworkId, networkIdBytes } from "../src/networkId.js";
 import { buildOperatorRequestHeaders } from "../src/operatorRequest.js";
+import { ISO_SUBMISSION_FIELDS } from "./fixtures/isoNativePayment.js";
 import {
   OperatorSigningContext,
   ToriiClient,
@@ -222,13 +223,31 @@ test("ISO polling follows the bridge outcome even when a carrier hash arrives fi
   ];
   const client = new ToriiClient(BASE_URL, {
     operatorSigningContext: signingContext(),
-    fetchImpl: async () => jsonResponse(200, { message_id: "payment", ...statuses.shift() }),
+    fetchImpl: async () => jsonResponse(200, {
+      message_id: "payment", payload_hash: "aa".repeat(32), ...statuses.shift(),
+    }),
   });
   const result = await client.waitForIsoMessageStatus("payment", { maxAttempts: 3, pollIntervalMs: 0 });
   assert.equal(statuses.length, 0);
   assert.equal(result.status, "Accepted");
   assert.equal(result.pacs002_code, "ACSC");
   assert.equal(result.transaction_hash, null);
+});
+
+test("standalone ISO polls retain the first observed payload hash", async () => {
+  const statuses = [
+    { status: "Pending" },
+    { status: "Pending", payload_hash: "aa".repeat(32) },
+    { status: "Accepted", pacs002_code: "ACSC", payload_hash: "bb".repeat(32) },
+  ];
+  const client = new ToriiClient(BASE_URL, {
+    operatorSigningContext: signingContext(),
+    fetchImpl: async () => jsonResponse(200, { message_id: "payment", ...statuses.shift() }),
+  });
+  await assert.rejects(
+    client.waitForIsoMessageStatus("payment", { maxAttempts: 3, pollIntervalMs: 0 }),
+    /payload_hash.*match/u,
+  );
 });
 
 test("ISO polling waits for rejection unless the caller opts into early acceptance", async () => {
@@ -263,10 +282,55 @@ test("ISO status reads reject unrelated message IDs and pipeline-only states", a
   await assert.rejects(client.getIsoMessageStatus("payment"), /must be one of Pending, Accepted, Rejected/u);
 });
 
+test("structured Torii payments check the network, IBANs, agents, date and purpose before signing", async () => {
+  const client = new ToriiClient(BASE_URL, {
+    operatorSigningContext: signingContext(),
+    fetchImpl: async () => assert.fail("unexpected payment submission"),
+  });
+  const fields = {
+    ...ISO_SUBMISSION_FIELDS,
+    messageId: "payment",
+    creationDateTime: "2026-02-01T00:00:00Z",
+    instructionId: "instr",
+    amount: { currency: "USD", value: "1.50" },
+    instigatingAgent: { bic: "DEUTDEFF" },
+    instructedAgent: { bic: "MARKDEFF" },
+  };
+  const otherNetwork = NetworkId.fromBytes(new Uint8Array(32).fill(1));
+  for (const [kind, overrides, path] of [
+    ["pacs.008", { settlementDate: undefined }, "settlementDate"],
+    ["pacs.009", { debtorAccount: { otherId: "other" } }, "debtorAccount.iban"],
+    ["pacs.008", { creditorAccount: undefined }, "creditorAccount.iban"],
+    ["pacs.008", { debtorAgent: undefined }, "debtorAgent.bic"],
+    ["pacs.008", { creditorAgent: undefined }, "creditorAgent.bic"],
+    ["pacs.009", { purposeCode: "TRAD" }, "purposeCode"],
+    ["pacs.009", {
+      nexusSettlement: { ...fields.nexusSettlement, networkId: otherNetwork },
+    }, "nexusSettlement.networkId"],
+  ]) {
+    await assert.rejects(client.submitIsoMessage({ ...fields, ...overrides }, { kind }), { path });
+  }
+});
+
 for (const [kind, method] of [
   ["pacs.008", "submitIsoPacs008AndWait"],
   ["pacs.009", "submitIsoPacs009AndWait"],
 ]) {
+  test(`${kind} rejects replaced or missing payload hashes before observers see a result`, async () => {
+    for (const hash of ["bb".repeat(32), null, " " + "aa".repeat(32)]) {
+      const client = new ToriiClient(BASE_URL, {
+        operatorSigningContext: signingContext(),
+        fetchImpl: async (_url, { method: verb }) => verb === "POST"
+          ? jsonResponse(202, { message_id: "payment", status: "Pending", payload_hash: "aa".repeat(32) })
+          : jsonResponse(200, {
+            message_id: "payment", status: "Accepted", pacs002_code: "ACSC", payload_hash: hash,
+          }),
+      });
+      const wait = { maxAttempts: 1, onPoll: () => assert.fail("unrelated payment") };
+      await assert.rejects(client[method]("<Document/>", { wait }), /payload_hash/u);
+    }
+  });
+
   test(`${kind} validates wait options before any submission`, async () => {
     const client = new ToriiClient(BASE_URL, { operatorSigningContext: signingContext() });
     let requests = 0;

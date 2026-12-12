@@ -263,6 +263,7 @@ impl NetworkBuilder {
                 && self.observer_p2p_bootstrap.is_none()
                 && self.observer_slow_reader_relays.is_none()
                 && self.custom_genesis.is_none()
+                && self.genesis_creation_time_base_ms.is_none()
                 && self.genesis_staking_policy.is_none()
                 && self.genesis_isi.iter().all(Vec::is_empty)
                 && self.genesis_post_topology_isi.iter().all(Vec::is_empty)
@@ -364,6 +365,7 @@ impl NetworkBuilder {
             peer_startup_timeout_override: self.peer_startup_timeout,
             consensus_profile: profile,
             genesis_key_pair: None,
+            genesis_creation_time_base_ms: None,
             genesis_isi: Vec::new(),
             genesis_post_topology_isi: Vec::new(),
             generated_staking_policy: None,

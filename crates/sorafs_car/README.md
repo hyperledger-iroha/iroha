@@ -42,6 +42,11 @@ Right now it exposes:
   and returns typed evidence only after every source and bundle transcript is
   bound. Failures expose only a closed, payload-free integrity surface.
 
+Taikai publishers enable `da-ipa` and call `taikai_publication::prepare_publication`
+to commit to the ordered chunk inventory. Torii enables the same implementation
+through `ipa-commitment`. CAR tools and storage clients can use `cli` and
+`manifest` without linking the full proof engine.
+
 ## First-release safety contract
 
 - Every externally supplied `CarBuildPlan` is validated before payload I/O or

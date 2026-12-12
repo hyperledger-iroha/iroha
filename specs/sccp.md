@@ -1727,8 +1727,10 @@ SccpRouteRevisionV1 gains:
   verified pin and the authenticating light client's nonzero governance
   revision are retained in `world.sccp_risk`. A client revision change
   requires a fresh proof, which may authenticate the same handoff again.
-  The reviewed floor never falls. Cached handoffs without an adjacent
-  checkpoint are ineligible. A later proven installation may supersede them.
+  The reviewed floor never falls. If an inline call already stored the
+  handoff, installation repeats the checkpoint immediately before the
+  rotation (§5.1.2). A checkpoint from a separate transaction cannot
+  complete this proof.
 - **Release by attestation.** Proving a rotation never releases a hold.
   To advance the floor with `Generation`, Parliament must name a retained
   generation and its exact native root. The proven installation must be at
@@ -4008,8 +4010,14 @@ is then the published forged handoff, not the certificate that latched.
 
 **Updates** (`submitCheckpoints`; CUR only; requires `Live`; no violation):
 
-1. Record `checkpoint[X.height] = keccak256(X)` if absent, and emit
-   `SccpCheckpointed(height, id)`.
+1. Record `checkpoint[X.height] = keccak256(X)` if absent and a slot is
+   available under the destination's retention rules. Emit exactly one
+   `SccpCheckpointed(X.height, keccak256(X))` for a new record or a rotation.
+   A rotation must place this event immediately before `SccpCommitteeRotated`
+   in the same transaction. This applies to heartbeats and key changes,
+   including a handoff already stored inline. In the cached case the event
+   confirms the stored id without writing the slot again. A non-rotating
+   replay or a V1–V3 latch emits no checkpoint.
 2. `cur.high = max(cur.high, X.height)`.
 3. **Rotation** (`X.ROTATION`): set `cur = { X.next_committee_root,
    cur.generation + 1, X.height + 1, X.height, min(t_eff(X) + X.validity_ms,
@@ -4188,9 +4196,11 @@ first failure is the call's error:
    `X` is ever used, and it is already certified. The path is mandatory, with
    no deployment or build option, because it is observable: a certificate
    whose `X` is stored is not checked against its signature and is not
-   published again, and the shared outcome table pins both (§11.4). Steps 1–6
-   have run, so the lengths, the classification as CUR, the signer set and the
-   encodings of step 6 are enforced on this path too.
+   published again, and the shared outcome table pins both (§11.4). A
+   successful rotation still emits the checkpoint and rotation pair
+   (§5.1.2). The repeated checkpoint authenticates the stored `X` only.
+   Steps 1–6 have run, so the lengths, the classification as CUR, the signer
+   set and the encodings of step 6 are enforced on this path too.
 9. `R = SHA-256(RESULT_TAG ‖ X ‖ result_body)` (§3.6) and `m = SHA-256(P)`
    (§3.7). `R` enters nothing but `P`, so it is computed here, on the full
    path only.
@@ -4557,7 +4567,7 @@ accept exactly the same entries (§11).
 | `SccpFinalized(bytes32 indexed messageId, uint64 indexed nonce, address indexed recipient, uint256 tokenAmount)` | `0x8ab0eb669cb9abcdf0e37e9ce8443162d317d10c2b059296e40aebbd3fa23748` |
 | `SccpVoided(bytes32 indexed messageId, uint64 indexed nonce)` (`messageId = 0` for `voidFrozen`) | `0xfc0fe8523e61c1e6bcbb957a8b692dd0b08e1774c4c4bd897fbc68c047c82fcf` |
 | `SccpCommitteeRotated(uint64 indexed generation, bytes32 root, uint64 untilMs, uint64 startHeight)` | `0x6244ff84b5945581521adb818f0b307122dfde790299fb252046603a974d3d3d` |
-| `SccpCheckpointed(uint64 indexed height, bytes32 header)` (the value is `keccak256(X)`) | `0xfe0aa9a242fa773b609fa05dac2bc7034ac693373de95b042f61db6c8d218853` |
+| `SccpCheckpointed(uint64 indexed height, bytes32 header)` (records `keccak256(X)` or confirms it at rotation) | `0xfe0aa9a242fa773b609fa05dac2bc7034ac693373de95b042f61db6c8d218853` |
 | `SccpLatched(uint8 indexed reason, uint64 generation, uint64 height, bytes32 a, bytes32 b)` | `0x0567b58957c8b229342697465e6c4c3c6f0f63efb05b97d09469929c47a331f7` |
 | `SccpControlApplied(uint64 indexed controlNonce, uint8 track, bool parliamentPaused, uint64 fastPauseUntilMs, bytes32 certificateId)` | `0xb069397cc6f8fa22bf7c0216c554253ab0fc92a3178d10969760b028dd174238` |
 | `SccpCertificate(uint64 indexed height, uint64 indexed generation, bytes qc, bytes header, bytes signature)` (every full-path verification, §5.1.3 step 12; `signature` is the 192-byte calldata form of §3.7) | `0xa89e234faf229fd8a8a7add0e9aec37a1986183e842549427a65eb2fb88c116e` |
@@ -5162,52 +5172,55 @@ hardforks, Prague and Osaka, and fails when a measurement is outside
 stale baseline that would hide a later one. A row that is missing from the
 baseline or from the run fails too.
 
-**EVM (measured on the locked EDR runtime under the Prague and the Osaka
-rules; BSC prices the precompiles identically).** A cell reads Prague / Osaka,
-or one value when both agree. Values are the gas used by the whole transaction
-under the Ethereum profile; the BSC profile differs by at most 70 gas, from
+**EVM (locked EDR runtime).** The table reports whole-transaction gas
+for the Ethereum profile under Prague / Osaka, with one value where both
+agree. In these tests the BSC profile differs by at most 67 gas because of
 calldata bytes. The certificate core is hash-to-G2 (54 036 / 55 236), the
 pairing (103 124) and one `G1ADD` per signer (591 each with its call
 overhead), plus encoding checks, parsing, hashing and memory. The `MODEXP`
 repricing of EIP-7883 (Osaka) raises each of the four field reductions of
 hash-to-G2 from 200 to 500 gas, so every full-path certificate costs exactly
-1 200 gas more under Osaka and nothing else differs. The `submitCheckpoints`
+1 200 gas more under Osaka in these measurements. The `submitCheckpoints`
 calldata of one certificate is 1 316 bytes at `n = 4` (35 096 intrinsic gas)
-and 3 492 bytes at `n = 31` (69 696). The EIP-7623 floor binds on one measured
-row only: an inline `finalizeFromTaira` on the cheap path at `n = 31` (155 110).
+and 3 492 bytes at `n = 31` (69 696). At `n = 31`, the EIP-7623 floor sets
+the gas cost of both a cached heartbeat (145 800) and a cached inline mint
+(155 110).
 
 | Operation | n = 4 | n = 31 |
 |---|---|---|
 | `submitCheckpoints`, 1 certificate (checkpoint SSTORE, `high`) | 253 265 / 254 465 | 316 706 / 317 906 |
-| … with rotation (root and slot B) | heartbeat (slot B) 256 908 / 258 108; key change (root and slot B) 259 660 / 260 860 | heartbeat 320 337 / 321 537; key change 323 149 / 324 349 |
+| … with heartbeat (slot B) | 256 928 / 258 128 | 320 357 / 321 557 |
+| … with key change (root and slot B) | 259 680 / 260 880 | 323 169 / 324 369 |
+| … with a cached heartbeat (slot B) | 65 756 | 145 800 |
 | … each extra certificate | 221 999 / 223 199 (16 = 3 583 256 / 3 602 456) | 285 735 / 286 935 (16 = 4 602 731 / 4 621 931, below the EIP-7825 cap of 2^24) |
-| `finalizeFromCheckpoint` / `voidExpiredFromCheckpoint` / `applyControlFromCheckpoint` | 71 400–148 843 / 58 374–118 642 / 51 196–94 377 | same |
-| `finalizeFromTaira` inline | 288 866–356 192 / 290 066–357 392; cheap path 92 578 | 352 284–419 646 / 353 484–420 846; cheap path 155 110 |
-| `applyControl` inline | 267 508 / 268 708 | 330 986 / 332 186 |
-| `voidFrozen`, 256 nonces | 450 206 in one bitmap word, 472 836 across two (1 nonce: 54 458; ≈ 1.55k per further nonce) | same |
-| `transferToTaira` | 51 558–75 829 | same |
+| `finalizeFromCheckpoint` / `voidExpiredFromCheckpoint` / `applyControlFromCheckpoint` | 71 421–148 888 / 58 395–118 687 / 51 217–94 410 | same |
+| `finalizeFromTaira` inline | 288 863–356 153 / 290 063–357 353, cheap path 92 587 | 352 317–419 679 / 353 517–420 879, cheap path 155 110 |
+| `applyControl` inline | 267 553 / 268 753 | 330 995 / 332 195 |
+| `voidFrozen`, 256 nonces | 450 227 in one bitmap word, 472 857 across two (54 479 for 1 nonce, ≈ 1.55k per further nonce) | same |
+| `transferToTaira` | 51 520–75 791 | same |
 
-- The ranges are the measured cases of each row. `*FromCheckpoint`: the low
-  end is a 1-leaf block, and the high end a 512-leaf block proved through a
-  32-sibling history path; for a finalization the low end also has an
-  existing balance and a used bitmap word (139 788 as the destination's first
-  operation, which also initializes the balance, the bitmap word and slot C).
-  `finalizeFromTaira` inline: an existing balance and a used bitmap word, up to
-  the first operation. `transferToTaira`: a later burn with a 34-byte
-  recipient (68 646 for a sender's first burn), up to a 1 024-byte recipient.
-- An inline `voidExpired` costs 274 694 / 275 894 at `n = 4` and 338 172 /
-  339 372 at `n = 31`. Sixteen key-changing rotations in one call cost
-  3 641 232 / 3 660 432 at `n = 4` and 4 660 695 / 4 679 895 at `n = 31`.
-  Deployment through `SCCP_EVM_DEPLOYER` costs 3 811 293.
+- The `*FromCheckpoint` range runs from a 1-leaf block to a 512-leaf block
+  proved through a 32-sibling history path. The low end for finalization
+  assumes an existing balance and a used bitmap word. The first operation
+  costs 139 773 because it also initializes the balance, bitmap word and
+  slot C. Inline `finalizeFromTaira` ranges from an existing balance and a
+  used bitmap word up to the first operation. The `transferToTaira` range
+  runs from a later burn with a 34-byte recipient (68 608 for a sender's
+  first burn) to a 1 024-byte recipient.
+- An inline `voidExpired` costs 274 739 / 275 939 at `n = 4` and 338 205 /
+  339 405 at `n = 31`. Sixteen key-changing rotations in one call cost
+  3 641 552 / 3 660 752 at `n = 4` and 4 661 015 / 4 680 215 at `n = 31`.
+  Deployment through `SCCP_EVM_DEPLOYER` costs 3 826 018.
 - One checkpoint serves every proof at or below its height while the
   destination is `Live` and the checkpoint is usable (§5.1.3, U1 and U2).
   After a rotation, the handoff that installed the current generation serves
   the proofs of every earlier height.
-- Upkeep is one rotation per heartbeat (default once a day, 256 908 / 258 108
+- Upkeep is one rotation per heartbeat (default once a day, 256 928 / 258 128
   gas at `n = 4`) plus one per key-set change (at most 24 a day with the
-  defaults; at most 48 rotations a day at the 1 h minima, §4.2.2).
+  defaults, at most 48 rotations a day at the 1 h minima, §4.2.2).
 - `SccpCertificate` costs 7 388 gas on every full-path verification (LOG3 with
-  736 bytes of ABI data at every `n`); the cheap path emits nothing.
+  736 bytes of ABI data at every `n`). The cheap path skips this event. A
+  cached handoff emits the checkpoint and rotation pair upon installation.
 - `voidFrozen` costs more per nonce than a bitmap update alone because every
   nonce emits its own `SccpVoided(0, nonce)`.
 - Under the scheduled Glamsterdam repricing (EIP-7976: a 64 gas per calldata
@@ -5224,6 +5237,12 @@ used by the current-price required-value calculation. Recovery transitions
 have an 80,000-gas bound, including the 63-fork dictionary path; deployment admission for 16 buckets has an 800,000-gas
 bound. Certificate-step bounds are 250,000/550,000/535,000/260,000 for
 checkpoint/finalize/void/control. These are compute bounds, not fixed TON fees.
+
+For committees of 4 / 7 / 31, a signed heartbeat costs
+98,965 / 106,069 / 163,045 gas and a signed key change costs
+105,408 / 116,902 / 203,718. In the 10,000-rotation run with four keys,
+a cached heartbeat costs 25,282 and a cached key change costs 31,725.
+Both include the checkpoint and rotation messages.
 
 The minter graph includes 31 keys, all three checkpoint slots, full-width
 scalars, 512 distinct operation rows and immutable tails; destination fixtures
@@ -6492,10 +6511,14 @@ nearest non-violating neighbour (V1's neighbour is the same `X` with a
 different `result_body`, which records nothing and does not latch); expiry,
 then refusal of `submitCheckpoints`, then `voidFrozen`; a latch inside a batch;
 an inline V3 giving `LatchRequired`, then `submitCheckpoints` latching; a
-future-dated rotation `X` (`t_eff` caps the start at `now_ms`); TON checkpoint
-eviction ordering; a rotation `X` with a sub-second timestamp, whose
-sub-second `untilMs` is probed at the whole seconds on both sides; the cheap
-path on both flavours: a certificate of a stored `X` under a signature that
+future-dated rotation `X` (`t_eff` caps the start at `now_ms`).
+In `v3_neighbour_rotation_at_high`, installing the inline handoff at
+`cur.high` must repeat its checkpoint immediately before the rotation
+without publishing a second certificate. Check this pair on both flavours.
+Also cover TON checkpoint eviction ordering and a rotation `X` with a
+sub-second timestamp. Probe its `untilMs` at the whole seconds on both
+sides. Exercise the cheap path on both flavours with a non-rotating
+replay. A certificate of a stored `X` under a signature that
 does not verify is not refused with `BadSignature` (its signature is not
 checked and nothing is published; the call answers `NothingToDo` because it
 changes nothing), and the same `X` under the identity signature is refused

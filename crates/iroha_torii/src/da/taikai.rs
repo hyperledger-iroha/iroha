@@ -50,8 +50,6 @@ pub(crate) const TAIKAI_ANCHOR_READY_PREFIX: &str = "taikai-ready-";
 pub(crate) const TAIKAI_ANCHOR_READY_SUFFIX: &str = ".ok";
 pub(crate) const TAIKAI_TRM_LINEAGE_PREFIX: &str = "taikai-trm-state-";
 pub(crate) const TAIKAI_TRM_LINEAGE_SUFFIX: &str = ".json";
-pub(crate) const TAIKAI_TRM_PENDING_PREFIX: &str = "taikai-trm-pending-";
-pub(crate) const TAIKAI_TRM_PENDING_SUFFIX: &str = ".json";
 pub(crate) const TAIKAI_TRM_LOCK_PREFIX: &str = "taikai-trm-lock-";
 pub(crate) const TAIKAI_TRM_LOCK_SUFFIX: &str = ".lock";
 pub(crate) const TAIKAI_LINEAGE_HINT_PREFIX: &str = "taikai-lineage";
@@ -144,9 +142,7 @@ pub(crate) mod taikai_ingest {
         alias_name: String,
         _lock: TrmAliasLock,
         record_path: PathBuf,
-        pending_path: PathBuf,
         previous: Option<TrmLineageRecord>,
-        pending: Option<TrmLineageRecord>,
     }
     impl TrmLineageGuard {
         /// A committed routing window is a permanent replay boundary, including for
@@ -180,7 +176,6 @@ pub(crate) mod taikai_ingest {
             let alias_slug = alias_slug(&alias.namespace, &alias.name);
             let lock = TrmAliasLock::acquire(&base_dir, &alias_slug)?;
             let record_path = lineage_record_path(&base_dir, &alias_slug);
-            let pending_path = pending_lineage_record_path(&base_dir, &alias_slug);
             let previous = read_lineage_record(&record_path).map_err(|err| {
                 internal_error(format!(
                     "failed to read Taikai routing manifest lineage `{}`: {err}",
@@ -196,36 +191,13 @@ pub(crate) mod taikai_ingest {
                         ))
                     })?;
             }
-            let pending = read_lineage_record(&pending_path).map_err(|err| {
-                internal_error(format!(
-                    "failed to read pending Taikai routing manifest lineage `{}`: {err}",
-                    pending_path.display()
-                ))
-            })?;
-            if let Some(pending) = &pending {
-                validate_lineage_alias(pending, &alias.namespace, &alias.name, &pending_path)
-                    .map_err(|err| {
-                        internal_error(format!(
-                            "failed to validate pending Taikai routing manifest lineage `{}`: {err}",
-                            pending_path.display()
-                        ))
-                    })?;
-                if pending.artifact_base_id.is_none() {
-                    return Err(internal_error(format!(
-                        "pending Taikai routing manifest lineage `{}` is missing artifact provenance",
-                        pending_path.display()
-                    )));
-                }
-            }
             Ok(Some(Self {
                 manifest_store_dir: spool_dir.to_path_buf(),
                 alias_namespace: alias.namespace.clone(),
                 alias_name: alias.name.clone(),
                 _lock: lock,
                 record_path,
-                pending_path,
                 previous,
-                pending,
             }))
         }
         pub fn validate(
@@ -233,12 +205,6 @@ pub(crate) mod taikai_ingest {
             manifest: &TaikaiRoutingManifestV1,
             manifest_digest_hex: &str,
         ) -> Result<(), (StatusCode, String)> {
-            if self.pending.is_some() {
-                return Err(internal_error(format!(
-                    "pending routing manifest lineage for alias {}.{} must be reconciled against the durable receipt log before validation",
-                    self.alias_name, self.alias_namespace
-                )));
-            }
             if let Some(previous) = &self.previous {
                 if previous.manifest_digest_hex == manifest_digest_hex {
                     return Err(bad_request(
@@ -341,120 +307,6 @@ pub(crate) mod taikai_ingest {
             self.validate(manifest, manifest_digest_hex)?;
             Ok(TrmLineageValidation::Fresh)
         }
-        /// Reconcile an interrupted two-phase lineage update against the
-        /// cryptographically verified durable receipt log.
-        ///
-        /// A pending record without its exact receipt is discarded. A pending
-        /// record with that receipt is promoted after its staged TRM bytes are
-        /// re-read and matched to the recorded digest. This makes the receipt,
-        /// rather than an earlier artifact write, the lineage commit point.
-        pub fn recover_pending(
-            &mut self,
-            receipt_log: &DaReceiptLog,
-        ) -> Result<(), (StatusCode, String)> {
-            let Some(pending) = self.pending.clone() else {
-                return Ok(());
-            };
-            if self.previous.as_ref() == Some(&pending) {
-                self.remove_pending_record()?;
-                return Ok(());
-            }
-            validate_lineage_successor(self.previous.as_ref(), &pending).map_err(|err| {
-                internal_error(format!(
-                    "failed to validate pending Taikai routing manifest lineage `{}`: {err}",
-                    self.pending_path.display()
-                ))
-            })?;
-            let artifact_base_id = pending.artifact_base_id.as_deref().ok_or_else(|| {
-                internal_error(
-                    "pending Taikai routing manifest lineage is missing artifact provenance"
-                        .to_owned(),
-                )
-            })?;
-            let coordinates = parse_taikai_artifact_base_id(artifact_base_id).map_err(|err| {
-                internal_error(format!(
-                    "failed to parse pending Taikai routing manifest artifact identity: {err}"
-                ))
-            })?;
-            if coordinates.storage_ticket.as_bytes() != coordinates.fingerprint.as_bytes() {
-                return Err(internal_error(
-                    "pending Taikai routing manifest artifact identity does not bind the storage ticket to its replay fingerprint"
-                        .to_owned(),
-                ));
-            }
-            let receipt = receipt_log
-                .receipt_for_duplicate(
-                    LaneEpoch::new(coordinates.lane_id, coordinates.epoch),
-                    coordinates.sequence,
-                    coordinates.fingerprint,
-                )
-                .map_err(|err| {
-                    internal_error(format!(
-                        "failed to verify the receipt for pending Taikai routing manifest lineage: {err}"
-                    ))
-                })?;
-            let Some((_, receipt)) = receipt else {
-                self.remove_pending_record()?;
-                return Ok(());
-            };
-            if receipt.storage_ticket != coordinates.storage_ticket {
-                return Err(internal_error(
-                    "pending Taikai routing manifest lineage does not match the durable receipt storage ticket"
-                        .to_owned(),
-                ));
-            }
-            validate_pending_trm_artifact(&self.manifest_store_dir, &pending).map_err(|err| {
-                internal_error(format!(
-                    "failed to verify the TRM for pending Taikai routing manifest lineage: {err}"
-                ))
-            })?;
-            write_lineage_record(&self.record_path, &pending).map_err(|err| {
-                internal_error(format!(
-                    "failed to promote Taikai routing manifest lineage `{}`: {err}",
-                    self.record_path.display()
-                ))
-            })?;
-            self.previous = Some(pending);
-            self.remove_pending_record()?;
-            Ok(())
-        }
-        /// Stage an alias-lineage advance before the exact durable receipt is
-        /// appended. The staged record is not authoritative until
-        /// [`Self::recover_pending`] verifies that receipt.
-        #[allow(clippy::too_many_arguments)]
-        pub fn stage_ingest(
-            &mut self,
-            window: TaikaiSegmentWindow,
-            manifest_digest_hex: &str,
-            lane_id: LaneId,
-            epoch: u64,
-            sequence: u64,
-            storage_ticket: &StorageTicketId,
-            fingerprint: &ReplayFingerprint,
-        ) -> Result<(), (StatusCode, String)> {
-            if self.pending.is_some() {
-                return Err(internal_error(format!(
-                    "pending routing manifest lineage for alias {}.{} was not reconciled before staging",
-                    self.alias_name, self.alias_namespace
-                )));
-            }
-            let artifact_base_id =
-                taikai_artifact_base_id(lane_id, epoch, sequence, storage_ticket, fingerprint);
-            let record = self.build_record(window, manifest_digest_hex, Some(artifact_base_id))?;
-            validate_lineage_successor(self.previous.as_ref(), &record).map_err(|err| {
-                internal_error(format!(
-                    "failed to validate staged Taikai routing manifest lineage: {err}"
-                ))
-            })?;
-            write_lineage_record(&self.pending_path, &record).map_err(|err| {
-                internal_error(format!(
-                    "failed to stage Taikai routing manifest lineage `{}`: {err}",
-                    self.pending_path.display()
-                ))
-            })?;
-            self.pending = Some(record);
-            Ok(())
-        }
         pub fn persist_lineage_hint(
             &self,
             lane_id: LaneId,
@@ -501,11 +353,8 @@ pub(crate) mod taikai_ingest {
         ) -> Result<(), (StatusCode, String)> {
             self.commit_record(window, manifest_digest_hex, None)
         }
-        /// Commit test-fixture lineage with deterministic artifact identity.
-        ///
-        /// Production ingest uses [`Self::stage_ingest`] followed by
-        /// [`Self::recover_pending`] at the durable receipt boundary.
-        #[cfg(test)]
+        /// Atomically advance the stream floor after persisting the signed
+        /// pin and its slot. The same pin journal covers interrupted rotation.
         #[allow(clippy::too_many_arguments)]
         pub fn commit_ingest(
             &mut self,
@@ -521,7 +370,6 @@ pub(crate) mod taikai_ingest {
                 taikai_artifact_base_id(lane_id, epoch, sequence, storage_ticket, fingerprint);
             self.commit_record(window, manifest_digest_hex, Some(artifact_base_id))
         }
-        #[cfg(test)]
         fn commit_record(
             &mut self,
             window: TaikaiSegmentWindow,
@@ -569,19 +417,9 @@ pub(crate) mod taikai_ingest {
                 updated_unix: current_unix_seconds(),
             })
         }
-        fn remove_pending_record(&mut self) -> Result<(), (StatusCode, String)> {
-            remove_lineage_record(&self.pending_path).map_err(|err| {
-                internal_error(format!(
-                    "failed to remove pending Taikai routing manifest lineage `{}`: {err}",
-                    self.pending_path.display()
-                ))
-            })?;
-            self.pending = None;
-            Ok(())
-        }
     }
-    /// Recover every interrupted alias-lineage transaction before an anchor
-    /// worker can observe a receipt-backed envelope.
+    /// Recover interrupted pin publications and lineage updates before
+    /// starting the anchor worker.
     pub fn recover_pending_lineages(
         spool_dir: &Path,
         receipt_log: &DaReceiptLog,
@@ -589,65 +427,8 @@ pub(crate) mod taikai_ingest {
         if spool_dir.as_os_str().is_empty() {
             return Ok(());
         }
-        let base_dir = spool_dir.join(TAIKAI_SPOOL_SUBDIR);
-        let entries = match fs::read_dir(&base_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(internal_error(format!(
-                    "failed to scan pending Taikai routing manifest lineages in `{}`: {err}",
-                    base_dir.display()
-                )));
-            }
-        };
-        for entry in entries {
-            let entry = entry.map_err(|err| {
-                internal_error(format!(
-                    "failed to enumerate pending Taikai routing manifest lineages in `{}`: {err}",
-                    base_dir.display()
-                ))
-            })?;
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-                continue;
-            };
-            if !name.starts_with(TAIKAI_TRM_PENDING_PREFIX)
-                || !name.ends_with(TAIKAI_TRM_PENDING_SUFFIX)
-            {
-                continue;
-            }
-            let pending = read_lineage_record(&path)
-                .map_err(|err| {
-                    internal_error(format!(
-                        "failed to read pending Taikai routing manifest lineage `{}`: {err}",
-                        path.display()
-                    ))
-                })?
-                .ok_or_else(|| {
-                    internal_error(format!(
-                        "pending Taikai routing manifest lineage disappeared during recovery: {}",
-                        path.display()
-                    ))
-                })?;
-            let alias = TaikaiAliasBinding {
-                name: pending.alias_name.clone(),
-                namespace: pending.alias_namespace.clone(),
-                proof: Vec::new(),
-            };
-            let expected_path =
-                pending_lineage_record_path(&base_dir, &alias_slug(&alias.namespace, &alias.name));
-            if path != expected_path {
-                return Err(internal_error(format!(
-                    "pending Taikai routing manifest lineage filename does not match its alias: {}",
-                    path.display()
-                )));
-            }
-            let mut guard = TrmLineageGuard::new(spool_dir, &alias)?.ok_or_else(|| {
-                internal_error("Taikai lineage recovery requires durable storage".to_owned())
-            })?;
-            guard.recover_pending(receipt_log)?;
-        }
-        Ok(())
+        pin::recover_all(spool_dir, receipt_log)
+            .map_err(|err| internal_error(format!("failed to recover Taikai pin: {err}")))
     }
     struct TrmAliasLock {
         _file: fs::File,
@@ -792,11 +573,6 @@ pub(crate) mod taikai_ingest {
     fn lineage_record_path(base_dir: &Path, slug: &str) -> PathBuf {
         base_dir.join(format!(
             "{TAIKAI_TRM_LINEAGE_PREFIX}{slug}{TAIKAI_TRM_LINEAGE_SUFFIX}"
-        ))
-    }
-    fn pending_lineage_record_path(base_dir: &Path, slug: &str) -> PathBuf {
-        base_dir.join(format!(
-            "{TAIKAI_TRM_PENDING_PREFIX}{slug}{TAIKAI_TRM_PENDING_SUFFIX}"
         ))
     }
     fn current_unix_seconds() -> u64 {
@@ -1120,29 +896,6 @@ pub(crate) mod taikai_ingest {
         }
         Ok(())
     }
-    fn remove_lineage_record(path: &Path) -> io::Result<()> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!(
-                        "Taikai routing manifest lineage record is not a regular file: {}",
-                        path.display()
-                    ),
-                ));
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err),
-        }
-        fs::remove_file(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            sync_dir(parent)?;
-        }
-        Ok(())
-    }
     fn validate_lineage_alias(
         record: &TrmLineageRecord,
         expected_namespace: &str,
@@ -1242,12 +995,12 @@ pub(crate) mod taikai_ingest {
         if let Some(previous) = previous {
             if previous.manifest_digest_hex == candidate.manifest_digest_hex {
                 return Err(invalid_lineage_record(
-                    "pending Taikai routing manifest repeats the committed manifest digest",
+                    "Taikai routing manifest repeats the committed manifest digest",
                 ));
             }
             if candidate.window_start_sequence <= previous.window_end_sequence {
                 return Err(invalid_lineage_record(
-                    "pending Taikai routing manifest overlaps the committed segment window",
+                    "Taikai routing manifest overlaps the committed segment window",
                 ));
             }
             let expected_start = previous.window_end_sequence.checked_add(1).ok_or_else(|| {
@@ -1257,7 +1010,7 @@ pub(crate) mod taikai_ingest {
             })?;
             if candidate.window_start_sequence != expected_start {
                 return Err(invalid_lineage_record(format!(
-                    "pending Taikai routing manifest starts at sequence {}; expected contiguous successor {expected_start}",
+                    "Taikai routing manifest starts at sequence {}; expected contiguous successor {expected_start}",
                     candidate.window_start_sequence
                 )));
             }
@@ -1265,33 +1018,6 @@ pub(crate) mod taikai_ingest {
             return Err(invalid_lineage_record(
                 "initial Taikai routing manifest lineage must start at sequence 0",
             ));
-        }
-        Ok(())
-    }
-    fn validate_pending_trm_artifact(
-        manifest_store_dir: &Path,
-        pending: &TrmLineageRecord,
-    ) -> io::Result<()> {
-        let artifact_base_id = pending.artifact_base_id.as_deref().ok_or_else(|| {
-            invalid_lineage_record(
-                "pending Taikai routing manifest lineage is missing artifact provenance",
-            )
-        })?;
-        validate_taikai_artifact_base_id(artifact_base_id)?;
-        let path = manifest_store_dir
-            .join(TAIKAI_SPOOL_SUBDIR)
-            .join(format!("taikai-trm-{artifact_base_id}.norito"));
-        let bytes = read_regular_taikai_file_bounded(
-            &path,
-            "pending Taikai routing manifest",
-            TAIKAI_ANCHOR_TRM_MAX_BYTES,
-        )?;
-        let observed = hex::encode(blake3_hash(&bytes).as_bytes());
-        if observed != pending.manifest_digest_hex {
-            return Err(invalid_lineage_record(format!(
-                "pending Taikai routing manifest digest mismatch at {}",
-                path.display()
-            )));
         }
         Ok(())
     }
@@ -1541,172 +1267,8 @@ pub(crate) mod taikai_ingest {
             .map_err(|err| (StatusCode::CONFLICT, err.to_string()))
     }
 
-    /// Install coverage only after the producer has signed the operator's pin scope.
-    /// A completed anchor may already have retired its input artifacts on exact replay.
-    pub(crate) fn publish_segment(
-        spool_dir: &Path,
-        scope: &DaPinScopeV1,
-        metadata: &ExtraMetadata,
-        receipt_log: &DaReceiptLog,
-        telemetry: &MaybeTelemetry,
-        cluster_label: &str,
-    ) -> io::Result<()> {
-        let invalid = |(_, msg): (StatusCode, String)| io::Error::new(ErrorKind::InvalidData, msg);
-        let submitted = metadata
-            .items
-            .iter()
-            .find(|entry| entry.key == META_TAIKAI_SSM)
-            .ok_or_else(|| {
-                io::Error::new(ErrorKind::InvalidData, "missing Taikai signing manifest")
-            })?;
-        let checkpoint = metadata
-            .items
-            .iter()
-            .find(|entry| entry.key == META_TAIKAI_TRM);
-        let (lane_id, epoch, sequence) = (scope.lane_id, scope.epoch, scope.sequence);
-        let storage_ticket = &scope.storage_ticket;
-        let fingerprint = &ReplayFingerprint::from(*storage_ticket.as_bytes());
-        let base_id =
-            taikai_artifact_base_id(lane_id, epoch, sequence, storage_ticket, fingerprint);
-        let dir = spool_dir.join(TAIKAI_SPOOL_SUBDIR);
-        validate_taikai_spool_dir_no_follow(&dir)?;
-        let publication = window::Publication::new(
-            spool_dir,
-            scope,
-            &submitted.value,
-            checkpoint.map(|entry| entry.value.as_slice()),
-        )?;
-        let confirmed = publication.confirmed()?;
-        let envelope_bytes = match read_regular_taikai_file_bounded(
-            &dir.join(format!("taikai-envelope-{base_id}.norito")),
-            "Taikai envelope",
-            TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES,
-        ) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound && confirmed => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let envelope: TaikaiSegmentEnvelopeV1 = decode_from_bytes(&envelope_bytes)
-            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
-        let ssm = read_regular_taikai_file_bounded(
-            &dir.join(format!("taikai-ssm-{base_id}.norito")),
-            "Taikai signing manifest",
-            TAIKAI_ANCHOR_SSM_MAX_BYTES,
-        )?;
-        let authenticated = validate_taikai_ssm(
-            &ssm,
-            (
-                &envelope.ingest.manifest_hash,
-                &envelope.ingest.car.car_digest,
-            ),
-            &envelope_bytes,
-            envelope.segment_sequence,
-        )
-        .map_err(|(_, msg)| io::Error::new(ErrorKind::InvalidData, msg))?;
-        if ssm != submitted.value
-            || authenticated.publisher_account != scope.owner
-            || scope.manifest_hash.as_bytes() != envelope.ingest.manifest_hash.as_bytes()
-            || &envelope.ingest.storage_ticket != storage_ticket
-        {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "spooled Taikai envelope differs from the paid pin scope",
-            ));
-        }
-        if let Some(trm) = checkpoint {
-            validate_existing_trm_retry_artifact(
-                spool_dir,
-                lane_id,
-                epoch,
-                sequence,
-                storage_ticket,
-                fingerprint,
-                &trm.value,
-            )?;
-        }
-        if confirmed {
-            // A crash can leave the pin confirmed but the delivery marker absent.
-            // Never recreate a retired slot or advance the lineage on this path.
-            return persist_anchor_ready(
-                spool_dir,
-                lane_id,
-                epoch,
-                sequence,
-                storage_ticket,
-                fingerprint,
-                checkpoint.is_some(),
-            )
-            .map(drop);
-        }
-        let mut guard = TrmLineageGuard::new(spool_dir, &authenticated.alias_binding)
-            .map_err(invalid)?
-            .ok_or_else(|| {
-                io::Error::new(ErrorKind::InvalidData, "missing durable Taikai spool")
-            })?;
-        guard.recover_pending(receipt_log).map_err(invalid)?;
-        if let Some(trm) = checkpoint {
-            let routing: TaikaiRoutingManifestV1 = decode_from_bytes(&trm.value)
-                .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
-            if routing.alias_binding != authenticated.alias_binding {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "routing checkpoint belongs to a different stream",
-                ));
-            }
-            let digest = hex::encode(blake3_hash(&trm.value).as_bytes());
-            let validation = guard
-                .validate_ingest_retry(
-                    &routing,
-                    &digest,
-                    lane_id,
-                    epoch,
-                    sequence,
-                    storage_ticket,
-                    fingerprint,
-                    &trm.value,
-                )
-                .map_err(invalid)?;
-            // A competing fragment may have won the slot after the initial
-            // preflight. Freeze and check all coverage before staging lineage.
-            window::validate_window(spool_dir, &routing, &envelope)?;
-            window::store_segment(spool_dir, &authenticated.alias_binding, &envelope)?;
-            if validation.records_alias_rotation() {
-                guard
-                    .persist_lineage_hint(lane_id, epoch, sequence, storage_ticket, fingerprint)
-                    .map_err(invalid)?;
-                guard
-                    .stage_ingest(
-                        routing.segment_window,
-                        &digest,
-                        lane_id,
-                        epoch,
-                        sequence,
-                        storage_ticket,
-                        fingerprint,
-                    )
-                    .map_err(invalid)?;
-                guard.recover_pending(receipt_log).map_err(invalid)?;
-                record_taikai_alias_rotation_event(telemetry, cluster_label, &routing, &digest);
-            }
-        } else {
-            TrmLineageGuard::require_open_sequence(
-                guard.previous.as_ref(),
-                envelope.segment_sequence,
-            )?;
-            window::store_segment(spool_dir, &authenticated.alias_binding, &envelope)?;
-        }
-        publication.commit()?;
-        persist_anchor_ready(
-            spool_dir,
-            lane_id,
-            epoch,
-            sequence,
-            storage_ticket,
-            fingerprint,
-            checkpoint.is_some(),
-        )?;
-        Ok(())
-    }
+    mod pin;
+    pub(crate) use pin::{publish_segment, recover_pin};
 
     pub(crate) fn persist_anchor_ready(
         spool_dir: &Path,
@@ -3237,6 +2799,8 @@ pub(crate) mod taikai_ingest {
             "Taikai signing manifest",
             TAIKAI_ANCHOR_SSM_MAX_BYTES,
         )?;
+        pin::require_anchorable(spool_dir, &base_id, &envelope_bytes, &ssm_bytes)
+            .map_err(|err| format!("cannot anchor Taikai segment `{base_id}`: {err}"))?;
         let ssm_b64 = BASE64.encode(ssm_bytes);
         let trm_name = format!("taikai-trm-{base_id}.norito");
         let trm_path = spool_dir.join(&trm_name);

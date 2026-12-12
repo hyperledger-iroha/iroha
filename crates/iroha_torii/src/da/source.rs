@@ -159,6 +159,22 @@ pub(super) fn verify_completion(
     expected: &[u8; 32],
     assigned: u64,
 ) -> io::Result<VerifiedSource> {
+    verify_retained(spool, manifest, expected, assigned)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DA source retention has expired",
+        )
+    })
+}
+
+/// Return `None` only for a deadline already retired by the durable quota
+/// journal. Missing, incomplete or corrupt live custody remains an error.
+pub(super) fn verify_retained(
+    spool: &Path,
+    manifest: &DaManifestV1,
+    expected: &[u8; 32],
+    assigned: u64,
+) -> io::Result<Option<VerifiedSource>> {
     use super::rs16::{
         MAX_CANONICAL_PAYLOAD_BYTES, MAX_CHUNK_SIZE_BYTES, MAX_ERASURE_GENERATED_BYTES,
     };
@@ -168,7 +184,9 @@ pub(super) fn verify_completion(
     {
         return Err(invalid_source("invalid DA source inventory bounds"));
     }
-    let lease = quota::verify_lease(spool, manifest, expected, assigned)?;
+    let Some(lease) = quota::verify_lease(spool, manifest, expected, assigned)? else {
+        return Ok(None);
+    };
     let name = hex::encode(manifest.storage_ticket.as_bytes());
     let source = OwnerDirectory::open(spool)?
         .open_child("artifacts")?
@@ -260,5 +278,5 @@ pub(super) fn verify_completion(
         }
     }
     verified.revalidate()?;
-    Ok(verified)
+    Ok(Some(verified))
 }

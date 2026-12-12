@@ -1272,6 +1272,22 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
     .expect("exact producer scope finalizes");
     assert!(finalized);
     assert!(finalized_artifacts.pin_intent.is_some());
+    // Paid publication must re-check the closed window under the stream
+    // lock before making even a fully signed intent durable.
+    assert_eq!(
+        persistence::load_da_pin_intent(
+            temp_dir.path(),
+            request.lane_id,
+            request.epoch,
+            sequence,
+            &manifest.storage_ticket,
+            &manifest.fingerprint,
+            &commitment_digest,
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::NotFound
+    );
     let mut media_metadata = taikai_metadata();
     media_metadata.items.push(MetadataEntry::new(
         taikai::META_TAIKAI_SSM,
@@ -1282,11 +1298,13 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
     let log = open_receipt_log(temp_dir.path(), &cursor_store, &operator).unwrap();
     taikai_ingest::publish_segment(
         temp_dir.path(),
-        &scope,
+        iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
+        ),
+        finalized_artifacts.pin_intent.as_ref().unwrap(),
+        &commitment_digest,
         &media_metadata,
-        &log,
-        &crate::routing::MaybeTelemetry::disabled(),
-        "test",
+        (&crate::routing::MaybeTelemetry::disabled(), "test"),
     )
     .unwrap();
     assert!(taikai_ready_path(temp_dir.path(), &request, &manifest).exists());
@@ -1468,6 +1486,222 @@ fn persist_completed_duplicate_fixture(
     log
 }
 
+#[test]
+fn taikai_pin_recovery_requires_the_exact_signed_intent_and_spooled_media() {
+    use iroha_data_model::taikai::TaikaiStreamBindingV1;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let stream = TaikaiStreamBindingV1::new(iroha_crypto::HashOf::from_untyped_unchecked(
+        Hash::new(b"paid opening"),
+    ));
+    let publisher = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
+    let operator = checked_fixture_ed25519_keypair(0x6a);
+    let mut request = sample_request();
+    request.owner = AccountId::new(publisher.public_key().clone());
+    request.epoch = stream.epoch();
+    request.sequence = 0;
+    request.metadata = taikai_metadata();
+    request.metadata.items.push(MetadataEntry::new(
+        "taikai.stream_transaction",
+        stream.transaction_hash.to_string().into_bytes(),
+        MetadataVisibility::Public,
+    ));
+    let mut metadata = request.metadata.clone();
+    taikai::apply_taikai_ingest_tags(
+        &mut metadata,
+        None,
+        &request.retention_policy,
+        request.total_size,
+    );
+    let store = build_chunk_store(&request, &request.payload);
+    let queued = 1_701_000_999;
+    let manifest = resolve_manifest(
+        &request,
+        &store,
+        &request.payload,
+        &metadata,
+        &request.retention_policy,
+        queued,
+        &DaRentPolicyV1::default(),
+    )
+    .unwrap();
+    let media = taikai_ingest::build_envelope(&manifest, &store, &request.payload, None).unwrap();
+    let body = TaikaiSegmentSigningBodyV1::new(
+        BlobDigest::from_hash(blake3_hash(&media.envelope_bytes)),
+        manifest.manifest_hash,
+        media.car_digest,
+        media.envelope.segment_sequence,
+        request.owner.clone(),
+        publisher.public_key().clone(),
+        queued * 1000,
+        stream,
+    );
+    let signature = checked_taikai_segment_signature(publisher.private_key(), &body);
+    let ssm = to_bytes(&TaikaiSegmentSigningManifestV1::new(body, signature)).unwrap();
+    request.norito_manifest = Some(manifest.encoded.clone());
+    request.metadata.items.push(MetadataEntry::new(
+        taikai::META_TAIKAI_SSM,
+        ssm.clone(),
+        MetadataVisibility::Public,
+    ));
+    resign_sample_request(&mut request);
+    let assignment = persistence::DaIngestServerAssignmentV1::try_new(
+        &request,
+        queued,
+        request.metadata.clone(),
+        DaProofScheme::SorafsPorBlake3,
+        (request.retention_policy.clone(), false),
+        manifest.encoded.clone(),
+        &operator,
+    )
+    .unwrap();
+    persistence::load_or_create_da_ingest_server_assignment(
+        root,
+        &request,
+        operator.public_key(),
+        &assignment,
+    )
+    .unwrap();
+    let log = persist_completed_duplicate_fixture(root, &request, &manifest);
+    taikai_ingest::persist_envelope(
+        root,
+        request.lane_id,
+        request.epoch,
+        0,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+        &media.envelope_bytes,
+    )
+    .unwrap();
+    let ssm_path = taikai_ingest::persist_ssm(
+        root,
+        request.lane_id,
+        request.epoch,
+        0,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+        &ssm,
+    )
+    .unwrap()
+    .unwrap();
+    let spool = root.join(TAIKAI_SPOOL_SUBDIR);
+    let ticket = hex::encode(manifest.storage_ticket.as_bytes());
+    let base = format!(
+        "{:08x}-{:016x}-{:016x}-{ticket}-{ticket}",
+        request.lane_id.as_u32(),
+        request.epoch,
+        0
+    );
+    let intent = root.join(format!("da-pin-intent-{base}.norito"));
+    let witness = fs::read(&intent).unwrap();
+    let pending = iroha_fs::PrivateDirectory::open_or_create(spool.join("pending-pins")).unwrap();
+    let name = stream.alias_binding().name;
+    let stage = || {
+        pending
+            .write_atomic(&name, base.as_bytes(), iroha_fs::PublishMode::CreateNew)
+            .unwrap()
+    };
+    let ready = taikai_ready_path(root, &request, &manifest);
+    let marker = root.join("taikai-published").join(ticket);
+    let recover = || taikai_ingest::recover_pending_lineages(root, &log);
+
+    // The replay epoch only identifies a prefix of the paid transaction.
+    let mut other_hash = *stream.transaction_hash.as_ref();
+    other_hash[12] ^= 1;
+    let other = TaikaiStreamBindingV1::new(iroha_crypto::HashOf::from_untyped_unchecked(
+        Hash::prehashed(other_hash),
+    ));
+    assert_eq!(other.epoch(), stream.epoch());
+    let other_name = other.alias_binding().name;
+    pending
+        .write_atomic(
+            &other_name,
+            base.as_bytes(),
+            iroha_fs::PublishMode::CreateNew,
+        )
+        .unwrap();
+    let error = taikai_ingest::recover_pin(root, other, &log).unwrap_err();
+    assert!(error.to_string().contains("different Taikai stream"));
+    assert!(!ready.exists() && !marker.exists());
+    pending.remove_private(&other_name).unwrap();
+
+    // A receipt alone, even with the operator-signed assignment and every
+    // proposed media artifact, cannot turn a prepare into an approved pin.
+    fs::remove_file(&intent).unwrap();
+    stage();
+    recover().unwrap();
+    assert!(!ready.exists() && !marker.exists());
+    assert!(pending.entries(1).unwrap().is_empty());
+
+    // Invalid bytes must leave the work recoverable and the anchor gated.
+    stage();
+    fs::write(&intent, b"invalid").unwrap();
+    assert!(recover().is_err());
+    fs::write(&intent, witness).unwrap();
+    fs::write(&ssm_path, b"substituted").unwrap();
+    assert!(recover().is_err());
+    assert!(!ready.exists() && !marker.exists());
+    assert_eq!(
+        pending.read(&name, 256).unwrap().as_slice(),
+        base.as_bytes()
+    );
+    fs::write(&ssm_path, ssm).unwrap();
+    recover().unwrap();
+    let confirmed = fs::read(&marker).unwrap();
+    assert_eq!(confirmed.len(), 32);
+    assert_eq!(fs::read(&ready).unwrap(), b"fragment-v1\n");
+    assert!(pending.entries(1).unwrap().is_empty());
+
+    // Crash after confirmation but before publishing the final ready file.
+    fs::remove_file(&ready).unwrap();
+    stage();
+    taikai_ingest::recover_pin(root, stream, &log).unwrap();
+    recover().unwrap();
+    assert_eq!(fs::read(&marker).unwrap(), confirmed);
+    assert_eq!(fs::read(&ready).unwrap(), b"fragment-v1\n");
+    assert!(pending.entries(1).unwrap().is_empty());
+
+    // Finality can retire a source while the delivery marker is outstanding.
+    // Recovery must keep the historical slot without reinstating custody.
+    fs::remove_file(&ready).unwrap();
+    stage();
+    let next = zero_sequence_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let canonical = normalize_payload(&next.request).unwrap();
+    let chunks = build_chunk_store(&next.request, canonical.as_slice());
+    let finalized = queued + request.retention_policy.cold_retention_secs;
+    crate::da::source::retain(
+        root,
+        &next.request,
+        &chunks,
+        canonical.as_slice(),
+        (
+            &next.artifacts.manifest,
+            next.artifacts.manifest_hash.as_bytes(),
+        ),
+        (
+            finalized,
+            finalized,
+            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
+        ),
+        || Ok(()),
+    )
+    .unwrap();
+    let source = persistence::ticket_artifact_dir(root, &manifest.storage_ticket).join("source");
+    assert!(!source.exists() && !marker.exists());
+    recover().unwrap();
+    assert_eq!(fs::read(&ready).unwrap(), b"fragment-v1\n");
+    assert!(!source.exists() && !marker.exists());
+    let error = crate::da::source::verify_completion(
+        root,
+        &manifest.manifest,
+        manifest.manifest_hash.as_bytes(),
+        queued,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(pending.entries(1).unwrap().is_empty());
+}
+
 fn load_duplicate_da_artifacts_and_publish_taikai_ready(
     receipt_log: &DaReceiptLog,
     spool_dir: &Path,
@@ -1495,11 +1729,13 @@ fn load_duplicate_da_artifacts_and_publish_taikai_ready(
         if finalized {
             taikai_ingest::publish_segment(
                 spool_dir,
-                &artifacts.pin_scope,
+                iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+                    iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
+                ),
+                artifacts.pin_intent.as_ref().unwrap(),
+                &artifacts.commitment.pin_scope_digest(),
                 &request.metadata,
-                receipt_log,
-                &crate::routing::MaybeTelemetry::disabled(),
-                "test",
+                (&crate::routing::MaybeTelemetry::disabled(), "test"),
             )
             .map_err(|err| DuplicateDaArtifactsError::Internal(err.into()))?;
         }

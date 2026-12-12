@@ -5,8 +5,8 @@
 // and the Osaka rules and for both destination profiles (Ethereum, chain id 1;
 // BSC, chain id 56):
 //
-// - `submitCheckpoints` with one certificate, with a heartbeat and a key-change
-//   rotation, with 16 certificates and with 16 rotations, for committees of
+// - `submitCheckpoints` with one certificate, with a fresh or cached heartbeat,
+//   a key-change rotation, 16 certificates and 16 rotations, for committees of
 //   n = 4, 7 and 31 (and from them the cost of each extra certificate);
 // - `finalizeFromTaira`, `applyControl` and `voidExpired` with an inline
 //   certificate, for the same three committee sizes;
@@ -172,6 +172,7 @@ function checkpointCallsOf(n) {
 }
 
 const inlineCalls = new Map();
+const cachedHandoffLabel = (n) => `submitCheckpoints, cached heartbeat, n = ${n} (cheap path; slot B)`;
 
 /** The inline entry-point calls of `profile` and a committee of `n` keys, in the order they run. */
 function inlineCallsOf(profile, n) {
@@ -389,10 +390,32 @@ for (const hardfork of HARDFORKS) {
             assert.equal(await destination.view("balanceOf", [RECIPIENT]), 3n * UNIT);
           });
         });
+
+        it(`cached handoff, n = ${n}, on ${profile.name}`, async () => {
+          await withDestination(hardfork, profile, n, async ({ chain, destination }) => {
+            const taira = tairaFor(profile, committeeOf(n));
+            const handoff = taira.block(1010n, ms(T0 + 10n), [transferOf(taira, 0)], { rotate: "heartbeat" });
+            const certificate = certificateArg(taira, handoff);
+            await chain.send({
+              to: destination.address,
+              data: encode("finalizeFromTaira", [certificate, messageArg(taira, handoff, 0)]),
+              at: T0 + 100n,
+            });
+            const label = cachedHandoffLabel(n);
+            const data = encode("submitCheckpoints", [[certificate]]);
+            const receipt = await measure(chain, label, destination.address, data, { at: T0 + 101n });
+            assert.equal(fullPaths.get(label), 0, "the cached header needs no second certificate publication");
+            assert.equal(receipt.logs.length, 2, "one checkpoint confirmation and one rotation");
+            assert.equal((await destination.view("committeeState"))[4], GENERATION + 1n);
+            assert.equal(await destination.view("opCount"), 1n, "only the inline mint is a token operation");
+          });
+        });
       }
 
       it(`checkpoint, burn and voidFrozen rows, and the deployment, on ${profile.name}`, async () => {
         await withDestination(hardfork, profile, 4, async ({ chain, destination, receipt, init, deployment }) => {
+          assert(ethers.dataLength(init) <= 49_152, "the full init code fits EIP-3860");
+          assert(ethers.dataLength(h.loadArtifacts().runtimeTemplate) <= 24_576, "the deployed code fits EIP-170");
           const deployerCalldata = ethers.concat([m.SCCP_EVM_SALT, init]);
           const deploymentGas = h.recordGas(chain, "deployment through SCCP_EVM_DEPLOYER", receipt, deployerCalldata);
           assert(deploymentGas <= TRANSACTION_GAS_CAP, "the deployment fits the EIP-7825 cap");
@@ -427,6 +450,7 @@ function requiredRows() {
   for (const n of SIZES) {
     rows.push(...checkpointCallsOf(n).map(([label]) => label));
     rows.push(...inlineCallsOf(ETHEREUM, n).map(([label]) => label));
+    rows.push(cachedHandoffLabel(n));
   }
   const calls = checkpointUseCallsOf(ETHEREUM);
   rows.push(...[...calls.rows, ...calls.burns, ...calls.frozen].map(([label]) => label));

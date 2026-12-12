@@ -72,6 +72,10 @@ manifests, receipts, replay records and pending anchor evidence.
   and retries the first after the second. It also resumes a staged upload
   and checks that a different opening hash with the same replay epoch
   fails at both staging and completion.
+- The restart fixture interrupts publication after the signed pin intent
+  reaches disk. It checks that the peer restores the rendition before a
+  client retry, rejects a checkpoint that omits it and refuses a late
+  signature for a different rendition after the window closes.
 - The full-spool fixture shortens the example windows to one and three
   seconds. It fills a two-ticket quota with two renditions,
   checks refusal before finality and retries the identical signed request

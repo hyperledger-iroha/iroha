@@ -2,13 +2,36 @@
 
 The relay rejects every Kaigi exit route before opening a catalog or forwarding
 traffic. The Rust SDK in `crates/iroha/src/kaigi.rs` handles encrypted pairwise
-and group media over application-supplied transport. The application supplies
+and group media over application-supplied transport. Every endpoint needs
 the current authenticated record, each original account's active signer and
 committed time. A public summary or a peer's claim cannot establish membership.
 Drop the keys on loss of trusted state. Single-key accounts, including ML-DSA,
 authenticate the handshake. Ephemeral X25519 and ChaCha20-Poly1305 provide
 classical confidentiality. The application still needs a transport and a
 trusted source of membership changes.
+
+## Certified private membership
+
+On a network with the native keyed State profile, the Rust SDK's
+`kaigi::certified::CertifiedKaigiMediaRoster` reads a private call from Torii.
+The application supplies a fresh independently verified Global block and
+the trusted selected State schema. The reader verifies the `world.domains`
+row, then the `world.accounts` rows for the host and occupied seats. It binds
+every lookup to the same block, uses the header time, and rejects rollback
+or a different decision at an already observed height.
+
+The signed reader needs [State read authority](../ledger_state_finality.md)
+for the entire domain and each required account row. These grants expose
+other domain metadata too. Joining a call grants no such permissions.
+The reader supports original, registered single-key signers. After account
+rekeying, a missing original row stops delivery because these proofs alone
+cannot establish the complete successor lineage.
+
+Keep one reader per call. Starting `refresh` invalidates its previous view.
+If any read fails, a proof is missing, or the tip moves between batches,
+discard the sessions and refresh against current certified state. A successful
+read only establishes membership at that block. The application tracks
+finality and restores its trusted checkpoint across restarts.
 
 ## Membership and media keys
 

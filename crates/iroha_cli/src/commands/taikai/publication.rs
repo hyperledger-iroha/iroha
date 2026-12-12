@@ -21,8 +21,9 @@ use iroha_data_model::{
 use iroha_fs::{OwnerDirectory, PrivateDirectory, PublishMode};
 use iroha_torii_shared::da::upload::{DA_UPLOAD_MAX_BYTES, DA_UPLOAD_REQUEST_MAX_BYTES};
 use norito::codec::{Decode, Encode};
-use sorafs_car::taikai::{
-    IngestMetadataParams, build_ingest_metadata, bundle_segment_with_envelope, prepare_publication,
+use sorafs_car::{
+    taikai::{IngestMetadataParams, build_ingest_metadata, bundle_segment_with_envelope},
+    taikai_publication::prepare_publication,
 };
 use std::collections::BTreeMap;
 

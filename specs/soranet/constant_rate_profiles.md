@@ -157,7 +157,11 @@ sequence and nonce in its direction. Ordinary stream records still require
 contiguous sequences. Only this dedicated DATAGRAM context uses a 64-bit
 replay bitmap. A new authenticated slot may advance the window by at most 64.
 Delayed slots within the window are accepted once. Spent and older slots
-are discarded without refreshing the eight-tick silence deadline.
+consume receive pacing capacity but never extend the eight-tick silence
+deadline. The relay measures both limits on one monotonic clock. It rejects
+a DATAGRAM dequeued at or beyond the deadline even if the socket read is
+already ready. With the core profile, the first fresh cell and each subsequent
+fresh cell must arrive within 40 ms. This includes delays in local scheduling.
 
 The sole strict V1 cell encoding is
 `type=1:u8 || class:u8 || record_len:u16be || SNR1_record || zero_fill`.
@@ -173,7 +177,10 @@ lane_id:u64be || payload_len:u16be || delivery:u64be || ack:u64be || payload
   the order selected by the scheduler. Cover uses zero and consumes no delivery
   number. A receiver buffers up to 63 later transitions and releases only the
   contiguous prefix, at most 64 transitions at once. Duplicate delivery of a
-  repaired transition cannot re-open a lane or repeat payload.
+  repaired transition cannot re-open a lane or repeat payload. Before releasing
+  a batch to the relay's consumer queue, the receiver validates all directional
+  lane transitions and reserves space for the whole batch. A lifecycle error
+  or insufficient queue space closes the transport without forwarding a prefix.
 - Each tick acknowledges the highest contiguous delivery accepted by the
   opposite-direction mux, initially zero. This is a transport acknowledgement.
   Application processing and settlement each require their own confirmation.
@@ -192,13 +199,22 @@ lane_id:u64be || payload_len:u16be || delivery:u64be || ack:u64be || payload
   channels. Transport qualification must measure this delay, timer jitter
   and throughput under burst loss and reordering before enabling strict mode.
 
-The [relay regressions](../../tools/soranet-relay/src/runtime/tests.rs)
-exercise two delivery windows with bursts of one to six dropped payloads,
-loss of the first repair and missing cumulative acknowledgements. This
-logical-slot test measures ordering and bounded delivery. A separate Quinn
-loopback test uses a 150 ms test tick to exercise payload loss, delayed
-originals, replay and repeated acknowledgements over real DATAGRAMs. The
-production 5 ms schedule still needs independent timing qualification.
+The [duplex regressions](../../tools/soranet-relay/src/runtime/strict_datagram_tests.rs)
+use logical 5 ms slots and the relay's receiver. Each side schedules 144
+maximum-size transitions across three traffic classes. The link reverses
+the initial pair, drops bursts of one to six cells and each first repair,
+substitutes both recent and stale replays for cover, and loses ACKs carried
+by both cover and payload. Separate cases lose an original and every repair
+in either direction. The unaffected side can finish sending, the stalled side
+retains at most 64 transitions, and sealing fails at slot 240 after repairs
+at slots 48, 96, 144 and 192. Other cases check deadline expiry and batch
+rejection with an invalid lane transition or insufficient queue capacity.
+
+The [Quinn loopback regression](../../tools/soranet-relay/src/runtime/tests.rs)
+uses a 150 ms test tick to exercise payload loss, delayed originals, replay
+and repeated acknowledgements over real DATAGRAMs. The logical-slot and
+loopback cases leave real 5 ms pacing, network jitter and sustained throughput
+unqualified. Production QUIC and strict negotiation remain disabled.
 
 ## MTU and padding guidance
 

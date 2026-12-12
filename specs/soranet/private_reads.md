@@ -74,9 +74,17 @@ gateway sessions have a separate [identity boundary](../soranet_vpn.md).
    hosting groups and ASNs. Hops sharing an ML-DSA key, TLS SPKI pin or
    signed QUIC address are ineligible together regardless of the topology
    labels. A generic DNS endpoint overlaps IPv4 and IPv6 DNS endpoints for
-   the same host and port. Address comparison uses the signed names and
-   performs no DNS lookups. The client rechecks the plan before connecting.
+   the same host and port. An IPv4 address and its IPv4-mapped IPv6 form
+   also overlap at the same port. Comparison uses signed addresses without
+   resolving names. The client rechecks the plan before connecting.
    A `RoutePlan` and its latency samples carry no transport authority.
+6. Explicit route refresh admits at most 16 distinct pinned guards. A failed
+   refresh retires existing paths and exposes no partial selection.
+   Immediate lifecycle events contain the detailed route for the caller.
+   The manager retains only the last 64 retirement reasons and optional
+   aggregate latency snapshots, without route identifiers, addresses or
+   timestamps. Debug output redacts pins and paths. The authenticated guard
+   cache is plaintext. Protect the cache and detailed events as private data.
 
 ## Read protocol
 
@@ -86,6 +94,13 @@ ordinary gateway and callback paths refuse mandatory SoraNet requests before
 their own discovery or fetch I/O. A direct-only conflict fails the request.
 Provider PQ preferences influence scheduling only. The private read protocol
 always requires hybrid authentication and has no direct retry.
+
+Ordinary fetches ignore private guard pins when ranking, weighting and
+limiting providers. They still require a current directory when a guard set
+is configured. Direct polling of advertised HTTPS privacy feeds is opt-in.
+Omitting `privacy_events` or setting it to `null` disables polling. An object
+enables it, exposing the client's address and timing to feed operators.
+Private reads never start this collector.
 
 Each `serve_hop` call accepts one ordered stream after transport admission.
 The transport owner authenticates the endpoint, rejects early data and
@@ -137,9 +152,11 @@ after the current Argon2 evaluation. No worker slot is recycled until its
 work finishes. The earlier of the fetch deadline and 30-second circuit
 deadline bounds puzzle generation. The client rechecks all three ticket
 windows before the first dial and each ticket before extending the path.
-Relays recheck the deadline before sending a handshake response, dialing
-the next hop, reading local content and sending a reply. A ticket spent
-before a timeout stays spent.
+Relays recheck the deadline before dialing the next hop and before
+reading local content. Each writer checks both clocks before and after
+writes, flushes and shutdown, including forwarding and the final encrypted
+record. A late completion fails the operation. A ticket spent before a
+timeout stays spent.
 
 ### Content and stream completion
 
@@ -185,11 +202,13 @@ memory. Each payload is limited to 64 MiB.
 The component tests in
 [`private_fetch.rs`](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch.rs)
 use signed synthetic World preimages and separate loopback listeners.
-They cover checkpoint restart and rollback, [ticket replay and concurrency](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch/admission.rs),
-shared relay keys, endpoint
-selection, pin substitution and a [multi-chunk QUIC read](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch/quic.rs)
-through three TLS 1.3 connections per circuit. The QUIC test checks stream
-completion through FIN and acknowledgement. The synthetic directory uses
+They cover checkpoint restart and rollback, [ticket replay, concurrency and rotation](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch/admission.rs),
+shared relay keys, endpoint selection, pin substitution and a
+[multi-chunk QUIC read](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch/quic.rs)
+through three TLS 1.3 connections per circuit. Rotation invalidates old
+plans and unspent proofs even if every key and puzzle cost stays the same.
+The QUIC tests check FIN acknowledgement, a reset during the first chunk
+and a fresh fetch with one stream slot per relay. The synthetic directory uses
 low-cost test puzzles. Live governance, production puzzle costs and production
 listeners remain unqualified.
 Production requires independently operated relays, admission and resource

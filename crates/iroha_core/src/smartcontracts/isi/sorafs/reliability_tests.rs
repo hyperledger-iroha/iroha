@@ -430,6 +430,78 @@ fn sorafs_reliability_plans_an_escalation_only_with_live_authority_and_survivors
 }
 
 #[test]
+fn sorafs_reliability_automatic_recovery_binds_the_exact_loss_and_terminal_millisecond() {
+    let mut state = reliability_state();
+    let header = block_header();
+    let hash = iroha_crypto::HashOf::new(&header);
+    let mut block = state.block(header);
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (providers, pin, _) = seed_completed_recovery_placement(&mut tx);
+    let spare = seed_eligible_auto_replication_providers_for_test(
+        &mut tx,
+        &AccountId::new(checked_ed25519_keypair().public_key().clone()),
+        1,
+        StorageClass::Hot,
+        &default_chunker(),
+        (5, 100_000),
+        1,
+    )
+    .unwrap()[0];
+    let ticket = "REP-AUTOMATIC";
+    let digest = *pin.digest.as_bytes();
+    let lost = *providers[0].as_bytes();
+    seed_escalated_recovery_ticket(&mut tx, ticket, [0xA6; 32], providers[0]);
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+    state.push_block_hash_for_testing(hash);
+
+    transact_repair(&mut state, 2, 5_500, |tx| {
+        // A later appeal advances updated_at, but cannot make an old failure
+        // eligible under a newer operator authorization in the same second.
+        SubmitSorafsRepairAppeal::new(
+            ticket.into(),
+            3,
+            [0xA7; 32],
+            "provider response".into(),
+            "appeal-recovery".into(),
+        )
+        .execute(&alice(), tx)?;
+        let plan = |issuer: &AccountId, name: &str, manifest, provider, start, now| {
+            plan_automatic_replication_recovery(
+                tx.world(),
+                issuer,
+                name,
+                manifest,
+                provider,
+                start,
+                now,
+            )
+        };
+        let manual = plan_replication_recovery(tx.world(), &alice(), ticket, 5_500)?;
+        for start in [1, 4_999, 5_000] {
+            assert_eq!(plan(&alice(), ticket, digest, lost, start, 5_500)?, manual);
+        }
+        for start in [0, 5_001, 5_500, 5_501] {
+            assert!(plan(&alice(), ticket, digest, lost, start, 5_500).is_err());
+        }
+        assert!(plan(&alice(), ticket, digest, lost, 1, 5_499).is_err());
+        assert!(plan(&bob(), ticket, digest, lost, 1, 5_500).is_err());
+        assert!(plan(&alice(), "REP-OTHER", digest, lost, 1, 5_500).is_err());
+        assert!(plan(&alice(), ticket, [0x97; 32], lost, 1, 5_500).is_err());
+        assert!(plan(&alice(), ticket, digest, *providers[1].as_bytes(), 1, 5_500).is_err());
+        assert!(tx.world.replication_orders.get(&manual.order_id).is_none());
+        assert_eq!(
+            reliability::reserved(tx.world(), spare, &pin.chunker.to_handle())?,
+            0
+        );
+        let loss = reliability::recovery::loss_key(&pin.digest, lost);
+        assert!(tx.world.smart_contract_state.get(&loss).is_none());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn sorafs_reliability_expired_recovery_never_restores_a_lost_source() {
     let state = reliability_state();
     let mut block = state.block(block_header());
@@ -447,6 +519,7 @@ fn sorafs_reliability_expired_recovery_never_restores_a_lost_source() {
     .unwrap()[0];
     seed_escalated_recovery_ticket(&mut tx, "REP-FIRST", [0xA1; 32], providers[0]);
     seed_escalated_recovery_ticket(&mut tx, "REP-SECOND", [0xA2; 32], providers[1]);
+    seed_escalated_recovery_ticket(&mut tx, "REP-RETRY", [0xA3; 32], providers[0]);
     let first = plan_replication_recovery(tx.world(), &alice(), "REP-FIRST", 5_000).unwrap();
     let id = first.order_id;
     let epoch = first.deadline_epoch + 1;
@@ -481,6 +554,20 @@ fn sorafs_reliability_expired_recovery_never_restores_a_lost_source() {
     assert!(routing_loss(tx.world(), &pin, &expired).is_err());
     assert!(reliability::validate_index(tx.world()).is_err());
     tx.world.smart_contract_state.insert(loss, Vec::new());
+    // Even a different ticket cannot automatically retry the same original
+    // slot. An authorized manual replacement remains possible after expiry.
+    plan_replication_recovery(tx.world(), &alice(), "REP-RETRY", epoch * 1_000).unwrap();
+    let retry = plan_automatic_replication_recovery(
+        tx.world(),
+        &alice(),
+        "REP-RETRY",
+        *pin.digest.as_bytes(),
+        *providers[0].as_bytes(),
+        5_000,
+        epoch * 1_000,
+    )
+    .unwrap_err();
+    assert!(smart_contract_error_message(&retry).contains("previously replaced"));
 
     // The first provider is still admitted, but its completed receipt predates
     // the loss. Revoking the last survivor must leave no usable source.
@@ -496,6 +583,19 @@ fn sorafs_reliability_expired_recovery_never_restores_a_lost_source() {
         .insert(providers[2], source.completion_authority.clone());
     let second =
         plan_replication_recovery(tx.world(), &alice(), "REP-SECOND", epoch * 1_000).unwrap();
+    assert_eq!(
+        plan_automatic_replication_recovery(
+            tx.world(),
+            &alice(),
+            "REP-SECOND",
+            *pin.digest.as_bytes(),
+            *providers[1].as_bytes(),
+            5_000,
+            epoch * 1_000,
+        )
+        .unwrap(),
+        second
+    );
     let next_id = second.order_id;
     second.execute(&alice(), &mut tx).unwrap();
     let active = tx.world.replication_orders.get(&next_id).unwrap();
@@ -574,6 +674,18 @@ fn sorafs_reliability_requires_failed_ticket_for_an_independent_supplemental_cop
         .execute(&alice(), &mut tx)
         .expect_err("ticket still open");
     assert!(
+        plan_automatic_replication_recovery(
+            tx.world(),
+            &alice(),
+            ticket,
+            *digest.as_bytes(),
+            *providers[0].as_bytes(),
+            5_000,
+            5_000,
+        )
+        .is_err()
+    );
+    assert!(
         reliability::recovery::plan_replication_recovery(tx.world(), &alice(), ticket, 5_000)
             .is_err()
     );
@@ -602,6 +714,19 @@ fn sorafs_reliability_requires_failed_ticket_for_an_independent_supplemental_cop
         reliability::recovery::plan_replication_recovery(tx.world(), &alice(), ticket, 5_000)
             .unwrap();
     assert_eq!(planned, request);
+    assert_eq!(
+        plan_automatic_replication_recovery(
+            tx.world(),
+            &alice(),
+            ticket,
+            *digest.as_bytes(),
+            *providers[0].as_bytes(),
+            5_000,
+            5_000,
+        )
+        .unwrap(),
+        planned
+    );
     for field in ["availability", "proof", "deadline", "window"] {
         let mut weaker = recovery.clone();
         match field {

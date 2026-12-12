@@ -444,6 +444,8 @@ pub mod soracloud_runtime {
     pub const MODEL_WEIGHT_CACHE_BUDGET_BYTES: NonZeroU64 = nonzero!(4_096_u64 * 1024 * 1024);
     /// Whether this node advertises local Inrou hosting by default.
     pub const INROU_ENABLED: bool = false;
+    /// A qualified host must opt in before accepting local live preseed sessions.
+    pub const INROU_LIVE_PRESEED: bool = false;
     /// First uid/gid in the canonical four-slot `PortableVM` identity reservation.
     pub const INROU_PORTABLE_VM_ID_BASE: u32 = 70_000;
     /// Number of canonical `PortableVM` identities that may coexist on one host.
@@ -2215,6 +2217,10 @@ pub mod sorafs {
     }
     /// Defaults for native `SoraFS` repair workers and transaction forwarding.
     pub mod repair {
+        /// Polling cadence for the optional supplemental replication issuer.
+        pub const RECOVERY_INTERVAL_SECS: u64 = 30;
+        /// Maximum pairs of manifest and original provider in a recovery policy.
+        pub const RECOVERY_COPY_LIMIT: usize = 128;
         /// Maximum total authenticated remote repair duration in milliseconds.
         pub const SOURCE_TIMEOUT_MS: u64 = 60_000;
         /// Enable native repair processing (disabled by default).

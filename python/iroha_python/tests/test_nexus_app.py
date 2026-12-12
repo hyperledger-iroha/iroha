@@ -874,21 +874,25 @@ def _client_for_finalized_result(result, *, submit_result=None):
 
 
 @pytest.mark.parametrize(
-    "retired_option",
-    ["scope", "success_statuses", "additional_failure_statuses"],
+    "options",
+    [
+        {"scope": "local"},
+        {"success_statuses": "local"},
+        {"additional_failure_statuses": "local"},
+        {"max_attempts": 0},
+        {"on_status": False},
+    ],
 )
-def test_nexus_app_rejects_retired_transaction_wait_options_before_submission(
-    retired_option,
-):
+def test_nexus_app_rejects_invalid_transaction_wait_options_before_submission(options):
     client, draft, torii = _client_for_finalized_result(
-        {"signed_transaction": b"signed", "hash_hex": "c" * 64}
+        {"signed_transaction": b"signed", "hash_hex": "d" * 64}
     )
 
     with pytest.raises(NexusAppError) as excinfo:
         client.finalize_and_submit(
             draft.signable,
             NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
-            wait_options={retired_option: "local"},
+            wait_options=options,
         )
 
     assert excinfo.value.code == "invalid_wait_options"

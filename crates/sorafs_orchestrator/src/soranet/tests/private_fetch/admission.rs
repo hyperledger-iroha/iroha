@@ -88,6 +88,96 @@ async fn private_read_admission_binds_hello_and_rejects_spent_tickets_after_rest
 }
 
 #[tokio::test]
+async fn private_read_rotation_rejects_unspent_admission_and_stale_plan_before_dial() {
+    use iroha_crypto::soranet::puzzle::{self, ChallengeBinding};
+
+    let mut native = native();
+    let (mut head, bytes, keys) = publication(now() - 120);
+    let first = Approved::certify(&mut native, &mut head);
+    let mut chain =
+        DirectoryChain::from_finalized(first.proof(&native), head.clone(), &bytes, now()).unwrap();
+    let (root, nodes) = relays(&keys);
+    let stale = plan(&chain).unwrap();
+    let old_route = stale.planned_routes()[0].id;
+    let policy = chain.read_puzzle().unwrap();
+    let (ticket, hello) = flight(&chain).await;
+
+    // Publish a successor within the same signed certificate windows. Keep
+    // every descriptor, signer, replay ledger and puzzle parameter unchanged.
+    let mut snapshot =
+        GuardDirectorySnapshotV2::authenticate_bytes_at(&bytes, head.snapshot, now()).unwrap();
+    snapshot.published_at_unix += 30;
+    snapshot.valid_after_unix = snapshot.published_at_unix;
+    let successor = snapshot.to_bytes().unwrap();
+    head.previous = chain.commitment();
+    head.epoch += 1;
+    head.snapshot = compute_snapshot_digest(&successor);
+    let approved = Approved::certify(&mut native, &mut head);
+    chain
+        .advance(approved.proof(&native), head, &successor, now())
+        .unwrap();
+    assert_eq!(chain.read_puzzle().unwrap(), policy);
+    assert!(chain.establish(&stale, old_route, forbidden).await.is_err());
+    let ledger = root.path().join("relay-0.nrt");
+    let before = std::fs::read(&ledger).unwrap();
+    assert!(!offer(&chain, &nodes[0], &ticket, &hello).await);
+    assert!(std::fs::read(&ledger).unwrap() == before);
+
+    // The original proof still satisfies the successor's cost and lifetime
+    // checks. The hello commits to the superseded directory head.
+    let entry = chain
+        .directory()
+        .entries()
+        .iter()
+        .find(|r| r.roles.entry)
+        .unwrap();
+    let transcript = blake3::derive_key(
+        "iroha.soranet.private.read.admission.v1",
+        &pow::derive_admission_transcript(&hello),
+    );
+    let binding = ChallengeBinding::new(
+        &entry.certificate().unwrap().certificate.descriptor_commit,
+        &entry.relay_id,
+        &transcript,
+    );
+    puzzle::verify(&pow::Ticket::parse(&ticket).unwrap(), &binding, &policy).unwrap();
+
+    // The same relay handles must admit a newly planned, authenticated read.
+    let manager = plan(&chain).unwrap();
+    let route = manager.planned_routes()[0].id;
+    let payload = b"public after rotation".to_vec();
+    let car = sorafs_car::CarBuildPlan::single_file(&payload).unwrap();
+    let manifest = crate::generated_gateway_tests::payload_manifest(&payload, &car);
+    let id = *manifest.digest().unwrap().as_bytes();
+    let encoded = manifest.encode().unwrap();
+    let source = PublicReadSource::new(id, encoded.clone(), &car, payload).unwrap();
+    let (client, entry) = duplex(4096);
+    let (ab, middle) = duplex(4096);
+    let (bc, exit) = duplex(4096);
+    let read = async {
+        chain
+            .establish(&manager, route, |_| async { Ok(client) })
+            .await?
+            .read(ReadRequest::Manifest(id))
+            .await
+    };
+    let no_read = |_| async { panic!("transit relay received content request") };
+    let a = chain.serve_hop(Hop::Entry, &nodes[0], entry, |_| async { Ok(ab) }, no_read);
+    let b = chain.serve_hop(
+        Hop::Middle,
+        &nodes[1],
+        middle,
+        |_| async { Ok(bc) },
+        no_read,
+    );
+    let c = chain.serve_hop(Hop::Exit, &nodes[2], exit, forbidden, |request| {
+        std::future::ready(source.read(request))
+    });
+    let (received, (), (), ()) = tokio::try_join!(read, a, b, c).unwrap();
+    assert_eq!(received, encoded);
+}
+
+#[tokio::test]
 async fn private_read_and_general_relay_cannot_redeem_each_others_tickets() {
     use iroha_crypto::soranet::puzzle::{self, ChallengeBinding};
 

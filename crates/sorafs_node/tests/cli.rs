@@ -497,9 +497,15 @@ fn sorafs_node_cli_ingest_por_flow() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(Path::parent)
         .ok_or("failed to resolve workspace root")?
         .join("fixtures/sorafs_manifest/por");
-    let challenge_path = base.join("challenge_v1.to");
-    let proof_path = base.join("proof_v1.to");
-    let verdict_path = base.join("verdict_v1.to");
+    // Use local originals even if Cargo reads the fixture corpus from a share.
+    let challenge_path = temp_path.join("challenge_v1.to");
+    let proof_path = temp_path.join("proof_v1.to");
+    let verdict_path = temp_path.join("verdict_v1.to");
+    for path in [&challenge_path, &proof_path, &verdict_path] {
+        let bytes = fs::read(base.join(path.file_name().unwrap()))?;
+        fs::write(path, &bytes)?;
+        assert_eq!(fs::read(path)?, bytes);
+    }
     let mut cmd = cargo_bin_cmd!("sorafs-node");
     let assert = cmd
         .arg("ingest")

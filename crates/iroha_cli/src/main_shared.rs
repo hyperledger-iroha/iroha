@@ -1269,6 +1269,7 @@ mod app {
                 | IncentivesServiceCommand::Audit(_)
                 | IncentivesServiceCommand::ShadowRun(_)
                 | IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::SubmissionStatus(_)
                 | IncentivesServiceCommand::Daemon(_) => true,
             },
             SorafsCommand::Incentives(IncentivesCommand::Finalize(_))

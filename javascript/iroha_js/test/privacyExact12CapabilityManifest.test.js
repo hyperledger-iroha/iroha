@@ -1054,7 +1054,7 @@ test("privacy admission rejects retired32 and future34 before any catalog call",
       connectNoritoBridgeAbiVersion: () => version,
       privacyCompiledProfileCatalogV1() { catalogCalls += 1; return CATALOG; },
     }), () => {
-      assert.throws(() => decodePrivacyExact12CapabilityManifestV1(ARCHIVE), /requires exact ABI33/u);
+      assert.throws(() => decodePrivacyExact12CapabilityManifestV1(ARCHIVE), /requires the exact bridge ABI/u);
       assert.equal(catalogCalls, 0);
     });
   }

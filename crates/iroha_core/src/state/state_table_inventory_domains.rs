@@ -55,6 +55,11 @@ pub(super) struct OtherDomains {
 /// Every discovered domain literal that no commitment and no application accumulator owns.
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
+        usage: Use::Record,
+        reason: "Digest of one derived SORA 2 burn inventory used to review adoption claims.",
+        literals: &[r"iroha:sora2-claim:derived-inventory:v1"],
+    },
+    OtherDomains {
         usage: Use::Name,
         reason: "Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.",
         literals: &[
@@ -284,6 +289,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.permission.state_scope.v1",
             r"iroha.permission.soracloud_service.v1",
         ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Payload hash of one SoraCloud agent wallet event binding the resolved asset definition and the selected manifest spending limit.",
+        literals: &[r"soracloud.agent.wallet-limit.v1"],
     },
     OtherDomains {
         usage: Use::Name,
@@ -569,6 +579,15 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.sccp.forgery_evidence.v1",
             r"iroha.sccp.governance.v1",
             r"iroha.sccp.liability.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "SCCP risk catalog module and wire identifiers for reconciliation funding and authenticated committee rotation.",
+        literals: &[
+            r"iroha.sccp.fund_reconciliation.v1",
+            r"iroha.sccp.prove_rotation.v1",
+            r"iroha.sccp.risk.v1",
         ],
     },
     OtherDomains {

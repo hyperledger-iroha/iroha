@@ -300,6 +300,22 @@ maximum envelope, including signatures/context/framing. No payload can evade adm
 through a hash-only proof reference. Redesign an oversized envelope or explicitly
 document a parameter change rather than silently relaxing a limit.
 
+For a direct transaction-authority submission, each effective policy must reserve
+`max_action_bytes + 10,169 + 17,085 × max_signatures` transaction bytes. The
+X.509 request and raw proof count toward the action. Its signed attachment and
+executable add 317 bytes to the fixed context. Private settlement uses its own
+projected continuation frame and the same signer allowance. Actual frames and
+decompressed attachments remain subject to their separate limits.
+
+This changes consensus validation. At the default action cap and 16 signers,
+transaction caps from 9,983,052 through 9,983,368 bytes now fail. Check current,
+pending and snapshot undo policies at their original heights. A previously
+rejected proposal can also change its committed error message. Before adopting
+the change on a running root, follow the [governed upgrade rules](live_runtime_upgrades.md)
+and [check replay](../crates/irohad/README.md) from a certified point covering
+the affected history, including rejected results. A snapshot after those blocks
+cannot establish that replay matches.
+
 All proof bytes travel in the canonical signed transaction and `SignedBlockWire`
 availability path. X.4 exercises maximum proofs via direct/prepared and Kotodama
 attachment-backed routes to finality, cold restart and independent exact-byte replay.

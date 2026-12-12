@@ -256,7 +256,7 @@ the online mutation. The roster contains three or four distinct validator
 accounts and peer IDs, enough for the largest requested replica count and
 the SoraFS pin minimum. All stores use the same configured capacity.
 
-Rolling preseed keeps validators available during artifact distribution.
+Online preseed keeps qualified validators running during artifact distribution.
 The subsequent Inrou service upgrade still replaces all replicas atomically.
 The CLI checks `rollout.max_unavailable_replicas >= replicas` before publishing
 any upgrade artifacts. Initial deployment permits a stricter budget.
@@ -271,15 +271,45 @@ artifact inventory. The output status is `awaiting_host_receipts`. Transfer
 the directory, including `plan.json` and the numbered payloads and manifests,
 to each operator with owner-only custody.
 
-Stop one selected validator at a time. Using its own validator account and
-the same network ID, run `iroha soracloud service preseed-host` for either
+On each selected host, use its validator account and the same network ID.
+Run `iroha soracloud service preseed-host` for either
 kind of plan. Supply `--plan /absolute/directory/plan.json`, an independently
 trusted `--publisher PUBLIC_KEY`, one `--inrou-preseed-target VALIDATOR,PEER,PATH`,
-the configured `--inrou-preseed-max-capacity-bytes`, the local
-`--inrou-preseed-helper` and `--inrou-preseed-helper-sha256`, and an absolute
-owner-only `--receipt-out` file. Restart the validator and wait for its
-active advertisement and consensus recovery before stopping the next.
-Return only the signed host receipt to the publisher. It binds the plan,
+the configured `--inrou-preseed-max-capacity-bytes` and an absolute
+owner-only `--receipt-out` file. Select one mode per host.
+
+- **Online** — Set `live_preseed = true` under `[soracloud_runtime.inrou]`
+  before starting a qualified Unix host. The default is false. Run
+  `preseed-host --online` as the daemon user. The canonical store root must
+  have mode 0700 and fit the local Unix socket path limit. The daemon keeps
+  its store lock throughout. The CLI allows 10 seconds by default for connect
+  and transfer. Set `--timeout-secs` between 1 and 3600 for larger uploads.
+- **Offline** — For initial bootstrap or an unavailable listener, stop one
+  selected validator, supply `--inrou-preseed-helper` and
+  `--inrou-preseed-helper-sha256`, then restart it. Wait for its active
+  advertisement and consensus recovery before stopping the next validator.
+  An online failure never invokes the offline helper.
+
+The online listener serves one connection at a time on
+`.inrou-preseed-v1.sock` (0600) inside a qualified, provider-disabled store.
+A fenced host cannot accept uploads. Both ends verify the effective user.
+The CLI verifies the publisher plan locally. It signs a fresh challenge,
+network, exact destination, capacity, artifact hashes and logical CAR file
+order with the validator key. The daemon checks this signature within
+30 seconds and grants at most one hour for the whole session. No key or
+source filename crosses the socket. Control messages use canonical Norito
+JSON with a big-endian u32 length and a 1 MiB limit. Each binary manifest
+frame precedes exactly the declared payload bytes.
+
+The daemon requires staging space for every payload and storage space for
+each new manifest. It checks the complete batch and EOF before ingest,
+rereads the durable qualification, and publishes a new immutable hydration
+view before replying. Existing readers keep their view. A storage failure
+can leave unqualified content. A timeout or lost reply can leave a durable
+qualification. Repeat the exact plan to verify and finish either case.
+
+Online and offline receipts can be combined for one plan. Return only the
+signed host receipt to the publisher. It binds the plan,
 validator, peer and digest of the local session without exposing the store
 path. The receipt attests to ingestion at that time. Ongoing availability
 still depends on the host.
@@ -288,14 +318,14 @@ For offline bootstrap with all stores on one machine, supply repeated
 `--inrou-preseed-target VALIDATOR,PEER,PATH` and the hash-bound helper
 directly to `service preseed` or `app preseed`. Use an absolute receipt file.
 This locks all selected stores together. Canonical roots must be distinct
-and non-overlapping. Both workflows execute an owner-private copy of the
+and non-overlapping. Both offline modes execute an owner-private copy of the
 helper. It ingests and verifies the exact bundle, every guest ISA and any
 public discovery document, then installs immutable store-local evidence.
 The CLI requires the exact ready receipt, EOF release acknowledgment and
 successful child exit before exporting ingest evidence. Verify-only sessions
 cannot replace missing content or qualify a release.
 
-Each store retains at most 4096 qualifications. The offline helper rejects a
+Each store retains at most 4096 qualifications. Both transports reject a
 4097th qualification on every target before ingesting any artifact. Capacity
 or peer rotation requires a new exact qualification for the current local
 validator, peer, and configured capacity. Before the retained bound is

@@ -180,13 +180,19 @@ if os.name=='nt':
             with original.open('r+b'):pass
         child=subprocess.Popen(case.command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=case.environment)
         release=case.fixture.invocation.artifact_root/'entry-leaf-release'
+        entered=case.fixture.invocation.artifact_root/'entry-observed'
         ready=case.fixture.invocation.artifact_root/'entry-leaf-ready'
         try:
-            deadline=time.monotonic()+20
-            while not ready.exists():
-                assert child.poll() is None,'pipeline stopped before the real descendant handshake'
-                assert time.monotonic()<deadline,'owned descendant never became ready'
-                time.sleep(0.01)
+            # Admission repeats the full Git census before launching the native
+            # entry. Give it a separate budget from the descendant handshake.
+            for marker,seconds in ((entered,120),(ready,20)):
+                deadline=time.monotonic()+seconds
+                while not marker.is_file():
+                    if child.poll() is not None:
+                        _,stderr=child.communicate()
+                        pytest.fail(f'pipeline stopped before {marker.name}: {stderr.decode(errors="replace")}')
+                    assert time.monotonic()<deadline,f'pipeline timed out waiting for {marker.name}'
+                    time.sleep(0.01)
             assert child.poll() is None
             for original in originals:
                 with pytest.raises(OSError) as failure:

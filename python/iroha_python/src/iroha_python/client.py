@@ -300,6 +300,7 @@ from .torii_client_iso20022 import (
 from .torii_client_pipeline_status import (
     _extract_pipeline_status_kind,
     _normalize_transaction_status_scope,
+    _validate_transaction_wait_options,
 )
 from .torii_client_runtime_auth import (
     _validate_client_data_model,
@@ -4660,10 +4661,9 @@ class IsoSubmissionRecord:
             f"{context}.business_message_id",
         )
         uetr = _normalize_iso_optional_string(record.get("uetr"), f"{context}.uetr")
-        payload_hash = _normalize_iso_optional_string(
-            record.get("payload_hash"),
-            f"{context}.payload_hash",
-        )
+        payload_hash = record.get("payload_hash")
+        if payload_hash is not None:
+            payload_hash = _require_exact_non_empty_string(payload_hash, f"{context}.payload_hash")
         reference_snapshot_id = _normalize_iso_optional_string(
             record.get("reference_snapshot_id"),
             f"{context}.reference_snapshot_id",
@@ -11626,25 +11626,6 @@ def _normalize_retry_methods(value: Optional[Iterable[Any]]) -> frozenset[str]:
     return frozenset(result)
 
 
-def _transaction_wait_seconds(value: Any, *, context: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{context} must be a finite non-negative number")
-    seconds = float(value)
-    if not math.isfinite(seconds) or seconds < 0.0:
-        raise ValueError(f"{context} must be a finite non-negative number")
-    return seconds
-
-
-def _transaction_wait_max_attempts(value: Any, *, context: str) -> Optional[int]:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{context} must be a positive integer")
-    if value <= 0:
-        raise ValueError(f"{context} must be a positive integer")
-    return value
-
-
 websocket: Optional[ModuleType]
 try:  # pragma: no cover - optional dependency
     import websocket
@@ -12673,6 +12654,9 @@ class ToriiClient(
         """Submit a signed transaction and wait for its terminal status."""
 
         hash_hex = self._envelope_hash_hex(envelope)
+        _validate_transaction_wait_options(
+            interval=interval, timeout=timeout, max_attempts=max_attempts, on_status=on_status
+        )
         self.submit_transaction_envelope(envelope)
 
         return self.wait_for_transaction_status(
@@ -13185,7 +13169,7 @@ class ToriiClient(
         """
 
         normalized_id = _require_non_empty_string(message_id, "message_id")
-        _normalize_iso_wait_kwargs(
+        wait_kwargs = _normalize_iso_wait_kwargs(
             {
                 "poll_interval": poll_interval,
                 "max_attempts": max_attempts,
@@ -13195,21 +13179,39 @@ class ToriiClient(
             },
             context="wait_for_iso_message_status",
         )
+        return self._poll_iso_message_status(normalized_id, None, **wait_kwargs)
+
+    def _poll_iso_message_status(
+        self,
+        message_id: str,
+        payload_hash: Optional[str],
+        *,
+        poll_interval: float = _DEFAULT_ISO_POLL_INTERVAL_SECONDS,
+        max_attempts: int = _DEFAULT_ISO_WAIT_ATTEMPTS,
+        resolve_on_accepted: bool = False,
+        timeout: Optional[float] = None,
+        on_poll: Optional[Callable[[Optional[IsoSubmissionRecord], int], None]] = None,
+    ) -> IsoSubmissionRecord:
+        """Keep a reused message ID from changing the payment observed by this wait."""
+
         if 0.0 < poll_interval < _MIN_ISO_POLL_INTERVAL_SECONDS:
             poll_interval = _MIN_ISO_POLL_INTERVAL_SECONDS
 
         attempts = 0
-        last_status: Optional[IsoSubmissionRecord] = None
         while True:
             attempts += 1
-            status_payload = self.get_iso_message_status_typed(normalized_id, timeout=timeout)
-            last_status = status_payload
+            status_payload = self.get_iso_message_status_typed(message_id, timeout=timeout)
+            if status_payload is not None:
+                if payload_hash is None:
+                    payload_hash = status_payload.payload_hash
+                elif status_payload.payload_hash != payload_hash:
+                    raise RuntimeError("ISO status response payload_hash does not match the payment")
             if on_poll is not None:
                 on_poll(status_payload, attempts)
             if status_payload and _is_iso_status_terminal(status_payload, resolve_on_accepted):
                 return status_payload
             if attempts >= max_attempts:
-                raise IsoMessageTimeoutError(normalized_id, attempts, last_status)
+                raise IsoMessageTimeoutError(message_id, attempts, status_payload)
             if poll_interval > 0.0:
                 time.sleep(poll_interval)
 
@@ -13233,7 +13235,9 @@ class ToriiClient(
         )
         if submission is None:
             raise RuntimeError("ISO pacs.008 submission did not return a message_id")
-        return self.wait_for_iso_message_status(submission.message_id, **wait_kwargs)
+        return self._poll_iso_message_status(
+            submission.message_id, submission.payload_hash, **wait_kwargs
+        )
 
     def submit_iso_pacs009_and_wait(
         self,
@@ -13255,7 +13259,9 @@ class ToriiClient(
         )
         if submission is None:
             raise RuntimeError("ISO pacs.009 submission did not return a message_id")
-        return self.wait_for_iso_message_status(submission.message_id, **wait_kwargs)
+        return self._poll_iso_message_status(
+            submission.message_id, submission.payload_hash, **wait_kwargs
+        )
 
     # ------------------------------------------------------------------
     # Repo agreements
@@ -16127,24 +16133,11 @@ class ToriiClient(
             hash_hex,
             "wait_for_transaction_status.hash_hex",
         )
-        interval_seconds = _transaction_wait_seconds(
-            interval,
-            context="wait_for_transaction_status.interval",
+        _validate_transaction_wait_options(
+            interval=interval, timeout=timeout, max_attempts=max_attempts, on_status=on_status
         )
-        timeout_seconds = (
-            None
-            if timeout is None
-            else _transaction_wait_seconds(
-                timeout,
-                context="wait_for_transaction_status.timeout",
-            )
-        )
-        maximum_attempts = _transaction_wait_max_attempts(
-            max_attempts,
-            context="wait_for_transaction_status.max_attempts",
-        )
-        if on_status is not None and not callable(on_status):
-            raise TypeError("wait_for_transaction_status.on_status must be callable")
+        interval_seconds = float(interval)
+        timeout_seconds = None if timeout is None else float(timeout)
 
         attempts = 0
         deadline = (
@@ -16172,7 +16165,8 @@ class ToriiClient(
             status = _extract_pipeline_status_kind(payload)
 
             if on_status is not None:
-                on_status(status, payload, attempts)
+                # Keep observer edits separate from the evidence used for finality.
+                on_status(status, copy.deepcopy(payload), attempts)
 
             if payload is not None:
                 if payload["scope"] != "global":
@@ -16191,7 +16185,7 @@ class ToriiClient(
                         payload,
                     )
 
-            if maximum_attempts is not None and attempts >= maximum_attempts:
+            if max_attempts is not None and attempts >= max_attempts:
                 raise TimeoutError(
                     f"transaction {normalized_hash} did not reach a terminal status "
                     f"after {attempts} attempts"
@@ -16307,6 +16301,10 @@ class ToriiClient(
         max_attempts: Optional[int] = None,
         on_status: Optional[Callable[[Optional[str], Any, int], None]] = None,
     ) -> Mapping[str, Any]:
+        if wait:
+            _validate_transaction_wait_options(
+                interval=interval, timeout=timeout, max_attempts=max_attempts, on_status=on_status
+            )
         envelope = self._sign_transaction_draft(
             draft,
             private_key=private_key,

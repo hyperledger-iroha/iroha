@@ -36,13 +36,13 @@ const SCCP_STORAGE_GRACE_SECONDS = 604800
 
 // Per-step gas limits: the measured maxima (Acton 1.2.0 emulator) plus
 // headroom. `tests/unit/sccp-fees.test.tolk` runs every step at its largest
-// inputs and fails when one exceeds its limit; the measured values are
-// recorded in `gas-baseline.json` (specs/sccp.md §5.4).
+// inputs and fails when one exceeds its limit. The builder compares
+// `gas-current.json` with the reviewed `gas-baseline.json` (specs/sccp.md §5.4).
 //
 // The four steps that verify a certificate are measured at n = 31 with the
 // 21 highest signers, full checkpoint slots, the last leaf of a 512-leaf
 // block under a history of 2^32 blocks, a 1024-byte sender and four bucket
-// activations. Exact current measurements belong to gas-baseline.json.
+// activations.
 const SCCP_GAS_MINTER_CHECKPOINT = 250000
 const SCCP_GAS_MINTER_FINALIZE = 550000
 const SCCP_GAS_MINTER_VOID = 535000

@@ -162,7 +162,7 @@ def require_fail_closed_tests(kotlin: str, java: str) -> None:
     assert java.count("throw new AssertionError(") >= 2
 
 
-def test_privacy_jvm_gate_builds_and_authenticates_native_abi33() -> None:
+def test_privacy_jvm_gate_builds_and_authenticates_native_abi() -> None:
     gate = read("ci/check_privacy_jvm_sdk.sh")
     assert 'source "${ROOT_DIR}/ci/privacy_sdk_cargo_lockfile.sh"' in gate
     assert "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" in gate
@@ -171,8 +171,8 @@ def test_privacy_jvm_gate_builds_and_authenticates_native_abi33() -> None:
     assert '[[ "${RUSTC_VERSION}" == rustc\\ 1.99.1\\ * ]]' in gate
     assert '"${CARGO_BIN}" build --locked -p connect_norito_bridge --lib' in gate
     assert 'export NORITO_SKIP_BINDINGS_SYNC=1' in gate
-    assert gate.count('"${ABI33_CHECKER}" verify') == 6
-    assert gate.count('"${ABI33_CHECKER}" record') == 2
+    assert gate.count('"${ABI_CHECKER}" verify') == 6
+    assert gate.count('"${ABI_CHECKER}" record') == 2
     assert '--sdk c-jni' in gate
     assert '--source-root "${ROOT_DIR}"' in gate
     assert 'export IROHA_NATIVE_LIBRARY_PATH="${NATIVE_LIBRARY_DIR}"' in gate
@@ -181,9 +181,9 @@ def test_privacy_jvm_gate_builds_and_authenticates_native_abi33() -> None:
     assert 'PRIVACY_JVM_NATIVE_EXPORT_DIR' in gate
 
     build = gate.index('"${CARGO_BIN}" build --locked')
-    record = gate.index('"${ABI33_CHECKER}" record')
+    record = gate.index('"${ABI_CHECKER}" record')
     tests = gate.index('./gradlew --no-daemon -q :core-jvm:jar :core-jvm:test')
-    final_verify = gate.rindex('"${ABI33_CHECKER}" verify')
+    final_verify = gate.rindex('"${ABI_CHECKER}" verify')
     assert build < record < tests < final_verify
     assert 'install -m 600 "${SELECTED_CARGO_LOCK}" "${ROOT_DIR}/Cargo.lock"' not in gate
     assert 'install -m 400 "${SELECTED_CARGO_LOCK}"' in gate
@@ -216,8 +216,8 @@ def test_csharp_lane_consumes_the_same_authenticated_native_bytes() -> None:
     assert "needs: privacy_jvm_sdk_tests" in job
     assert 'IROHA_REQUIRE_PRIVACY_EXACT12_NATIVE: "1"' in job
     assert "actions/download-artifact@" in job
-    assert "privacy-jvm-native-abi33-${{ github.sha }}" in job
-    assert "native-sdk-abi33-csharp.json" in job
+    assert "privacy-jvm-native-abi-${{ github.sha }}" in job
+    assert "native-sdk-abi-csharp.json" in job
     assert job.count("check_native_sdk_artifact.py verify") == 2
     assert job.count("${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}") >= 2
     assert "source ci/privacy_sdk_cargo_lockfile.sh" in job
@@ -235,7 +235,7 @@ def test_csharp_lane_consumes_the_same_authenticated_native_bytes() -> None:
     assert "WhenAvailable" not in tests
 
 
-def test_javascript_lane_builds_and_executes_real_napi_abi33() -> None:
+def test_javascript_lane_builds_and_executes_real_napi_abi() -> None:
     workflow = read(".github/workflows/pr_privacy_sdk_guard.yml")
     job = javascript_job(workflow)
     assert "needs: privacy_jvm_sdk_tests" in job
@@ -262,8 +262,8 @@ def test_javascript_lane_builds_and_executes_real_napi_abi33() -> None:
     assert 'source "${SCRIPT_DIR}/privacy_sdk_cargo_lockfile.sh"' in gate
     assert 'scripts/build-native.mjs' in gate
     assert 'scripts/copy-native.mjs' in gate
-    assert gate.count('"${ABI33_CHECKER}" verify') == 2
-    assert '"${ABI33_CHECKER}" record' in gate
+    assert gate.count('"${ABI_CHECKER}" verify') == 2
+    assert '"${ABI_CHECKER}" record' in gate
     assert '--sdk node' in gate
     assert 'test/privacyNative.integration.test.js' in gate
     assert 'export IROHA_JS_NATIVE_DIR=' in gate
@@ -294,12 +294,12 @@ def test_javascript_lane_builds_and_executes_real_napi_abi33() -> None:
     assert "privacyValidateCompiledProfileCatalogV1" in integration
 
 
-def test_python_lane_authenticates_and_executes_real_pyo3_abi33() -> None:
+def test_python_lane_authenticates_and_executes_real_pyo3_abi() -> None:
     gate = read("ci/check_privacy_python_sdk.sh")
     assert "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" in gate
     assert 'source "${SCRIPT_DIR}/privacy_sdk_cargo_lockfile.sh"' in gate
-    assert '"${ABI33_CHECKER}" record' in gate
-    assert gate.count('"${ABI33_CHECKER}" verify') == 2
+    assert '"${ABI_CHECKER}" record' in gate
+    assert gate.count('"${ABI_CHECKER}" verify') == 2
     assert '--sdk python' in gate
     assert '--python "${VENV_DIR}/bin/python"' in gate
     assert 'materialize_workspace_lock_for_native_evidence' not in gate
@@ -323,7 +323,7 @@ def test_python_lane_authenticates_and_executes_real_pyo3_abi33() -> None:
     )
 
 
-def test_swift_lane_rebuilds_external_xcframework_and_requires_native_abi33() -> None:
+def test_swift_lane_rebuilds_external_xcframework_and_requires_native_abi() -> None:
     workflow = read(".github/workflows/pr_privacy_sdk_guard.yml")
     job = swift_job(workflow)
     assert "needs: privacy_jvm_sdk_tests" in job
@@ -348,7 +348,7 @@ def test_swift_lane_rebuilds_external_xcframework_and_requires_native_abi33() ->
     assert "chmod -R a-w" in job
     assert "scripts/build_norito_xcframework.sh" in job
     assert "run: ci/check_privacy_swift_sdk.sh" in job
-    assert "Revalidate frozen Swift inputs and ABI33 artifacts" in job
+    assert "Revalidate frozen Swift inputs and native ABI artifacts" in job
     assert job.count("scripts/check_mobile_sdk_artifacts.sh --apple-only") == 1
 
     gate = read("ci/check_privacy_swift_sdk.sh")
@@ -653,7 +653,7 @@ def test_jvm_native_prerequisites_are_checked_before_selected_runtime(native_sel
     ('FIXTURE_GENERATOR_SHA256="$(sha256_file "${FIXTURE_GENERATOR}")"', 'FIXTURE_GENERATOR_SHA256="stale"'),
     ('== "${FIXTURE_GENERATOR_SHA256}"', '== "${FIXTURE_GENERATOR_SHA256}" || true'),
     ('== "${SOURCE_MANIFEST_BEFORE}"', '== "${SOURCE_MANIFEST_BEFORE}" || true'),
-    ('"${ABI33_CHECKER}" verify', '"${ABI33_CHECKER}" record'),
+    ('"${ABI_CHECKER}" verify', '"${ABI_CHECKER}" record'),
     ('--source-root "${ROOT_DIR}"', '--source-root "${NATIVE_BUILD_ROOT}"'),
     ('set -euo pipefail', 'set -uo pipefail'),
     ('--no-build-cache --rerun-tasks', ''),

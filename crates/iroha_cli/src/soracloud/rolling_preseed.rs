@@ -1,7 +1,12 @@
 //! Distribute a publisher-signed artifact set and collect one verified ingest per host.
-//! A host receipt attests to the local helper's completed session. It does not claim
-//! that a quorum of stores was locked simultaneously or that artifacts remain available.
+//! A host receipt attests to a completed local ingest through the daemon or offline
+//! helper. Continued availability depends on the selected host.
 use super::*;
+use sorafs_manifest::operator_preseed::OperatorPreseedFileV1;
+
+#[cfg(unix)]
+#[path = "live_preseed.rs"]
+mod live;
 
 const PLAN_DOMAIN: &[u8] = b"iroha.soracloud.inrou.preseed.plan.v1\0";
 const INGEST_DOMAIN: &[u8] = b"iroha.soracloud.inrou.preseed.ingest.v1\0";
@@ -31,18 +36,11 @@ fn validate_roster(targets: &[SoraInrouPlacementTargetV1], required: usize) -> R
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
-struct LogicalFile {
-    path: Vec<String>,
-    size: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
-#[norito(deny_unknown_fields)]
 struct Artifact {
     manifest_digest_blake3: String,
     payload_digest_blake3: String,
     content_length: u64,
-    files: Vec<LogicalFile>,
+    files: Vec<OperatorPreseedFileV1>,
 }
 
 impl Artifact {
@@ -55,7 +53,7 @@ impl Artifact {
                 .plan
                 .files
                 .iter()
-                .map(|file| LogicalFile {
+                .map(|file| OperatorPreseedFileV1 {
                     path: file.path.clone(),
                     size: file.size,
                 })
@@ -69,8 +67,8 @@ impl Artifact {
         index: usize,
         publisher: &PublicKey,
     ) -> Result<PreparedSorafsArtifact> {
-        // Never open a path from the plan. CAR validates logical paths and sizes before
-        // the regular preseed staging routine materializes members in a private copy.
+        // Never open a path from the plan. CAR validates logical paths and sizes
+        // before offline staging or transmission to the local daemon.
         let bytes = taira_stage_owned_file_bytes(
             &directory.join(format!("{index}.norito")),
             "Inrou manifest",
@@ -155,6 +153,37 @@ pub(super) struct SignedPlan {
     publisher: ManifestProvenance,
 }
 
+fn validate_artifact_inventory(artifacts: &[Artifact], capacity: u64) -> Result<()> {
+    if artifacts.is_empty()
+        || artifacts.len() > OPERATOR_PRESEED_SESSION_MAX_ARTIFACTS_V1
+        || artifacts
+            .windows(2)
+            .any(|pair| pair[0].manifest_digest_blake3 >= pair[1].manifest_digest_blake3)
+    {
+        return Err(eyre!(
+            "invalid artifact count or order in signed Inrou preseed plan"
+        ));
+    }
+    let mut remaining = capacity;
+    for artifact in artifacts {
+        if artifact.content_length == 0
+            || artifact.content_length > sorafs_car::streaming_input::MAX_STREAMING_INPUT_BYTES
+            || artifact.files.is_empty()
+            || artifact
+                .files
+                .iter()
+                .try_fold(0_u64, |sum, file| sum.checked_add(file.size))
+                != Some(artifact.content_length)
+        {
+            return Err(eyre!("invalid file lengths in signed Inrou preseed plan"));
+        }
+        remaining = remaining
+            .checked_sub(artifact.content_length)
+            .ok_or_else(|| eyre!("signed Inrou preseed plan exceeds the store capacity"))?;
+    }
+    Ok(())
+}
+
 impl SignedPlan {
     fn verify(&self, network: &str, publisher: &PublicKey, required: usize) -> Result<()> {
         let plan = &self.plan;
@@ -170,24 +199,7 @@ impl SignedPlan {
             .signature
             .verify(publisher, &signing_bytes(PLAN_DOMAIN, plan)?)?;
         validate_roster(&plan.placements, required)?;
-        if plan.artifacts.is_empty()
-            || plan.artifacts.len() > OPERATOR_PRESEED_SESSION_MAX_ARTIFACTS_V1
-            || plan
-                .artifacts
-                .windows(2)
-                .any(|pair| pair[0].manifest_digest_blake3 >= pair[1].manifest_digest_blake3)
-            || plan.artifacts.iter().any(|artifact| {
-                artifact.content_length == 0
-                    || artifact.content_length > plan.max_capacity_bytes
-                    || artifact.content_length
-                        > sorafs_car::streaming_input::MAX_STREAMING_INPUT_BYTES
-            })
-        {
-            return Err(eyre!(
-                "invalid artifact count, order or length in signed Inrou preseed plan"
-            ));
-        }
-        Ok(())
+        validate_artifact_inventory(&plan.artifacts, plan.max_capacity_bytes)
     }
 
     fn export(
@@ -321,7 +333,7 @@ impl PreseedPreparation {
     }
 }
 
-/// Arguments for the local validator's offline ingest of a portable release.
+/// Arguments for a single validator's local ingest of a portable release.
 #[derive(clap::Args, Debug)]
 pub struct InrouPreseedHostArgs {
     /// Absolute path to plan.json inside the publisher's private exported directory.
@@ -330,22 +342,33 @@ pub struct InrouPreseedHostArgs {
     /// Independently trusted deployment public key for the signed release plan.
     #[arg(long, value_name = "PUBLIC_KEY")]
     publisher: PublicKey,
-    /// This validator's binding and offline local store.
+    /// This validator's binding and canonical local store root.
     #[arg(long = "inrou-preseed-target", value_name = "VALIDATOR,PEER,PATH")]
     target: InrouOperatorPreseedTargetArg,
     /// Actual capacity configured on this host.
     #[arg(long = "inrou-preseed-max-capacity-bytes", value_name = "BYTES")]
     capacity: NonZeroU64,
-    /// Absolute path to this host's sorafs-node helper.
-    #[arg(long = "inrou-preseed-helper", value_name = "PATH")]
-    helper: PathBuf,
-    /// Locally trusted lowercase SHA-256 of this host's helper.
-    #[arg(long = "inrou-preseed-helper-sha256", value_name = "HEX")]
-    helper_sha256: String,
+    /// Submit directly to the running local daemon's private Unix socket.
+    #[arg(long, conflicts_with_all = ["helper", "helper_sha256"])]
+    online: bool,
+    /// Absolute path to this host's sorafs-node helper for offline ingest.
+    #[arg(
+        long = "inrou-preseed-helper",
+        value_name = "PATH",
+        required_unless_present = "online"
+    )]
+    helper: Option<PathBuf>,
+    /// Trusted lowercase SHA-256 of the offline helper.
+    #[arg(
+        long = "inrou-preseed-helper-sha256",
+        value_name = "HEX",
+        required_unless_present = "online"
+    )]
+    helper_sha256: Option<String>,
     /// Absolute owner-only file for the validator's signed receipt.
     #[arg(long, value_name = "PATH")]
     receipt_out: PathBuf,
-    /// Positive helper readiness/release timeout in seconds.
+    /// Online connect and transfer deadline (1–3600 seconds) or offline helper phase timeout.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_secs: u64,
 }
@@ -379,15 +402,10 @@ impl InrouPreseedHostArgs {
     pub(super) fn run(self, key: &KeyPair, network: &str) -> Result<SignedIngest> {
         let (release, _) = read_canonical::<SignedPlan>(&self.plan)?;
         release.verify(network, &self.publisher, SORACLOUD_ARTIFACT_MIN_REPLICAS_V1)?;
-        let config = validate_inrou_operator_preseed(
-            Some(1),
-            &[self.target],
-            Some(self.capacity),
-            Some(&self.helper),
-            Some(&self.helper_sha256),
-        )?
-        .ok_or_else(|| eyre!("missing Inrou host preseed configuration"))?;
-        let target = config.targets[0].placement.clone();
+        let target = self
+            .target
+            .canonical_placement()
+            .map_err(eyre::Report::msg)?;
         if self.capacity.get() != release.plan.max_capacity_bytes
             || target.validator_account_id != AccountId::new(key.public_key().clone())
             || !release.plan.placements.contains(&target)
@@ -396,6 +414,31 @@ impl InrouPreseedHostArgs {
                 "Inrou host signer, placement or capacity differs from signed plan"
             ));
         }
+        enum Transport {
+            Offline(ValidatedInrouOperatorPreseed),
+            #[cfg(unix)]
+            Online(live::Store),
+        }
+        let transport = if self.online {
+            if self.helper.is_some() || self.helper_sha256.is_some() {
+                return Err(eyre!("--online excludes offline preseed helper options"));
+            }
+            #[cfg(not(unix))]
+            return Err(eyre!("--online Inrou preseed requires Unix"));
+            #[cfg(unix)]
+            Transport::Online(live::Store::open(&self.target.data_dir, self.timeout_secs)?)
+        } else {
+            Transport::Offline(
+                validate_inrou_operator_preseed(
+                    Some(1),
+                    &[self.target],
+                    Some(self.capacity),
+                    self.helper.as_deref(),
+                    self.helper_sha256.as_deref(),
+                )?
+                .ok_or_else(|| eyre!("missing Inrou host preseed configuration"))?,
+            )
+        };
         let directory = self
             .plan
             .parent()
@@ -409,10 +452,21 @@ impl InrouPreseedHostArgs {
             .map(|(index, artifact)| artifact.load(directory, index, &self.publisher))
             .collect::<Result<Vec<_>>>()?;
         let artifacts = prepared.iter().collect::<Vec<_>>();
-        let session =
-            start_inrou_operator_preseed_session(Some(&config), &artifacts, self.timeout_secs)?
+        let receipt = match transport {
+            Transport::Offline(config) => {
+                let session = start_inrou_operator_preseed_session(
+                    Some(&config),
+                    &artifacts,
+                    self.timeout_secs,
+                )?
                 .ok_or_else(|| eyre!("missing Inrou host session"))?;
-        let receipt = session.finish()?;
+                session.finish()?
+            }
+            #[cfg(unix)]
+            Transport::Online(store) => {
+                store.submit(&target, self.capacity, &artifacts, key, network)?
+            }
+        };
         let ingest = Ingest {
             release,
             target,
@@ -548,4 +602,30 @@ impl PublicationQualification {
             }
         }
     }
+}
+
+#[test]
+fn rolling_preseed_checks_total_capacity_and_file_lengths_before_loading() {
+    let artifact = |digest: &str| Artifact {
+        manifest_digest_blake3: digest.repeat(32),
+        payload_digest_blake3: "ff".repeat(32),
+        content_length: 3,
+        files: vec![OperatorPreseedFileV1 {
+            path: vec![],
+            size: 3,
+        }],
+    };
+    let mut artifacts = [artifact("01"), artifact("02")];
+    validate_artifact_inventory(&artifacts, 6).unwrap();
+    assert!(validate_artifact_inventory(&artifacts, 5).is_err());
+    artifacts.reverse();
+    assert!(validate_artifact_inventory(&artifacts, 6).is_err());
+    artifacts.reverse();
+    artifacts[0].files[0].size = 2;
+    assert!(validate_artifact_inventory(&artifacts, 6).is_err());
+    artifacts[0].files.push(OperatorPreseedFileV1 {
+        path: vec![],
+        size: u64::MAX,
+    });
+    assert!(validate_artifact_inventory(&artifacts, 6).is_err());
 }

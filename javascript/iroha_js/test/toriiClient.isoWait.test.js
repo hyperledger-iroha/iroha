@@ -164,6 +164,54 @@ test("waitForIsoMessageStatus forwards each poll to onPoll observers", async () 
   );
 });
 
+test("onPoll cannot turn a pending settlement into a successful one or rewrite its history", async () => {
+  const { client, pollLog } = createClientWithStatusSequence([
+    { message_id: "payment", ...isoStatus("Accepted", "tx", "ACSP") },
+    {
+      message_id: "payment",
+      ...isoStatus("Rejected", "tx", "RJCT"),
+      status_history: [{ status: "Accepted", pacs002_code: "ACSP" }],
+      change_reason_codes: ["CANCELLATION_REQUESTED"],
+    },
+  ]);
+  const result = await client.waitForIsoMessageStatus("payment", {
+    maxAttempts: 2,
+    pollIntervalMs: 0,
+    onPoll: async ({ status }) => {
+      status.message_id = "other";
+      status.status = "Accepted";
+      status.pacs002_code = "ACSC";
+      if (status.status_history) {
+        status.status_history[0].pacs002_code = "ACSC";
+        status.change_reason_codes.length = 0;
+      }
+    },
+  });
+  assert.equal(pollLog.length, 2);
+  assert.equal(result.message_id, "payment");
+  assert.equal(result.status, "Rejected");
+  assert.equal(result.pacs002_code, "RJCT");
+  assert.equal(result.status_history[0].pacs002_code, "ACSP");
+  assert.deepEqual(result.change_reason_codes, ["CANCELLATION_REQUESTED"]);
+});
+
+test("onPoll cannot change the last status retained on ISO timeout", async () => {
+  const { client } = createClientWithStatusSequence([isoStatus("Accepted", "tx", "ACSP")]);
+  await assert.rejects(
+    client.waitForIsoMessageStatus("payment", {
+      maxAttempts: 1,
+      onPoll: ({ status }) => {
+        status.transaction_hash = "other";
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof IsoMessageTimeoutError);
+      assert.deepEqual(error.lastStatus, isoStatus("Accepted", "tx", "ACSP"));
+      return true;
+    },
+  );
+});
+
 test("waitForIsoMessageStatus forwards retry profile and signal to status polls", async () => {
   const controller = new AbortController();
   const calls = [];

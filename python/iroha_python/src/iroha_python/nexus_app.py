@@ -20,6 +20,7 @@ from .address import (
 )
 from .crypto import NetworkId, _require_network_id, hash_blake2b_32
 from .numeric_v1 import NumericV1Codec
+from .torii_client_pipeline_status import _validate_transaction_wait_options
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .tx import QuantityLike
@@ -1399,6 +1400,11 @@ class NexusAppClient:
         """
 
         options = _transaction_wait_options(wait_options)
+        if wait:
+            try:
+                _validate_transaction_wait_options(**options)
+            except (TypeError, ValueError) as exc:
+                raise NexusAppError("invalid_wait_options", str(exc)) from exc
         expected, _ = _account_controller(signable.authority, self.config.account_chain_discriminant)
         _require_account_algorithm(signable.signature_algorithm, expected)
         normalized = _normalize_signature(signature, expected)

@@ -363,6 +363,13 @@ Agent deployment and renewal use `--lease-blocks`. Lease status reports
 `lease_started_height`, `lease_expires_height`, and `lease_remaining_blocks`;
 control-plane action sequences are separate counters and do not advance leases.
 
+For an already qualified Unix Inrou host, enable
+`soracloud_runtime.inrou.live_preseed` at daemon startup and run
+`iroha soracloud service preseed-host --online` as the daemon user. This
+replaces both offline helper options and keeps the store locked. See the
+[signed plan and host receipt contract](../../specs/soracloud/cli_local_control_plane.md)
+for bootstrap, custody and retry requirements.
+
 ### Fixed-schedule transaction collection
 
 `iroha tx load` uses persistent SDK clients to prepare and submit a fixed

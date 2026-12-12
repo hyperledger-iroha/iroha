@@ -22,6 +22,8 @@ pub use public_reads::{AuthorizedRead, PublicReadSource};
 use std::{
     future::Future,
     io,
+    pin::Pin,
+    task::{Context, Poll},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -163,7 +165,49 @@ impl ReadDeadline {
         }
         Ok(())
     }
+
+    fn writer<W>(self, inner: W) -> DeadlineWriter<W> {
+        DeadlineWriter {
+            inner,
+            deadline: self,
+        }
+    }
 }
+
+// A copy or write_all may perform many writes in one poll. Check before each
+// handoff, including the shutdown which drains the last encrypted record.
+struct DeadlineWriter<W> {
+    inner: W,
+    deadline: ReadDeadline,
+}
+impl<W: AsyncWrite + Unpin> DeadlineWriter<W> {
+    fn checked<T>(
+        self: Pin<&mut Self>,
+        op: impl FnOnce(Pin<&mut W>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let this = self.get_mut();
+        this.deadline.check()?;
+        let value = std::task::ready!(op(Pin::new(&mut this.inner)))?;
+        this.deadline.check()?;
+        Poll::Ready(Ok(value))
+    }
+}
+impl<W: AsyncWrite + Unpin> AsyncWrite for DeadlineWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.checked(|writer| writer.poll_write(cx, buf))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.checked(|writer| writer.poll_flush(cx))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.checked(|writer| writer.poll_shutdown(cx))
+    }
+}
+
 // This profile permits exactly one request and one reply. A partial
 // record surfaces as a read error. Even one complete extra byte is invalid.
 async fn require_end(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
@@ -175,9 +219,11 @@ async fn require_end(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
 
 async fn forward_bounded(
     mut reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
+    writer: impl AsyncWrite + Unpin,
     limit: u64,
+    deadline: ReadDeadline,
 ) -> io::Result<()> {
+    let mut writer = deadline.writer(writer);
     let copied = tokio::io::copy(&mut (&mut reader).take(limit), &mut writer).await?;
     if copied == limit {
         require_end(&mut reader).await?;
@@ -193,7 +239,7 @@ async fn read_frame(io: &mut Tunnel, limit: usize) -> io::Result<Vec<u8>> {
     io.read_exact(&mut bytes).await?;
     Ok(bytes)
 }
-async fn write_frame(io: &mut Tunnel, bytes: &[u8]) -> io::Result<()> {
+async fn write_frame(io: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     io.write_u16(u16::try_from(bytes.len()).map_err(|_| refused())?)
         .await?;
     io.write_all(bytes).await?;
@@ -334,9 +380,9 @@ impl Target {
             state,
             ticket,
         } = opening;
-        write_frame(&mut stream, &ticket.to_bytes()).await?;
-        deadline.check()?;
-        write_frame(&mut stream, &hello).await?;
+        let mut writer = deadline.writer(&mut stream);
+        write_frame(&mut writer, &ticket.to_bytes()).await?;
+        write_frame(&mut writer, &hello).await?;
         let response = read_frame(&mut stream, MAX_HELLO).await?;
         deadline.check()?;
         let session =
@@ -371,7 +417,7 @@ impl Target {
         }
         let (response, session) = relay.authenticate(self, ticket, hello, deadline).await?;
         deadline.check()?;
-        write_frame(&mut stream, &response).await?;
+        write_frame(&mut deadline.writer(&mut stream), &response).await?;
         protect(stream, session, RecordEndpoint::Relay)
     }
 }
@@ -482,8 +528,9 @@ impl DirectoryChain {
             for (hop, opening) in [(middle, second), (exit, last)] {
                 deadline.check()?;
                 opening.check_window(hop.puzzle, now()?)?;
-                stream.write_all(&hop.relay_id).await?;
-                stream.flush().await?;
+                let mut writer = deadline.writer(&mut stream);
+                writer.write_all(&hop.relay_id).await?;
+                writer.flush().await?;
                 stream = hop.establish(stream, opening, deadline).await?;
             }
             let mut ready = [0; 4];
@@ -514,8 +561,9 @@ impl EstablishedCircuit<'_> {
     async fn read_bounded(mut self, request: ReadRequest, max_bytes: usize) -> io::Result<Vec<u8>> {
         self.deadline.check()?;
         timeout_at(self.deadline.at, async {
-            self.stream.write_all(&request.encode_frame()?).await?;
-            self.stream.shutdown().await?;
+            let mut writer = self.deadline.writer(&mut self.stream);
+            writer.write_all(&request.encode_frame()?).await?;
+            writer.shutdown().await?;
             let size = self.stream.read_u32().await? as usize;
             if size > max_bytes.min(MAX_READ_BYTES) {
                 return Err(refused());
@@ -590,15 +638,21 @@ impl DirectoryChain {
                     let (client_r, client_w) = tokio::io::split(inbound);
                     let (peer_r, peer_w) = tokio::io::split(outbound);
                     tokio::try_join!(
-                        forward_bounded(client_r, peer_w, 128 * 1024),
-                        forward_bounded(peer_r, client_w, (MAX_READ_BYTES * 2) as u64)
+                        forward_bounded(client_r, peer_w, 128 * 1024, next_deadline),
+                        forward_bounded(
+                            peer_r,
+                            client_w,
+                            (MAX_READ_BYTES * 2) as u64,
+                            next_deadline
+                        )
                     )?;
-                    Ok(())
+                    next_deadline.check()
                 })
                 .await?
             } else {
-                inbound.write_all(READY).await?;
-                inbound.flush().await?;
+                let mut writer = deadline.writer(&mut inbound);
+                writer.write_all(READY).await?;
+                writer.flush().await?;
                 let mut frame = [0; REQUEST_BYTES];
                 inbound.read_exact(&mut frame).await?;
                 require_end(&mut inbound).await?;
@@ -607,11 +661,10 @@ impl DirectoryChain {
                 let mut bytes = read(request).await?.into_bytes(request)?;
                 let size = bytes.len();
                 bytes.resize(size.max(1).next_multiple_of(RESPONSE_BUCKET), 0);
-                deadline.check()?;
-                inbound.write_u32(size as u32).await?;
-                deadline.check()?;
-                inbound.write_all(&bytes).await?;
-                inbound.shutdown().await
+                let mut writer = deadline.writer(inbound);
+                writer.write_u32(size as u32).await?;
+                writer.write_all(&bytes).await?;
+                writer.shutdown().await
             }
         })
         .await?
@@ -746,10 +799,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forwarding_fails_if_fin_completes_in_one_poll_after_expiry() {
+        struct LateFin {
+            at: Instant,
+            finished: bool,
+        }
+        impl AsyncWrite for LateFin {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                // Deliberately do not yield to the outer cooperative timer.
+                while Instant::now() < self.at {
+                    std::thread::sleep(self.at.saturating_duration_since(Instant::now()));
+                }
+                self.finished = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+        let at = Instant::now() + Duration::from_millis(100);
+        let deadline = ReadDeadline::new(u64::MAX, at).unwrap();
+        let mut sink = LateFin {
+            at,
+            finished: false,
+        };
+        let result = timeout_at(at, forward_bounded(&b"ok"[..], &mut sink, 4, deadline))
+            .await
+            .expect("the writer never yielded");
+        assert!(sink.finished);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let mut bytes = Vec::new();
+        let mut writer = deadline.writer(&mut bytes);
+        assert!(writer.write_all(b"late").await.is_err());
+        assert!(writer.flush().await.is_err());
+        assert!(writer.shutdown().await.is_err());
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
     async fn forwarding_requires_fin_and_never_silently_truncates_a_stream() {
+        let deadline = ReadDeadline::new(u64::MAX, Instant::now() + MAX_LIFETIME).unwrap();
         for bytes in [b"ok".as_slice(), b"full", b"extra"] {
             let mut sink = Vec::new();
-            let result = forward_bounded(bytes, &mut sink, 4).await;
+            let result = forward_bounded(bytes, &mut sink, 4, deadline).await;
             assert_eq!(result.is_ok(), bytes.len() <= 4);
             assert_eq!(sink, &bytes[..bytes.len().min(4)]);
         }

@@ -742,9 +742,10 @@ fun handleApplyControl(
 /// violating certificate latches whatever `nextKeys` holds.
 ///
 /// Otherwise the updates of §5.1.2 apply: the checkpoint is recorded when its
-/// height is absent and a slot takes it (`sccp_checkpointed`), `high` rises,
-/// and a rotation installs the successor (`sccp_committee_rotated`). A
-/// rotation to another root requires `nextKeys` with the keys of
+/// height is absent and a slot takes it, `high` rises and a rotation installs
+/// the successor. Every installation emits the checked `sccp_checkpointed`
+/// immediately before `sccp_committee_rotated`, including a handoff already
+/// recorded inline. A rotation to another root requires `nextKeys` with the keys of
 /// `X.next_committee_root` (`BadCommittee`, `BadSnake`), which replace the
 /// stored `KeyChunk` chain; a heartbeat keeps the chain and does not read
 /// `nextKeys`. A successor that is already expired is installed all the same:
@@ -837,7 +838,9 @@ fun handleCheckpoint(
     if (verified.fullPath) {
         emitCertificate(x.height, x.generation, cert);
     }
-    if (recorded) {
+    // A cached rotation passed the exact stored-id check. Repeat that binding
+    // for this transaction's proof without rewriting the slot or republishing a QC.
+    if (recorded | isRotation) {
         emitEvent(SccpCheckpointedEvent {
             height: x.height,
             id: x.id,

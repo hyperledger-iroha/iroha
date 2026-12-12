@@ -242,30 +242,153 @@ mod tests {
 
     #[test]
     fn signed_heartbeat_and_finalized_bsc_receipt_prove_installation_once_without_releasing() {
-        use crate::smartcontracts::isi::sccp::test_support::sample_route;
-        use iroha_data_model::{
-            block::BlockHeader,
-            sccp::{
-                governance::SccpInitializeLightClientActionV1,
-                light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1},
-                params::SccpParametersV1,
-            },
-        };
+        let now = iroha_sccp::test_support::bsc::SyntheticParliaChainV1::time_ms(5_400) + 2_000;
+        prove_installation(SccpNetworkV1::BscMainnet, now);
+    }
+
+    #[test]
+    fn signed_heartbeat_and_beacon_finality_prove_installation_once_without_releasing() {
+        let chain = iroha_sccp::test_support::ethereum::SyntheticBeaconChainV1::mainnet();
+        prove_installation(
+            SccpNetworkV1::EthereumMainnet,
+            chain.slot_unix_ms(ETH_PERIOD_START + 300),
+        );
+    }
+
+    #[test]
+    fn signed_heartbeat_and_ton_shard_transaction_prove_installation_once_without_releasing() {
+        for network in [SccpNetworkV1::TonMainnet, SccpNetworkV1::TonTestnet] {
+            prove_installation(network, u64::from(TON_START + 2_000) * 1_000);
+        }
+    }
+
+    // Use one period in the compiled beacon profile and the native TON validator fixture epoch.
+    const ETH_PERIOD_START: u64 = 1_868 * 8_192;
+    const TON_START: u32 = 1_790_000_000;
+
+    /// A cached installation supplies only the checkpoint and rotation, with no second
+    /// publication of the certificate used by the earlier inline call.
+    fn installation_evidence(
+        deployment: SccpDeploymentV1,
+        network: SccpNetworkV1,
+        pin: SccpCommitteePinV1,
+        id: [u8; 32],
+    ) -> (
+        iroha_data_model::sccp::light_client::SccpLcBootstrapV1,
+        iroha_data_model::sccp::inbound::SccpSourceProofBytesV1,
+    ) {
         use iroha_sccp::{
             light_client::{
                 bsc::{BscProofAnchorV1, BscSourceProofV1},
-                ethereum::{EthereumEventSelectorV1, EthereumLogRefV1},
+                ethereum::{
+                    EthereumAncestryV1, EthereumEventSelectorV1, EthereumLogRefV1,
+                    EthereumProofAnchorV1, EthereumSourceProofV1,
+                },
                 proof::SccpSourceProofV1,
             },
             test_support::{
                 bsc::SyntheticParliaChainV1,
-                ethereum::{receipt_root_and_proof, rotation_logs, successful_receipt},
+                ethereum::{
+                    SyntheticBeaconChainV1, SyntheticBlockFieldsV1, execution_header_rlp,
+                    execution_of, receipt_root_and_proof, rotation_logs, successful_receipt,
+                },
+                ton::{SyntheticTonChainV1, SyntheticTonEventV1},
             },
-            v1::finality::QcFixedV1,
+        };
+        let emitter = match deployment {
+            SccpDeploymentV1::Ton(ton) => {
+                let chain = match network {
+                    SccpNetworkV1::TonMainnet => SyntheticTonChainV1::new([0x54; 32]),
+                    SccpNetworkV1::TonTestnet => SyntheticTonChainV1::testnet([0x54; 32]),
+                    _ => unreachable!(),
+                };
+                let event = SyntheticTonEventV1::Rotation {
+                    generation: pin.generation,
+                    committee_root: pin.committee_root,
+                    start_height: pin.start_height,
+                    until_ms: pin.until_ms,
+                    now: TON_START + 3,
+                    checkpoint: Some((ton.master_account, pin.start_height - 1, id)),
+                };
+                return (
+                    chain.bootstrap(100, 0, TON_START, TON_START + 65_536),
+                    chain.signed_event_proof(ton.master_account, event, TON_START + 500),
+                );
+            }
+            SccpDeploymentV1::Evm(evm) => evm.address,
+        };
+        let logs = rotation_logs(emitter, &pin, id);
+        let (receipts_root, receipt_proof) = receipt_root_and_proof(&[successful_receipt(logs)], 0);
+        let event = EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index: 1 });
+        let (bootstrap, proof) = match network {
+            SccpNetworkV1::EthereumMainnet => {
+                let chain = SyntheticBeaconChainV1::mainnet();
+                let slot = ETH_PERIOD_START + 64;
+                let bootstrap =
+                    chain.bootstrap_with_execution(slot, &chain.synthetic_execution(slot));
+                // The synthetic update finalizes the block 64 slots before attestation,
+                // with its signature in the next slot.
+                let event_slot = ETH_PERIOD_START + 135;
+                let execution = chain.synthetic_execution(event_slot);
+                let event_header = execution_header_rlp(&SyntheticBlockFieldsV1 {
+                    parent_hash: [0x11; 32],
+                    number: execution.number,
+                    state_root: execution.state_root,
+                    receipts_root,
+                    timestamp: execution.timestamp,
+                });
+                let update =
+                    chain.finality_update_for(execution_of(&event_header), event_slot + 65);
+                (
+                    bootstrap,
+                    SccpSourceProofV1::Ethereum(EthereumSourceProofV1 {
+                        anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(update)),
+                        ancestry: EthereumAncestryV1::SameBlock,
+                        event_header,
+                        transaction_index: 0,
+                        receipt_proof,
+                        event,
+                    }),
+                )
+            }
+            SccpNetworkV1::BscMainnet => {
+                let chain = SyntheticParliaChainV1::new([37; 32], 21, 16)
+                    .with_receipts_root(5_390, receipts_root);
+                let step = chain.step(5_390, 5_400, 5_000, None);
+                (
+                    chain.bootstrap(5),
+                    SccpSourceProofV1::Bsc(BscSourceProofV1 {
+                        anchor: BscProofAnchorV1::Finality(step.finality),
+                        headers: step.headers,
+                        transaction_index: 0,
+                        receipt_proof,
+                        event,
+                    }),
+                )
+            }
+            _ => unreachable!(),
+        };
+        (bootstrap, proof.to_bytes().unwrap())
+    }
+
+    fn prove_installation(network: SccpNetworkV1, now: u64) {
+        use iroha_data_model::{
+            block::BlockHeader,
+            sccp::{
+                deployment::{SccpEvmDeploymentV1, SccpTonDeploymentV1},
+                escrow::sccp_xor_route_escrow_account_id_v1,
+                governance::SccpInitializeLightClientActionV1,
+                light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1},
+                params::SccpParametersV1,
+                registry::{SccpRouteRevisionV1, SccpRouteV1},
+            },
+        };
+        use iroha_sccp::v1::{
+            evm_abi::ConstructorArgsV1,
+            finality::QcFixedV1,
+            ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id},
         };
         use std::num::NonZeroU64;
-        let network = SccpNetworkV1::BscMainnet;
-        let now = SyntheticParliaChainV1::time_ms(5_400) + 2_000;
         let heartbeat = SccpParametersV1::taira_default().committee_heartbeat_ms;
         // Use the signed generation's clock. Leave a full heartbeat of slack
         // before the receipt so genesis timestamp normalization cannot put
@@ -299,25 +422,64 @@ mod tests {
             start_height: x.height() + 1,
             until_ms: x.timestamp_ms() + x.validity_ms(),
         };
-        let logs = rotation_logs([0x33; 20], &pin, checkpoint_id(&native.header));
-        let (root, receipt_proof) = receipt_root_and_proof(&[successful_receipt(logs)], 0);
-        let chain = SyntheticParliaChainV1::new([37; 32], 21, 16).with_receipts_root(5_390, root);
-        let step = chain.step(5_390, 5_400, 5_000, None);
+        // Derive the escrow and emitter exactly as for a staged deployment.
+        let escrow = sccp_xor_route_escrow_account_id_v1(&taira.network_id(), network).unwrap();
+        let mut route = SccpRouteV1::empty(network, escrow).unwrap();
+        let consensus_instance = taira.instance().0;
+        let taira_network_id = x.network_id();
+        let cap = 1_000_000_000_000;
+        let deployment = if network.is_ton() {
+            let [minter_code, wallet_code, bucket_code] = locked_code_refs();
+            let view = taira.state().view();
+            let init = TonMinterInitV1 {
+                network,
+                taira_network_id,
+                consensus_instance,
+                route_revision: 1,
+                max_supply: cap,
+                pin: initial,
+                keys: store::committee_generations::get(view.world(), &1)
+                    .unwrap()
+                    .keys
+                    .clone(),
+                wallet_code,
+                bucket_code,
+            };
+            SccpDeploymentV1::Ton(SccpTonDeploymentV1 {
+                master_account: minter_account_id(&init, minter_code).unwrap(),
+                minter_code,
+                wallet_code,
+                bucket_code,
+            })
+        } else {
+            let address = ConstructorArgsV1 {
+                taira_network_id,
+                consensus_instance,
+                network,
+                route_revision: 1,
+                max_wrapped_supply: cap,
+                pin: initial,
+            }
+            .address();
+            SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
+                address,
+                // Separate off-chain runtime audit metadata, unused by the receipt proof.
+                runtime_code_hash: [0x34; 32],
+            })
+        };
+        route.revisions.insert(
+            1,
+            SccpRouteRevisionV1::staged(1, deployment, initial, cap, x.height()),
+        );
+        let id = checkpoint_id(&native.header);
+        let (bootstrap, proof) = installation_evidence(deployment, network, pin, id);
         let proof = ProveSccpRotationV1 {
             network,
             revision: 1,
             header: native.header,
             result_body: QcFixedV1::parse(&native.qc).unwrap().result_body,
             anchor: None,
-            proof: SccpSourceProofV1::Bsc(BscSourceProofV1 {
-                anchor: BscProofAnchorV1::Finality(step.finality),
-                headers: step.headers,
-                transaction_index: 0,
-                receipt_proof,
-                event: EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index: 1 }),
-            })
-            .to_bytes()
-            .unwrap(),
+            proof,
         };
         let parent = taira.state().view().native_execution_tip().unwrap();
         let mut block = taira.state().block(BlockHeader::new(
@@ -328,11 +490,6 @@ mod tests {
             0,
         ));
         let mut stx = block.transaction();
-        let mut route = sample_route(network);
-        let revision = route.revisions.get_mut(&1).unwrap();
-        revision.initial_committee = initial;
-        revision.activation = SccpRouteActivationV1::Staged;
-        revision.ever_activated = false;
         store::routes::insert(&mut stx, network, route).unwrap();
         light_clients::initialize(
             &mut stx,
@@ -340,7 +497,7 @@ mod tests {
                 network,
                 expected: SccpLcInitExpectationV1::Absent,
                 params: SccpLightClientParamsV1::defaults_for(network).unwrap(),
-                bootstrap: chain.bootstrap(5),
+                bootstrap,
             },
             [0x44; 32],
         )
@@ -351,6 +508,20 @@ mod tests {
         let mut changed = proof.clone();
         changed.result_body[0] ^= 1;
         assert!(execute(&changed, &mut block.transaction()).is_err());
+
+        // Authenticate a different checkpoint at the right height with the same committee
+        // and deadline. It must pass native verification and fail at the handoff binding.
+        let mut other_id = id;
+        other_id[0] ^= 1;
+        let mut other = proof.clone();
+        other.proof = installation_evidence(deployment, network, pin, other_id).1;
+        let error = execute(&other, &mut block.transaction()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the installing handoff"),
+            "{network:?}: {error}"
+        );
         let mut stx = block.transaction();
         assert_eq!(risk::get(&*stx.world, (network, 1)).proven_rotation, None);
         execute(&proof, &mut stx).unwrap();

@@ -1278,8 +1278,8 @@ pub(super) fn select_event(
 ) -> Result<SccpNativeEventV1, SccpLcError> {
     match selector {
         EthereumEventSelectorV1::Rotation(reference) => {
-            // No search over a batch or internal calls. A cached handoff without its
-            // own adjacent checkpoint cannot establish progress by this proof.
+            // Every installation, including a cached handoff, emits its own
+            // checkpoint immediately before the rotation. Never search across calls.
             let previous = reference
                 .log_index
                 .checked_sub(1)

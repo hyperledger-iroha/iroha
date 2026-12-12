@@ -8,6 +8,7 @@ mod hedging_billing_response;
 mod reward_epoch;
 mod reward_exports;
 mod reward_finality;
+mod reward_submission;
 use fetch_evidence::{load_manifest_envelope, resolve_manifest_root_cid};
 use reward_epoch::{
     IncentivesBudgetDigestArgs, IncentivesFinalizeArgs, epoch_filename, read_finalized_epoch,
@@ -15,6 +16,7 @@ use reward_epoch::{
 };
 use reward_exports::{DaemonOutput, PendingEpochExports, lock_state};
 use reward_finality::RewardFinalityArgs;
+use reward_submission::{IncentivesServiceSubmissionStatusArgs, SubmissionRecord};
 /// Local artifact compilation and archive packaging.
 pub mod toolkit;
 use crate::{CliOutputFormat, Run, RunContext, cli_output::print_with_optional_text};
@@ -5679,10 +5681,12 @@ pub enum IncentivesServiceCommand {
     ShadowRun(IncentivesServiceShadowRunArgs),
     /// Reconcile recorded payouts against XOR ledger exports.
     Reconcile(IncentivesServiceReconcileArgs),
+    /// Report locally retained payout transaction hashes and outcomes without network access.
+    SubmissionStatus(IncentivesServiceSubmissionStatusArgs),
     /// Run the treasury daemon against a directory of signed closed epochs.
     Daemon(IncentivesServiceDaemonArgs),
 }
-impl_run_for_subcommand!(IncentivesServiceCommand => Init, Process, Record, Dispute, Dashboard, Audit, ShadowRun, Reconcile, Daemon);
+impl_run_for_subcommand!(IncentivesServiceCommand => Init, Process, Record, Dispute, Dashboard, Audit, ShadowRun, Reconcile, SubmissionStatus, Daemon);
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceInitArgs {
     /// Independently obtained Parliament approval for the exact reward budget and routes.
@@ -5851,13 +5855,14 @@ impl Run for IncentivesServiceProcessArgs {
         let outcomes = service
             .process_batch(inputs)
             .map_err(|err| eyre!("failed to process epoch: {err}"))?;
-        let submission = self
-            .submit_transfer
-            .then(|| {
-                self.finality
-                    .authorize(context, &mut state, &service, &outcomes)
-            })
-            .transpose()?;
+        let submission = if self.submit_transfer {
+            let authorized = self
+                .finality
+                .authorize(context, &mut state, &service, &outcomes)?;
+            reward_submission::prepare(context, &state, authorized)?
+        } else {
+            None
+        };
         if metrics_count == 1 {
             if let Some(path) = &self.instruction_out {
                 write_norito_payload(path, &outcomes[0].instruction)?;
@@ -5873,10 +5878,7 @@ impl Run for IncentivesServiceProcessArgs {
             let snapshot = ServiceLedgerSnapshot::from_snapshot(&outcome.ledger_snapshot);
             summaries.push(ServicePayoutSummary::new(&outcome.instruction, snapshot));
         }
-        save_incentives_state(&self.state, &state)?;
-        if let Some(submission) = submission {
-            submission.submit(context)?;
-        }
+        reward_submission::publish(context, &self.state, &mut state, submission)?;
         if summaries.len() == 1 {
             output_summary(context, &summaries[0], self.pretty)
         } else {
@@ -5939,13 +5941,14 @@ impl Run for IncentivesServiceRecordArgs {
                 "reward instruction differs from the verified finalized epoch"
             ));
         }
-        let submission = self
-            .submit_transfer
-            .then(|| {
-                self.finality
-                    .authorize(context, &mut state, &service, &[outcome])
-            })
-            .transpose()?;
+        let submission = if self.submit_transfer {
+            let authorized = self
+                .finality
+                .authorize(context, &mut state, &service, &[outcome])?;
+            reward_submission::prepare(context, &state, authorized)?
+        } else {
+            None
+        };
         let transfer_instruction = service.payout_ledger().to_transfer(&instruction);
         if let (Some(path), Some(transfer)) = (&self.transfer_out, transfer_instruction) {
             write_norito_payload(path, &transfer)?;
@@ -5960,10 +5963,7 @@ impl Run for IncentivesServiceRecordArgs {
             .map(ServiceLedgerSnapshot::from_row)
             .ok_or_else(|| eyre!("recorded relay not present in earnings dashboard"))?;
         store_payout_instruction(&mut state, &instruction);
-        save_incentives_state(&self.state, &state)?;
-        if let Some(submission) = submission {
-            submission.submit(context)?;
-        }
+        reward_submission::publish(context, &self.state, &mut state, submission)?;
         let summary = ServicePayoutSummary::new(&instruction, ledger);
         output_summary(context, &summary, self.pretty)
     }
@@ -7520,6 +7520,7 @@ struct IncentivesState {
     reward_config: RewardConfigState,
     treasury_account: AccountId,
     submission_checkpoint: Option<sorafs_orchestrator::incentives::RewardBudgetCheckpoint>,
+    submissions: Vec<SubmissionRecord>,
     payouts: Vec<RelayRewardInstructionV1>,
     pending_exports: Option<PendingEpochExports>,
     disputes: Vec<StoredDisputeRecord>,
@@ -7560,6 +7561,7 @@ impl IncentivesState {
             reward_config: RewardConfigState::from(reward_config),
             treasury_account,
             submission_checkpoint: None,
+            submissions: Vec::new(),
             payouts: Vec::new(),
             pending_exports: None,
             disputes: Vec::new(),
@@ -7573,7 +7575,7 @@ impl IncentivesState {
                 Self::VERSION
             ));
         }
-        Ok(())
+        reward_submission::validate_records(self)
     }
 }
 #[derive(

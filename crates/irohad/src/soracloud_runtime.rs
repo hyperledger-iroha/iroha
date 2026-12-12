@@ -185,6 +185,9 @@ mod inrou_cgroup_io_device_tests;
 #[cfg(target_os = "linux")]
 #[path = "soracloud_runtime/inrou_namespace.rs"]
 mod inrou_namespace;
+#[cfg(unix)]
+#[path = "soracloud_runtime/live_preseed.rs"]
+mod live_preseed;
 #[path = "soracloud_runtime/remote_stream_token_auth.rs"]
 mod remote_stream_token_auth;
 
@@ -3917,7 +3920,7 @@ pub struct SoracloudRuntimeManager {
     inrou_replica_egress_accounting:
         Mutex<BTreeMap<HostedHttpReporterKey, PortableVmEgressAccounting>>,
     sorafs_node: Option<sorafs_node::NodeHandle>,
-    operator_preseed_store: Option<QualifiedOperatorPreseedStore>,
+    operator_preseed_store: Option<Arc<OperatorPreseedView>>,
     sorafs_provider_cache: Option<Arc<AsyncRwLock<ProviderAdvertCache>>>,
     remote_hydration_provider_gates: Mutex<BTreeMap<[u8; 32], Arc<RemoteHydrationProviderGate>>>,
     remote_stream_token_operator: Option<remote_stream_token_auth::RemoteStreamTokenOperator>,
@@ -3931,6 +3934,54 @@ struct QualifiedOperatorPreseedStore {
     backend: Arc<StorageBackend>,
     manifests: BTreeMap<[u8; 32], QualifiedOperatorPreseedManifest>,
 }
+
+/// Hydration pins one complete qualification set per operation. The writer
+/// publishes only after the store has durably installed the entire receipt.
+struct OperatorPreseedView {
+    current: RwLock<Arc<QualifiedOperatorPreseedStore>>,
+    #[cfg(unix)]
+    max_capacity_bytes: Option<u64>,
+}
+impl OperatorPreseedView {
+    fn new(store: QualifiedOperatorPreseedStore, max_capacity_bytes: Option<u64>) -> Self {
+        #[cfg(not(unix))]
+        let _ = max_capacity_bytes;
+        Self {
+            current: RwLock::new(Arc::new(store)),
+            #[cfg(unix)]
+            max_capacity_bytes,
+        }
+    }
+
+    fn snapshot(&self) -> Arc<QualifiedOperatorPreseedStore> {
+        Arc::clone(&self.current.read())
+    }
+
+    #[cfg(unix)]
+    fn publish(&self, digests: BTreeSet<[u8; 32]>) -> Result<(), String> {
+        let prior = self.snapshot();
+        let next = QualifiedOperatorPreseedStore::from_validated_digests(
+            Arc::clone(&prior.backend),
+            digests,
+        )
+        .map_err(|error| error.to_string())?;
+        if !prior
+            .manifests
+            .iter()
+            .all(|(digest, entry)| next.manifests.get(digest) == Some(entry))
+        {
+            return Err("live preseed would remove or change an existing qualification".to_owned());
+        }
+        let next = Arc::new(next);
+        let mut current = self.current.write();
+        if !Arc::ptr_eq(&prior, &current) {
+            return Err("live preseed qualification changed during publication".to_owned());
+        }
+        *current = next;
+        Ok(())
+    }
+}
+
 impl QualifiedOperatorPreseedStore {
     fn open(
         storage: &sorafs_node::config::StorageConfig,
@@ -4458,7 +4509,10 @@ impl SoracloudRuntimeManager {
             .ok_or_else(|| eyre::eyre!("Inrou hosting requires a peer identity"))?;
         let result = QualifiedOperatorPreseedStore::open(storage, validator, peer)
             .and_then(|store| {
-                self.operator_preseed_store = Some(store);
+                self.operator_preseed_store = Some(Arc::new(OperatorPreseedView::new(
+                    store,
+                    Some(storage.max_capacity_bytes().0),
+                )));
                 self.ensure_trusted_inrou_guest_artifact_preseeded()
             })
             .and_then(|()| self.qualify_inrou_startup_capability());
@@ -4517,10 +4571,11 @@ impl SoracloudRuntimeManager {
         store: Arc<StorageBackend>,
         qualified_manifest_digests: BTreeSet<[u8; 32]>,
     ) -> eyre::Result<Self> {
-        self.operator_preseed_store = Some(QualifiedOperatorPreseedStore::from_validated_digests(
+        let store = QualifiedOperatorPreseedStore::from_validated_digests(
             store,
             qualified_manifest_digests,
-        )?);
+        )?;
+        self.operator_preseed_store = Some(Arc::new(OperatorPreseedView::new(store, None)));
         Ok(self)
     }
     /// Attach the shared `SoraFS` provider-discovery cache used for remote hydration.
@@ -4652,6 +4707,10 @@ impl SoracloudRuntimeManager {
         }
     }
     fn spawn_reconcile_task(self: Arc<Self>, shutdown_signal: ShutdownSignal) -> JoinHandle<()> {
+        // Startup must have finished its fenced retry before the ingest worker
+        // can retain the qualified store. It never receives a manager handle.
+        #[cfg(unix)]
+        let live_preseed = live_preseed::Worker::start(&self, shutdown_signal.clone());
         tokio::task::spawn(async move {
             let mut interval = tokio::time::interval(self.config.reconcile_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4689,6 +4748,10 @@ impl SoracloudRuntimeManager {
                     }
                     else => break,
                 }
+            }
+            #[cfg(unix)]
+            if let Some(worker) = live_preseed {
+                worker.shutdown().await;
             }
         })
     }
@@ -8056,6 +8119,7 @@ Some(runtime_error_summary(&error)),
         let Some(store) = self.operator_preseed_store.as_ref() else {
             return Ok(false);
         };
+        let store = store.snapshot();
         let Ok((mut file, fingerprint)) = open_soracloud_artifact_for_validation(cache_path) else {
             return Ok(false);
         };
@@ -8103,6 +8167,7 @@ Some(runtime_error_summary(&error)),
         let Some(store) = self.operator_preseed_store.as_ref() else {
             return Ok(false);
         };
+        let store = store.snapshot();
         for manifest_digest in store.manifests.keys() {
             let manifest = store
                 .manifest_by_digest(manifest_digest)?
@@ -8397,6 +8462,7 @@ Some(runtime_error_summary(&error)),
         let Some(store) = self.operator_preseed_store.as_ref() else {
             return Ok(false);
         };
+        let store = store.snapshot();
         let Some(manifest) = store.manifest_by_digest(&manifest_digest)? else {
             return Ok(false);
         };
@@ -8454,6 +8520,7 @@ Some(runtime_error_summary(&error)),
                 "enabled Inrou hosting requires a disabled-provider operator-preseed SoraFS store"
             )
         })?;
+        let store = store.snapshot();
         let manifest_digest = parse_sorafs_manifest_digest_hex(&artifact.manifest_digest_hex)?;
         let expected_manifest_cid = parse_canonical_sorafs_content_cid(&artifact.content_cid)?;
         let manifest = store.manifest_by_digest(&manifest_digest)?.ok_or_else(|| {

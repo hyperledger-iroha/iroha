@@ -1,6 +1,5 @@
 //! Taikai CAR archives, fixed-width DA commitments and publisher metadata.
 use crate::set_no_follow_flag;
-pub use crate::taikai_publication::prepare_publication;
 use crate::{
     CarBuildPlan, CarWriter,
     taikai_bundle::{MAX_TAIKAI_POLICY_DOCUMENT_BYTES, read_bounded_input},

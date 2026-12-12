@@ -12763,6 +12763,10 @@ pub struct SoracloudRuntimeInrou {
     #[config(default = "defaults::soracloud_runtime::INROU_ENABLED")]
     #[norito(default = "default_soracloud_runtime_inrou_enabled")]
     pub enabled: bool,
+    /// Enable local signed uploads to an already qualified Inrou store on Unix.
+    #[config(default = "defaults::soracloud_runtime::INROU_LIVE_PRESEED")]
+    #[norito(default = "default_soracloud_runtime_inrou_live_preseed")]
+    pub live_preseed: bool,
     /// Canonical slot uid of the locked local `iroha-inrou-{slot}` service account.
     #[norito(default)]
     pub portable_vm_uid: Option<NonZeroU32>,
@@ -12824,6 +12828,9 @@ pub struct SoracloudRuntimeInrou {
 fn default_soracloud_runtime_inrou_enabled() -> bool {
     defaults::soracloud_runtime::INROU_ENABLED
 }
+fn default_soracloud_runtime_inrou_live_preseed() -> bool {
+    defaults::soracloud_runtime::INROU_LIVE_PRESEED
+}
 fn default_soracloud_runtime_inrou_guest_image_max_bytes() -> NonZeroU64 {
     defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES
 }
@@ -12854,6 +12861,7 @@ fn default_soracloud_runtime_inrou_stop_grace_ms() -> DurationMs {
 }
 impl_default!(SoracloudRuntimeInrou {
     enabled: defaults::soracloud_runtime::INROU_ENABLED,
+    live_preseed: defaults::soracloud_runtime::INROU_LIVE_PRESEED,
     portable_vm_uid: defaults::soracloud_runtime::INROU_PORTABLE_VM_UID,
     portable_vm_gid: defaults::soracloud_runtime::INROU_PORTABLE_VM_GID,
     trusted_guest_manifest_digest_hex: None,
@@ -12879,6 +12887,11 @@ impl_default!(SoracloudRuntimeInrou {
 });
 impl SoracloudRuntimeInrou {
     fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudRuntimeInrou {
+        if self.live_preseed && (!self.enabled || !cfg!(unix)) {
+            emitter.emit(Report::new(ParseError::InvalidSoracloudConfig).attach(
+                "soracloud_runtime.inrou.live_preseed requires enabled Inrou hosting on Unix",
+            ));
+        }
         if self.guest_image_max_bytes.get()
             > defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES_LIMIT
         {
@@ -13123,6 +13136,7 @@ impl SoracloudRuntimeInrou {
         ));
         actual::SoracloudRuntimeInrou {
             enabled: self.enabled,
+            live_preseed: self.live_preseed,
             portable_vm_uid: self.portable_vm_uid,
             portable_vm_gid: self.portable_vm_gid,
             trusted_guest_artifact,
@@ -29738,11 +29752,16 @@ impl SorafsEvidenceViewerAuditScheduleConfig {
         }
     }
 }
+mod sorafs_recovery;
+pub use sorafs_recovery::SorafsRecoveryIssuer;
+
 /// User-level native repair worker and transaction-forwarder configuration.
 #[derive(Debug, ReadConfig, Clone, norito::JsonDeserialize)]
 pub struct SorafsRepair {
     /// Account-authenticated remote repair reader.
     pub source: Option<SorafsRepairSource>,
+    /// Independent authorized issuer for designated lost original replicas.
+    pub recovery: Option<SorafsRecoveryIssuer>,
     /// Enable native repair processing.
     #[config(default = "defaults::sorafs::repair::ENABLED")]
     pub enabled: bool,
@@ -29763,6 +29782,7 @@ impl Default for SorafsRepair {
     fn default() -> Self {
         Self {
             source: None,
+            recovery: None,
             enabled: defaults::sorafs::repair::ENABLED,
             claim_ttl_secs: defaults::sorafs::repair::CLAIM_TTL_SECS,
             heartbeat_interval_secs: defaults::sorafs::repair::HEARTBEAT_INTERVAL_SECS,
@@ -29833,6 +29853,16 @@ impl SorafsRepair {
         });
         actual::SorafsRepair {
             source,
+            recovery: self.recovery.and_then(|issuer| match issuer.parse() {
+                Ok(issuer) => Some(issuer),
+                Err(reason) => {
+                    emitter.emit(
+                        Report::new(ParseError::InvalidSorafsConfig)
+                            .attach(format!("sorafs.repair.recovery.{reason}")),
+                    );
+                    None
+                }
+            }),
             enabled: self.enabled,
             claim_ttl_secs: self.claim_ttl_secs,
             heartbeat_interval_secs: self.heartbeat_interval_secs,
@@ -29956,6 +29986,7 @@ mod sorafs_repair_gc_tests {
     fn sorafs_repair_parse_rejects_unsafe_values_without_clamping() {
         let invalid = SorafsRepair {
             source: None,
+            recovery: None,
             enabled: true,
             claim_ttl_secs: 0,
             heartbeat_interval_secs: 0,

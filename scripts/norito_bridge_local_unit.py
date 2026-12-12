@@ -208,7 +208,7 @@ def check_record_semantics(emitter: dict, capture: dict, component: dict,
     require(component.get("emitter_path") == str(emitter_path) and component.get("emitter_sha256") == emitter_sha,
             "native component names a different emitter")
     require(component.get("qualified") is True and component.get("observed_abi_version") == 33,
-            "original ABI component did not pass exact ABI33")
+            "original ABI component did not pass the exact ABI check")
     require(component.get("artifact_path") == item.get("snapshot")
             and component.get("artifact_sha256") == item.get("sha256"), "native component tested a different library")
     require(check_source_record(component) == source

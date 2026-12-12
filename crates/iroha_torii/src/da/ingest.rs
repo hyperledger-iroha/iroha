@@ -1155,6 +1155,21 @@ pub async fn handler_post_da_ingest(
                 .map(|app| taikai::stream::authenticate(app, &compute_request))
                 .transpose()?;
             let prepared = prepare_da_manifest_request(&compute_request)?;
+            // Reconcile this stream before preflight, outside the replay lock.
+            // Recovery can authenticate the previous fragment's retained shards.
+            if let (Some(app), Some(stream)) = (stream_app.as_ref(), paid) {
+                taikai_ingest::recover_pin(
+                    &app.da_ingest.manifest_store_dir,
+                    stream.binding,
+                    &app.da_receipt_log,
+                )
+                .map_err(|err| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("failed to recover previous Taikai pin: {err}"),
+                    )
+                })?;
+            }
             Ok((compute_request, prepared, paid))
         })
         .await
@@ -1734,7 +1749,11 @@ pub async fn handler_post_da_ingest(
                     .map_err(|err| err.to_string())
                 }));
             }
-            if let Some(pin_intent) = pin_intent.as_ref() {
+            // Paid media installs the intent with its slot under the stream
+            // lock, once the signed receipt and all media artifacts are durable.
+            if paid.is_none()
+                && let Some(pin_intent) = pin_intent.as_ref()
+            {
                 let spool_dir = app.da_ingest.manifest_store_dir.clone();
                 let pin_intent = pin_intent.clone();
                 let storage_ticket = manifest.storage_ticket;
@@ -1842,20 +1861,13 @@ pub async fn handler_post_da_ingest(
                     (taikai_trm_payload.take(), routing)
                 {
                     let manifest_digest_hex = hex::encode(blake3_hash(&trm_bytes).as_bytes());
-                    let mut lineage_guard = taikai_ingest::TrmLineageGuard::new(
+                    let lineage_guard = taikai_ingest::TrmLineageGuard::new(
                         &app.da_ingest.manifest_store_dir,
                         &routing_manifest.alias_binding,
                     )
                     .map_err(|(status, message): (StatusCode, String)| {
                         ResponseError::from(build_error_response(status, &message, format))
                     })?;
-                    if let Some(guard) = lineage_guard.as_mut() {
-                        guard.recover_pending(app.da_receipt_log.as_ref()).map_err(
-                            |(status, message): (StatusCode, String)| {
-                                ResponseError::from(build_error_response(status, &message, format))
-                            },
-                        )?;
-                    }
                     let lineage_validation = if let Some(guard) = lineage_guard.as_ref() {
                         guard
                             .validate_ingest_retry(
@@ -1923,10 +1935,11 @@ pub async fn handler_post_da_ingest(
                 let lane_id = request.lane_id;
                 let epoch = request.epoch;
                 let mut replay_reservation = replay_reservation;
-                let taikai_ready = (pin_intent.is_some() && paid.is_some()).then(|| {
+                let taikai_ready = paid.zip(pin_intent.as_ref()).map(|(stream, intent)| {
                     (
                         app.da_ingest.manifest_store_dir.clone(),
-                        pin_scope.clone(),
+                        stream.binding,
+                        intent.clone(),
                         request.metadata.clone(),
                         telemetry.clone(),
                         cluster_label.to_owned(),
@@ -1987,9 +2000,9 @@ pub async fn handler_post_da_ingest(
                     verify_authority()?;
                     replay_reservation.resolve_receipt_outcome(&outcome);
                     if matches!(&outcome, ReceiptInsertOutcome::Stored { .. } | ReceiptInsertOutcome::Duplicate { .. })
-                        && let Some((spool_dir, scope, metadata, metrics, cluster)) = taikai_ready
+                        && let Some((spool_dir, stream, intent, metadata, metrics, cluster)) = taikai_ready
                     {
-                        taikai_ingest::publish_segment(&spool_dir, &scope, &metadata, &receipt_log, &metrics, &cluster)
+                        taikai_ingest::publish_segment(&spool_dir, stream, &intent, &commitment_digest, &metadata, (&metrics, &cluster))
                             .map_err(|err| err.to_string())?;
                     }
                     Ok(DaSpoolActionOutput::ReceiptOutcome(outcome))
@@ -2452,17 +2465,20 @@ fn complete_verified_da_duplicate(
     .map_err(|err| {
         duplicate_da_artifacts_response_error(err, "failed to finalize DA pin intent", format)
     })?;
-    if finalized && paid.is_some() {
+    if let (Some(stream), Some(intent)) = (paid, &artifacts.pin_intent) {
         taikai_ingest::publish_segment(
             &app.da_ingest.manifest_store_dir,
-            &artifacts.pin_scope,
+            stream.binding,
+            intent,
+            &artifacts.commitment.pin_scope_digest(),
             &request.metadata,
-            &app.da_receipt_log,
-            telemetry,
-            app.da_ingest
-                .telemetry_cluster_label
-                .as_deref()
-                .unwrap_or("default"),
+            (
+                telemetry,
+                app.da_ingest
+                    .telemetry_cluster_label
+                    .as_deref()
+                    .unwrap_or("default"),
+            ),
         )
         .map_err(|err| {
             ResponseError::from(build_error_response(
@@ -2559,6 +2575,12 @@ fn finalize_duplicate_da_pin_intent(
                 ))
             }
         })?;
+        if request.blob_class == BlobClass::TaikaiSegment {
+            // The caller must commit this candidate through publish_segment.
+            // A late witness for a closed window must never create an intent.
+            artifacts.pin_intent = Some(intent);
+            return Ok((artifacts, true));
+        }
         persistence::persist_da_pin_intent(
             spool_dir,
             &intent,

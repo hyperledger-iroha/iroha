@@ -2906,6 +2906,10 @@ impl StorageBackend {
     pub fn root_dir(&self) -> &Path {
         self.root_dir.as_path()
     }
+    /// Limits and provider posture of this open store, including its live ingest budget.
+    pub(crate) fn storage_config(&self) -> &StorageConfig {
+        &self.config
+    }
     /// Returns shared handles to all stored manifest descriptors, ordered by manifest identifier.
     ///
     /// Stored descriptors are immutable: every metadata update installs a new descriptor. A

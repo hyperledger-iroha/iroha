@@ -979,18 +979,45 @@ get fun `test a handoff used inline first installs through the cheap path`() {
         0,
     );
 
-    // submitted: a ROTATION at height = high is no V3. X is stored, so the
-    // signature is not checked again and nothing is published again.
+    // A rotation at height = high is no V3. The stored X determines the
+    // checkpoint and the unchecked replacement signature is never published.
     val unsigned = certOf(foreignSignature(), 7, defaultQc(c.x.height), c.x);
     val installed = sendCheckpoint(env, env.deployer, unsigned, next.keysCell(), grams("1"));
     expectOutcome(installed, 0);
     val until = NOW_MS - 1000 + TEST_VALIDITY_MS;
     expectEvents(
         installed,
-        [eventRotated(env.generation + 1, next.root(), until, c.x.height + 1)],
+        [
+            eventCheckpointed(c.x.height, c.x.id()),
+            eventRotated(env.generation + 1, next.root(), until, c.x.height + 1),
+        ],
     );
     expect(stepGas(installed) < 58000).toBeTrue();
     reportGas("checkpoint cheap path rotation n=4", stepGas(installed), SCCP_GAS_MINTER_CHECKPOINT);
+    // No second slot, control or installation. The genuine certificate is now retired too.
+    replayExpectCheckpoints(
+        env,
+        1,
+        c.x.height,
+        c.x.id(),
+        0,
+        0,
+        0,
+        0,
+    );
+    val replay = sendCheckpoint(env, env.deployer, c.cert, next.keysCell(), grams("1"));
+    expectOutcome(replay, SccpErrors.CommitteeNotAccepted);
+    expectEvents(replay, []);
+    replayExpectCheckpoints(
+        env,
+        1,
+        c.x.height,
+        c.x.id(),
+        0,
+        0,
+        0,
+        0,
+    );
     replayExpectState(
         env,
         NOW_MS,

@@ -302,6 +302,37 @@ def test_wait_for_transaction_status_treats_non_state_and_pre_applied_kinds_as_p
     ]
 
 
+def test_status_observer_cannot_promote_cache_or_rewrite_the_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _session = _client_with_session()
+    tx_hash = "ab" * 32
+    sources = iter(("cache", "state"))
+    observed = []
+
+    def get_status(*_args: Any, **_kwargs: Any) -> Dict[str, Any]:
+        return {
+            "hash": tx_hash,
+            "status": {"kind": "Applied", "block_height": 7},
+            "scope": "global",
+            "resolved_from": next(sources),
+        }
+
+    def observer(_kind: Optional[str], payload: Dict[str, Any], _attempt: int) -> None:
+        observed.append(payload["resolved_from"])
+        payload["resolved_from"] = "state"
+        payload["hash"] = "bb" * 32
+        payload["status"]["kind"] = "Rejected"
+
+    monkeypatch.setattr(client, "get_transaction_status", get_status)
+    result = client.wait_for_transaction_status(
+        tx_hash, interval=0, timeout=None, max_attempts=2, on_status=observer
+    )
+    assert observed == ["cache", "state"]
+    assert result["hash"] == tx_hash
+    assert result["status"]["kind"] == "Applied"
+
+
 def test_wait_for_transaction_status_requires_global_response_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

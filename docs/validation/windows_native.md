@@ -1,5 +1,245 @@
 # Native Windows diagnostics
 
+## Running the current checks
+
+Use a local NTFS checkout, the pinned x64 MSVC toolchain, Git for Windows and
+native Python 3.12. Enable real file and directory symlinks on the runner
+before checkout and use Git with `core.autocrlf=false`, `core.symlinks=true`
+and `core.longpaths=true`. The longest tracked names can exceed 259 characters
+once the runner's checkout directory is included.
+A text file containing the Swift bridge target cannot establish native link
+identity. The native proof census also rejects removal of that tracked link.
+Both source readers check the exact native target spelling before hashing
+the Git target bytes. Only the Swift bridge output gets this treatment.
+The Python SDK's separate portable manifest also authenticates materialized
+Git blobs against the clean index.
+
+The [platform workflow](../../.github/workflows/platform_native.yml) checks
+link creation, the tracked link, filesystem and process owners, SDK workflow
+storage, instruction execution and delivery. Manual dispatch additionally
+runs the consumer groups on `windows_consumer_runner`. The default label is
+`windows-latest`. Select an existing larger Windows runner for resource-heavy
+builds as needed. To run the same groups from PowerShell at the repository
+root, omit `--group` for all groups or repeat it for a subset.
+
+```powershell
+$env:RUSTUP_TOOLCHAIN = "1.99.1-x86_64-pc-windows-msvc"
+$env:CARGO_INCREMENTAL = "0"
+$env:CARGO_BUILD_JOBS = "2"
+python scripts/windows_native_consumers.py --group core --group services
+```
+
+| Group | Runtime coverage |
+| --- | --- |
+| `core` | Kura recovery, FASTPQ, archives, streaming snapshots, shard journals, Sumeragi artifact reads, geometry, pipeline, membership, private settlement and ISO storage |
+| `cli` | Transaction, billing and Taikai output, key and token custody, release inputs, deployment, host command availability, Inrou and Soracloud bundle replacement |
+| `network` | TestNetwork release selection, retained programs, port leases, process lifetime and peer shutdown |
+| `services` | Torii webhook, compliance, attachment removal, Taikai publication, ISO and Strict sidecar startup, daemon credentials and signing, full telemetry library with event and developer output |
+| `sccp` | Wallet journals, keys and private RPC headers |
+| `sdk` | JavaScript host private-file tests in the Rust library |
+| `sorafs` | CAR, manifest builder, fetch, moderation, optional QUIC bridge, CLI, Node and pin workflows |
+
+The [runner](../../scripts/windows_native_consumers.py) retains Cargo output in
+`target/platform-consumers`. It checks each filter and required native group
+against completed passing tests. A full suite must report zero filtered tests.
+Unrecognized ignores, missing tests and failed targets fail the run. Recognized
+child probes, benchmarks, Kubo and release-package cases earn no passes when
+ignored. After the SoraFS group passes, the workflow checks the SHA-256 and
+version of the Windows Kubo 0.42.0 distribution and requires both real
+publication, restart and tamper tests to pass. Full service, independent
+artifact trust, installed SDKs, four shipping executables and physical crash
+recovery require their own evidence.
+
+## December 2026 component checks
+
+On Windows 11 build 26300 with MSVC Rust 1.99.1 and NTFS fixtures, the
+filesystem library passed 304 tests including the eight cross-parent journal
+cases and eight strict public-input cases. Two symlink tests failed with
+Windows error 1314. The release library passed 51 tests and failed four
+symlink fixtures with 1314. The release CLI passed 39 tests and the process
+bridge passed seven. Each ignored one child entry point. All 22 documentation
+tests and strict all-target, all-feature Clippy for the filesystem, release,
+bridge and source-delivery owners passed. The configuration library passed
+71 tests and failed one symlink fixture with 1314. All 30 journal tests passed.
+
+Using the final fixture DLL and provenance emitter, the seven Windows Python
+release suites passed 119 checks in three runs. Two fixtures failed with
+error 1314. The entry and descendant checks allow separate waits for the Git
+source census and the child handshake. The descendant must become ready within
+20 seconds of entry. These artifacts were built locally for testing.
+
+The measurement suite passed 125 checks on Windows and 124 on Linux.
+Each run ignored one fixture generator. The Windows checks include real
+process CPU time, peak resident memory and explicit unavailability of Unix
+metrics. The dependency inventory now matches the seven workspace packages
+in the normal and build graph. The private-swap timing harness is test-only.
+
+On the Core i7-11800H, both the default and no-default-feature FHE builds
+passed 291 library tests, nine canonical vectors, seven clearing tests and
+four RNS chain tests. Each ordinary run ignored four explicit diagnostics.
+Running the mandatory AVX2 test separately passed on the default build.
+The same test on the scalar image failed as required with exit 101 and
+`Scalar` in place of `Avx2`. These results establish arithmetic correctness
+for the tested cases. Named Xeon timings remain outstanding.
+
+Isolated MSVC builds imported the SHA-256 and DIF modules and used verbatim
+sections of their dispatch or arithmetic code. All eight IVM SHA-256 tests
+passed. The mandatory SHA-NI run recorded 462 completed blocks. The AVX2
+DIF window matched independent modular arithmetic over 282,800 vector blocks
+and 2,200 scalar pairs. The full-prefix transform matched the scalar result
+over 1,355,630 vector blocks and 955,694 scalar pairs with one and eight
+workers. Scalar fallback passed in both builds. Both mandatory AVX2 checks
+refused the feature-off build with exit 101. The full IVM and five-case
+privacy crate checks remain separate requirements.
+
+The standalone native source-identity tests passed 32 cases, including
+junction rejection, exact native spelling and the missing Swift link
+regression. Three symlink cases failed with 1314. The Linux Cargo suite
+passed all 36 cases, including the independently framed Swift link digest.
+The Windows account also failed both native Python symlink probes and Git for
+Windows could not check out the actual Swift link. Native executables read
+the working tree over the WSL share. Win32 cannot read the WSL representation
+of the tracked link. These checks cannot establish release source identity.
+
+The CAR library passed all 421 tests, including 38 native directory and
+Taikai checks and the 513 MiB streaming case. The manual workflow requests
+that case explicitly. Fetch and manifest-builder passed 47 and 43 tests.
+The orchestrator library with the optional QUIC proxy passed 286 tests and
+ignored a routing benchmark. The CLI passed 186 tests, the parity target
+passed three and CLI integration passed 85. The seven targets total 1,071
+Windows passes. The four Linux orchestrator targets with the proxy enabled
+passed 539 tests.
+The Windows runs covered 11 model, 17 provenance, nine software signing-key and six
+QUIC file-bridge controls. Signed provenance logs must now decode under
+the reader's budget before publication. The moderation runner rejects a
+network path when it retains and hashes its own executable. These diagnostics
+used byte-checked copies of the MSVC test executables on NTFS.
+
+The Windows Node library reported 1,576 passes, two failures and three
+intentional ignores. All 1,581 names matched the test inventory. An independent
+run of the 12 required controls from a byte-identical NTFS copy confirmed
+six two-slot storage passes, three checkpoint-cache passes, one cross-process
+writer pass and both failures. Windows refused file symlink creation with
+error 1314 in `windows_open_retains_the_reparse_entry_instead_of_its_target`
+and `rooted_file_open_rejects_reparse_point`. The full gate remains rejected.
+One ignored case is the child probe for the writer test. The other two
+passed separately with the same test executable and checksum-verified
+Windows Kubo 0.42.0, covering IPNS and signed-head publication, restart and
+tamper detection. Executable hashes matched before and after the runs.
+
+The Node CLI passed 22 tests on Windows and 23 on Linux. On both hosts, 17
+pin workflows passed, including the preseed session, ingest and export, and
+both proof-of-retrievability flows. The separate SORA CARS release roundtrip
+requires its distribution and native package and remained ignored. Windows
+checks cover the sparse inventory, junctions in preseed paths, inherited
+access on receipt directories and refusal of hard links, alternate streams
+and competing writers before truncation. Receipt publication syncs the
+original private staging file and installs it without replacement. Recovery
+and replay check the exact receipt bytes. The Linux CLI and pin workflows
+passed strict Clippy.
+
+The QUIC cancellation test verifies that queued disk work still excludes
+writes and directory replacement. A weak reference can expire before the
+worker finishes closing its handles. The test now waits for the next job on
+the sole blocking worker before checking that the file and directory are
+writable again. The original test failed once in 24 repetitions. The revised
+test passed 48 consecutive runs with three processes running concurrently.
+
+The Windows CLI runs deployment on an 8 MiB worker stack. The default
+1 MiB main stack overflowed during signed genesis verification. All five
+deployment cases now pass with verification intact. They use a fresh signed
+four-validator checkpoint from `NativeFinalityFixture` independent of the
+test server. The retained native-finality capture still matches its recorded
+hashes but fails current account-witness decoding. Its regeneration belongs
+to [phase 4 of the account cutover](../../specs/account_id_commitment.md#94-landing-order).
+The deployment checks do not qualify that capture.
+
+The full telemetry library with `event-exporter` and `dev-telemetry` passed
+146 tests on Windows and 145 on Linux. Windows coverage includes 13 native
+checkpoint tests. The developer output writer retains an exclusive private
+read/write handle so it can truncate a partial record before replay. It
+checks the directory and named file against the retained originals before
+and after recovery. Tests cover competing writers, replacement, inherited
+permissions and restart. The unavailable collector test withholds its
+WebSocket handshake during startup and closes the accepted peer to exercise
+shutdown. It still requires startup within 100 ms and shutdown within one
+second.
+
+In an isolated MSVC build, the Kura path test reproduced a false failure.
+Joining dot components to a verbatim path normalized them away before the
+reader saw them. The corrected probe preserves the exact path spelling and
+passed all five checks. The parent-directory symlink test runs separately.
+
+An isolated Windows CLI journal build passed all ten refresh tests. The
+crash recovery parent invoked the ignored child at the selected durable
+steps. The relative-path test requires the child to confirm it reopened the
+original journal and verified the retained bytes. A successful process exit
+with zero matching tests now fails that check. The CLI authority tests also
+exercise hard links, extra names and modified files independently of the
+file symlink fixture.
+
+An isolated Windows build of the Torii ISO reader and metadata checks
+reproduced the sharing violation with the writer open. All seven checks
+passed after the fixture closed its writers. A standalone build of the
+TestNetwork port allocator passed 12 tests on Windows and 14 on Linux.
+The three Windows process checks passed, including observation of a real
+child with exit code 259. Each suite excludes its helper from the pass count
+and requires the parent test to exercise it. Direct attempts to run either
+helper without its parent fixture failed as required.
+The full Torii and TestNetwork test targets remain separate requirements.
+The consumer runner passed 35 tests on each host. It rejects a filtered CAR
+run even when all 38 required Windows cases are present. A native Git checkout
+of the 15 longest tracked paths under a deep NTFS directory reproduced
+`Filename too long`. With `core.longpaths=true`, all 15 matched the source bytes.
+
+The native source-delivery helper passed eight tests. The five delivery suites
+using that executable and Windows CPython 3.12.10 passed 83 tests with six
+symlink-creation failures. The new NTFS junction and pre-import tree checks
+passed. The separate manifest, source keeper and Windows runner suites
+passed 119 tests, failed 12 symlink fixtures with 1314 and skipped 22
+platform-specific cases.
+
+All seven JavaScript private-file tests passed in the native `iroha_js_host`
+library and an isolated MSVC build. They cover both drive spellings,
+long Unicode paths, replacement, directory permissions, hard links and
+reparse points. Git Bash with Windows Node
+22.23.4, GNU tar 1.35 and npm 11.6.2 passed 14 publication checks, 30 packed
+export and type checks and a clean installation and import of the 285-file
+portable package. Publication uses fixture native artifacts. A separate
+Windows npm pack with a fixture checksum manifest produced 286 files.
+An offline Linux install of that archive with scripts disabled matched all
+14 lock locations and all 1,210 files, including modes and the hidden lock.
+
+The [JavaScript source and archive verifier](../../specs/sorafs/javascript_original_archives_v1.md)
+now verifies all 13 registry originals and their 923 members. It checks
+the positions of the three nested Noble packages and binds the two
+publication metadata exceptions to exact registry digests. Native Windows
+Python passed all 413 archive, dependency and source checks. The Linux run
+included installed-tree checks and passed 528 tests. The separate Windows
+qualification-source selection passed 67 checks on NTFS. Linux passed
+144 Python source, parent-input and ABI checks and 210 child checks with
+Node 24.21.0 and lock-verified TypeScript 7.0.2. The physical
+tree and child-process checks have separate platform requirements.
+
+Windows Python passed all 44 native SDK artifact checks. The C# staging
+verifier passed 14 tests and 107 subtests with synthetic inputs on Windows.
+Linux passed 13 tests and skipped the Windows junction case. Staging uses
+binary reads and writes and compares each file timestamp with its own
+earlier observation through the path or handle. The C# package harness
+passed all 31 checks under Git Bash with a simulated CLI.
+
+A separate native Windows run used an isolated .NET 10.0.403 SDK and
+22 verified NuGet packages. The Release solution and both samples built
+with warnings treated as errors. The managed selection passed 928 cases
+across 29 classes and 110 additional methods, including the Windows C
+integer width check. All 378 staged inputs retained their original hashes.
+The optional-read integration control passed independently. These checks
+do not exercise a live Torii server or the authenticated five-platform
+native NuGet stage.
+Local logs are untracked under `dist/windows-1211/`.
+
+## Earlier diagnostic snapshots
+
 These results are working-tree engineering checks on Windows 11 Pro
 10.0.26200, an Intel Core i7-11800H, and Rust
 `1.93.1-x86_64-pc-windows-msvc`. Native `cargo.exe` reads the checkout through
@@ -150,29 +390,8 @@ The final focused Python and genuine-DLL helper-transaction receipt is
 `python-five-suites-final.log`. `token-privileges.log` records the missing token
 privilege.
 
-Reproduce the crate checks in PowerShell from the repository root, explicitly
-selecting the MSVC toolchain. Build outputs were kept outside the UNC checkout:
-
-```powershell
-$env:CARGO_TARGET_DIR = "$env:TEMP\iroha-windows-native-fs"
-$env:CARGO_INCREMENTAL = "0"
-$env:CARGO_BUILD_JOBS = "1"
-$env:CARGO_PROFILE_DEV_DEBUG = "0"
-$env:CARGO_PROFILE_TEST_DEBUG = "0"
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha_fs --all-targets -- --test-threads=1
-cargo +1.93.1-x86_64-pc-windows-msvc clippy --locked -p iroha_fs --all-targets -- -D warnings
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha_measurement --all-targets -- --test-threads=1
-cargo +1.93.1-x86_64-pc-windows-msvc clippy --locked -p iroha_measurement --all-targets -- -D warnings
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha_fhe --lib --features simd --config profile.dev.debug=0 --config profile.test.debug=0 accel::tests::required_avx2_execution -- --exact --ignored --nocapture
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha_fhe --features simd --test bgv_vectors --test canonical_vectors --test rns_chain_vectors --config profile.dev.debug=0 --config profile.test.debug=0
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha_fhe --no-default-features --test bgv_vectors --test canonical_vectors --test rns_chain_vectors --config profile.dev.debug=0 --config profile.test.debug=0
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha_native_source_delivery --config profile.dev.debug=0 --config profile.test.debug=0
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha_config_base --lib
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha_operation_journal --lib
-cargo +1.93.1-x86_64-pc-windows-msvc check --locked -p iroha_core --lib
-cargo +1.93.1-x86_64-pc-windows-msvc check --locked -p sorafs_node --all-targets --config profile.dev.debug=0
-cargo +1.93.1-x86_64-pc-windows-msvc test --locked -p iroha --lib workflow:: --config profile.dev.debug=0 --config profile.test.debug=0 -- --test-threads=1
-```
+For current commands use the platform workflow above. The earlier Rust
+1.93.1 toolchain predates the workspace's current minimum Rust version.
 
 The UNC diagnostic also sets Git's `safe.directory` for the exact provided
 checkout through process-local `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and
@@ -184,7 +403,9 @@ Run the Python gates with a full Windows Python installation and Git Bash
 discoverable through `PATH`, after building the helper:
 
 ```powershell
-$env:IROHA_NATIVE_SOURCE_DELIVERY_TEST_HELPER = "$env:CARGO_TARGET_DIR\debug\iroha_native_source_delivery.exe"
+cargo build --locked -p iroha_native_source_delivery --features dev-tools
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+$env:IROHA_NATIVE_SOURCE_DELIVERY_TEST_HELPER = (Resolve-Path "$target\debug\iroha_native_source_delivery.exe").Path
 python -m pytest -q scripts/tests/python_native_source_delivery_test.py scripts/tests/python_native_delivery_gate_contract_test.py scripts/tests/python_wheel_byte_owner_test.py scripts/tests/python_source_owner_admission_test.py scripts/tests/sorafs_python_native_platform_test.py
 ```
 

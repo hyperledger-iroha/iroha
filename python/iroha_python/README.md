@@ -1516,7 +1516,9 @@ hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf` marker)
 trimmed, case-folded, prefix-stripped, or loosely rebound from embedded contract response aliases.
 Status reads accept only an exact HTTP `200` envelope or `404` not-found response; `202` and `204`
 are protocol errors. Polling intervals and timeouts must be finite and non-negative, and
-`max_attempts` must be a positive integer; invalid values are rejected rather than coerced.
+`max_attempts` must be a positive integer. Submit-and-wait helpers check these options
+before dispatch. Each `on_status` callback receives a separate copy of the response so
+its edits cannot affect finality or the result returned to the caller.
 Nexus submission-and-wait bindings accept only the finalizer's exact `signed_transaction` and
 `hash_hex` fields and the canonical receipt fields `payload.entrypoint_hash` and
 `payload.signed_transaction_hash`; camel-case and alternate hash aliases are rejected.
@@ -2907,7 +2909,9 @@ rejected before dispatch.
 wait for rejection or settlement. Torii reports settlement as `Accepted` with
 `pacs002_code="ACSC"`. Set `resolve_on_accepted=True` to return earlier on
 acceptance. The submit helpers validate the `wait` options before sending a
-payment. A response for another message ID fails before the poll callback runs.
+payment. Each wait checks the message ID and retains the first `payload_hash`
+from submission or polling. Once known, that hash must match on every subsequent
+status record before the poll callback runs. The transaction hash may change.
 
 ## Configuration & overrides
 

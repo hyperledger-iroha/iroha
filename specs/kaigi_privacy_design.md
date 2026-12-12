@@ -241,7 +241,11 @@ The Rust SDK supports [pairwise and group media](soranet/kaigi_over_soranet.md#m
 It derives a private roster's membership epoch from committed participation
 sequences and binds the current signer lineages. Group speakers encrypt each
 frame once. Every participant needs the current authenticated roster and
-committed clock to detect revocation. The roster and timing remain ledger-visible.
+committed clock to detect revocation. The [certified private roster reader](soranet/kaigi_over_soranet.md#certified-private-membership)
+verifies the domain and original signer rows at one Global block on a keyed
+State network. It requires existing row grants. Transparent rooms and successor
+signers still require independent membership evidence. The roster and timing
+remain ledger-visible.
 
 The Rust SDK's pairwise `KaigiMediaSession::acknowledge_usage` and `verify_usage_receipt`
 support a separate participant acknowledgment of host-published media. Peers

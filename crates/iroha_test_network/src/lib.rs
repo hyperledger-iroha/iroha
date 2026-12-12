@@ -2674,6 +2674,7 @@ pub struct Network {
     peer_startup_timeout_override: Option<Duration>,
     consensus_profile: ConsensusBootstrapProfile,
     genesis_key_pair: Option<KeyPair>,
+    genesis_creation_time_base_ms: Option<u64>,
     genesis_isi: Vec<Vec<InstructionBox>>,
     genesis_post_topology_isi: Vec<Vec<InstructionBox>>,
     // Exact complete authored policy shared by generated preview and final genesis.
@@ -3815,6 +3816,7 @@ impl Network {
                     consensus_mode_override: None,
                     confidential_policy_hash,
                     preview_cadence_ms: None,
+                    creation_time_base_ms: self.genesis_creation_time_base_ms,
                 },
             );
         let validated = ValidatedNetworkGenesis::new(
@@ -5291,6 +5293,7 @@ pub struct NetworkBuilder {
     retained_genesis: Option<RetainedNetworkGenesis>,
     seed: Option<String>,
     genesis_key_pair: KeyPair,
+    genesis_creation_time_base_ms: Option<u64>,
     block_sync_gossip_period: Duration,
     consensus_mode: ConsensusMode,
     auto_populate_trusted_peer_pops: bool,
@@ -6215,6 +6218,7 @@ impl NetworkBuilder {
             retained_genesis: None,
             seed: None,
             genesis_key_pair: SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            genesis_creation_time_base_ms: None,
             block_sync_gossip_period: DEFAULT_BLOCK_SYNC,
             consensus_mode: ConsensusMode::Permissioned,
             auto_populate_trusted_peer_pops: true,
@@ -6683,6 +6687,17 @@ impl NetworkBuilder {
         self.npos_genesis_bootstrap_stake = None;
         self
     }
+    /// Set the first generated genesis transaction's Unix time in milliseconds.
+    ///
+    /// The ordinary signer timestamps successive transactions one millisecond
+    /// apart and signs the block one millisecond later. This permits real
+    /// expiry tests from historical genesis without changing any peer clock.
+    /// Custom and retained genesis already own their signed timestamps.
+    pub fn with_genesis_creation_time_base_ms(mut self, base_ms: u64) -> Self {
+        self.genesis_creation_time_base_ms = Some(base_ms);
+        self
+    }
+
     /// Override the genesis signing key pair used to sign the manifest.
     pub fn with_genesis_keypair(mut self, key_pair: KeyPair) -> Self {
         self.genesis_key_pair = key_pair;
@@ -6995,6 +7010,7 @@ impl NetworkBuilder {
             retained_genesis: _,
             seed,
             genesis_key_pair,
+            genesis_creation_time_base_ms,
             block_sync_gossip_period,
             consensus_mode,
             auto_populate_trusted_peer_pops,
@@ -7195,6 +7211,10 @@ impl NetworkBuilder {
             .iter()
             .map(NetworkPeer::id)
             .collect::<Vec<_>>();
+        assert!(
+            custom_genesis.is_none() || genesis_creation_time_base_ms.is_none(),
+            "a custom signed genesis owns its timestamps"
+        );
         let custom_genesis_block = custom_genesis.as_ref().map(|builder_fn| {
             builder_fn(
                 peer_ids.clone(),
@@ -7683,6 +7703,7 @@ impl NetworkBuilder {
                                 ConsensusMode::Npos => SumeragiConsensusMode::Npos,
                             }),
                             confidential_policy_hash,
+                            creation_time_base_ms: genesis_creation_time_base_ms,
                             preview_cadence_ms: Some(
                                 std::num::NonZeroU64::new(
                                     u64::try_from(block_cadence.as_millis())
@@ -7868,6 +7889,7 @@ impl NetworkBuilder {
             peer_startup_timeout_override: peer_startup_timeout,
             consensus_profile,
             genesis_key_pair: Some(genesis_key_pair),
+            genesis_creation_time_base_ms,
             genesis_isi,
             genesis_post_topology_isi,
             generated_staking_policy,
@@ -14202,6 +14224,26 @@ mod tests {
             "no emitted network config layer may contain the projection sentinel"
         );
     }
+    #[test]
+    fn generated_genesis_keeps_the_requested_creation_time_through_policy_binding() {
+        init_instruction_registry();
+        let base_ms = 1_760_000_000_000;
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_genesis_creation_time_base_ms(base_ms),
+        );
+        let genesis = network.genesis();
+        let mut next = u128::from(base_ms);
+        for tx in genesis.0.external_transactions() {
+            assert_eq!(tx.creation_time().as_millis(), next);
+            next += 1;
+        }
+        assert!(next > u128::from(base_ms));
+        assert_eq!(genesis.0.header().creation_time().as_millis(), next);
+        assert_network_config_binds_exact_signed_genesis_hash(&network);
+    }
+
     #[test]
     fn network_config_layers_bind_default_and_custom_signed_genesis_expected_hashes() {
         init_instruction_registry();

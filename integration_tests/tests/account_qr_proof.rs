@@ -2,22 +2,29 @@
 //!
 //! Each proven account class is registered explicitly, funded, and then signs a real transfer
 //! (single key: its own transaction; multisig: a member's proposal and another member's approval,
-//! which execute the transfer as the multisig account). After the transfer is final, every peer
-//! must report the same block at its height, the account, and both balances. The account's QR
-//! code is then fetched from `GET /v1/explorer/accounts/{account_id}/qr` on every peer, the bodies
-//! must be byte for byte identical, and two separate programs check them:
+//! which execute the transfer as the multisig account). Before the network sees an account, every
+//! key that acts for it must have the class's algorithm and public key length, so no class runs
+//! with a key chosen by an SDK default. After the transfer is final, every peer must report the
+//! same block at its height and the transaction as applied, the account, and both balances. The
+//! account's QR code is then fetched from `GET /v1/explorer/accounts/{account_id}/qr` on every
+//! peer, the bodies must be byte for byte identical, and two separate programs check them:
 //! `scripts/account_qr_roundtrip.py --torii URL --account LITERAL` decodes the symbol back to the
 //! exact UTF-8 bytes of the canonical literal, and `scripts/account_qr_vector_check.py` compares
-//! the bodies with each other, requires level M and the capacity version, and compares them with
-//! `fixtures/account/id_commitment_qr_vectors.json`.
+//! the bodies with each other, requires level M, the capacity version and the network's sentinel,
+//! and compares them with `fixtures/account/id_commitment_qr_vectors.json`.
 //!
 //! The account keys are the vector keys of section 10 wherever their private keys are public: V1
 //! is RFC 8032 TEST 1, V4 is the ML-DSA-87 known-answer key of `fixtures/soranet_pq/pq_kat.json`,
 //! and V6's members include the ML-DSA-65 known-answer key and a seed-derived fixture key.
 //!
-//! Set `ACCOUNT_QR_PROOF_EVIDENCE_DIR` to keep the bodies and program outputs, and
-//! `ACCOUNT_QR_PROOF_CLASSES` (comma-separated labels such as `ed25519,ml-dsa-65`) to run other
-//! classes than the proven ones, for example to see how a class fails before the cutover.
+//! Set `ACCOUNT_QR_PROOF_EVIDENCE_DIR` to keep the evidence: `network.json` (every peer's Torii
+//! and P2P endpoints), and per class `<class>-subject.json` (literal, lengths, key algorithms),
+//! `<class>-finality.json` (transaction, height, block hash, per-peer applied status, balances),
+//! the four route bodies, the two programs' output and `summary.txt`. A class that fails keeps
+//! what it reached, so a route that cannot render the account still leaves its literal, its
+//! finalized transfer and the route's answer. Set `ACCOUNT_QR_PROOF_CLASSES` (comma-separated
+//! labels such as `ed25519,ml-dsa-65`) to run other classes than the proven ones, for example to
+//! see how a class fails before the cutover.
 use std::{
     fmt::Write as _,
     num::NonZeroU64,
@@ -70,6 +77,42 @@ const TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES: i64 = 1024 * 1024 * 1024;
 const TRANSFERRED: u32 = 7;
 const STATE_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(200);
+/// Chain discriminant of the configuration default, whose sentinel is the named `sora` (753).
+const DEFAULT_CHAIN_DISCRIMINANT: u16 =
+    iroha_config::parameters::defaults::common::CHAIN_DISCRIMINANT;
+/// Chain discriminant of Taira (`specs/runbooks/sumeragi_taira_reset.md` section 4), 0x0171,
+/// whose sentinel is the named `test`.
+const TAIRA_CHAIN_DISCRIMINANT: u16 = 369;
+/// The largest chain discriminant, whose sentinel `n65535` is the longest numeric one.
+const LONGEST_NUMERIC_CHAIN_DISCRIMINANT: u16 = u16::MAX;
+/// Selects the test network's chain discriminant (a decimal `u16`); unset, the network keeps
+/// the configuration default. 369 proves the route under Taira's sentinel `test`, and 65535
+/// under the numeric `n65535`; the QR vectors hold symbols under both.
+const CHAIN_DISCRIMINANT_ENV: &str = "ACCOUNT_QR_PROOF_CHAIN_DISCRIMINANT";
+
+/// The test network's chain discriminant: [`CHAIN_DISCRIMINANT_ENV`] when set, otherwise the
+/// configuration default. Every peer and this test write literals under its sentinel.
+fn network_chain_discriminant() -> Result<u16> {
+    std::env::var(CHAIN_DISCRIMINANT_ENV).map_or(Ok(DEFAULT_CHAIN_DISCRIMINANT), |value| {
+        value
+            .trim()
+            .parse()
+            .map_err(|error| eyre!("{CHAIN_DISCRIMINANT_ENV}={value:?}: {error}"))
+    })
+}
+
+/// The I105 sentinel of a chain discriminant, as the data model writes it.
+fn i105_sentinel(discriminant: u16) -> String {
+    let mut numeric = [0; 6];
+    let sentinel =
+        iroha::data_model::account::address::write_i105_sentinel(discriminant, &mut numeric);
+    String::from_utf8(sentinel.to_vec()).expect("an I105 sentinel is ASCII")
+}
+
+/// The I105 sentinel of the test network's chain discriminant.
+fn network_sentinel() -> Result<String> {
+    network_chain_discriminant().map(i105_sentinel)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -110,6 +153,16 @@ impl Class {
             Self::MlDsa65 => None,
             Self::MlDsa87 => Some("V4"),
             Self::MlDsaMultisig => Some("V6"),
+        }
+    }
+
+    /// The algorithm and public key length of every key that acts for an account of the class
+    /// (each member's, for the multisig policy).
+    const fn key_shape(self) -> (Algorithm, usize) {
+        match self {
+            Self::Ed25519 => (Algorithm::Ed25519, 32),
+            Self::MlDsa65 | Self::MlDsaMultisig => (Algorithm::MlDsa, 1952),
+            Self::MlDsa87 => (Algorithm::MlDsa87, 2592),
         }
     }
 }
@@ -303,6 +356,95 @@ fn subject(class: Class, vectors: &Value) -> Result<Subject> {
     }
 }
 
+/// Require every key that acts for the subject to have the class's algorithm and public key
+/// length: the signers' keys and, for a multisig account, every member of its policy. Returns
+/// the keys as evidence (`role`, `algorithm`, `public_key_bytes`).
+fn ensure_key_shape(subject: &Subject) -> Result<Value> {
+    let (algorithm, length) = subject.class.key_shape();
+    let mut keys: Vec<(&str, &PublicKey)> = subject
+        .signers
+        .iter()
+        .map(|signer| ("signer", signer.key_pair.public_key()))
+        .collect();
+    if let Some(policy) = &subject.policy {
+        keys.extend(
+            policy
+                .members()
+                .iter()
+                .map(|member| ("member", member.public_key())),
+        );
+    }
+    ensure!(!keys.is_empty(), "{} has no key", subject.class.label());
+    let mut evidence = Vec::new();
+    for (role, key) in keys {
+        let (found, bytes) = key.to_bytes();
+        ensure!(
+            found == algorithm && bytes.len() == length,
+            "a {role} key of {} is {found} with {} bytes, not {algorithm} with {length}",
+            subject.class.label(),
+            bytes.len()
+        );
+        let mut object = norito::json::Map::new();
+        object.insert("role".into(), Value::from(role));
+        object.insert("algorithm".into(), Value::from(found.to_string()));
+        object.insert("public_key_bytes".into(), Value::from(bytes.len() as u64));
+        evidence.push(Value::Object(object));
+    }
+    Ok(Value::Array(evidence))
+}
+
+fn write_evidence(evidence: &Path, name: &str, value: &Value) -> Result<()> {
+    let text =
+        norito::json::to_string_pretty(value).map_err(|error| eyre!("render {name}: {error}"))?;
+    std::fs::write(evidence.join(name), format!("{text}\n")).wrap_err_with(|| name.to_owned())
+}
+
+fn json_object(pairs: Vec<(&str, Value)>) -> Value {
+    let mut object = norito::json::Map::new();
+    for (key, value) in pairs {
+        object.insert(key.into(), value);
+    }
+    Value::Object(object)
+}
+
+/// Every peer's endpoints, as the run used them.
+fn network_evidence(network: &Network) -> Value {
+    Value::Array(
+        network
+            .peers()
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| {
+                json_object(vec![
+                    ("peer", Value::from(index as u64)),
+                    ("mnemonic", Value::from(peer.mnemonic())),
+                    ("torii_url", Value::from(peer.torii_url())),
+                    ("api_address", Value::from(peer.api_address().to_string())),
+                    ("p2p_address", Value::from(peer.p2p_address().to_string())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// The account's literal and keys, written before the network sees it.
+fn subject_evidence(subject: &Subject, keys: Value) -> Result<Value> {
+    let literal = subject.account.to_string();
+    Ok(json_object(vec![
+        ("class", Value::from(subject.class.label())),
+        ("literal", Value::from(literal.as_str())),
+        ("characters", Value::from(literal.chars().count() as u64)),
+        ("utf8_bytes", Value::from(literal.len() as u64)),
+        ("sentinel", Value::from(network_sentinel()?)),
+        (
+            "vector_case",
+            subject.class.vector_case().map_or(Value::Null, Value::from),
+        ),
+        ("keys", keys),
+        ("controller", subject.controller.clone()),
+    ]))
+}
+
 fn fee_asset() -> Result<AssetDefinitionId> {
     Ok(iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?)
 }
@@ -315,7 +457,7 @@ where
     "0".parse().map_err(|error| eyre!("zero fee: {error:?}"))
 }
 
-fn zero_fee_builder() -> Result<NetworkBuilder> {
+fn zero_fee_builder(chain_discriminant: u16) -> Result<NetworkBuilder> {
     let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
     fees.fee_sink_account_id = ALICE_ID.clone();
     fees.base_fee = zero()?;
@@ -334,6 +476,11 @@ fn zero_fee_builder() -> Result<NetworkBuilder> {
                 ["nexus", "storage", "local_budget_bytes"],
                 TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES,
             );
+        })
+        .with_config_layer(|layer| {
+            if chain_discriminant != DEFAULT_CHAIN_DISCRIMINANT {
+                layer.write("chain_discriminant", i64::from(chain_discriminant));
+            }
         }))
 }
 
@@ -509,9 +656,52 @@ fn transfer(network: &Network, subject: &Subject) -> Result<(usize, HashOf<Signe
     }
 }
 
+/// Where the transfer was finalized, as every peer reported it.
+struct Finality {
+    height: u64,
+    block_hash: String,
+    /// Each peer's own (local-scope) status read of the transaction: the height it reports as
+    /// `Applied`, when the status carries one.
+    applied_heights: Vec<Option<u64>>,
+}
+
 /// Wait until every peer committed the transaction's block, then require all four to report the
-/// same block at its height. Returns the height and the block hash.
+/// same block at its height and, each in its own local status, the transaction as applied.
 fn finalized_everywhere(
+    network: &Network,
+    submitter: usize,
+    hash: &HashOf<SignedTransaction>,
+) -> Result<Finality> {
+    let (height, block_hash) = same_block_everywhere(network, submitter, hash)?;
+    let mut applied_heights = Vec::new();
+    for (index, peer) in network.peers().iter().enumerate() {
+        let outcome = peer
+            .client()
+            .wait_for_transaction_applied_local(
+                *hash,
+                iroha::client::TransactionWaitOptions {
+                    timeout: STATE_TIMEOUT,
+                    poll_interval: POLL,
+                },
+            )
+            .wrap_err_with(|| format!("peer {index} reports the transaction as applied"))?;
+        ensure!(
+            outcome.block_height.is_none_or(|applied| applied == height),
+            "peer {index} reports the transaction applied at height {:?}, not {height}",
+            outcome.block_height
+        );
+        applied_heights.push(outcome.block_height);
+    }
+    Ok(Finality {
+        height,
+        block_hash,
+        applied_heights,
+    })
+}
+
+/// Require all four peers to report the same block at the height of the block that holds the
+/// transaction. Returns the height and the block hash.
+fn same_block_everywhere(
     network: &Network,
     submitter: usize,
     hash: &HashOf<SignedTransaction>,
@@ -643,25 +833,44 @@ fn fetch_qr(rt: &Runtime, peer: &NetworkPeer, literal: &str) -> Result<QrAnswer>
     })
 }
 
-fn python(arguments: &[&str]) -> Result<String> {
+/// One program run: whether it succeeded, and its standard output and error, trimmed.
+struct ProgramRun {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_python(arguments: &[&str]) -> Result<ProgramRun> {
     let output = Command::new("python3")
         .arg("-I")
         .args(arguments)
         .current_dir(iroha_test_network::repo_root())
         .output()
         .wrap_err("run python3")?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Ok(ProgramRun {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    })
+}
+
+fn python(arguments: &[&str]) -> Result<String> {
+    let run = run_python(arguments)?;
     ensure!(
-        output.status.success(),
-        "{} exited with {}: {stdout} {stderr}",
+        run.success,
+        "{} failed: {} {}",
         arguments[0],
-        output.status
+        run.stdout,
+        run.stderr
     );
-    Ok(stdout)
+    Ok(run.stdout)
 }
 
 /// Fetch the account's QR code from every peer and check it with the two programs.
+///
+/// Every peer's body is kept, whatever its status. When a peer does not answer 200, the
+/// independent reader still runs against the route, so the evidence shows what it reports for
+/// an account the route cannot render, and the class then fails with the peer's answer.
 fn prove_qr(
     rt: &Runtime,
     network: &Network,
@@ -669,20 +878,46 @@ fn prove_qr(
     evidence: &Path,
 ) -> Result<(String, String, String)> {
     let literal = subject.account.to_string();
+    let label = subject.class.label();
+    let script = repo_path("scripts/account_qr_roundtrip.py");
+    let script = script.to_str().ok_or_else(|| eyre!("script path"))?;
     let mut responses = Vec::new();
+    let mut refusal = None;
     for (index, peer) in network.peers().iter().enumerate() {
         let answer = fetch_qr(rt, peer, &literal)?;
-        ensure!(
-            answer.status == 200,
-            "peer {index} answered HTTP {} for a literal of {} characters and {} UTF-8 bytes: {}",
-            answer.status,
-            literal.chars().count(),
-            literal.len(),
-            String::from_utf8_lossy(&answer.body)
-        );
-        let path = evidence.join(format!("{}-peer{index}.json", subject.class.label()));
+        let path = evidence.join(format!("{label}-peer{index}.json"));
         std::fs::write(&path, &answer.body)?;
+        std::fs::write(
+            evidence.join(format!("{label}-peer{index}.status")),
+            format!("{}\n", answer.status),
+        )?;
+        if answer.status != 200 && refusal.is_none() {
+            refusal = Some(format!(
+                "peer {index} answered HTTP {} for a literal of {} characters and {} UTF-8 bytes: {}",
+                answer.status,
+                literal.chars().count(),
+                literal.len(),
+                String::from_utf8_lossy(&answer.body)
+            ));
+        }
         responses.push(path);
+    }
+    if let Some(refusal) = refusal {
+        let reader = run_python(&[
+            script,
+            "--torii",
+            &network.peers()[3].torii_url(),
+            "--account",
+            &literal,
+        ])?;
+        std::fs::write(
+            evidence.join(format!("{label}-programs.txt")),
+            format!(
+                "account_qr_roundtrip.py --torii (peer 3) success={}\nstdout: {}\nstderr: {}\n",
+                reader.success, reader.stdout, reader.stderr
+            ),
+        )?;
+        bail!("{refusal}");
     }
     let body: Value = norito::json::from_slice(&std::fs::read(&responses[0])?)
         .map_err(|error| eyre!("QR body: {error}"))?;
@@ -694,12 +929,21 @@ fn prove_qr(
         text_field(&body, "error_correction")? == "M",
         "the route reports a level other than M"
     );
+    let discriminant = network_chain_discriminant()?;
+    ensure!(
+        field(&body, "network_prefix")?.as_u64() == Some(u64::from(discriminant)),
+        "the route reports another network prefix than the network's {discriminant}"
+    );
+    let sentinel = i105_sentinel(discriminant);
+    ensure!(
+        literal.starts_with(&sentinel),
+        "the literal does not start with the network's sentinel {sentinel:?}"
+    );
     let reported = field(&body, "qr_version")?
         .as_u64()
         .ok_or_else(|| eyre!("qr_version"))?;
-    let script = repo_path("scripts/account_qr_roundtrip.py");
     let roundtrip = python(&[
-        script.to_str().ok_or_else(|| eyre!("script path"))?,
+        script,
         "--torii",
         &network.peers()[3].torii_url(),
         "--account",
@@ -728,8 +972,14 @@ fn prove_qr(
     }
     // TODO(account-id cutover, flip): also pass `--case` with the class's `vector_case()` and
     // `--expect-controller` with `controller_path`; both hold only for the commitment layout.
+    arguments.push("--expect-sentinel".to_owned());
+    arguments.push(sentinel.clone());
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let vector_check = python(&arguments)?;
+    ensure!(
+        vector_check.contains(&format!("; sentinel {sentinel}; ")),
+        "the vector check names another sentinel than {sentinel:?}: {vector_check}"
+    );
     std::fs::write(
         evidence.join(format!("{}-programs.txt", subject.class.label())),
         format!("{roundtrip}\n{vector_check}\n"),
@@ -743,6 +993,13 @@ fn prove_class(
     subject: &Subject,
     evidence: &Path,
 ) -> Result<Evidence> {
+    let label = subject.class.label();
+    let keys = ensure_key_shape(subject).wrap_err("key algorithms")?;
+    write_evidence(
+        evidence,
+        &format!("{label}-subject.json"),
+        &subject_evidence(subject, keys)?,
+    )?;
     register(network, subject).wrap_err("explicit registration")?;
     let before = fund(network, subject)?;
     let mut accounts = vec![&subject.account];
@@ -755,8 +1012,11 @@ fn prove_class(
         "applies the registration and funding",
     )?;
     let (submitter, hash) = transfer(network, subject).wrap_err("signed transfer")?;
-    let (height, block_hash) =
-        finalized_everywhere(network, submitter, &hash).wrap_err("finality on four peers")?;
+    let Finality {
+        height,
+        block_hash,
+        applied_heights,
+    } = finalized_everywhere(network, submitter, &hash).wrap_err("finality on four peers")?;
     let after = Balances {
         account: before
             .account
@@ -775,6 +1035,34 @@ fn prove_class(
         "applies the transfer",
     )
     .wrap_err("state on four peers")?;
+    let balances = |balances: &Balances| {
+        json_object(vec![
+            ("account", Value::from(balances.account.to_string())),
+            ("bob", Value::from(balances.bob.to_string())),
+        ])
+    };
+    write_evidence(
+        evidence,
+        &format!("{label}-finality.json"),
+        &json_object(vec![
+            ("transaction_hash", Value::from(hash.to_string())),
+            ("submitted_to_peer", Value::from(submitter as u64)),
+            ("height", Value::from(height)),
+            ("block_hash", Value::from(block_hash.as_str())),
+            ("peers_with_this_block", Value::from(4_u64)),
+            (
+                "applied_heights_by_peer",
+                Value::Array(
+                    applied_heights
+                        .iter()
+                        .map(|applied| applied.map_or(Value::Null, Value::from))
+                        .collect(),
+                ),
+            ),
+            ("balances_before", balances(&before)),
+            ("balances_after_on_every_peer", balances(&after)),
+        ]),
+    )?;
     let (literal, roundtrip, vector_check) =
         prove_qr(rt, network, subject, evidence).wrap_err("QR route")?;
     Ok(Evidence {
@@ -787,15 +1075,20 @@ fn prove_class(
     })
 }
 
-fn start(context: &str) -> Result<(SerializedNetwork, Runtime)> {
+fn start(context: &str, chain_discriminant: u16) -> Result<(SerializedNetwork, Runtime)> {
     init_instruction_registry();
-    sandbox::start_network_blocking_or_skip(zero_fee_builder()?, context)?
+    sandbox::start_network_blocking_or_skip(zero_fee_builder(chain_discriminant)?, context)?
         .ok_or_else(|| eyre!("{context} needs a real four-validator network and cannot skip"))
 }
 
 /// Run every proven class on one network. A class that fails is reported with the step it
 /// failed in, and the remaining classes still run, so one run shows every class's outcome.
 fn prove(classes: &[Class], context: &str) -> Result<()> {
+    let chain_discriminant = network_chain_discriminant()?;
+    // This thread renders every literal the test sends or compares (the route path, the
+    // expected body) under the network's sentinel.
+    let _literals =
+        iroha::data_model::account::address::ChainDiscriminantGuard::enter(chain_discriminant);
     let vectors = read_json("fixtures/account/id_commitment_vectors.json")?;
     let subjects = classes
         .iter()
@@ -805,12 +1098,13 @@ fn prove(classes: &[Class], context: &str) -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let evidence = kept.unwrap_or_else(|| scratch.path().to_path_buf());
     std::fs::create_dir_all(&evidence)?;
-    let (network, rt) = start(context)?;
+    let (network, rt) = start(context, chain_discriminant)?;
     let result = (|| -> Result<String> {
         ensure!(
             network.peers().len() == 4,
             "the proof runs on exactly four validators"
         );
+        write_evidence(&evidence, "network.json", &network_evidence(&network))?;
         if classes.contains(&Class::MlDsa87) {
             admit_ml_dsa_87(&network)?;
         }
@@ -894,6 +1188,58 @@ fn account_classes_use_the_vector_keys() -> Result<()> {
         subject(Class::MlDsa65, &vectors)?.account
     );
     Ok(())
+}
+
+/// Every key of every class has the class's algorithm and length, and a key of another
+/// algorithm, such as an SDK default, is refused before the network sees the account.
+#[test]
+fn every_key_has_its_class_algorithm() -> Result<()> {
+    let vectors = read_json("fixtures/account/id_commitment_vectors.json")?;
+    for class in Class::ALL {
+        let subject = subject(class, &vectors)?;
+        let keys = ensure_key_shape(&subject)?;
+        let keys = keys.as_array().expect("the key evidence is a list");
+        let members = subject
+            .policy
+            .as_ref()
+            .map_or(0, |policy| policy.members().len());
+        assert_eq!(keys.len(), subject.signers.len() + members, "{class:?}");
+        let (algorithm, length) = class.key_shape();
+        for key in keys {
+            assert_eq!(text_field(key, "algorithm")?, algorithm.to_string());
+            assert_eq!(
+                field(key, "public_key_bytes")?.as_u64(),
+                Some(length as u64)
+            );
+        }
+    }
+    let mut wrong = subject(Class::MlDsa65, &vectors)?;
+    wrong.signers = vec![Signer::new(ed25519_vector_key_pair()?)];
+    let error = ensure_key_shape(&wrong).expect_err("an Ed25519 key is not an ML-DSA-65 key");
+    assert!(
+        error.to_string().contains("not ml-dsa with 1952"),
+        "{error}"
+    );
+    let mut wrong = subject(Class::MlDsa87, &vectors)?;
+    wrong.signers = vec![Signer::new(kat_key_pair(Algorithm::MlDsa, 1952)?)];
+    assert!(
+        ensure_key_shape(&wrong).is_err(),
+        "ML-DSA-65 is not ML-DSA-87"
+    );
+    Ok(())
+}
+
+/// The test network writes literals under the configuration default's named sentinel unless
+/// [`CHAIN_DISCRIMINANT_ENV`] selects another, such as Taira's `test` or the numeric `n65535`;
+/// the route reports the discriminant as its `network_prefix` and the vector check confirms the
+/// sentinel.
+#[test]
+fn the_network_sentinels_are_named_and_numeric() {
+    assert_eq!(DEFAULT_CHAIN_DISCRIMINANT, 0x02F1);
+    assert_eq!(i105_sentinel(DEFAULT_CHAIN_DISCRIMINANT), "sora");
+    assert_eq!(TAIRA_CHAIN_DISCRIMINANT, 0x0171);
+    assert_eq!(i105_sentinel(TAIRA_CHAIN_DISCRIMINANT), "test");
+    assert_eq!(i105_sentinel(LONGEST_NUMERIC_CHAIN_DISCRIMINANT), "n65535");
 }
 
 #[test]

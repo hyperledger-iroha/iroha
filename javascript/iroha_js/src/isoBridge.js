@@ -6,7 +6,7 @@ import { createValidationError, ValidationErrorCode } from "./validationError.js
 
 const ISO20022_XSD_NAMESPACE_PREFIX = "urn:iso:std:iso:20022:tech:xsd:";
 const DEFAULT_PACS009_MESSAGE_DEFINITION_ID = "pacs.009.001.08";
-const PACS008_NAMESPACE = "urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08";
+const PACS008_MESSAGE_DEFINITION_ID = "pacs.008.001.08";
 const CAMT052_NAMESPACE = "urn:iso:std:iso:20022:tech:xsd:camt.052.001.08";
 const CAMT056_NAMESPACE = "urn:iso:std:iso:20022:tech:xsd:camt.056.001.08";
 
@@ -48,29 +48,92 @@ const CURRENCY_MINOR_UNITS = {
   UYW: 4,
 };
 
+// The generic Torii payment profiles cap these currencies at two places.
+// Preserve significant extra digits for profiles that explicitly allow them.
+const TWO_PLACE_PAYMENT_PADDING = new Set(["IQD", "JOD", "LYD", "OMR", "TND", "UYW"]);
+
 function fail(code, message, path, cause) {
   throw createValidationError(code, message, path, cause);
 }
 
 /**
- * Build a minimal ISO 20022 pacs.008 document from structured fields.
+ * Build an ISO 20022 pacs.008 envelope from structured fields.
  * @param {import("./index").BuildPacs008Options} options
  * @returns {string} XML payload
  */
 export function buildPacs008Message(options) {
   const opts = requireObject(options, "options");
   const messageId = requireMax35Text(opts.messageId, "messageId");
+  return renderPayment(opts, messageId, PACS008_MESSAGE_DEFINITION_ID);
+}
+
+/**
+ * Build an ISO 20022 pacs.009 envelope from structured fields.
+ * @param {import("./index").BuildPacs009Options} options
+ * @returns {string} XML payload
+ */
+export function buildPacs009Message(options) {
+  const opts = requireObject(options, "options");
+  const messageId = requireMax35Text(
+    opts.messageId ?? opts.instructionId,
+    "messageId",
+  );
+  const messageDefinitionId = requirePacs009MessageDefinitionId(
+    opts.messageDefinitionId ?? DEFAULT_PACS009_MESSAGE_DEFINITION_ID,
+    "messageDefinitionId",
+  );
+  return renderPayment(opts, messageId, messageDefinitionId);
+}
+
+// The standalone XML builders also support drafts. Check Torii's native
+// payment requirements before asking the operator to sign a submission.
+export function requireIsoPaymentFields(fields, kind, networkId) {
+  const required = [
+    ["settlementDate", fields.settlementDate],
+    ["debtorAccount.iban", fields.debtorAccount?.iban],
+    ["creditorAccount.iban", fields.creditorAccount?.iban],
+  ];
+  if (kind === "pacs.008") {
+    required.push(
+      ["debtorAgent.bic", fields.debtorAgent?.bic],
+      ["creditorAgent.bic", fields.creditorAgent?.bic],
+    );
+  } else if (fields.purposeCode != null && requireId(fields.purposeCode, "purposeCode").toUpperCase() !== "SECU") {
+    fail(
+      ValidationErrorCode.INVALID_STRING,
+      "Torii pacs.009 payments require purposeCode SECU",
+      "purposeCode",
+    );
+  }
+  for (const [path, value] of required) {
+    if (!value) {
+      fail(
+        ValidationErrorCode.INVALID_OBJECT,
+        `${path} is required for Torii ${kind} payments`,
+        path,
+      );
+    }
+  }
+  if (networkId && !networkId.equals(fields.nexusSettlement?.networkId)) {
+    fail(
+      ValidationErrorCode.INVALID_OBJECT,
+      "nexusSettlement.networkId must match the operator signing network",
+      "nexusSettlement.networkId",
+    );
+  }
+}
+
+function renderPayment(opts, messageId, messageDefinitionId) {
+  const customerTransfer = messageDefinitionId === PACS008_MESSAGE_DEFINITION_ID;
+  const container = customerTransfer ? "FIToFICstmrCdtTrf" : "FICdtTrf";
   const instructionId = requireMax35Text(opts.instructionId, "instructionId");
-  const endToEndId = opts.endToEndId
+  const endToEndId = customerTransfer && opts.endToEndId
     ? requireMax35Text(opts.endToEndId, "endToEndId")
     : undefined;
   const transactionId = opts.transactionId
     ? requireMax35Text(opts.transactionId, "transactionId")
     : undefined;
-  const groupHeader = buildGroupHeader({
-    messageId,
-    creationDateTime: requireCreationDateTime(opts.creationDateTime, "creationDateTime"),
-  });
+  const creationDateTime = requireCreationDateTime(opts.creationDateTime, "creationDateTime");
   const paymentIds = buildPaymentIds({
     instructionId,
     endToEndId,
@@ -79,105 +142,10 @@ export function buildPacs008Message(options) {
   });
   const amount = encodeAmount(opts.amount, "amount");
   const settlementDate = opts.settlementDate
-      ? `<IntrBkSttlmDt>${normalizeDate(opts.settlementDate, "settlementDate")}</IntrBkSttlmDt>`
-      : "";
-  const instgAgent = renderAgent("InstgAgt", requireAgent(opts.instigatingAgent, "instigatingAgent"));
-  const instdAgent = renderAgent("InstdAgt", requireAgent(opts.instructedAgent, "instructedAgent"));
-  const debtorAgent = opts.debtorAgent
-    ? renderAgent("DbtrAgt", requireAgent(opts.debtorAgent, "debtorAgent"))
-    : "";
-  const creditorAgent = opts.creditorAgent
-    ? renderAgent("CdtrAgt", requireAgent(opts.creditorAgent, "creditorAgent"))
-    : "";
-  const debtorParty = opts.debtor ? renderParty("Dbtr", requireParty(opts.debtor, "debtor")) : "";
-  const creditorParty = opts.creditor
-    ? renderParty("Cdtr", requireParty(opts.creditor, "creditor"))
-    : "";
-  const debtorAccount = opts.debtorAccount
-    ? renderAccount("DbtrAcct", requireAccount(opts.debtorAccount, "debtorAccount"))
-    : "";
-  const creditorAccount = opts.creditorAccount
-    ? renderAccount("CdtrAcct", requireAccount(opts.creditorAccount, "creditorAccount"))
-    : "";
-  const purpose = opts.purposeCode ? renderPurpose(opts.purposeCode) : "";
-  const remittance = opts.remittanceInformation
-    ? renderRemittanceInformation(opts.remittanceInformation)
-    : "";
-  const supplementary = opts.supplementaryData
-    ? renderSupplementaryData(opts.supplementaryData)
-    : "";
-
-  return [
-    `<Document xmlns="${PACS008_NAMESPACE}">`,
-    "  <FIToFICstmrCdtTrf>",
-    `    ${groupHeader}`,
-    "    <CdtTrfTxInf>",
-    `      ${paymentIds}`,
-    `      ${amount}`,
-    settlementDate && `      ${settlementDate}`,
-    `      ${instgAgent}`,
-    `      ${instdAgent}`,
-    debtorAgent && `      ${debtorAgent}`,
-    creditorAgent && `      ${creditorAgent}`,
-    debtorParty && `      ${debtorParty}`,
-    debtorAccount && `      ${debtorAccount}`,
-    creditorParty && `      ${creditorParty}`,
-    creditorAccount && `      ${creditorAccount}`,
-    purpose && `      ${purpose}`,
-    remittance && `      ${remittance}`,
-    supplementary && `      ${supplementary}`,
-    "    </CdtTrfTxInf>",
-    `    ${renderNexusSettlement(opts.nexusSettlement)}`,
-    "  </FIToFICstmrCdtTrf>",
-    "</Document>",
-  ]
-    .filter(Boolean)
-    .join("\n");
-}
-
-/**
- * Build a minimal ISO 20022 pacs.009 document from structured fields.
- * @param {import("./index").BuildPacs009Options} options
- * @returns {string} XML payload
- */
-export function buildPacs009Message(options) {
-  const opts = requireObject(options, "options");
-  const headerMessageId = requireMax35Text(
-    opts.messageId ?? opts.instructionId,
-    "messageId",
-  );
-  const businessMessageId = requireMax35Text(
-    opts.businessMessageId ?? headerMessageId,
-    "businessMessageId",
-  );
-  const messageDefinitionId = requirePacs009MessageDefinitionId(
-    opts.messageDefinitionId ?? DEFAULT_PACS009_MESSAGE_DEFINITION_ID,
-    "messageDefinitionId",
-  );
-  const instructionId = requireMax35Text(opts.instructionId, "instructionId");
-  const transactionId = opts.transactionId
-    ? requireMax35Text(opts.transactionId, "transactionId")
-    : undefined;
-  const groupHeader = [
-    "<GrpHdr>",
-    `  <MsgId>${escapeXml(headerMessageId)}</MsgId>`,
-    `  <CreDtTm>${requireCreationDateTime(opts.creationDateTime, "creationDateTime")}</CreDtTm>`,
-    `  <BizMsgIdr>${escapeXml(businessMessageId)}</BizMsgIdr>`,
-    `  <MsgDefIdr>${escapeXml(messageDefinitionId)}</MsgDefIdr>`,
-    "</GrpHdr>",
-  ].join("");
-  const paymentIds = buildPaymentIds({
-    instructionId,
-    endToEndId: undefined,
-    transactionId,
-    uetr: requireUetr(opts.uetr),
-  });
-  const amount = encodeAmount(opts.amount, "amount");
-  const settlementDate = opts.settlementDate
     ? `<IntrBkSttlmDt>${normalizeDate(opts.settlementDate, "settlementDate")}</IntrBkSttlmDt>`
     : "";
-  const instgAgent = renderAgent("InstgAgt", requireAgent(opts.instigatingAgent, "instigatingAgent"));
-  const instdAgent = renderAgent("InstdAgt", requireAgent(opts.instructedAgent, "instructedAgent"));
+  const instgAgent = requireAgent(opts.instigatingAgent, "instigatingAgent");
+  const instdAgent = requireAgent(opts.instructedAgent, "instructedAgent");
   const debtorAgent = opts.debtorAgent
     ? renderAgent("DbtrAgt", requireAgent(opts.debtorAgent, "debtorAgent"))
     : "";
@@ -194,7 +162,9 @@ export function buildPacs009Message(options) {
   const creditorAccount = opts.creditorAccount
     ? renderAccount("CdtrAcct", requireAccount(opts.creditorAccount, "creditorAccount"))
     : "";
-  const purpose = renderPurpose(opts.purposeCode ?? "SECU");
+  const purpose = customerTransfer
+    ? (opts.purposeCode ? renderPurpose(opts.purposeCode) : "")
+    : renderPurpose(opts.purposeCode ?? "SECU");
   const remittance = opts.remittanceInformation
     ? renderRemittanceInformation(opts.remittanceInformation)
     : "";
@@ -203,15 +173,17 @@ export function buildPacs009Message(options) {
     : "";
 
   return [
+    "<DataPDU>",
+    renderPaymentHeader(opts, messageId, messageDefinitionId, creationDateTime, instgAgent, instdAgent),
     `<Document xmlns="${namespaceForMessageDefinitionId(messageDefinitionId)}">`,
-    "  <FICdtTrf>",
-    `    ${groupHeader}`,
+    `  <${container}>`,
+    `    ${buildGroupHeader({ messageId, creationDateTime })}`,
     "    <CdtTrfTxInf>",
     `      ${paymentIds}`,
     `      ${amount}`,
     settlementDate && `      ${settlementDate}`,
-    `      ${instgAgent}`,
-    `      ${instdAgent}`,
+    `      ${renderAgent("InstgAgt", instgAgent)}`,
+    `      ${renderAgent("InstdAgt", instdAgent)}`,
     debtorAgent && `      ${debtorAgent}`,
     creditorAgent && `      ${creditorAgent}`,
     debtorParty && `      ${debtorParty}`,
@@ -223,8 +195,9 @@ export function buildPacs009Message(options) {
     supplementary && `      ${supplementary}`,
     "    </CdtTrfTxInf>",
     `    ${renderNexusSettlement(opts.nexusSettlement)}`,
-    "  </FICdtTrf>",
+    `  </${container}>`,
     "</Document>",
+    "</DataPDU>",
   ]
     .filter(Boolean)
     .join("\n");
@@ -694,6 +667,27 @@ function toIsoDate(date) {
   return date.toISOString().slice(0, 10);
 }
 
+// AppHdr identifies the authenticated participants. A routed payment may have
+// different participants from the agents named in the transfer itself.
+function renderPaymentHeader(opts, messageId, definition, creationDateTime, instg, instd) {
+  const from = requireBic(opts.fromBic ?? instg.bic, "fromBic");
+  const to = requireBic(opts.toBic ?? instd.bic, "toBic");
+  const businessId = requireMax35Text(opts.businessMessageId ?? messageId, "businessMessageId");
+  const service = opts.businessService == null
+    ? null
+    : requireMax35Text(opts.businessService, "businessService");
+  return [
+    `<AppHdr xmlns="${namespaceForMessageDefinitionId("head.001.001.01")}">`,
+    `  <Fr>${renderAgent("FIId", { bic: from })}</Fr>`,
+    `  <To>${renderAgent("FIId", { bic: to })}</To>`,
+    `  <BizMsgIdr>${escapeXml(businessId)}</BizMsgIdr>`,
+    `  <MsgDefIdr>${escapeXml(definition)}</MsgDefIdr>`,
+    service && `  <BizSvc>${escapeXml(service)}</BizSvc>`,
+    `  <CreDt>${creationDateTime}</CreDt>`,
+    "</AppHdr>",
+  ].filter(Boolean).join("\n");
+}
+
 function buildGroupHeader({ messageId, creationDateTime }) {
   return [
     "<GrpHdr>",
@@ -795,15 +789,20 @@ function renderNexusSettlement(value) {
 }
 
 function encodeAmount(amount, label) {
-  return renderCurrencyAmountElement("IntrBkSttlmAmt", amount, label, { requirePositive: true });
+  return renderCurrencyAmountElement("IntrBkSttlmAmt", amount, label, { payment: true });
 }
 
-function renderCurrencyAmountElement(elementName, amount, label, { requirePositive = false } = {}) {
+function renderCurrencyAmountElement(elementName, amount, label, { payment = false } = {}) {
   const data = requireObject(amount, label);
   const currency = requireCurrency(data.currency, `${label}.currency`);
-  const rawValue = data.value ?? data.amount;
-  const value = formatAmount(rawValue, `${label}.value`, currencyMinorUnits(currency), currency);
-  if (requirePositive && !/[1-9]/.test(value)) {
+  if (Object.hasOwn(data, "amount")) {
+    fail(ValidationErrorCode.INVALID_OBJECT, `${label}.amount is unsupported, use ${label}.value`, `${label}.amount`);
+  }
+  let value = formatAmount(data.value, `${label}.value`, currencyMinorUnits(currency), currency);
+  if (payment && TWO_PLACE_PAYMENT_PADDING.has(currency)) {
+    value = value.replace(/(\.\d{2})0+$/u, "$1");
+  }
+  if (payment && !/[1-9]/.test(value)) {
     fail(ValidationErrorCode.VALUE_OUT_OF_RANGE, `${label}.value must be positive`, `${label}.value`);
   }
   return `<${elementName} Ccy="${currency}">${value}</${elementName}>`;
@@ -841,6 +840,8 @@ function formatAmount(value, label, minorUnits, currency) {
         label,
       );
     }
+  } else if (typeof value !== "string") {
+    fail(ValidationErrorCode.INVALID_NUMERIC, `${label} must be a number or decimal string`, label);
   }
   const text = requireId(String(value), label);
   if (!AMOUNT_REGEX.test(text)) {
@@ -868,12 +869,17 @@ function formatAmount(value, label, minorUnits, currency) {
   return `${intPart}.${paddedFrac}`;
 }
 
+function requireBic(value, label) {
+  const bic = requireId(value, label).toUpperCase();
+  if (!BIC_REGEX.test(bic)) {
+    fail(ValidationErrorCode.INVALID_STRING, `${label} must be a valid BIC`, label);
+  }
+  return bic;
+}
+
 function requireAgent(value, label) {
   const agent = requireObject(value, label);
-  const bic = requireId(agent.bic, `${label}.bic`).toUpperCase();
-  if (!BIC_REGEX.test(bic)) {
-    fail(ValidationErrorCode.INVALID_STRING, `${label}.bic must be a valid BIC`, `${label}.bic`);
-  }
+  const bic = requireBic(agent.bic, `${label}.bic`);
   let lei;
   if (agent.lei) {
     lei = normalizeLei(agent.lei, `${label}.lei`);

@@ -32075,8 +32075,8 @@ mod sorafs_capacity_tests {
         capacity::{CapacityDeclarationV1, ChunkerCommitmentV1, PricingScheduleV1},
         por::{
             AUDIT_VERDICT_VERSION_V1, AuditOutcomeV1, AuditVerdictV1, POR_CHALLENGE_VERSION_V1,
-            POR_PROOF_VERSION_V1, PorChallengeV1, PorProofV1,
-            derive_challenge_id, derive_challenge_seed,
+            POR_PROOF_VERSION_V1, PorChallengeV1, PorProofV1, derive_challenge_id,
+            derive_challenge_seed,
         },
     };
     use sorafs_node::config::StorageConfig;
@@ -32276,8 +32276,11 @@ mod sorafs_capacity_tests {
             content_length: bytes.len() as u64,
             received_at: proof.submitted_at,
             witnesses: sorafs_node::por::witness::prepare_scheduled_por_witnesses_v1(
-                &mut proof, &[witness], tree.root(),
-            ).unwrap(),
+                &mut proof,
+                &[witness],
+                tree.root(),
+            )
+            .unwrap(),
         };
         let proof_payload = proof
             .signature_payload_bytes()

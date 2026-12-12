@@ -2,11 +2,10 @@
 
 The opt-in `network_functional` gate exercises the production Kaigi authorization and
 usage circuits against four real permissioned validators. A run against a local debug
-daemon provides diagnostic evidence only. The current local diagnostic passed
-both room policies, concurrent joins, group media delivery, host eviction and
-two cold restarts using an isolated Kaigi source snapshot. The gate checks
-the reported expiry deadline but does not advance through it. Operator lease
-expiry and relay traffic remain outside this run.
+daemon provides diagnostic evidence only. The gate covers both room policies,
+concurrent joins, SDK group media, eviction, expiry, signed relay leases and
+two cold restarts. It exercises the registry and route policy. Relay traffic
+and delivery of keyed State proofs to a media client require separate tests.
 
 `iroha_core::privacy_release_evidence::kaigi` owns pure fixture construction under the
 nonshipping `privacy-release-evidence` feature. It uses the migrated native PIPA-R
@@ -32,6 +31,22 @@ The single ignored network leaf is
   Fund each independent signer with an Applied transfer of the default fee asset.
   Signed genesis installs both governed keys, because the default executor refuses
   post-genesis key registration even with `CanManageVerifyingKeys`.
+- Sign generated genesis with its first transaction dated 25 hours before the
+  run. The genesis signer creates a transparent public call and registers a
+  relay under its primary alias. Peer clocks and protocol deadlines are unchanged.
+  After the first funded block, require Torii to report the call as expired
+  while the stored call still awaits finalization. Reject a late join and an
+  explicit end timestamp. An unrelated registered signer submits only the call
+  ID and every peer records the exact 24-hour deadline as the end time.
+- Fund three independent operators, bind their primary aliases and register
+  their ML-KEM descriptors. Accept a route expiring exactly at the earliest
+  lease and reject an extension of one millisecond. Reject a matching descriptor
+  from the expired genesis lease, a spoofed update, and key rotation or removal
+  while a live manifest pins a relay. Renew an unchanged descriptor without
+  extending the route. Shorten the route and record health.
+  After its deadline, retire one relay and rotate another while the call remains
+  active. Reject stale feedback. Compare the historical manifest, descriptors,
+  leases, feedback rows and finalized call on all peers after each restart.
 - In a public room with a private roster, prove two joins from one snapshot,
   then apply them on either side of a usage update. Prepare the first departure
   before the second join and the other departure before the first leave.
@@ -79,10 +94,13 @@ The single ignored network leaf is
 - Read each signer's own standing from `/v1/kaigi/calls/{call_id}/participation`
   and check admission separately from active membership. Compare the sequence,
   live commitment, expiry, segment count and root with the retained record.
-- Require all four status responses to pass the SDK's protocol-version check,
-  report no halt and converge to one committed height. The normal daemon owns
-  the three-vote quorum, authenticated certificates and signed RS16 data
-  availability. This gate does not independently verify certificate signatures.
+- Authenticate the signed genesis bundle and validator proofs of possession.
+  Challenge the first validator for its latest durable tip. Use the native
+  Sumeragi verifier to check every missing decision from genesis before taking
+  a clock reading from a certified Global header. Require all four status
+  responses to pass protocol-version checks, report no halt and agree on the
+  final verified height. The harness compares domain reads across peers.
+  This comparison does not authenticate individual State rows.
 
 The shared test helper owns a 32-MiB parent thread and four 32-MiB Tokio worker stacks.
 Each validator receives one GiB of ordinary local storage. Fee checks, proof byte limits,

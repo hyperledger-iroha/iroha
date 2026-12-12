@@ -136,6 +136,29 @@ fn write_metrics_file(metrics: &RelayEpochMetricsV1) -> NamedTempFile {
     file.write_all(&bytes).expect("write metrics");
     file
 }
+pub(super) fn incentives_submission_fixture() -> IncentivesState {
+    let config = sample_reward_config();
+    let mut state = IncentivesState::new(&config, config.treasury_account.clone());
+    let context_id = [0x13_u8; 32];
+    state.submission_checkpoint = Some(
+        norito::json::from_value(norito::json!({ "height": 2, "context_id": context_id })).unwrap(),
+    );
+    let mut service = build_clean_payout_service(&state, sample_budget_id()).unwrap();
+    let bond = sample_bond_entry(2_000);
+    for epoch in [7, 8] {
+        let file = write_metrics_file(&RelayEpochMetricsV1 {
+            epoch,
+            ..sample_metrics()
+        });
+        let report = read_finalized_epoch(file.path()).unwrap();
+        let outcome = service
+            .process_epoch(&report, &bond, sample_account_id("beneficiary"), unix_now())
+            .unwrap();
+        assert!(!outcome.instruction.is_zero_amount());
+        store_payout_instruction(&mut state, &outcome.instruction);
+    }
+    state
+}
 fn write_bond_file(bond: &RelayBondLedgerEntryV1) -> NamedTempFile {
     let mut file = NamedTempFile::new().expect("bond file");
     let bytes = to_bytes(bond).expect("encode bond");

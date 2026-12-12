@@ -292,6 +292,7 @@ fn manager_config_uses_explicit_soracloud_runtime_settings() {
         },
         inrou: iroha_config::parameters::actual::SoracloudRuntimeInrou {
             enabled: false,
+            live_preseed: false,
             portable_vm_uid: None,
             portable_vm_gid: None,
             trusted_guest_artifact: None,
@@ -876,6 +877,149 @@ fn inrou_startup_qualification_failure_never_publishes_a_qualification() {
     assert!(manager.qualify_inrou_startup_capability().is_err());
     assert!(manager.inrou_startup_checked_config.is_none());
     assert!(manager.inrou_startup_capability.is_none());
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn live_preseed_requires_opt_in_qualified_host_and_disabled_provider() -> Result<()> {
+    use sorafs_manifest::operator_preseed::{
+        OperatorPreseedArtifactReceiptV1, OperatorPreseedFileV1, OperatorPreseedSessionReceiptV1,
+        OperatorPreseedTargetReceiptV1,
+        live::{LivePreseedPayload, SOCKET_NAME, submit_session},
+    };
+    use std::{os::unix::net::UnixStream, time::Instant};
+
+    let temp = tempfile::tempdir_in(fs::canonicalize("/tmp")?)?;
+    let store = test_operator_preseed_store(&temp);
+    let storage = StorageConfig::builder()
+        .enabled(false)
+        .data_dir(store.root_dir().to_owned())
+        .build();
+    let peer = canonical_inrou_test_peer_id();
+    let socket = store.root_dir().join(SOCKET_NAME);
+    let bootstrap = b"fixture host";
+    let (plan, manifest) = build_sorafs_manifest(bootstrap)?;
+    let guest = ingest_operator_preseed_payload(&store, &plan, &manifest, bootstrap)?;
+    let mut receipt = OperatorPreseedSessionReceiptV1 {
+        schema_version: 1,
+        status: "ready".into(),
+        mode: "ingest".into(),
+        max_capacity_bytes: storage.max_capacity_bytes().0,
+        targets: vec![OperatorPreseedTargetReceiptV1 {
+            validator_account_id: ALICE_ID.to_string(),
+            peer_id: peer.to_owned(),
+            store_root: store.root_dir().display().to_string(),
+        }],
+        artifacts: vec![OperatorPreseedArtifactReceiptV1 {
+            manifest_digest_blake3: hex::encode(guest.manifest_digest()),
+            payload_digest_blake3: hex::encode(guest.payload_digest()),
+            content_length: guest.content_length(),
+            store_count: 1,
+        }],
+    };
+    sorafs_node::operator_preseed::ingest::persist_operator_preseed_store_receipt(
+        store.root_dir(),
+        &norito::json::to_vec(&receipt)?,
+        0,
+    )
+    .map_err(eyre::Report::msg)?;
+    drop(store);
+    let open = || QualifiedOperatorPreseedStore::open(&storage, &ALICE_ID, peer);
+    let config = test_runtime_manager_config(temp.path().join("runtime-state"))
+        .with_local_host_identity(ALICE_ID.clone(), peer);
+    let mut manager = inrou_capability_unit_test_manager(config, test_state());
+    manager.operator_preseed_store = Some(Arc::new(OperatorPreseedView::new(
+        open()?,
+        Some(receipt.max_capacity_bytes),
+    )));
+    let shutdown = ShutdownSignal::new();
+    let start =
+        |manager: &SoracloudRuntimeManager| live_preseed::Worker::start(manager, shutdown.clone());
+    assert!(start(&manager).is_none());
+    manager.config.inrou.live_preseed = true;
+    let qualified = manager.inrou_startup_capability.take();
+    assert!(start(&manager).is_none());
+    manager.inrou_startup_capability = qualified;
+    manager.sorafs_node = Some(test_sorafs_node(&temp));
+    assert!(start(&manager).is_none());
+    manager.sorafs_node = None;
+    let worker = start(&manager).expect("opted-in, qualified host");
+    let payload = b"live service update";
+    let (plan, mut manifest) = build_sorafs_manifest(payload)?;
+    let digest = manifest.digest()?;
+    manifest
+        .governance
+        .council_signatures
+        .push(CouncilSignature {
+            signer: ed25519_public_key_payload(ALICE_KEYPAIR.public_key())?,
+            signature: Signature::try_new(ALICE_KEYPAIR.private_key(), digest.as_bytes())?
+                .payload()
+                .to_vec(),
+        });
+    let bytes = manifest.encode()?;
+    let uploaded = blake3::hash(&bytes);
+    receipt.artifacts[0] = OperatorPreseedArtifactReceiptV1 {
+        manifest_digest_blake3: hex::encode(uploaded.as_bytes()),
+        payload_digest_blake3: hex::encode(plan.payload_digest.as_bytes()),
+        content_length: plan.content_length,
+        store_count: 1,
+    };
+    let transfer = LivePreseedPayload {
+        manifest: &bytes,
+        payload,
+        files: plan
+            .files
+            .into_iter()
+            .map(|file| OperatorPreseedFileV1 {
+                path: file.path,
+                size: file.size,
+            })
+            .collect(),
+    };
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match UnixStream::connect(&socket) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await??;
+    let result = submit_session(
+        &mut stream,
+        &manager.state.network_id_ref().to_string(),
+        &ALICE_KEYPAIR,
+        &receipt,
+        &[transfer],
+        Instant::now() + Duration::from_secs(10),
+    )
+    .map_err(eyre::Report::msg)?;
+    assert_eq!(result, receipt);
+    let cache = temp.path().join("new-bundle");
+    assert!(manager.hydrate_operator_preseed_payload_to_cache(
+        Hash::new(payload),
+        &cache,
+        1 << 20
+    )?);
+    assert_eq!(fs::read(cache)?, payload);
+    worker.shutdown().await;
+    assert!(!shutdown.is_sent());
+    assert!(!socket.exists());
+    drop(manager);
+    let reopened = open()?;
+    assert!(
+        reopened
+            .manifest_by_digest(guest.manifest_digest())?
+            .is_some()
+    );
+    assert!(reopened.manifest_by_digest(uploaded.as_bytes())?.is_some());
+    Ok(())
 }
 #[test]
 fn inrou_validator_preflight_rejects_uncertain_custody_and_invalid_configuration() -> Result<()> {

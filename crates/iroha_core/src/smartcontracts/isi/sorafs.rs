@@ -2,7 +2,6 @@ use super::*;
 mod pin_history;
 mod publication;
 pub(crate) mod reliability;
-pub use reliability::{recovery::plan_replication_recovery, routing_loss};
 use crate::{
     smartcontracts::ValidSingularQuery,
     state::{StateBlock, StateStorageAdmissionError, StateTransaction},
@@ -81,6 +80,10 @@ use mv::storage::{StorageReadOnly, Transaction as StorageTransaction};
 use norito::{
     DecodeLimits, decode_canonical_with_limits,
     json::{self, Value},
+};
+pub use reliability::{
+    recovery::{plan_automatic_replication_recovery, plan_replication_recovery},
+    routing_loss,
 };
 use sorafs_manifest::{
     BLAKE3_256_MULTIHASH_CODE, ManifestValidationError, PinPolicy as ManifestPinPolicy,

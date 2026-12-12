@@ -1065,19 +1065,30 @@ mod canonical_evidence_reader_tests {
         }
     }
     #[test]
-    fn read_only_evidence_rejects_parent_symlinks_relative_and_non_normal_paths() {
+    fn read_only_evidence_rejects_parent_directory_symlinks() {
         let fixture = Fixture::new();
         let outer = tempfile::tempdir().expect("outer");
         let alias = outer.path().join("alias");
         symlink(&fixture.root, &alias).expect("directory alias");
         assert!(CanonicalKuraEvidenceReader::open(&alias, fixture.limits()).is_err());
+    }
+    #[test]
+    fn read_only_evidence_rejects_relative_and_non_normal_paths() {
+        let fixture = Fixture::new();
         assert!(
             CanonicalKuraEvidenceReader::open(Path::new("relative"), fixture.limits()).is_err()
         );
-        let dot = fixture.root.join(".");
-        assert!(CanonicalKuraEvidenceReader::open(&dot, fixture.limits()).is_err());
-        let extra = fixture.root.join("..sample").join("..");
-        assert!(CanonicalKuraEvidenceReader::open(&extra, fixture.limits()).is_err());
+        // PathBuf::join normalizes dot components on verbatim Windows paths.
+        // Keep the exact spelling until the evidence reader inspects it.
+        for (mut path, component) in [
+            (fixture.root.clone(), "."),
+            (fixture.root.join("..sample"), ".."),
+        ] {
+            path.as_mut_os_string().push(std::path::MAIN_SEPARATOR_STR);
+            path.as_mut_os_string().push(component);
+            assert_ne!(path.as_os_str(), fixture.root.as_os_str());
+            assert!(CanonicalKuraEvidenceReader::open(&path, fixture.limits()).is_err());
+        }
     }
     #[test]
     fn read_only_evidence_requires_actual_framed_wire_and_rejects_bare_versioned_store() {
