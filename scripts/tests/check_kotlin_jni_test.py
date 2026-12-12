@@ -603,6 +603,23 @@ def test_android_cli_requires_pins_and_preserves_tool_report_alias(tmp_path):
     assert pin["tool"].read_bytes() == original and not pin["output"].exists()
 
 
+def test_committed_transaction_query_is_expected_only_under_its_long_name():
+    """The step 2 query whose arguments changed is exported only under its JNI long name."""
+    owner = SDK + "client/CommittedTransactionInclusionBridge"
+    descriptor = "([B[B[BJ[B[B[B)[B"
+    operations = GUARD.native_operations(JVM.parse_class(class_bytes(
+        owner, [native("nativeFinalizeCommittedTransactionQueryWithAuthorityKey", descriptor)])))
+    assert [operation["symbol"] for operation in operations] == [GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT]
+    GUARD.validate_exports(operations, [GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT])
+    with pytest.raises(GUARD.AuditError, match="missing JNI exports.*unowned JNI exports"):
+        GUARD.validate_exports(operations, [GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT.split("__", 1)[0]])
+    # Another parameter list derives another long name, which the bridge does not export.
+    stale = GUARD.native_operations(JVM.parse_class(class_bytes(
+        owner, [native("nativeFinalizeCommittedTransactionQueryWithAuthorityKey", "([B[B[BJ[B[B)[B")])))
+    with pytest.raises(GUARD.AuditError, match="missing JNI exports.*unowned JNI exports"):
+        GUARD.validate_exports(stale, [GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT])
+
+
 @pytest.mark.parametrize("mutation", ("missing", "return_type", "instance", "managed", "curve_switch", "bypass", "retired_config"))
 def test_complete_account_native_admission_is_required(mutation):
     declarations = release_methods()
