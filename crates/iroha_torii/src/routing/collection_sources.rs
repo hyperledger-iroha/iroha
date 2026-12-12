@@ -2345,7 +2345,13 @@ mod tests {
         // With a record, the row carries it up to the exact source-frame
         // bound, and `too_large` one byte below with every other field kept
         // (`specs/account_id_commitment.md` section 7.1).
-        let record = owner.controller();
+        let controller = iroha_data_model::account::AccountController::single(
+            checked_routing_fixture_keypair(0xC1, Algorithm::Ed25519, "collection fixture key")
+                .public_key()
+                .clone(),
+        );
+        assert!(owner.is_bound_to(&controller));
+        let record = &controller;
         let recorded = account_row(&owner, &details, Some(record), bytes).unwrap();
         assert_eq!(
             recorded.get("controller"),

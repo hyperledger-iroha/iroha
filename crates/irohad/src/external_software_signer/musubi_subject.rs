@@ -84,7 +84,7 @@ fn bind_controller(encoded: &[u8], account: &AccountId) -> Result<AccountControl
     }
     let controller: AccountController = norito::decode_canonical(encoded).map_err(|_| ())?;
     if norito::encode_canonical(&controller).map_err(|_| ())? != encoded
-        || controller.account_id() != *account
+        || !account.is_bound_to(&controller)
     {
         return Err(());
     }
@@ -187,9 +187,15 @@ mod tests {
         SignerPurposeBindingV1::MusubiProviderAttestation {
             network_id: [1; 32],
             provider_id: [2; 32],
-            provider_owner_account_id: norito::encode_canonical(&owner.account_id()).unwrap(),
+            provider_owner_account_id: norito::encode_canonical(
+                &owner.account_id().expect("fixture controller commits"),
+            )
+            .unwrap(),
             provider_owner_controller: norito::encode_canonical(owner).unwrap(),
-            completion_signer_account_id: norito::encode_canonical(&signer.account_id()).unwrap(),
+            completion_signer_account_id: norito::encode_canonical(
+                &signer.account_id().expect("fixture controller commits"),
+            )
+            .unwrap(),
             completion_signer_controller: norito::encode_canonical(signer).unwrap(),
             policy_id: [3; 32],
             policy_revision: 1,
@@ -232,8 +238,14 @@ mod tests {
         let (signer_key, signer) = single(72);
         let binding = binding(&owner, &signer);
         let bound = subject(&binding).unwrap();
-        assert_eq!(bound.owner, owner.account_id());
-        assert_eq!(bound.signer, signer.account_id());
+        assert_eq!(
+            bound.owner,
+            owner.account_id().expect("fixture controller commits")
+        );
+        assert_eq!(
+            bound.signer,
+            signer.account_id().expect("fixture controller commits")
+        );
         assert_eq!(bound.signer_controller, signer);
         assert_ne!(bound.owner, bound.signer);
         assert_eq!(bound.policy.revision, 1);
@@ -298,22 +310,25 @@ mod tests {
         let (_, owner) = single(71);
         let (signer_key, signer) = single(72);
         let valid = binding(&owner, &signer);
+        let owner_id = owner.account_id().expect("owner commitment");
+        let signer_id = signer.account_id().expect("signer commitment");
         let mut encoded = norito::encode_canonical(&signer).unwrap();
         // 1. The bound: a frame past the bound is refused although it is the canonical frame of
         //    a controller of the account named, so only the bound refuses it.
         let (oversized, oversized_frame) = controller_just_past_the_bound();
         let decoded: AccountController = norito::decode_canonical(&oversized_frame).unwrap();
         assert_eq!(norito::encode_canonical(&decoded).unwrap(), oversized_frame);
-        assert_eq!(decoded.account_id(), oversized.account_id());
-        assert!(bind_controller(&oversized_frame, &oversized.account_id()).is_err());
-        assert!(bind_controller(&[], &signer.account_id()).is_err());
+        let oversized_id = oversized.account_id().expect("oversized fixture commits");
+        assert!(oversized_id.is_bound_to(&decoded));
+        assert!(bind_controller(&oversized_frame, &oversized_id).is_err());
+        assert!(bind_controller(&[], &signer_id).is_err());
         // 2. The canonical decode: a trailing byte is refused.
         encoded.push(0);
-        assert!(bind_controller(&encoded, &signer.account_id()).is_err());
+        assert!(bind_controller(&encoded, &signer_id).is_err());
         // 3. The binding: the exact canonical controller of another account is refused.
-        assert!(bind_controller(&encoded[..encoded.len() - 1], &owner.account_id()).is_err());
+        assert!(bind_controller(&encoded[..encoded.len() - 1], &owner_id).is_err());
         assert_eq!(
-            bind_controller(&encoded[..encoded.len() - 1], &signer.account_id()).unwrap(),
+            bind_controller(&encoded[..encoded.len() - 1], &signer_id).unwrap(),
             signer
         );
         // Weights are read only after all of that, from the bound controller.
@@ -342,6 +357,9 @@ mod tests {
         let owner = AccountController::single(outsider.public_key().clone());
         let bound = subject(&binding(&owner, &quorum)).unwrap();
         assert_eq!(bound.signer_controller, quorum);
-        assert_eq!(bound.signer, quorum.account_id());
+        assert_eq!(
+            bound.signer,
+            quorum.account_id().expect("fixture controller commits")
+        );
     }
 }

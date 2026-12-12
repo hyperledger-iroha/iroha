@@ -609,7 +609,7 @@ fn canonical_metadata_accepts_full_json_and_nfc_names() {
 }
 
 #[test]
-fn multisig_authority_uses_complete_funded_controller_validation() {
+fn multisig_authority_is_scanned_as_its_fixed_size_id() {
     use crate::account::{MultisigMember, MultisigPolicy};
     let first = KeyPair::try_from_seed(vec![11; 32], Algorithm::Ed25519).unwrap();
     let second = KeyPair::try_from_seed(vec![12; 32], Algorithm::Ed25519).unwrap();

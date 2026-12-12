@@ -192,21 +192,10 @@ class NativeInventoryTests(unittest.TestCase):
         self.assertIn(leaf, str(refusal.exception))
         self.assertIn('unreviewed_epoch_replacement', str(refusal.exception))
 
-    def test_native_multisig_semantic_control_binds_its_exact_core_source_owner(self):
-        row = next(row for row in inventory.NATIVE_CORE_TEST_OWNERS
-                   if row[0] == 'native AMX typed multisig semantic rejection')
-        self.assertEqual(row[1:], (
-            'sumeragi/amx/native/tests.rs',
-            'sumeragi/amx/native/tests/multisig_semantic.rs',
-            'multisig_semantic', 'sumeragi::amx::native::tests::multisig_semantic',
-            ('native_multisig_semantic_cause_is_terminal_and_preserves_exact_diagnostic',)))
-        self.assertEqual(inventory.validate_native_source_inventory(ROOT, owners=(row,)),
-                         {row[4] + '::' + row[5][0]})
-
     def test_amx_worker_retry_owner_binds_all_original_and_partial_controls(self):
         row = next(row for row in inventory.NATIVE_CORE_TEST_OWNERS
                    if row[0] == 'native original AMX Worker partial and completed retry custody')
-        expected = ('native original AMX Worker partial and completed retry custody', 'sumeragi/executor.rs', 'sumeragi/executor_amx_retry_tests.rs', 'amx_retry_tests', 'sumeragi::executor::amx_retry_tests', ('original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry', 'completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool', 'completed_amx_worker_bank_preserves_equal_occurrences_and_metadata_refusal', 'original_paid_amx_worker_retry_reauthenticates_changed_native_parent', 'partial_amx_worker_leg_refusal_retains_original_controls_and_release_wait', 'partial_amx_worker_leg_refusal_retains_completed_source_prefix_without_reallocation', 'partial_amx_worker_leg_refusal_retains_original_multisig_member_prefix_without_reallocation', 'rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later_partial_occurrence'))
+        expected = ('native original AMX Worker partial and completed retry custody', 'sumeragi/executor.rs', 'sumeragi/executor_amx_retry_tests.rs', 'amx_retry_tests', 'sumeragi::executor::amx_retry_tests', ('original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry', 'completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool', 'completed_amx_worker_bank_preserves_equal_occurrences_and_metadata_refusal', 'original_paid_amx_worker_retry_reauthenticates_changed_native_parent', 'partial_amx_worker_leg_refusal_retains_original_controls_and_release_wait', 'partial_amx_worker_leg_refusal_retains_completed_source_prefix_without_reallocation', 'rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later_partial_occurrence'))
         self.assertEqual(row, expected)
         self.assertEqual(inventory.validate_native_source_inventory(ROOT, owners=(row,)),
                          {expected[4] + '::' + leaf for leaf in expected[5]})
@@ -268,7 +257,7 @@ class NativeInventoryTests(unittest.TestCase):
         names = inventory.validate_native_source_inventory(ROOT, owners=owners)
         self.assertEqual(names, {prefix + '::' + leaf for _, _, _, prefix, leaves in expected.values() for leaf in leaves})
 
-    def test_world_constructor_owner_binds_all_four_actual_controls(self):
+    def test_world_constructor_owner_binds_all_five_actual_controls(self):
         row = next(row for row in inventory.NATIVE_CORE_TEST_OWNERS
                    if row[0] == 'native fallible World constructor custody')
         expected = ('native fallible World constructor custody', 'state.rs',
@@ -278,6 +267,7 @@ class NativeInventoryTests(unittest.TestCase):
                         'world_constructor_record_refusal_is_fallible_and_retries_original_source',
                         'world_constructor_storage_refusal_preserves_release_before_entity_consumption_and_retries',
                         'world_constructor_rejects_malformed_kaigi_without_panicking',
+                        'world_constructor_records_no_controller_and_tests_record_them_explicitly',
                     ))
         self.assertEqual(row, expected)
         names = inventory.validate_native_source_inventory(ROOT, owners=(row,))

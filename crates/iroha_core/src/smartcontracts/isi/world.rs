@@ -14360,7 +14360,7 @@ pub mod isi {
                 )
                 .expect("policy"),
             );
-            let authority = controller.account_id();
+            let authority = controller.account_id().expect("fixture controller commits");
             let provenance = ManifestProvenance {
                 signer: member.public_key().clone(),
                 signature: Signature::new(member.private_key(), b"manifest"),
@@ -30110,7 +30110,8 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 .expect_execute(&ALICE_ID, &mut stx, "register cleanup domain");
             Register::domain(Domain::new(external_domain.clone()))
                 .expect_execute(&ALICE_ID, &mut stx, "register external domain");
-            let account_id = AccountId::new(checked_keypair().public_key().clone());
+            let account_key = checked_keypair().public_key().clone();
+            let account_id = AccountId::new(account_key.clone());
             Register::account(new_account_in_domain(&account_id))
                 .expect_execute(&ALICE_ID, &mut stx, "register account in cleanup domain");
             let cash_def = AssetDefinitionId::derive_from_components(
@@ -30243,7 +30244,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 iroha_data_model::nexus::PublicLaneValidatorRecord {
                     lane_id: LaneId::SINGLE,
                     validator: account_id.clone(),
-                    peer_id: PeerId::from(account_id.expect_single_signatory().clone()),
+                    peer_id: PeerId::from(account_key.clone()),
                     stake_account: account_id.clone(),
                     total_stake: iroha_primitives::numeric::Quantity::from(1_u32),
                     self_stake: iroha_primitives::numeric::Quantity::from(1_u32),

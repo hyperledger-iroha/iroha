@@ -484,7 +484,7 @@ public sealed class TransactionBuilder
         return new WireTransactionPayload(
             context.Layout,
             NetworkId.ToBytes(),
-            context.ToWireController(AuthorityAccountId),
+            TransactionEncodingContext.ToWireAccountId(AuthorityAccountId),
             creationTimeMilliseconds,
             forceExecutableBatch || contractCallPresent
                 ? context.ToWireBatchExecutable(executableEntries)

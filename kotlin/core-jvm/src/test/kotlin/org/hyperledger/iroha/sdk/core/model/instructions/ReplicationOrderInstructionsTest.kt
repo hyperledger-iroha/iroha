@@ -11,7 +11,7 @@ class ReplicationOrderInstructionsTest {
     private val archiveId = "45".repeat(32)
     private val providerId = "11".repeat(32)
     private val providerOwner =
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     private val policyId = "21".repeat(32)
     private val predecessorDigest = "32".repeat(32)
     private val policyDigest = "43".repeat(32)

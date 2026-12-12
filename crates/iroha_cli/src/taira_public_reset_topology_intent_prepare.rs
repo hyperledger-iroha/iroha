@@ -587,6 +587,7 @@ impl PrepareTopologyIntent {
                 .source_manifest_path
                 .clone_from(&revision.source_manifest_path);
             intent.canary_onboarding_request = public.canary_onboarding_request.clone();
+            intent.canary_public_key = public.canary_public_key.to_string();
             intent.fee_intent = FeeIntentV1 {
                 payer: "authority".into(),
                 sponsor_program: None,

@@ -32,28 +32,55 @@ internal static class Blake2b
         { 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
     };
 
-    public static byte[] Hash256(ReadOnlySpan<byte> data)
-    {
-        var state = (ulong[])Iv.Clone();
-        state[0] ^= 0x01010020UL;
+    private const int BlockLength = 128;
+    private const int MaximumOutputLength = 64;
+    private const int PersonalizationLength = 16;
 
-        var block = new byte[128];
+    public static byte[] Hash256(ReadOnlySpan<byte> data) => Hash(data, 32, ReadOnlySpan<byte>.Empty);
+
+    /// <summary>
+    /// Unkeyed BLAKE2b (RFC 7693) with an <paramref name="outputLength"/>-byte digest, a zero salt
+    /// and <paramref name="personalization"/> (empty, or exactly 16 bytes); fanout and depth 1.
+    /// The digest length is a parameter, so outputs of different lengths are unrelated.
+    /// </summary>
+    public static byte[] Hash(ReadOnlySpan<byte> data, int outputLength, ReadOnlySpan<byte> personalization)
+    {
+        if (outputLength is < 1 or > MaximumOutputLength)
+        {
+            throw new ArgumentOutOfRangeException(nameof(outputLength), "BLAKE2b output length must be 1 to 64 bytes.");
+        }
+
+        if (!personalization.IsEmpty && personalization.Length != PersonalizationLength)
+        {
+            throw new ArgumentException("BLAKE2b personalization must be empty or 16 bytes.", nameof(personalization));
+        }
+
+        var state = (ulong[])Iv.Clone();
+        // Parameter block word 0: digest length, key length 0, fanout 1, depth 1.
+        state[0] ^= 0x01010000UL | (ulong)outputLength;
+        if (!personalization.IsEmpty)
+        {
+            state[6] ^= BinaryPrimitives.ReadUInt64LittleEndian(personalization[..8]);
+            state[7] ^= BinaryPrimitives.ReadUInt64LittleEndian(personalization[8..]);
+        }
+
+        var block = new byte[BlockLength];
         ulong t0 = 0;
         ulong t1 = 0;
 
         if (data.Length == 0)
         {
             Compress(state, block, 0, 0, ulong.MaxValue);
-            return Finalize(state, 32);
+            return Finalize(state, outputLength);
         }
 
         var offset = 0;
-        while (offset + 128 <= data.Length)
+        while (offset + BlockLength <= data.Length)
         {
-            data.Slice(offset, 128).CopyTo(block);
-            offset += 128;
-            t0 += 128;
-            if (t0 < 128)
+            data.Slice(offset, BlockLength).CopyTo(block);
+            offset += BlockLength;
+            t0 += BlockLength;
+            if (t0 < BlockLength)
             {
                 t1++;
             }
@@ -76,7 +103,7 @@ internal static class Blake2b
             Compress(state, block, t0, t1, ulong.MaxValue);
         }
 
-        return Finalize(state, 32);
+        return Finalize(state, outputLength);
     }
 
     private static byte[] Finalize(ulong[] state, int outputLength)

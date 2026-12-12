@@ -2,11 +2,8 @@ import Foundation
 
 // Account ID commitments (specs/account_id_commitment.md): every account ID is the fixed
 // 50 bytes `header · curve_id · BLAKE2b-384(preimage)` with personalization `iroha:acct:id:v1`.
-//
-// TODO(account-id cutover): nothing in the SDK uses these types yet. `AccountAddress` still
-// encodes the embedded-controller layout, with its greedy numeric sentinel and no resource bound;
-// the coordinated cutover (native bridge ABI 34) moves account IDs to `AccountIdBytes` and folds
-// this file's section 2.4 I105 codec into the single SDK codec.
+// `AccountIdBytes` is the SDK's account ID codec: `AccountAddress` wraps it and
+// `AccountIdCodec` frames it in Norito.
 
 /// The class an account ID header names (spec section 2.2).
 public enum AccountIdClass: UInt8, Sendable, CaseIterable {
@@ -436,7 +433,8 @@ public struct AccountIdBytes: Hashable, Comparable, Sendable, CustomStringConver
         case unread
     }
 
-    private static func sentinel(for discriminant: UInt16) -> String {
+    /// The canonical sentinel of `discriminant`: a named one, else `n` and its decimal digits.
+    static func sentinel(for discriminant: UInt16) -> String {
         namedSentinels.first { $0.1 == discriminant }?.0 ?? "\(numericSentinelPrefix)\(discriminant)"
     }
 

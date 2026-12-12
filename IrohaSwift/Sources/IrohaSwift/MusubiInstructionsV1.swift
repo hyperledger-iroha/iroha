@@ -405,18 +405,17 @@ public struct RecoverMusubiPackageV1: MusubiInstructionV1 {
         }
 
         var payloads: [Data] = []
-        var orderKeys: [MusubiAccountOrderKeyV1] = []
+        var ids: [AccountIdBytes] = []
         payloads.reserveCapacity(owners.count)
-        orderKeys.reserveCapacity(owners.count)
+        ids.reserveCapacity(owners.count)
         for owner in owners {
             let normalized = try musubiNormalizedAccountV1(owner)
             payloads.append(normalized.payload)
-            orderKeys.append(normalized.orderKey)
+            ids.append(normalized.id)
         }
-        for index in 1..<orderKeys.count {
-            guard musubiCompareAccountOrderKeysV1(
-                orderKeys[index - 1], orderKeys[index]
-            ) < 0 else {
+        // AccountId wire order is the order of the 50 ID bytes.
+        for index in 1..<ids.count {
+            guard ids[index - 1] < ids[index] else {
                 throw MusubiV1Error.invalidValue(
                     "Musubi package recovery owners must be sorted and distinct in AccountId wire order."
                 )
@@ -1772,239 +1771,13 @@ private func musubiSingleKeyAccountV1(_ approval: MusubiControllerApprovalV1) th
     )
 }
 
-
-private struct MusubiPublicKeyOrderKeyV1 {
-    let algorithm: UInt8
-    let payload: [UInt8]
-}
-
-private struct MusubiMultisigMemberOrderKeyV1 {
-    let publicKey: MusubiPublicKeyOrderKeyV1
-    let weight: UInt16
-    let canonicalSortKey: [UInt8]
-}
-
-private enum MusubiAccountOrderKeyV1 {
-    case single(MusubiPublicKeyOrderKeyV1)
-    case multisig(version: UInt8, threshold: UInt16, members: [MusubiMultisigMemberOrderKeyV1])
-}
-
 private struct MusubiNormalizedAccountV1 {
     let payload: Data
-    let orderKey: MusubiAccountOrderKeyV1
+    let id: AccountIdBytes
 }
 
 private func musubiNormalizedAccountV1(_ canonicalOwner: String) throws -> MusubiNormalizedAccountV1 {
     let prefix = try AccountAddress.inspectI105NetworkPrefix(canonicalOwner).chainDiscriminant
     let address = try AccountAddress.fromI105(canonicalOwner, expectedPrefix: prefix)
-    if let single = AccountIdCodec.singleKey(of: address) {
-        return MusubiNormalizedAccountV1(
-            payload: try CanonicalNorito.encodeCompactAccountId(canonicalOwner),
-            orderKey: .single(MusubiPublicKeyOrderKeyV1(
-                algorithm: single.algorithm.noritoDiscriminant,
-                payload: [UInt8](single.publicKey)
-            ))
-        )
-    }
-    guard let policy = try address.multisigPolicyInfo() else {
-        throw MusubiV1Error.invalidValue(
-            "Musubi package recovery owner has no canonical account controller."
-        )
-    }
-    guard policy.version == 1,
-          policy.threshold > 0,
-          !policy.members.isEmpty else {
-        throw MusubiV1Error.invalidValue(
-            "Musubi package recovery owner contains an invalid multisig policy."
-        )
-    }
-    var totalWeight: UInt32 = 0
-    var members = try policy.members.map { member -> MusubiMultisigMemberOrderKeyV1 in
-        let body = member.publicKeyHex.hasPrefix("0x")
-            ? String(member.publicKeyHex.dropFirst(2))
-            : member.publicKeyHex
-        guard let publicKey = Data(hexString: body) else {
-            throw MusubiV1Error.invalidValue(
-                "Musubi package recovery owner contains an invalid multisig public key."
-            )
-        }
-        guard member.weight > 0 else {
-            throw MusubiV1Error.invalidValue(
-                "Musubi package recovery owner contains an invalid multisig policy."
-            )
-        }
-        totalWeight += UInt32(member.weight)
-        let algorithm = try musubiAlgorithmOrderV1(member.algorithm)
-        let publicKeyOrder = MusubiPublicKeyOrderKeyV1(
-            algorithm: algorithm,
-            payload: [UInt8](publicKey)
-        )
-        return MusubiMultisigMemberOrderKeyV1(
-            publicKey: publicKeyOrder,
-            weight: member.weight,
-            canonicalSortKey: Array(try musubiAlgorithmStaticNameV1(member.algorithm).utf8)
-                + [0]
-                + publicKeyOrder.payload
-        )
-    }
-    guard totalWeight >= UInt32(policy.threshold) else {
-        throw MusubiV1Error.invalidValue(
-            "Musubi package recovery owner contains an invalid multisig policy."
-        )
-    }
-    members.sort {
-        musubiCompareUnsignedBytesV1($0.canonicalSortKey, $1.canonicalSortKey) < 0
-    }
-    for index in 1..<members.count {
-        guard members[index - 1].canonicalSortKey != members[index].canonicalSortKey else {
-            throw MusubiV1Error.invalidValue(
-                "Musubi package recovery owner contains duplicate multisig members."
-            )
-        }
-    }
-    return MusubiNormalizedAccountV1(
-        payload: musubiCompactMultisigAccountPayloadV1(
-            version: policy.version,
-            threshold: policy.threshold,
-            members: members
-        ),
-        orderKey: .multisig(
-            version: policy.version,
-            threshold: policy.threshold,
-            members: members
-        )
-    )
-}
-
-private func musubiAlgorithmOrderV1(_ algorithm: String) throws -> UInt8 {
-    switch algorithm {
-    case "ed25519": return 0
-    case "secp256k1": return 1
-    case "bls_normal": return 2
-    case "bls_small": return 3
-    case "mldsa", "ml-dsa": return 4
-    case "ml-dsa-87": return 11
-    case "aigis-sig2-sm3": return 12
-    case "gost3410-2012-256-paramset-a": return 5
-    case "gost3410-2012-256-paramset-b": return 6
-    case "gost3410-2012-256-paramset-c": return 7
-    case "gost3410-2012-512-paramset-a": return 8
-    case "gost3410-2012-512-paramset-b": return 9
-    case "sm2": return 10
-    default:
-        throw MusubiV1Error.invalidValue(
-            "Musubi package recovery owner uses an unsupported signing algorithm."
-        )
-    }
-}
-
-private func musubiAlgorithmStaticNameV1(_ algorithm: String) throws -> String {
-    switch algorithm {
-    case "ed25519": return "ed25519"
-    case "secp256k1": return "secp256k1"
-    case "bls_normal": return "bls_normal"
-    case "bls_small": return "bls_small"
-    case "mldsa", "ml-dsa": return "ml-dsa"
-    case "ml-dsa-87": return "ml-dsa-87"
-    case "aigis-sig2-sm3": return "aigis-sig2-sm3"
-    case "gost3410-2012-256-paramset-a": return "gost3410-2012-256-paramset-a"
-    case "gost3410-2012-256-paramset-b": return "gost3410-2012-256-paramset-b"
-    case "gost3410-2012-256-paramset-c": return "gost3410-2012-256-paramset-c"
-    case "gost3410-2012-512-paramset-a": return "gost3410-2012-512-paramset-a"
-    case "gost3410-2012-512-paramset-b": return "gost3410-2012-512-paramset-b"
-    case "sm2": return "sm2"
-    default:
-        throw MusubiV1Error.invalidValue(
-            "Musubi package recovery owner uses an unsupported signing algorithm."
-        )
-    }
-}
-
-private func musubiCompactMultisigAccountPayloadV1(
-    version: UInt8,
-    threshold: UInt16,
-    members: [MusubiMultisigMemberOrderKeyV1]
-) -> Data {
-    var policyWriter = CompactNoritoWriter()
-    policyWriter.writeField(CompactNorito.encodeUInt8(version))
-    policyWriter.writeField(CompactNorito.encodeUInt16(threshold))
-
-    var membersWriter = CompactNoritoWriter()
-    membersWriter.writeUInt64LE(UInt64(members.count))
-    for member in members {
-        var memberWriter = CompactNoritoWriter()
-        memberWriter.writeField(musubiCompactPublicKeyPayloadV1(member.publicKey))
-        memberWriter.writeField(CompactNorito.encodeUInt16(member.weight))
-        membersWriter.writeField(memberWriter.data)
-    }
-    policyWriter.writeField(membersWriter.data)
-
-    var accountWriter = CompactNoritoWriter()
-    accountWriter.writeUInt32LE(1)
-    accountWriter.writeField(policyWriter.data)
-    return accountWriter.data
-}
-
-private func musubiCompactPublicKeyPayloadV1(_ publicKey: MusubiPublicKeyOrderKeyV1) -> Data {
-    let bytes = [publicKey.algorithm] + publicKey.payload
-    var writer = CompactNoritoWriter()
-    writer.writeUInt64LE(UInt64(bytes.count))
-    writer.writeByteFields(bytes)
-    return writer.data
-}
-
-private func musubiCompareUnsignedBytesV1(_ left: [UInt8], _ right: [UInt8]) -> Int {
-    for index in 0..<min(left.count, right.count) {
-        if left[index] != right[index] {
-            return left[index] < right[index] ? -1 : 1
-        }
-    }
-    if left.count == right.count { return 0 }
-    return left.count < right.count ? -1 : 1
-}
-
-private func musubiCompareAccountOrderKeysV1(
-    _ left: MusubiAccountOrderKeyV1,
-    _ right: MusubiAccountOrderKeyV1
-) -> Int {
-    switch (left, right) {
-    case (.single(let leftKey), .single(let rightKey)):
-        return musubiComparePublicKeyOrderKeysV1(leftKey, rightKey)
-    case (.single, .multisig):
-        return -1
-    case (.multisig, .single):
-        return 1
-    case let (
-        .multisig(leftVersion, leftThreshold, leftMembers),
-        .multisig(rightVersion, rightThreshold, rightMembers)
-    ):
-        if leftVersion != rightVersion { return leftVersion < rightVersion ? -1 : 1 }
-        if leftThreshold != rightThreshold { return leftThreshold < rightThreshold ? -1 : 1 }
-        for index in 0..<min(leftMembers.count, rightMembers.count) {
-            let keyComparison = musubiComparePublicKeyOrderKeysV1(
-                leftMembers[index].publicKey,
-                rightMembers[index].publicKey
-            )
-            if keyComparison != 0 { return keyComparison }
-            if leftMembers[index].weight != rightMembers[index].weight {
-                return leftMembers[index].weight < rightMembers[index].weight ? -1 : 1
-            }
-        }
-        if leftMembers.count == rightMembers.count { return 0 }
-        return leftMembers.count < rightMembers.count ? -1 : 1
-    }
-}
-
-private func musubiComparePublicKeyOrderKeysV1(
-    _ left: MusubiPublicKeyOrderKeyV1,
-    _ right: MusubiPublicKeyOrderKeyV1
-) -> Int {
-    if left.algorithm != right.algorithm { return left.algorithm < right.algorithm ? -1 : 1 }
-    for index in 0..<min(left.payload.count, right.payload.count) {
-        if left.payload[index] != right.payload[index] {
-            return left.payload[index] < right.payload[index] ? -1 : 1
-        }
-    }
-    if left.payload.count == right.payload.count { return 0 }
-    return left.payload.count < right.payload.count ? -1 : 1
+    return MusubiNormalizedAccountV1(payload: AccountIdCodec.encode(address), id: address.idBytes)
 }

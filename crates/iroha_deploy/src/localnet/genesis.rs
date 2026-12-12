@@ -54,8 +54,6 @@ use std::num::NonZeroU64;
 pub(super) const UNIVERSAL_DOMAIN: &str = "universal.universal";
 const NEXUS_DOMAIN: &str = "nexus.universal";
 const IVM_DOMAIN: &str = "ivm.universal";
-/// Domain separator of the keyless protocol custody account (gas, fees, stake escrow, slashes).
-const GAS_ACCOUNT_DOMAIN: &[u8] = b"iroha:localnet:gas-custody:v1";
 const FEE_ASSET_SCALE: u32 = 9;
 /// XOR minted to the client signer for fees and developer workloads.
 const CLIENT_BALANCE: u64 = 1_000_000_000;
@@ -270,10 +268,10 @@ fn sign_and_publish(
 
 /// Keyless protocol custody: no signing key exists for it, even with a public genesis key.
 fn gas_account_id(genesis_public_key: &PublicKey) -> AccountId {
-    AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-        GAS_ACCOUNT_DOMAIN,
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY,
         &[genesis_public_key.to_string().as_bytes()],
-    ))
+    )
 }
 
 fn xor_asset_definition_id() -> AssetDefinitionId {

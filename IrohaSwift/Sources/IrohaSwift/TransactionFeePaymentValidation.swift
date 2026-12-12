@@ -170,7 +170,7 @@ enum TransactionFeePaymentValidation {
         layout: NoritoWireLayout
     ) throws {
         var program = ToriiVerifyingKeyCompactReader(payload, layout: layout)
-        try requireCanonicalAccountController(
+        try requireCanonicalAccountId(
             try program.takeField("fee_payment.program_id.sponsor"),
             layout: layout
         )
@@ -194,114 +194,14 @@ enum TransactionFeePaymentValidation {
         }
     }
 
-    private static func requireCanonicalAccountController(
+    /// The sponsor is one canonical Norito `AccountId`: the `Vec<u8>` payload of 50 ID bytes
+    /// that the section 2.3 parser accepts (`specs/account_id_commitment.md`).
+    private static func requireCanonicalAccountId(
         _ payload: Data,
         layout: NoritoWireLayout
     ) throws {
-        var controller = ToriiVerifyingKeyCompactReader(payload, layout: layout)
-        let tag = try controller.takeEnumTag("fee_payment.program_id.sponsor.controller")
-        let body = try controller.takeField("fee_payment.program_id.sponsor.value")
-        guard controller.isFinished else {
-            throw invalid("fee_payment sponsor account contains trailing bytes")
-        }
-        switch tag {
-        case 0:
-            try requireCanonicalPublicKey(body, layout: layout)
-        case 1:
-            try requireCanonicalMultisigPolicy(body, layout: layout)
-        default:
-            throw invalid("fee_payment sponsor account controller is unknown")
-        }
-    }
-
-    private static func requireCanonicalPublicKey(
-        _ payload: Data,
-        layout: NoritoWireLayout
-    ) throws {
-        var key = ToriiVerifyingKeyCompactReader(payload, layout: layout)
-        let count = try key.takeCount("fee_payment.program_id.sponsor.public_key.count")
-        guard count > 1, count <= 8_193 else {
-            throw invalid("fee_payment sponsor public key length is invalid")
-        }
-        let bytes: Data
-        do {
-            bytes = try key.takeByteElements(
-                Int(count),
-                field: "fee_payment.program_id.sponsor.public_key.byte"
-            )
-        } catch {
-            throw invalid("fee_payment sponsor public key is not canonical")
-        }
-        guard key.isFinished,
-              let algorithmByte = bytes.first,
-              let algorithm = SigningAlgorithm(noritoDiscriminant: algorithmByte),
-              (try? AccountAddress.admitPublicKey(
-                  Data(bytes.dropFirst()),
-                  algorithm: algorithm.wireName
-              )) != nil else {
-            throw invalid("fee_payment sponsor public key is invalid")
-        }
-    }
-
-    private static func requireCanonicalMultisigPolicy(
-        _ payload: Data,
-        layout: NoritoWireLayout
-    ) throws {
-        var policy = ToriiVerifyingKeyCompactReader(payload, layout: layout)
-        var version = ToriiVerifyingKeyCompactReader(
-            try policy.takeField("fee_payment.program_id.sponsor.multisig.version"),
-            layout: layout
-        )
-        guard try version.takeUInt8("fee_payment.program_id.sponsor.multisig.version") == 1,
-              version.isFinished else {
-            throw invalid("fee_payment sponsor multisig version is invalid")
-        }
-        var threshold = ToriiVerifyingKeyCompactReader(
-            try policy.takeField("fee_payment.program_id.sponsor.multisig.threshold"),
-            layout: layout
-        )
-        let requiredWeight = try threshold.takeUInt16(
-            "fee_payment.program_id.sponsor.multisig.threshold"
-        )
-        guard requiredWeight > 0, threshold.isFinished else {
-            throw invalid("fee_payment sponsor multisig threshold is invalid")
-        }
-        var members = ToriiVerifyingKeyCompactReader(
-            try policy.takeField("fee_payment.program_id.sponsor.multisig.members"),
-            layout: layout
-        )
-        let memberCount = try members.takeCount(
-            "fee_payment.program_id.sponsor.multisig.members.count"
-        )
-        guard memberCount > 0, memberCount <= 1_024 else {
-            throw invalid("fee_payment sponsor multisig member count is invalid")
-        }
-        var totalWeight: UInt64 = 0
-        for _ in 0..<memberCount {
-            var member = ToriiVerifyingKeyCompactReader(
-                try members.takeField("fee_payment.program_id.sponsor.multisig.member"),
-                layout: layout
-            )
-            try requireCanonicalPublicKey(
-                try member.takeField("fee_payment.program_id.sponsor.multisig.member.public_key"),
-                layout: layout
-            )
-            var weight = ToriiVerifyingKeyCompactReader(
-                try member.takeField("fee_payment.program_id.sponsor.multisig.member.weight"),
-                layout: layout
-            )
-            let value = try weight.takeUInt16(
-                "fee_payment.program_id.sponsor.multisig.member.weight"
-            )
-            guard value > 0, weight.isFinished, member.isFinished else {
-                throw invalid("fee_payment sponsor multisig member is invalid")
-            }
-            totalWeight += UInt64(value)
-        }
-        guard members.isFinished,
-              policy.isFinished,
-              UInt64(requiredWeight) <= totalWeight else {
-            throw invalid("fee_payment sponsor multisig policy is invalid")
+        guard AccountIdCodec.isCanonical(payload, layout: layout) else {
+            throw invalid("fee_payment sponsor account is not one canonical AccountId")
         }
     }
 

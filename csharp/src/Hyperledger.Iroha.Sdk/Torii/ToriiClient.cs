@@ -1394,8 +1394,7 @@ public sealed partial class ToriiClient : IDisposable
                 "detached contract call");
             var publicKey = Convert.FromHexString(normalizedRequest.PublicKeyHex!);
             var signature = Convert.FromBase64String(normalizedRequest.SignatureBase64!);
-            if (!publicKey.AsSpan().SequenceEqual(
-                    PreparedEd25519PublicKeyFromAccountId(normalizedRequest.Authority, "detached contract call"))
+            if (!Ed25519KeyBuildsAccount(publicKey, normalizedRequest.Authority)
                 || signature.Length != Ed25519Signer.SignatureLength
                 || !Ed25519Signer.Verify(IrohaHash.Hash(payload), signature, publicKey))
             {
@@ -1411,9 +1410,14 @@ public sealed partial class ToriiClient : IDisposable
         return response;
     }
 
-    /// <summary>Quotes the exact unsigned transaction payload using account-signed Torii auth.</summary>
+    /// <summary>
+    /// Quotes the unsigned payload and its Ed25519 transaction witness. Supply the transaction
+    /// signer's public key in <paramref name="authorityPublicKey"/> even when a separate
+    /// off-chain key authenticates the HTTP request.
+    /// </summary>
     public async Task<ToriiFeeQuoteResponse> QuoteFeesAsync(
         UnsignedTransactionPayload payload,
+        byte[] authorityPublicKey,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(payload);
@@ -1427,7 +1431,7 @@ public sealed partial class ToriiClient : IDisposable
         }
 
         var response = await PostFeeQuoteAsync(
-            new ToriiFeeQuoteRequest { Payload = payload },
+            new ToriiFeeQuoteRequest(payload, authorityPublicKey),
             cancellationToken);
         ValidateFeeQuoteResponse(
             response,
@@ -5331,21 +5335,26 @@ public sealed partial class ToriiClient : IDisposable
         }
     }
 
-    // TODO(account-id cutover, step 6): the transaction signer key comes from the transaction's
-    // carried `authority_witness`, bound to the authority, and this read of a key out of an
-    // account id is deleted.
-    private static byte[] PreparedEd25519PublicKeyFromAccountId(
-        string accountId,
-        string context)
+    /// <summary>
+    /// True when <paramref name="publicKey"/>, an Ed25519 key, builds the account
+    /// <paramref name="accountId"/>: <c>FromPublicKey(key) == authority</c>
+    /// (<c>specs/account_id_commitment.md</c> section 5.1). No key is read out of the id.
+    /// </summary>
+    private static bool Ed25519KeyBuildsAccount(byte[] publicKey, string accountId)
     {
-        var account = AccountAddress.Parse(accountId);
-        if (account.AddressClass != AddressClass.SingleKey
-            || !string.Equals(account.Algorithm, "ed25519", StringComparison.Ordinal)
-            || account.PublicKey.Length != Ed25519Signer.PublicKeyLength)
+        if (publicKey.Length != Ed25519Signer.PublicKeyLength)
         {
-            throw new JsonException($"{context} authority is not one Ed25519 signer.");
+            return false;
         }
-        return account.PublicKey;
+
+        try
+        {
+            return AccountAddress.FromPublicKey(publicKey, CurveId.Ed25519) == AccountAddress.Parse(accountId);
+        }
+        catch (AccountAddressException error) when (error.Code != AccountAddressErrorCode.NativeBridgeUnavailable)
+        {
+            return false;
+        }
     }
 
     private static byte[] DecodePreparedEd25519Signature(byte[] encodedSignature, string context)
@@ -6261,10 +6270,7 @@ public sealed partial class ToriiClient : IDisposable
         }
         try
         {
-            return AccountAddress.Parse(left)
-                .ControllerBytes()
-                .AsSpan()
-                .SequenceEqual(AccountAddress.Parse(right).ControllerBytes());
+            return AccountAddress.Parse(left) == AccountAddress.Parse(right);
         }
         catch (AccountAddressException)
         {

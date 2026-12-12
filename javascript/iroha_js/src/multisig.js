@@ -1,6 +1,7 @@
 "use strict";
 
 import { Buffer } from "buffer";
+import { AccountAddress } from "./address.js";
 import { getCurveEntryByPublicKeyMulticodec } from "./curveRegistry.js";
 
 // The data model's `MultisigSpec` (`iroha_executor_data_model::isi::multisig`):
@@ -166,6 +167,22 @@ class MultisigSpec {
       );
     }
     return preview;
+  }
+
+  /**
+   * The account the policy controls: its ID is the policy's commitment (Rust
+   * `MultisigSpec::account_id`). Write it with `toI105(prefix)`.
+   * @returns {AccountAddress}
+   */
+  accountAddress() {
+    return AccountAddress.fromMultisigPolicy({
+      version: POLICY_VERSION,
+      threshold: this.policy.threshold,
+      members: this.policy.members.map(({ public_key: publicKey, weight }) => {
+        const member = parseMultisigMemberPublicKey(publicKey, "multisig member public key");
+        return { curve: member.curve, weight, publicKey: member.payload };
+      }),
+    });
   }
 
   /** The data model's `MultisigSpec` JSON: members in the policy's canonical order. */

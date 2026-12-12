@@ -7,7 +7,7 @@ use crate::{
     smartcontracts::code::ContractSubjectBinding,
     state::authority_registry::borrowed_controller_work::prepay_account_id,
 };
-use iroha_crypto::{Algorithm, Hash};
+use iroha_crypto::Hash;
 use iroha_data_model::{
     account::{AccountId, AccountValue},
     smart_contract::{
@@ -303,18 +303,11 @@ pub(super) fn validate_sources<'a>(
                     reason,
                 )
             };
-            let expected = address.try_subject_key_bytes(|bytes| {
-                // One fixed strict curve check in addition to the exact hash bytes.
-                work.charge(bytes.checked_add(1).ok_or_else(Error::work_limit)?)
-            })?;
+            // The subject is the address's protocol account (section 6.10): one
+            // fixed-size hash of the address literal and a 50-byte comparison.
             binding.subject.prepay(work)?;
-            let stored = binding
-                .subject
-                .try_signatory()
-                .and_then(|key| key.borrowed_parts().ok());
-            work.charge(expected.len())?;
-            if !matches!(stored, Some((Algorithm::Ed25519, payload)) if payload == expected.as_slice())
-            {
+            work.charge(address.as_str().len())?;
+            if binding.subject != address.subject_id() {
                 return Err(source(None, "contract subject binding mismatch"));
             }
             prepay_lifecycle(&binding.lifecycle, work)?;

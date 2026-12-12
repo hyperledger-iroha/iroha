@@ -253,15 +253,14 @@ impl<'a> Source<'a> {
         Ok(d)
     }
 }
-/// TODO(account-id cutover): an ID owns no key allocation; the profile check
-/// becomes `single_key_algorithm() == Ok(Ed25519)` and an account charges
-/// nothing beyond its fixed size.
-fn direct_key(account: &AccountId) -> Result<&iroha_crypto::PublicKey, Error> {
-    let key = account.try_signatory().ok_or(Error::Profile)?;
-    if key.try_algorithm().map_err(|_| Error::Profile)? != Algorithm::Ed25519 {
+/// The profile's account check: a single-key Ed25519 account. An ID is its
+/// fixed 50 bytes and owns no allocation (`specs/account_id_commitment.md`
+/// section 2), so an admitted account charges nothing beyond its fixed size.
+fn direct_key(account: &AccountId) -> Result<(), Error> {
+    if !matches!(account.single_key_algorithm(), Ok(Algorithm::Ed25519)) {
         return Err(Error::Profile);
     }
-    Ok(key)
+    Ok(())
 }
 #[derive(Default)]
 struct Demand {
@@ -278,7 +277,7 @@ impl Demand {
         Ok(())
     }
     fn account(&mut self, value: &AccountId) -> Result<(), Error> {
-        self.add(direct_key(value)?.retained_allocation_layout())
+        direct_key(value)
     }
 }
 
@@ -420,29 +419,9 @@ impl<'a> Ledger<'a> {
         values
     }
     fn account(&mut self, account: &AccountId) -> Result<AccountId, Error> {
-        let key = direct_key(account)?;
-        let layout = key.retained_allocation_layout();
-        norito::core::reserve_decode_allocation(layout.size())?;
-        let charge = self
-            .reservation
-            .try_split(layout)
-            .map_err(|_| Error::Profile)?;
-        let key =
-            key.try_clone_from_charge(self.budget, charge)
-                .map_err(|(_, error)| match error {
-                    iroha_crypto::PublicKeyAllocationError::Allocation(
-                        iroha_allocation::ChargedBufferFromChargeError::Allocator { layout },
-                    ) => Error::Allocation(ChargedBufferError::Allocator {
-                        requested_bytes: layout.size(),
-                    }),
-                    _ => Error::Profile,
-                })?;
-        // SAFETY: immediately retain the exact key charge in this ledger and move its immutable
-        // compact Box into the canonical account. Source profile excludes multisig graphs.
-        #[allow(unsafe_code)]
-        let (key, charge) = unsafe { key.into_allocation_parts() };
-        self.charges.push_reserved(charge);
-        Ok(AccountId::new(key))
+        // The fixed 50 ID bytes are copied in place; nothing is allocated.
+        direct_key(account)?;
+        Ok(account.clone())
     }
     fn signature(
         &mut self,

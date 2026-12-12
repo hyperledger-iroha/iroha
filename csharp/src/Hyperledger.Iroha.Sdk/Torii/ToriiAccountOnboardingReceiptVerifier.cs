@@ -17,10 +17,6 @@ public static class ToriiAccountOnboardingReceiptVerifier
     private static readonly byte[] HashDomain =
         "iroha:account-onboarding-plan-receipt:v1\0"u8.ToArray();
 
-    // Canonical multihash of an Ed25519 key: the varint function code 0xed and length 0x20 in
-    // lowercase hex, then the 32 key bytes in uppercase hex.
-    private const string Ed25519PublicKeyMultihashPrefix = "ed0120";
-
     /// <summary>Validate a receipt against the configured authority and exact network.</summary>
     public static ToriiAccountOnboardingPlanReceipt RequirePinned(
         ToriiAccountOnboardingPlanReceipt receipt,
@@ -110,9 +106,9 @@ public static class ToriiAccountOnboardingReceiptVerifier
         string parameterName)
     {
         var exact = RequireExactText(publicKeyMultihash, parameterName);
-        var prefixLength = Ed25519PublicKeyMultihashPrefix.Length;
+        var prefixLength = Ed25519Signer.PublicKeyMultihashPrefix.Length;
         if (exact.Length != prefixLength + 2 * Ed25519Signer.PublicKeyLength
-            || !exact.StartsWith(Ed25519PublicKeyMultihashPrefix, StringComparison.Ordinal)
+            || !exact.StartsWith(Ed25519Signer.PublicKeyMultihashPrefix, StringComparison.Ordinal)
             || exact.Skip(prefixLength).Any(static value => !IsUpperHex(value)))
         {
             throw new ArgumentException(

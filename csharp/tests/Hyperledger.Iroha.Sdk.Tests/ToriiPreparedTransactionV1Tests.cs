@@ -72,13 +72,16 @@ public sealed partial class ToriiClientTests
             vector.GetProperty("server_signature_hex").GetString(),
             signature.ToLowerInvariant());
 
+        // The signer's key comes from the fixture; the signer account is its commitment.
         var signer = AccountAddress.Parse(
             vector.GetProperty("signer_account_id").GetString()
             ?? throw new InvalidOperationException("Prepared fixture signer account is missing."));
+        var signerKey = Ed25519MultihashKey(vector.GetProperty("signer_public_key").GetString()!);
+        Assert.True(AccountIdCodec.IsSingleKey(signer, CurveId.Ed25519, signerKey), name);
         ToriiPreparedTransactionSignatureV1.Verify(
             transcript,
             signature,
-            signer.PublicKey,
+            signerKey,
             $"prepared fixture {name}");
     }
 
@@ -1359,11 +1362,23 @@ public sealed partial class ToriiClientTests
             "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
             NumericV1.QuantityValue.ParseCanonical("1"));
 
-    // The fixture authority's Ed25519 key as its canonical multihash.
-    // TODO(account-id cutover, flip): an account id no longer carries a key; take it from the
-    // shared fixture's receipt `authority_public_key` and delete this read.
-    private static string OnboardingFixtureAuthorityKey() =>
-        "ed0120" + Convert.ToHexString(AccountAddress.Parse(OnboardingFixtureAuthority).PublicKey);
+    // The fixture authority's Ed25519 key as its canonical multihash: the prepared fixture's
+    // signer key, whose commitment is the fixture authority.
+    private static string OnboardingFixtureAuthorityKey()
+    {
+        var multihash = PreparedTransactionSignatureVector("onboarding_prepared").GetProperty("signer_public_key").GetString()!;
+        Assert.True(AccountIdCodec.IsSingleKey(
+            AccountAddress.Parse(OnboardingFixtureAuthority),
+            CurveId.Ed25519,
+            Ed25519MultihashKey(multihash)));
+        return multihash;
+    }
+
+    private static byte[] Ed25519MultihashKey(string multihash)
+    {
+        Assert.StartsWith("ed0120", multihash, StringComparison.Ordinal);
+        return Convert.FromHexString(multihash["ed0120".Length..]);
+    }
 
     private static JsonElement PreparedTransactionSignatureVector(string name)
     {

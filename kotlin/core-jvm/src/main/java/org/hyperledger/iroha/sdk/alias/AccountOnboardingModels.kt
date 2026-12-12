@@ -6,6 +6,8 @@ import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.AccountIdClass
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
 import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
@@ -400,7 +402,7 @@ class AccountFaucetPolicyV1(
         } catch (error: AccountAddressException) {
             throw IllegalArgumentException("faucetAuthority must be a canonical single-signatory account", error)
         }
-        require(parsed.singleKeyPayload() != null) {
+        require(AccountIdCodec.accountClass(parsed) == AccountIdClass.SINGLE_KEY) {
             "faucetAuthority must be a single-signatory account"
         }
     }

@@ -188,7 +188,7 @@ func exactCanonicalToriiAccountAddress(
     }
     let chainDiscriminant = try AccountAddress
         .inspectI105NetworkPrefix(raw).chainDiscriminant
-    let address = try AccountAddress.parseCanonicalI105(
+    let address = try AccountAddress.fromI105(
         raw,
         expectedPrefix: chainDiscriminant
     )
@@ -22253,8 +22253,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     }
 
     /// Quote one exact unsigned transaction payload using canonical account authentication.
+    /// Supply the witness that will accompany the transaction, even when an off-chain
+    /// signing key authenticates the HTTP request.
     public func quoteFees(
         unsignedPayload: [String: ToriiJSONValue],
+        authorityWitness: AuthorityWitness,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> FeeQuoteResponse {
         for retiredIdentity in ["chain", "chainId", "chain_id"]
@@ -22304,7 +22307,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             )
         }
         guard case let .string(authority)? = unsignedPayload["authority"],
-              (try? exactCanonicalToriiAccountAddress(authority)) != nil else {
+              let authorityAddress = try? exactCanonicalToriiAccountAddress(authority).address else {
             throw ToriiClientError.invalidPayload(
                 "unsignedPayload.authority must be an exact canonical I105 account id."
             )
@@ -22375,6 +22378,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let body = try ToriiJSONValue.object([
             "payload": .object(unsignedPayload),
+            "authority_witness": try authorityWitness.feeQuoteJSON(binding: authorityAddress),
         ]).encodedData()
         let request = try makeVpnRequest(
             path: "/v1/fees/quote",
@@ -22401,6 +22405,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// Quote and replace only `fee_payment`, rejecting payer, revision, or gas substitution.
     public func quoteAndApplyFees(
         unsignedPayload: [String: ToriiJSONValue],
+        authorityWitness: AuthorityWitness,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> (payload: [String: ToriiJSONValue], quote: FeeQuoteResponse) {
         guard let draftValue = unsignedPayload["fee_payment"] else {
@@ -22412,6 +22417,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let quote = try await quoteFees(
             unsignedPayload: unsignedPayload,
+            authorityWitness: authorityWitness,
             canonicalAuth: canonicalAuth
         )
         let quotedIntent = try quote.applying(
@@ -23411,8 +23417,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let address = try exactCanonicalToriiAccountAddress(canonicalAuth.accountId).address
         let signer = try SigningKey.ed25519(privateKey: canonicalAuth.privateKey)
-        guard let controller = AccountIdCodec.singleKey(of: address), controller.algorithm == .ed25519,
-              controller.publicKey == (try signer.publicKey()) else {
+        guard AccountIdCodec.binds(.single(algorithm: .ed25519, publicKey: try signer.publicKey()), account: address) else {
             throw ToriiClientError.invalidPayload("enrollment requires the direct account signer")
         }
         var request = try makeCanonicalAccountRequest(path: "/v1/kagemusha/enrollment", method: .post,

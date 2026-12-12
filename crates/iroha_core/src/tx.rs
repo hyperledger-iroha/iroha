@@ -756,27 +756,18 @@ fn sealed_commitment_checks_before_decode(
                 .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)?;
             Ok(())
         }
-        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
-            // TODO(account-id cutover): refuse a multisig authority by its class
-            // (`UnsupportedMultisigAuthority`) and a protocol one with `ProtocolAuthority`,
-            // before any member is read. Until then every embedded member is checked before
-            // the unsupported-envelope verdict, as before. This carrier contains a single
-            // signature and grants no multisig threshold authority.
-            if let iroha_data_model::account::AccountController::Multisig(controller) =
-                payload.authority.controller()
-            {
-                for member in controller.members() {
-                    admitted(
-                        member
-                            .public_key()
-                            .try_algorithm()
-                            .map_err(|error| malformed(&error))?,
-                    )?;
+        // The class refuses a multisig or protocol authority before any member is read: this
+        // carrier contains a single signature and grants no multisig threshold authority.
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(class)) => {
+            let error = match class {
+                iroha_data_model::account::AccountClass::Protocol => {
+                    TransactionSignatureError::ProtocolAuthority
                 }
-            }
+                _ => TransactionSignatureError::UnsupportedMultisigAuthority,
+            };
             return Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
-                    reason: "sealed commitment carrier does not support multisig signatures".into(),
+                    reason: format!("sealed commitment carrier refuses its authority: {error}"),
                 },
             ));
         }
@@ -3320,7 +3311,7 @@ impl<'tx> AcceptedTransaction<'tx> {
     /// section 5.3: the envelope (retired metadata, network domain, clock drift, fee intent,
     /// time-to-live and expiry), then step L, then steps W1 to W4 with the bundle checks, then
     /// step A on exactly the keys the transaction uses. Step L precedes the witness walk, and
-    /// L and A precede every key decoding and signature equation, so an oversized or
+    /// L and A's algorithm checks precede every key decode and signature equation, so an oversized or
     /// policy-denied transaction costs none of them.
     ///
     /// Ordinary admission runs it before step S, and every batch precheck runs it ([`BatchGate`],
@@ -3412,6 +3403,31 @@ impl<'tx> AcceptedTransaction<'tx> {
         let encoded_len = Self::ensure_admission_limits(tx, limits, prepared)?;
         let referenced = Self::bound_referenced_keys(tx)?;
         Self::ensure_signing_allowed(tx, &referenced, admission_policy)?;
+        // W4 binds the commitment. Even a bound key can still fail canonical
+        // decoding at A. Use a prepared Ed25519 key only after the checks above
+        // and only for this candidate. Bare callers (including expired replay)
+        // and bundles check the referenced encodings without allocating a list.
+        if prepared.is_some()
+            && matches!(
+                &referenced,
+                iroha_data_model::transaction::ReferencedKeys::Single {
+                    algorithm: iroha_crypto::Algorithm::Ed25519,
+                    ..
+                }
+            )
+        {
+            let checked = PreSignatureChecked {
+                tx,
+                keys: referenced.to_authorizing_keys(),
+                prepared,
+            };
+            if checked.single_ed25519_key().is_some() {
+                return Ok((referenced, encoded_len));
+            }
+        }
+        referenced
+            .check_key_encodings()
+            .map_err(|error| Self::signature_admission_failure(tx, &error))?;
         Ok((referenced, encoded_len))
     }
     /// Every check before step S ([`Self::pre_signature_checks`]) at the instant `at`, for a
@@ -3738,7 +3754,7 @@ impl<'tx> AcceptedTransaction<'tx> {
                 let mut failure =
                     SignatureVerificationFail::new(tx.signature().clone(), code, err.to_string());
                 // A refusal can become a committed execution rejection
-                // (`execution_attempt_from_admission_failure`). A step W3 diagnostic names the
+                // (`execution_attempt_from_admission_failure`). A step W3 or A diagnostic names the
                 // structural rule or key decoder that failed, which another build may word
                 // differently, so the committed text is fixed; the submitter still gets the
                 // diagnostic (`specs/account_id_commitment.md` sections 4 and 5.3).
@@ -11233,6 +11249,83 @@ pub mod tests {
             )
         };
         assert!(not_permitted(&honest));
+        // After the flip a protocol ID and the commitment of a structurally
+        // valid key that is not a curve point both survive envelope decoding.
+        // W1 precedes policy, and A checks policy before decoding the key.
+        // The all-zero envelope fails W3. The nonzero encoding of y = 2
+        // passes W3 but has no Edwards25519 x-coordinate at step A.
+        let mut off_curve = vec![0; 32];
+        off_curve[0] = 2;
+        let witness =
+            iroha_data_model::account::AuthorityWitness::single(Algorithm::Ed25519, off_curve);
+        assert!(witness.view().check_structure().is_ok());
+        assert!(witness.view().single_public_key().is_err());
+        let with_authority = |id: AccountId| -> SignedTransaction {
+            let mut value = norito::json::to_value(&honest).expect("transaction JSON");
+            let object = value.as_object_mut().expect("transaction object");
+            object.insert(
+                "authority_witness".to_owned(),
+                norito::json::to_value(&witness).expect("witness JSON"),
+            );
+            object
+                .get_mut("payload")
+                .and_then(norito::json::Value::as_object_mut)
+                .expect("payload object")
+                .insert(
+                    "authority".to_owned(),
+                    norito::json::to_value(&id).expect("authority JSON"),
+                );
+            norito::json::from_value(value).expect("envelope decodes without a key check")
+        };
+        let protocol = with_authority(AccountId::protocol(
+            iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+            &[b"precedence"],
+        ));
+        assert_all(
+            "protocol authority under a denying policy",
+            refusals(
+                &protocol,
+                &denying,
+                protocol.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error| {
+                matches!(error, AcceptTransactionFail::SignatureVerification(failure)
+                if failure.code() == SignatureRejectionCode::UnsupportedAuthority)
+            },
+        );
+        let malformed = with_authority(AccountId::from_id_bytes(
+            witness
+                .commitment_id_bytes()
+                .expect("key fits its envelope"),
+        ));
+        assert_all(
+            "malformed bound key under a denying policy",
+            refusals(
+                &malformed,
+                &denying,
+                malformed.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error| {
+                matches!(error, AcceptTransactionFail::SignatureVerification(failure)
+                if failure.code() == SignatureRejectionCode::AlgorithmNotPermitted)
+            },
+        );
+        assert_all(
+            "malformed bound key under an admitting policy",
+            refusals(
+                &malformed,
+                &admitting,
+                malformed.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error| {
+                matches!(error, AcceptTransactionFail::SignatureVerification(failure)
+                if failure.code() == SignatureRejectionCode::MalformedSignature
+                    && failure.committed_detail() == MALFORMED_AUTHORITY_WITNESS_DETAIL)
+            },
+        );
         let mut relayed = honest.clone();
         relayed.set_multisig_signatures(
             iroha_data_model::transaction::signed::MultisigSignatures::new(vec![
@@ -12508,7 +12601,7 @@ pub mod tests {
         }
         // The same payload and witness under another key's signature, which a bare positive
         // verdict would admit, and another transaction B: A's receipt names another equation,
-        // so step S refuses each without decoding a key or running an equation.
+        // so step A decodes the copy's own key and S refuses it without an equation.
         // B carrying A's signature bytes differs from A's receipt in the message alone
         // (review round 3A, A9): the receipt's message comparison refuses it on its own.
         let mut b_with_a_signature = b.clone();
@@ -12524,7 +12617,7 @@ pub mod tests {
             let watch = Watch::new(&authority);
             assert_mismatch(admit(decode(tx), at, receipt), case);
             let work = watch.work();
-            assert_eq!((work.key_parses, work.signature_checks), (0, 0), "{case}");
+            assert_eq!((work.key_parses, work.signature_checks), (1, 0), "{case}");
         }
         // A failed verdict made for A, presented with another envelope.
         let (decoded_a, ..) = batch();
@@ -17897,6 +17990,17 @@ pub mod tests {
                 signer.private_key(),
             )
         };
+        // A commitment whose carried key does not bind its authority, assembled as a decoder
+        // does: `sign` refuses to build one.
+        let unbound = |authority: AccountId, signer: &KeyPair| {
+            let payload = payload(authority);
+            SignedSealedTransactionCommitment::new(
+                iroha_crypto::SignatureOf::try_new(signer.private_key(), &payload).unwrap(),
+                payload,
+                iroha_data_model::account::AuthorityWitness::try_from_key(signer.public_key())
+                    .unwrap(),
+            )
+        };
         let refusal = |commitment: &SignedSealedTransactionCommitment,
                        policy: &CryptoAdmissionPolicyV1| {
             match validate_sealed_commitment_stateless(
@@ -17927,8 +18031,7 @@ pub mod tests {
             .expect("an admitted single-key authority is accepted");
         let secp_single = sealed(&secp256k1);
         assert_eq!(refusal(&secp_single, &ed25519_only), not_permitted);
-        // A multisig authority: every member's algorithm is checked before the carrier refuses
-        // the multisig authority.
+        // A multisig authority is refused by its class, before any member is read.
         let multisig = AccountId::new_multisig(
             MultisigPolicy::new(
                 1,
@@ -17939,17 +18042,33 @@ pub mod tests {
             )
             .unwrap(),
         );
-        // No single key binds a multisig authority. Assemble the received fields directly.
-        let payload = payload(multisig);
-        let multisig = SignedSealedTransactionCommitment::new(
-            checked_signature_of(ed25519.private_key(), &payload),
-            payload,
-            single.authority_key().unwrap().to_witness(),
+        let multisig = unbound(multisig, &ed25519);
+        let multisig_refusal = format!(
+            "sealed commitment carrier refuses its authority: {}",
+            TransactionSignatureError::UnsupportedMultisigAuthority
         );
-        assert_eq!(refusal(&multisig, &ed25519_only), not_permitted);
+        assert_eq!(refusal(&multisig, &ed25519_only), multisig_refusal);
+        assert_eq!(refusal(&multisig, &both), multisig_refusal);
+        // A protocol authority never signs.
+        let protocol = unbound(
+            AccountId::protocol(
+                iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+                &[b"sealed carrier"],
+            ),
+            &ed25519,
+        );
+        // A single-key authority whose carried key is another key's.
+        let mismatched = unbound(AccountId::new(secp256k1.public_key().clone()), &ed25519);
         assert_eq!(
-            refusal(&multisig, &both),
-            "sealed commitment carrier does not support multisig signatures"
+            refusal(&mismatched, &both),
+            TransactionSignatureError::AuthorityWitnessMismatch.to_string()
+        );
+        assert_eq!(
+            refusal(&protocol, &both),
+            format!(
+                "sealed commitment carrier refuses its authority: {}",
+                TransactionSignatureError::ProtocolAuthority
+            )
         );
     }
     /// A sealed commitment whose signed payload this node could not encode defers; it is

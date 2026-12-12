@@ -311,16 +311,18 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     file: StaticString = #filePath,
     line: UInt = #line
   ) throws {
+    // The signer account holds no key: the vector's Ed25519 key must commit to it.
     let authority = try AccountAddress.parseEncoded(vector.signerAccountId)
-    let controller = try XCTUnwrap(
-      authority.singleControllerInfo(),
+    XCTAssertEqual(authority.singleKeyAlgorithm, .ed25519, file: file, line: line)
+    XCTAssertTrue(vector.signerPublicKey.hasPrefix("ed0120"), file: file, line: line)
+    let signerKey = try XCTUnwrap(
+      Data(hexString: String(vector.signerPublicKey.dropFirst(6))),
       file: file,
       line: line
     )
-    XCTAssertEqual(controller.algorithm, .ed25519, file: file, line: line)
-    XCTAssertEqual(
-      vector.signerPublicKey,
-      "ed0120\(controller.publicKey.hexUppercased())",
+    XCTAssertEqual(vector.signerPublicKey, "ed0120\(signerKey.hexUppercased())", file: file, line: line)
+    XCTAssertTrue(
+      AccountIdCodec.binds(.single(algorithm: .ed25519, publicKey: signerKey), account: authority),
       file: file,
       line: line
     )

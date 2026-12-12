@@ -6,7 +6,7 @@ use crate::{
     state::{StateTransaction, WorldReadOnly},
 };
 use iroha_data_model::{
-    account::{AccountController, AccountId},
+    account::AccountId,
     isi::{
         error::{InstructionExecutionError, InvalidParameterError},
         sorafs::{
@@ -1037,45 +1037,6 @@ fn audit_digest(
     now: u64,
     authority: &AccountId,
 ) -> [u8; 32] {
-    audit_digest_with_current(
-        sequence,
-        kind,
-        payload_digest,
-        previous,
-        now,
-        authority,
-        None,
-    )
-    .expect("valid PoP audit authorities have a canonical I105 representation")
-}
-fn audit_digest_for_current(
-    sequence: u64,
-    kind: PopRegistryAuditEventKindV1,
-    payload_digest: [u8; 32],
-    previous: Option<[u8; 32]>,
-    now: u64,
-    authority: &AccountId,
-    current: &mut crate::smartcontracts::isi::query::SingularQueryCurrentAllocation,
-) -> Result<[u8; 32], InstructionExecutionError> {
-    audit_digest_with_current(
-        sequence,
-        kind,
-        payload_digest,
-        previous,
-        now,
-        authority,
-        Some(current),
-    )
-}
-fn audit_digest_with_current(
-    sequence: u64,
-    kind: PopRegistryAuditEventKindV1,
-    payload_digest: [u8; 32],
-    previous: Option<[u8; 32]>,
-    now: u64,
-    authority: &AccountId,
-    current: Option<&mut crate::smartcontracts::isi::query::SingularQueryCurrentAllocation>,
-) -> Result<[u8; 32], InstructionExecutionError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(POP_REGISTRY_AUDIT_DIGEST_DOMAIN_V1);
     hasher.update(&sequence.to_le_bytes());
@@ -1084,205 +1045,25 @@ fn audit_digest_with_current(
     hasher.update(&previous.unwrap_or([0; 32]));
     hasher.update(&payload_digest);
     hasher.update(&now.to_le_bytes());
-    hash_canonical_account_i105(&mut hasher, authority, current)?;
-    Ok(*hasher.finalize().as_bytes())
+    hash_canonical_account_i105(&mut hasher, authority);
+    *hasher.finalize().as_bytes()
 }
-fn hash_canonical_account_i105(
-    hasher: &mut blake3::Hasher,
-    authority: &AccountId,
-    current: Option<&mut crate::smartcontracts::isi::query::SingularQueryCurrentAllocation>,
-) -> Result<(), InstructionExecutionError> {
-    let canonical_len = pop_account_address_len(authority)?;
-    let maximum_digits = canonical_len
-        .checked_mul(2)
-        .and_then(|bytes| bytes.checked_add(1))
-        .ok_or_else(|| corrupt_state("PoP audit authority I105 scratch length overflow"))?;
-    let scratch_bytes = canonical_len
-        .checked_mul(2)
-        .and_then(|bytes| bytes.checked_add(maximum_digits))
-        .ok_or_else(|| corrupt_state("PoP audit authority I105 scratch allocation overflow"))?;
-    if let Some(current) = current {
-        current
-            .add_nested(scratch_bytes)
-            .map_err(InstructionExecutionError::Query)?;
-    }
-    let mut canonical = Vec::new();
-    canonical
-        .try_reserve_exact(canonical_len)
-        .map_err(|_| InstructionExecutionError::Query(QueryExecutionFail::CapacityLimit))?;
-    encode_pop_account_address(authority, &mut canonical)?;
-    if canonical.len() != canonical_len {
-        return Err(corrupt_state(
-            "PoP audit authority canonical address length changed during encoding",
-        ));
-    }
-    let checksum = iroha_data_model::account::address::i105_checksum_digits(&canonical);
-    let digits = pop_encode_base105(&canonical, maximum_digits)?;
+/// Hash the authority's canonical I105 literal, prefixed by its length as a
+/// little-endian `u64`. The literal is streamed from the fixed-size ID bytes
+/// (`AccountIdBytes::visit_i105`), so nothing is allocated.
+fn hash_canonical_account_i105(hasher: &mut blake3::Hasher, authority: &AccountId) {
     let discriminant = iroha_data_model::account::address::chain_discriminant();
-    let mut numeric_sentinel = [0_u8; 6];
-    let sentinel = iroha_data_model::account::address::write_i105_sentinel(
-        discriminant,
-        &mut numeric_sentinel,
-    );
-    let symbol_bytes = digits.iter().chain(checksum.iter()).try_fold(
-        0_usize,
-        |bytes, digit| -> Result<usize, InstructionExecutionError> {
-            bytes
-                .checked_add(pop_i105_symbol(*digit)?.len())
-                .ok_or_else(|| corrupt_state("PoP audit authority I105 length overflow"))
-        },
-    )?;
-    let authority_len = sentinel
-        .len()
-        .checked_add(symbol_bytes)
-        .ok_or_else(|| corrupt_state("PoP audit authority I105 length overflow"))?;
-    hasher.update(
-        &u64::try_from(authority_len)
-            .map_err(|_| corrupt_state("PoP audit authority I105 length does not fit u64"))?
-            .to_le_bytes(),
-    );
-    hasher.update(sentinel);
-    for digit in digits.iter().chain(checksum.iter()) {
-        hasher.update(pop_i105_symbol(*digit)?.as_bytes());
-    }
-    Ok(())
-}
-// TODO(account-id cutover): this mirrors the data model's canonical address encoding of the
-// embedded controller so the scratch can be metered before it is allocated. After the
-// cutover the canonical address is the fixed-size ID bytes, and this reads them instead.
-// Before then it can delegate once the data model exposes its bounded canonical-byte
-// emitter for an `AccountId` (length and chunked emission without allocating); the
-// I105 text regression below pins this copy to the data model meanwhile.
-fn pop_account_address_len(authority: &AccountId) -> Result<usize, InstructionExecutionError> {
-    let controller_bytes = match authority.controller() {
-        AccountController::Single(key) => {
-            let (_, payload) = key.try_to_bytes().map_err(|error| {
-                corrupt_state(format!("invalid PoP audit authority public key: {error}"))
-            })?;
-            let length_prefix = if u8::try_from(payload.len()).is_ok() {
-                3
-            } else {
-                u16::try_from(payload.len()).map_err(|_| {
-                    corrupt_state("PoP audit authority public-key payload is too long")
-                })?;
-                4
-            };
-            length_prefix + payload.len()
-        }
-        AccountController::Multisig(policy) => {
-            u16::try_from(policy.members().len())
-                .map_err(|_| corrupt_state("PoP audit authority has too many multisig members"))?;
-            policy.members().iter().try_fold(6_usize, |bytes, member| {
-                let (_, payload) = member.public_key().try_to_bytes().map_err(|error| {
-                    corrupt_state(format!(
-                        "invalid PoP audit authority multisig public key: {error}"
-                    ))
-                })?;
-                u16::try_from(payload.len()).map_err(|_| {
-                    corrupt_state("PoP audit authority multisig public-key payload is too long")
-                })?;
-                bytes
-                    .checked_add(5)
-                    .and_then(|bytes| bytes.checked_add(payload.len()))
-                    .ok_or_else(|| corrupt_state("PoP audit authority address length overflow"))
-            })?
-        }
-    };
-    controller_bytes
-        .checked_add(1)
-        .ok_or_else(|| corrupt_state("PoP audit authority address length overflow"))
-}
-fn encode_pop_account_address(
-    authority: &AccountId,
-    canonical: &mut Vec<u8>,
-) -> Result<(), InstructionExecutionError> {
-    match authority.controller() {
-        AccountController::Single(key) => {
-            canonical.push(0b0000_0010);
-            let (algorithm, payload) = key.try_to_bytes().map_err(|error| {
-                corrupt_state(format!("invalid PoP audit authority public key: {error}"))
-            })?;
-            if let Ok(length) = u8::try_from(payload.len()) {
-                canonical.extend([0, pop_curve_id(algorithm), length]);
-            } else {
-                let length = u16::try_from(payload.len()).map_err(|_| {
-                    corrupt_state("PoP audit authority public-key payload is too long")
-                })?;
-                canonical.extend([2, pop_curve_id(algorithm)]);
-                canonical.extend_from_slice(&length.to_be_bytes());
-            }
-            canonical.extend_from_slice(payload);
-        }
-        AccountController::Multisig(policy) => {
-            canonical.extend([0b0000_1010, 1, policy.version()]);
-            canonical.extend_from_slice(&policy.threshold().to_be_bytes());
-            let member_count = u16::try_from(policy.members().len())
-                .map_err(|_| corrupt_state("PoP audit authority has too many multisig members"))?;
-            canonical.extend_from_slice(&member_count.to_be_bytes());
-            for member in policy.members() {
-                let (algorithm, payload) = member.public_key().try_to_bytes().map_err(|error| {
-                    corrupt_state(format!(
-                        "invalid PoP audit authority multisig public key: {error}"
-                    ))
-                })?;
-                let length = u16::try_from(payload.len()).map_err(|_| {
-                    corrupt_state("PoP audit authority multisig public-key payload is too long")
-                })?;
-                canonical.push(pop_curve_id(algorithm));
-                canonical.extend_from_slice(&member.weight().to_be_bytes());
-                canonical.extend_from_slice(&length.to_be_bytes());
-                canonical.extend_from_slice(payload);
-            }
-        }
-    }
-    Ok(())
-}
-fn pop_curve_id(algorithm: iroha_crypto::Algorithm) -> u8 {
-    iroha_data_model::account::curve::CurveId::from_algorithm(algorithm).as_u8()
-}
-fn pop_encode_base105(
-    bytes: &[u8],
-    maximum_digits: usize,
-) -> Result<Vec<u8>, InstructionExecutionError> {
-    if bytes.is_empty() {
-        return Err(corrupt_state(
-            "PoP audit authority canonical address is empty",
-        ));
-    }
-    let leading_zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
-    let mut value = Vec::new();
-    value
-        .try_reserve_exact(bytes.len())
-        .map_err(|_| InstructionExecutionError::Query(QueryExecutionFail::CapacityLimit))?;
-    value.extend_from_slice(bytes);
-    let mut digits = Vec::new();
-    digits
-        .try_reserve_exact(maximum_digits)
-        .map_err(|_| InstructionExecutionError::Query(QueryExecutionFail::CapacityLimit))?;
-    let mut start = leading_zeros;
-    while start < value.len() {
-        let mut remainder = 0_u32;
-        for byte in &mut value[start..] {
-            let accumulator = (remainder << 8) | u32::from(*byte);
-            *byte = u8::try_from(accumulator / 105)
-                .expect("base-105 division quotient fits in one byte");
-            remainder = accumulator % 105;
-        }
-        digits.push(u8::try_from(remainder).expect("base-105 remainder fits in one byte"));
-        while start < value.len() && value[start] == 0 {
-            start += 1;
-        }
-    }
-    digits.resize(digits.len() + leading_zeros, 0);
-    if digits.is_empty() {
-        digits.push(0);
-    }
-    digits.reverse();
-    Ok(digits)
-}
-fn pop_i105_symbol(digit: u8) -> Result<&'static str, InstructionExecutionError> {
-    iroha_data_model::account::address::i105_symbol(digit)
-        .ok_or_else(|| corrupt_state("PoP audit authority has an invalid I105 digit"))
+    let mut length = 0_u64;
+    let Ok(()) = authority.id_bytes().visit_i105(discriminant, |piece| {
+        // An I105 literal is at most a few hundred bytes.
+        length += piece.len() as u64;
+        Ok::<(), core::convert::Infallible>(())
+    });
+    hasher.update(&length.to_le_bytes());
+    let Ok(()) = authority.id_bytes().visit_i105(discriminant, |piece| {
+        hasher.update(piece.as_bytes());
+        Ok::<(), core::convert::Infallible>(())
+    });
 }
 fn read_audit_record_with_current(
     world: &impl WorldReadOnly,
@@ -1299,25 +1080,14 @@ fn read_audit_record_with_current(
     let record_resident_bytes = current
         .as_deref()
         .map(super::query::SingularQueryCurrentAllocation::resident_bytes);
-    let expected = match current.as_deref_mut() {
-        Some(current) => audit_digest_for_current(
-            record.sequence,
-            record.kind,
-            record.payload_digest,
-            record.previous_audit_digest,
-            record.recorded_at_epoch,
-            &record.recorded_by,
-            current,
-        )?,
-        None => audit_digest(
-            record.sequence,
-            record.kind,
-            record.payload_digest,
-            record.previous_audit_digest,
-            record.recorded_at_epoch,
-            &record.recorded_by,
-        ),
-    };
+    let expected = audit_digest(
+        record.sequence,
+        record.kind,
+        record.payload_digest,
+        record.previous_audit_digest,
+        record.recorded_at_epoch,
+        &record.recorded_by,
+    );
     if let (Some(current), Some(record_resident_bytes)) = (current, record_resident_bytes) {
         reset_pop_query_current(current, record_resident_bytes)?;
     }

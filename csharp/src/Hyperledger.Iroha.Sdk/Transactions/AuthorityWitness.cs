@@ -25,7 +25,8 @@ internal sealed record WireMultisigWitnessMember(CurveId Curve, byte[] PublicKey
 /// (<c>Single</c> 0, <c>Multisig</c> 1), then each field length-framed; an algorithm is its
 /// <c>u32</c> wire tag and a key a <c>Vec&lt;u8&gt;</c>. An Ed25519 single-key witness is 50 bytes
 /// in the default compact layout. The decoder checks framing and the algorithm tag and validates
-/// no key, as Rust does; the binding check (<c>Binds</c>) compares the account the witness builds.
+/// no key, as Rust does; the binding check (<c>Binds</c>) compares the commitment of the witness
+/// with the authority id.
 /// </summary>
 internal static class AuthorityWitnessCodec
 {
@@ -134,11 +135,15 @@ internal static class AuthorityWitnessCodec
 
     /// <summary>
     /// True when the witness builds <paramref name="authority"/>
-    /// (<c>AccountId::new(controller) == authority</c>, section 5.1). The comparison is the
-    /// account-id owner's (<see cref="AccountIdCodec"/>).
+    /// (<c>AccountId::new(controller) == authority</c>, section 5.1): the commitment of the witness
+    /// equals the id. The witness keys are hashed, not admitted.
     /// </summary>
-    internal static bool Binds(WireAuthorityWitness witness, WireAccountController authority) =>
-        AccountIdCodec.SameAccount(AccountIdCodec.FromWitness(witness), authority);
+    /// <exception cref="ArgumentException">The witness breaks a commitment shape rule (step W3).</exception>
+    internal static bool Binds(WireAuthorityWitness witness, AccountAddress authority)
+    {
+        ArgumentNullException.ThrowIfNull(authority);
+        return AccountIdCodec.FromWitness(witness) == authority;
+    }
 
     /// <summary>
     /// Decodes a single-key witness and requires it to build the account id
@@ -164,13 +169,6 @@ internal static class AuthorityWitnessCodec
         }
 
         return witness;
-    }
-
-    /// <summary>True when the witness builds the admitted account <paramref name="authority"/>.</summary>
-    internal static bool Binds(WireAuthorityWitness witness, AccountAddress authority)
-    {
-        ArgumentNullException.ThrowIfNull(authority);
-        return Binds(witness, AccountIdCodec.ToWireController(authority));
     }
 
     private static byte[] EncodeAlgorithm(NoritoWireLayout layout, CurveId curve)

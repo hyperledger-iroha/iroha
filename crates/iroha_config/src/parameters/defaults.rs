@@ -1852,7 +1852,14 @@ pub mod sorafs {
                         + TERMINAL_ENTRY_CANONICAL_FRAMING_RESERVE_BYTES_V1;
                 /// Canonical envelope headroom reserved after encoding the unsigned
                 /// completion transaction.
-                pub const SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1: u64 = 4 * 1024;
+                ///
+                /// The unsigned transaction does not contain the completion
+                /// signer's controller (its `AccountId` is the fixed 50-byte
+                /// commitment), so the reserve holds the signature and the
+                /// carried authority witness, which
+                /// `COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1` (8 KiB) bounds
+                /// (`specs/account_id_commitment.md`, caps table).
+                pub const SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1: u64 = 12 * 1024;
                 /// Production floor for one canonical signed completion transaction.
                 ///
                 /// The daemon's canonical completion-payload fixture is encoded,

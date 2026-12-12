@@ -1,5 +1,6 @@
 // Core Musubi identity, archive, verification, and publication tests.
 use super::*;
+use crate::account::MultisigMember;
 use crate::sorafs::pin_registry::ProviderIngestCompletionSignerPolicyV1;
 use iroha_crypto::{Algorithm, KeyPair, Signature};
 use norito::codec::DecodeAll as _;
@@ -105,24 +106,26 @@ fn unchecked_multisig_cursor_key(
     });
     maintainer_cursor_key_label_v1(&controller.encode(), None)
 }
-fn structurally_oversized_account() -> AccountId {
+/// A 256-member multisig account: its ID is 50 bytes whatever its policy
+/// size, so it stays within the Musubi account bound.
+fn many_member_account() -> AccountId {
     let members = (0_u16..256)
         .map(|index| {
             let mut seed = [0xA5; 32];
             seed[..2].copy_from_slice(&index.to_le_bytes());
             let keypair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Ed25519)
-                .expect("oversized-account fixture seed derives a checked keypair");
+                .expect("many-member fixture seed derives a checked keypair");
             MultisigMember::new(keypair.public_key().clone(), 1)
-                .expect("oversized-account fixture member")
+                .expect("many-member fixture member")
         })
         .collect();
-    let policy = MultisigPolicy::new(1, members).expect("oversized-account fixture policy");
+    let policy = MultisigPolicy::new(1, members).expect("many-member fixture policy");
     let account = AccountId::new_multisig(policy);
-    assert!(
+    assert_eq!(
         norito::encode_canonical(&account)
-            .expect("oversized account has canonical Norito bytes")
-            .len()
-            > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1
+            .expect("account has canonical Norito bytes")
+            .len(),
+        40 + 58
     );
     account
 }
@@ -586,40 +589,10 @@ fn account_identity_bound_is_exact_and_recursive() {
         .is_err()
     );
     validate_musubi_account_id_v1(&account(39)).expect("ordinary account fits the bound");
-    let oversized = structurally_oversized_account();
-    assert!(validate_musubi_account_id_v1(&oversized).is_err());
-    let package_record = MusubiPackageRecordV1 {
-        package: package("bounded-accounts"),
-        claimed_namespace: "dex.universal".parse().expect("namespace"),
-        claimed_namespace_binding: MusubiNamespaceBindingDigestV1::new([0xA6; 32]),
-        owners: vec![oversized.clone()],
-        member_accounts: vec![oversized.clone()],
-        claimed_at_height: 1,
-        revisions: MusubiPackageRevisionsV1 {
-            governance: 1,
-            metadata: 1,
-            archive_locations: 1,
-        },
-    };
-    assert!(
-        package_record.validate().is_err(),
-        "account vectors must enforce the shared canonical bound"
-    );
-    let cursor = MusubiFinalizedCursorV1 {
-        snapshot: snapshot(),
-        query_hash: MusubiQueryHashV1::new([0xA7; 32]),
-        last_key: "bounded-caller".to_owned(),
-        caller: Some(oversized.clone()),
-    };
-    assert!(
-        cursor.validate().is_err(),
-        "optional caller bindings must enforce the shared canonical bound"
-    );
-    let provider_binding = provider_bundle_binding(oversized);
-    assert!(
-        provider_binding.validate().is_err(),
-        "nested provider completion authorities must enforce the shared canonical bound"
-    );
+    // Every account ID is 50 bytes (`specs/account_id_commitment.md` section
+    // 2), so no account reaches the bound, whatever its policy.
+    validate_musubi_account_id_v1(&many_member_account())
+        .expect("a many-member multisig ID fits the bound");
 }
 #[test]
 fn account_and_provider_attestation_admission_ignore_and_restore_ambient_flags() {
@@ -654,7 +627,10 @@ fn account_and_provider_attestation_admission_ignore_and_restore_ambient_flags()
                 .expect("encode alternate-layout Musubi provider attestation"),
         )
     };
-    assert_ne!(alternate_account, canonical_account);
+    // An account ID writes no length prefix (its payload is a byte vector's),
+    // so both minor-0 layouts give the same account bytes; the attestation's
+    // records still differ.
+    assert_eq!(alternate_account, canonical_account);
     assert_ne!(alternate_attestation, canonical_attestation);
     validate_musubi_account_id_v1(&account).expect("baseline account admission");
     attestation
@@ -1220,17 +1196,14 @@ fn maintainer_cursor_requires_an_exact_canonical_account_payload() {
     }
 }
 #[test]
-fn maintainer_cursor_rejects_noncanonical_multisig_wire() {
-    let first = account(49)
-        .controller()
-        .single_signatory()
-        .expect("single-key fixture")
-        .clone();
-    let second = account(50)
-        .controller()
-        .single_signatory()
-        .expect("single-key fixture")
-        .clone();
+fn maintainer_cursor_refuses_every_retired_controller_wire() {
+    let key = |seed: u8| {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("fixture seed derives a checked keypair")
+            .public_key()
+            .clone()
+    };
+    let (first, second) = (key(49), key(50));
     let policy = MultisigPolicy::new(
         1,
         vec![
@@ -1239,17 +1212,24 @@ fn maintainer_cursor_rejects_noncanonical_multisig_wire() {
         ],
     )
     .expect("valid policy");
+    // The account's own 50-byte ID is the canonical cursor account.
+    let account = AccountId::new_multisig(policy.clone());
+    assert!(maintainer_cursor_key_is_canonical_v1(
+        &maintainer_cursor_key_label_v1(&account.encode(), None)
+    ));
     let canonical_members = policy
         .members()
         .iter()
         .map(|member| (member.public_key().clone(), member.weight()))
         .collect::<Vec<_>>();
-    assert!(maintainer_cursor_key_is_canonical_v1(
-        &unchecked_multisig_cursor_key(1, 1, canonical_members.clone())
-    ));
     let mut reversed_members = canonical_members.clone();
     reversed_members.reverse();
-    let invalid = [
+    // The retired embedded-controller wire is refused, canonical or not.
+    let retired = [
+        (
+            "canonical policy",
+            unchecked_multisig_cursor_key(1, 1, canonical_members),
+        ),
         (
             "unsupported version",
             unchecked_multisig_cursor_key(2, 1, vec![(first.clone(), 1)]),
@@ -1259,14 +1239,6 @@ fn maintainer_cursor_rejects_noncanonical_multisig_wire() {
             unchecked_multisig_cursor_key(1, 0, vec![(first.clone(), 1)]),
         ),
         (
-            "zero weight",
-            unchecked_multisig_cursor_key(1, 1, vec![(first.clone(), 0)]),
-        ),
-        (
-            "threshold overflow",
-            unchecked_multisig_cursor_key(1, 2, vec![(first.clone(), 1)]),
-        ),
-        (
             "duplicate key",
             unchecked_multisig_cursor_key(1, 1, vec![(first.clone(), 1), (first.clone(), 1)]),
         ),
@@ -1274,11 +1246,18 @@ fn maintainer_cursor_rejects_noncanonical_multisig_wire() {
             "reversed member order",
             unchecked_multisig_cursor_key(1, 1, reversed_members),
         ),
+        (
+            "single key",
+            maintainer_cursor_key_label_v1(
+                &UncheckedAccountControllerWire::Single(first).encode(),
+                None,
+            ),
+        ),
     ];
-    for (case, cursor) in invalid {
+    for (case, cursor) in retired {
         assert!(
             !maintainer_cursor_key_is_canonical_v1(&cursor),
-            "semantically noncanonical multisig wire survived: {case}"
+            "a retired controller wire survived: {case}"
         );
     }
 }

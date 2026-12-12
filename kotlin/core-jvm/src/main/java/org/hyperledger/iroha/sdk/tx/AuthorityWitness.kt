@@ -6,6 +6,7 @@ import org.hyperledger.iroha.sdk.address.AccountAddressException
 import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.address.AccountIdCommitment
 import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
+import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 
 /**
@@ -62,6 +63,35 @@ sealed class AuthorityWitness {
         return account.canonicalBytes.contentEquals(authority.canonicalBytes)
     }
 
+    /**
+     * Return the Norito JSON form of the transaction witness after binding it to [authority].
+     * A fee quote bills the actual transaction controller, even when a different key signs HTTP.
+     */
+    fun boundJson(authority: String): Map<String, Any> {
+        require(binds(AccountIdCodec.parse(authority, null))) {
+            "authorityWitness must match unsignedPayload.authority"
+        }
+        return when (this) {
+            is Single -> mapOf(
+                "kind" to "Single",
+                "payload" to encodePublicKeyMultihash(curveIdOf(algorithm), key()),
+            )
+            is Multisig -> mapOf(
+                "kind" to "Multisig",
+                "payload" to mapOf(
+                    "version" to version,
+                    "threshold" to threshold,
+                    "members" to members.map { member ->
+                        mapOf(
+                            "public_key" to encodePublicKeyMultihash(curveIdOf(member.algorithm), member.key()),
+                            "weight" to member.weight,
+                        )
+                    },
+                ),
+            )
+        }
+    }
+
     /** One key. */
     class Single(
         @JvmField val algorithm: SigningAlgorithm,
@@ -90,7 +120,8 @@ sealed class AuthorityWitness {
         @JvmField val threshold: Int,
         members: List<AuthorityWitnessMember>,
     ) : AuthorityWitness() {
-        private val _members: List<AuthorityWitnessMember> = members.toList()
+        private val _members: List<AuthorityWitnessMember> =
+            java.util.Collections.unmodifiableList(members.toList())
 
         init {
             require(version in 0..0xFF) { "multisig witness version must fit in u8" }

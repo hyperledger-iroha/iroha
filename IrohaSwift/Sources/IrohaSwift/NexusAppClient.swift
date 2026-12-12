@@ -664,7 +664,7 @@ public final class NexusAppClient {
         _ accountID: String,
         context: String,
         sources: [(String, Data?)]
-    ) throws -> AccountAddress.ControllerInfo {
+    ) throws -> NexusAccountSigningKey {
         try requireCanonicalAccountID(accountID, context: context)
         let address: AccountAddress
         do {
@@ -675,41 +675,44 @@ public final class NexusAppClient {
         } catch {
             throw NexusAppError(
                 code: "missing_signing_public_key",
-                message: "\(context) must encode a single signing key."
+                message: "\(context) must be a single-key account."
             )
         }
-        guard let controller = AccountIdCodec.singleKey(of: address) else {
+        // The id names the algorithm only; each supplied key must commit to the account.
+        guard let algorithm = address.singleKeyAlgorithm else {
             throw NexusAppError(
                 code: "missing_signing_public_key",
-                message: "\(context) must encode a single signing key."
+                message: "\(context) must be a single-key account."
             )
         }
-        var supplied = false
+        var signingKey: NexusAccountSigningKey?
         for (field, value) in sources {
             guard let value else { continue }
-            supplied = true
-            guard value.count == controller.publicKey.count else {
+            do {
+                try AccountAddress.admitPublicKey(value, algorithm: algorithm.wireName)
+            } catch {
                 throw NexusAppError(code: "invalid_signing_public_key",
-                                    message: "\(field) has the wrong length for the account controller.")
+                                    message: "\(field) is not a valid \(algorithm.wireName) public key.")
             }
-            guard value == controller.publicKey else {
+            guard AccountIdCodec.binds(.single(algorithm: algorithm, publicKey: value), account: address) else {
                 throw NexusAppError(
                     code: "approval_account_mismatch",
                     message: "\(field) does not control \(context)."
                 )
             }
+            signingKey = NexusAccountSigningKey(algorithm: algorithm, publicKey: value)
         }
-        guard supplied else {
+        guard let signingKey else {
             throw NexusAppError(
                 code: "missing_signing_public_key",
                 message: "\(context) did not provide a signing public key."
             )
         }
-        return controller
+        return signingKey
     }
 
     private func requireSignableAuthority(_ signable: NexusSignableTransaction,
-                                          controller: AccountAddress.ControllerInfo) throws {
+                                          controller: NexusAccountSigningKey) throws {
         try requireSignatureAlgorithm(signable.signatureAlgorithm, controller.algorithm)
         guard config.authority == nil || config.authority == signable.authority else {
             throw NexusAppError(code: "approval_account_mismatch", message: "Signable authority differs from the configured authority.")
@@ -887,7 +890,7 @@ private enum SwiftNexusTransferPayloadEncoder {
             guard trimmed.utf8.elementsEqual(value.utf8) else {
                 throw CanonicalNoritoError.invalidAccountId(value)
             }
-            let address = try AccountAddress.parseCanonicalI105(
+            let address = try AccountAddress.fromI105(
                 trimmed,
                 expectedPrefix: accountChainDiscriminant
             )
@@ -895,7 +898,7 @@ private enum SwiftNexusTransferPayloadEncoder {
                 .elementsEqual(trimmed.utf8) else {
                 throw CanonicalNoritoError.invalidAccountId(value)
             }
-            return try AccountIdCodec.encode(address)
+            return AccountIdCodec.encode(address)
         } catch {
             throw CanonicalNoritoError.invalidAccountId(value)
         }
@@ -977,6 +980,12 @@ private enum SwiftNexusTransferPayloadEncoder {
 
 }
 
+/// A signing key supplied for a single-key account and bound to it by its commitment.
+private struct NexusAccountSigningKey {
+    let algorithm: SigningAlgorithm
+    let publicKey: Data
+}
+
 private func requireSignatureAlgorithm(_ label: String, _ expected: SigningAlgorithm) throws {
     guard label == expected.wireName else {
         throw NexusAppError(code: "unsupported_signature_algorithm",
@@ -985,7 +994,7 @@ private func requireSignatureAlgorithm(_ label: String, _ expected: SigningAlgor
 }
 
 private func verifyWalletTransactionSignature(_ signature: NexusWalletSignature,
-                                              controller: AccountAddress.ControllerInfo,
+                                              controller: NexusAccountSigningKey,
                                               payload: Data) throws {
     try requireSignatureAlgorithm(signature.algorithm, controller.algorithm)
     guard NoritoNativeBridge.shared.verifyDetached(algorithm: controller.algorithm,

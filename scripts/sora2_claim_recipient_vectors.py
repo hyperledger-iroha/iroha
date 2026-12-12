@@ -9,8 +9,8 @@ Purpose
     remarks, with the claims and store records that consume or hold them, and
     the answer pinned for every row of the recipient table: the row's identity
     (hash and burn index) in table order, its exact amount, whether it is
-    consumed, its holds, whether it is payable, and its resolution. The data
-    model's claim path (`account::adoption_rekey::sora2_claim`) and
+    consumed, its holds, whether it is payable, and its resolution. The adoption
+    import's claim path (`iroha_adoption_import::sora2_claim`) and
     `scripts/sora2_claim_recipient_table.py` are both tested against the file.
 
 Pinned answers

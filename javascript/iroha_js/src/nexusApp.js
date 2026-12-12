@@ -691,7 +691,10 @@ function canonicalAccountAddress(accountId, chainDiscriminant, context) {
   }
 }
 
-function accountController(accountId, chainDiscriminant) {
+// A single-key account's ID carries no key, only its curve
+// (specs/account_id_commitment.md section 2): the signing key comes from the
+// caller and is bound by recomputing the ID from it.
+function singleKeyAccount(accountId, chainDiscriminant) {
   let address;
   try {
     address = canonicalAccountAddress(
@@ -706,15 +709,36 @@ function accountController(accountId, chainDiscriminant) {
       error,
     );
   }
-  const controller = address.controllerInfo();
-  const algorithm = getCurveEntryById(controller?.curve)?.algorithm;
-  if (controller?.tag !== 0 || !algorithm) {
+  const canonical = address.canonicalBytes();
+  const curve = isSingleKeyAccountId(canonical) ? singleKeyAccountCurve(canonical) : undefined;
+  const algorithm = curve === undefined ? undefined : getCurveEntryById(curve)?.algorithm;
+  if (!algorithm) {
     throw new NexusAppError(
       "missing_signing_public_key",
       "approved account must be a canonical single-key I105 account",
     );
   }
-  return { publicKey: Buffer.from(controller.publicKey), algorithm };
+  return { canonical, curve, algorithm };
+}
+
+/**
+ * The key that controls `account`: Rust `AccountId::new(key) == account`. The ID
+ * carries no key, so a caller must supply one.
+ */
+function requireAccountSigningKey(account, publicKey, context) {
+  if (publicKey === null) {
+    throw new NexusAppError(
+      "missing_signing_public_key",
+      "an account public key is required: the account ID carries none",
+    );
+  }
+  if (!accountIdBindsSingleKey(account.canonical, account.curve, publicKey)) {
+    throw new NexusAppError(
+      "approval_account_mismatch",
+      `${context} does not control the account`,
+    );
+  }
+  return publicKey;
 }
 
 function transferSourceAccountId(sourceAssetHoldingId) {
@@ -2459,24 +2483,24 @@ export class NexusAppClient {
         );
       }
     }
-    const controller = accountController(authority, chainDiscriminant);
-    const signingPublicKey = normalizeConsistentByteSources(
-      [
-        {
-          value: input.signingPublicKey,
-          context: "transfer input.signingPublicKey",
-        },
-        {
-          value: this.config.signingPublicKey,
-          context: "config.signingPublicKey",
-        },
-        {
-          value: controller.publicKey,
-          context: "transfer authority account controller",
-        },
-      ],
-      "approval_account_mismatch",
-      { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
+    const account = singleKeyAccount(authority, chainDiscriminant);
+    const signingPublicKey = requireAccountSigningKey(
+      account,
+      normalizeConsistentByteSources(
+        [
+          {
+            value: input.signingPublicKey,
+            context: "transfer input.signingPublicKey",
+          },
+          {
+            value: this.config.signingPublicKey,
+            context: "config.signingPublicKey",
+          },
+        ],
+        "approval_account_mismatch",
+        { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
+      ),
+      "transfer signing public key",
     );
     return {
       input: { ...payloadInput, signingPublicKey },
@@ -2487,7 +2511,7 @@ export class NexusAppClient {
         payloadHashHex,
         authority,
         signingPublicKey,
-        signatureAlgorithm: controller.algorithm,
+        signatureAlgorithm: account.algorithm,
       },
     };
   }
@@ -2536,20 +2560,17 @@ export class NexusAppClient {
           value: this.config.signingPublicKey,
           context: "config.signingPublicKey",
         },
-        {
-          value:
-            approvedAccount === null && configuredAuthority === null
-              ? null
-              : accountController(
-                  approvedAccount ?? configuredAuthority,
-                  chainDiscriminant,
-                ).publicKey,
-          context: "approved/configured account controller",
-        },
       ],
       "approval_account_mismatch",
       { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
+    if (expectedSigningPublicKey !== null && (approvedAccount ?? configuredAuthority) !== null) {
+      requireAccountSigningKey(
+        singleKeyAccount(approvedAccount ?? configuredAuthority, chainDiscriminant),
+        expectedSigningPublicKey,
+        "the session or configured signing public key",
+      );
+    }
     const canonicalSignable = validateNexusTransferSignable(signable, {
       networkId: this.config.networkId ?? null,
       networkPrefix: chainDiscriminant,
@@ -2561,22 +2582,19 @@ export class NexusAppClient {
       chainDiscriminant,
       "signable authority",
     );
-    normalizeConsistentByteSources(
-      [
-        {
-          value: canonicalSignable.signingPublicKey,
-          context: "signable.signingPublicKey",
-        },
-        {
-          value: accountController(
-            canonicalSignable.authority,
-            chainDiscriminant,
-          ).publicKey,
-          context: "signable authority account controller",
-        },
-      ],
-      "approval_account_mismatch",
-      { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
+    requireAccountSigningKey(
+      singleKeyAccount(canonicalSignable.authority, chainDiscriminant),
+      normalizeConsistentByteSources(
+        [
+          {
+            value: canonicalSignable.signingPublicKey,
+            context: "signable.signingPublicKey",
+          },
+        ],
+        "approval_account_mismatch",
+        { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
+      ),
+      "signable.signingPublicKey",
     );
     let injected;
     try {
@@ -2692,13 +2710,6 @@ export class NexusAppClient {
           value: this.config.signingPublicKey,
           context: "config.signingPublicKey",
         },
-        {
-          value: accountController(
-            signable.authority,
-            this.config.chainDiscriminant,
-          ).publicKey,
-          context: "signable authority account controller",
-        },
       ],
       "approval_account_mismatch",
       { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
@@ -2709,6 +2720,11 @@ export class NexusAppClient {
         "signing public key is required to finalize a wallet-signed transaction",
       );
     }
+    requireAccountSigningKey(
+      singleKeyAccount(signable.authority, this.config.chainDiscriminant),
+      signingPublicKey,
+      "the finalize signing public key",
+    );
     const publicKey = signingPublicKey;
     const canonicalSignable = validateNexusTransferSignable(
       {

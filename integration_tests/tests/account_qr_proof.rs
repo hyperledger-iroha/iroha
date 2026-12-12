@@ -60,10 +60,12 @@ use iroha_test_samples::{ALICE_ID, BOB_ID};
 use norito::json::Value;
 use tokio::runtime::Runtime;
 
-/// Classes the four-validator test proves end to end. The ML-DSA classes join this list at the
-/// account-ID cutover (spec section 9.4, the flip): before it their literals embed the controller
-/// and exceed every QR version, so the route cannot render them.
-const PROVEN_CLASSES: &[Class] = &[Class::Ed25519];
+/// Classes the four-validator test proves end to end: every class, since the account-ID cutover
+/// gave every account a 50-byte commitment, whose literal fits a QR code at about version 8.
+const PROVEN_CLASSES: &[Class] = &Class::ALL;
+/// Symbols after the sentinel of a commitment-layout literal: the 59 or 60 base-105 digits of the
+/// 50 ID bytes and the six checksum symbols (`specs/account_id_commitment.md` section 2.4).
+const COMMITMENT_PAYLOAD_SYMBOLS: core::ops::RangeInclusive<usize> = 65..=66;
 
 /// RFC 8032 section 7.1 TEST 1 secret key; its public key is vector V1's.
 const RFC8032_TEST1_SECRET: &str =
@@ -112,6 +114,16 @@ fn i105_sentinel(discriminant: u16) -> String {
 /// The I105 sentinel of the test network's chain discriminant.
 fn network_sentinel() -> Result<String> {
     network_chain_discriminant().map(i105_sentinel)
+}
+
+/// Whether `fixtures/account/id_commitment_qr_vectors.json` holds symbols under `sentinel`.
+fn qr_vectors_cover(sentinel: &str) -> Result<bool> {
+    let vectors = read_json("fixtures/account/id_commitment_qr_vectors.json")?;
+    Ok(field(&vectors, "sentinels")?
+        .as_array()
+        .ok_or_else(|| eyre!("the QR vectors' sentinels are not a list"))?
+        .iter()
+        .any(|covered| covered.as_str() == Some(sentinel)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -935,9 +947,14 @@ fn prove_qr(
         "the route reports another network prefix than the network's {discriminant}"
     );
     let sentinel = i105_sentinel(discriminant);
+    let payload = literal.strip_prefix(&sentinel).ok_or_else(|| {
+        eyre!("the literal does not start with the network's sentinel {sentinel:?}")
+    })?;
     ensure!(
-        literal.starts_with(&sentinel),
-        "the literal does not start with the network's sentinel {sentinel:?}"
+        COMMITMENT_PAYLOAD_SYMBOLS.contains(&payload.chars().count()),
+        "the literal has {} symbols after its sentinel, outside the commitment layout's \
+         {COMMITMENT_PAYLOAD_SYMBOLS:?}",
+        payload.chars().count()
     );
     let reported = field(&body, "qr_version")?
         .as_u64()
@@ -970,8 +987,23 @@ fn prove_qr(
         arguments.push("--response".to_owned());
         arguments.push(path.to_str().ok_or_else(|| eyre!("path"))?.to_owned());
     }
-    // TODO(account-id cutover, flip): also pass `--case` with the class's `vector_case()` and
-    // `--expect-controller` with `controller_path`; both hold only for the commitment layout.
+    // The controller check recomputes the commitment under any sentinel; the vector comparison
+    // needs a sentinel the QR vectors hold (named `sora`, `test`, `dev`; numeric `n1`, `n65535`).
+    let case = subject
+        .class
+        .vector_case()
+        .filter(|_| qr_vectors_cover(&sentinel).unwrap_or(false));
+    if let Some(case_id) = case {
+        arguments.push("--case".to_owned());
+        arguments.push(case_id.to_owned());
+    }
+    arguments.push("--expect-controller".to_owned());
+    arguments.push(
+        controller_path
+            .to_str()
+            .ok_or_else(|| eyre!("path"))?
+            .to_owned(),
+    );
     arguments.push("--expect-sentinel".to_owned());
     arguments.push(sentinel.clone());
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -980,6 +1012,16 @@ fn prove_qr(
         vector_check.contains(&format!("; sentinel {sentinel}; ")),
         "the vector check names another sentinel than {sentinel:?}: {vector_check}"
     );
+    ensure!(
+        vector_check.contains("commitment of the expected"),
+        "the vector check did not recompute the commitment: {vector_check}"
+    );
+    if let Some(case_id) = case {
+        ensure!(
+            vector_check.contains(&format!("equals vector {case_id}/{sentinel}")),
+            "the vector check did not compare with the {case_id}/{sentinel} symbol: {vector_check}"
+        );
+    }
     std::fs::write(
         evidence.join(format!("{}-programs.txt", subject.class.label())),
         format!("{roundtrip}\n{vector_check}\n"),
@@ -1187,6 +1229,47 @@ fn account_classes_use_the_vector_keys() -> Result<()> {
         subject(Class::MlDsaMultisig, &vectors)?.signers[0].account,
         subject(Class::MlDsa65, &vectors)?.account
     );
+    Ok(())
+}
+
+/// Every class's account is a commitment-layout literal under the default, Taira's and the
+/// longest numeric sentinel, and each vector class's account is the vectors' literal wherever
+/// the vectors write one (`sora`, `test`).
+#[test]
+fn account_literals_are_commitments_and_equal_the_vectors() -> Result<()> {
+    let vectors = read_json("fixtures/account/id_commitment_vectors.json")?;
+    for discriminant in [
+        DEFAULT_CHAIN_DISCRIMINANT,
+        TAIRA_CHAIN_DISCRIMINANT,
+        LONGEST_NUMERIC_CHAIN_DISCRIMINANT,
+    ] {
+        let _literals =
+            iroha::data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
+        let sentinel = i105_sentinel(discriminant);
+        for class in Class::ALL {
+            let literal = subject(class, &vectors)?.account.to_string();
+            let payload = literal
+                .strip_prefix(&sentinel)
+                .ok_or_else(|| eyre!("{class:?}: {literal} lacks {sentinel}"))?;
+            assert!(
+                COMMITMENT_PAYLOAD_SYMBOLS.contains(&payload.chars().count()),
+                "{class:?}: {} symbols after {sentinel}",
+                payload.chars().count()
+            );
+            let Some(case_id) = class.vector_case() else {
+                continue;
+            };
+            let case = field(&vectors, "positive")?
+                .as_array()
+                .ok_or_else(|| eyre!("positive vectors"))?
+                .iter()
+                .find(|case| text_field(case, "case_id").ok() == Some(case_id))
+                .ok_or_else(|| eyre!("no vector {case_id}"))?;
+            if let Ok(expected) = text_field(field(case, "i105")?, &sentinel) {
+                assert_eq!(literal, expected, "{case_id} ({sentinel})");
+            }
+        }
+    }
     Ok(())
 }
 

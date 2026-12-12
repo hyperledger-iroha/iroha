@@ -105,7 +105,9 @@ FeePaymentIntent sponsored =
 
 An empty charge-limit list is only an initial quote draft. Freeze the complete
 unsigned payload, put `requested.toJsonMap()` in its required `fee_payment`
-field, and call `HttpClientTransport.quoteFees(unsignedPayload, canonicalAuth)`.
+field, and call `HttpClientTransport.quoteFees(unsignedPayload, authorityWitness, canonicalAuth)`.
+Pass the transaction controller as a Kotlin `AuthorityWitness` bound to `unsignedPayload.authority`.
+The HTTP signer can use a separate off-chain key.
 Verify that the quote retained the payer, exact sponsor program/revision, and
 gas bound; replace only `fee_payment` with the returned intent before signing
 and submitting the same payload. Use

@@ -303,6 +303,7 @@ mod initial_publication_admission {
                 view.pipeline(),
                 &view.zk().gas,
                 builder.payload(),
+                &iroha_test_samples::sample_account_witness(&builder.payload().authority),
                 view.authenticated_query_ledger_time_ms().unwrap(),
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original committed fixture time"),

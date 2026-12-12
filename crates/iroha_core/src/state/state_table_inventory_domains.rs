@@ -55,11 +55,6 @@ pub(super) struct OtherDomains {
 /// Every discovered domain literal that no commitment and no application accumulator owns.
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
-        usage: Use::Record,
-        reason: "Digest of one derived SORA 2 burn inventory used to review adoption claims.",
-        literals: &[r"iroha:sora2-claim:derived-inventory:v1"],
-    },
-    OtherDomains {
         usage: Use::Name,
         reason: "Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.",
         literals: &[
@@ -1790,7 +1785,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soranet.vpn.usage-voucher.v1",
             r"iroha.taikai.anchor-receipt.v1",
             r"iroha:soracloud:runtime-provenance:v1\x00",
-            r"iroha:sorafs:test-reserve-custody:v1",
             r"soracloud.inrou.placement-incarnation.v1",
             r"soracloud.service.config.snapshot.v1",
             r"soracloud.service.secret.snapshot.v1",
@@ -1998,7 +1992,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.test-network.parliament-tle.dealers.v1\0",
             r"iroha.test-network.parliament-tle.event.v1\0",
             r"iroha.test-network.parliament-tle.session.v1\0",
-            r"iroha:contract-subject:hash-to-point:v1:",
             r"iroha:native-commitment:frame:v1\0",
             r"iroha:test-network:private-settlement:staged-lock-evidence:v1\0",
             r"iroha:test:cutover",

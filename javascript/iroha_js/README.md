@@ -862,11 +862,14 @@ Torii quotes fees only for payloads whose authority signs the quote request.
 Admission does not require a quote: each computed charge needs a signed limit
 of the same kind and asset whose maximum is at least the computed amount, and
 only the computed amount is debited.
-`prepareExternalSignerTransactionPayload(client, input, { canonicalAuth })`
-quotes an identical payload authored by the service account, keeps every quoted
-charge kind and asset, multiplies each maximum by `feeLimitMarginBps / 10000`
-(default 2x, rounded up) and builds the wallet-authored payload. The wallet
-account pays the fee and must hold the fee asset.
+`prepareExternalSignerTransactionPayload(client, input, { canonicalAuth, authorityWitness })`
+quotes the wallet draft and scales the quoted maxima by
+`feeLimitMarginBps / 10000` (default 2x, rounded up). Authenticate as the wallet
+with its registered off-chain signing key when applicable. Supply the wallet
+controller in `authorityWitness` using its JSON form
+(`{ kind: "Single", payload: "<key multihash>" }`). Torii requires the witness
+to bind the draft authority and includes its encoded size in the quote. The
+wallet account pays the fee and must hold the fee asset.
 `feePaymentFromQuote(quote, { marginBps })` converts a quote's signed intent
 (authority or sponsor) into the `feePayment` input with the same scaling;
 maxima are rounded up at the quoted decimal scale.
@@ -1254,7 +1257,12 @@ console.log(signed.quote.intent, signed.hash.toString("hex"));
 ```
 
 `quoteAndSignTransaction` freezes the exact unsigned payload, account-signs
-`POST /v1/fees/quote`, verifies that the returned intent retained the payer,
+`POST /v1/fees/quote` with the signer's single-key `authority_witness` (the fee
+basis is the payload's canonical frame plus the bare witness bytes the signed
+transaction carries; `ToriiClient.quoteFees` requires `options.authorityWitness`
+in the same JSON form, `{ kind: "Single", payload }` or
+`{ kind: "Multisig", payload: { version, threshold, members } }`), verifies
+that the returned intent retained the payer,
 exact program/revision, and gas bound, and rejects any quote whose components,
 debit decision, or exact sponsor-capacity evidence is inconsistent. This check
 also runs for injected client implementations before the helper replaces only
@@ -1857,11 +1865,12 @@ const propose = buildProposeMultisigInstruction({
 });
 
 // Register the multisig account the policy commits to; any authority may pay for it
+const multisigAccountId = spec.accountAddress().toI105(); // the policy's commitment
 const register = buildRegisterMultisigTransaction({
   networkId,
   feePayment,
   authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
-  accountId: multisigAccountId, // the policy's account (Rust `MultisigSpec::account_id`)
+  accountId: multisigAccountId, // any other account is refused
   spec,
   privateKey: authorityPrivateKey,
 });
@@ -1875,8 +1884,9 @@ only need a non-throwing preview for relayer TTL hints.
 > A multisig account's id is its policy's commitment and the policy is its controller
 > (`specs/account_id_commitment.md` section 7.3): `spec.toPayload()` is
 > `{ policy: { version: 1, threshold, members: [{ public_key, weight }] }, transaction_ttl_ms }`
-> with members in the policy's canonical order (algorithm name, then key bytes), and the
-> executor refuses an `accountId` the policy does not commit to. Registration reveals the
+> with members in the policy's canonical order (algorithm name, then key bytes), and
+> `spec.accountAddress()` is the account the policy commits to; the builder and the executor
+> refuse any other `accountId`. Registration reveals the
 > policy as the account's controller; `buildRegisterAccountInstruction` sends
 > `controller: null` (a single-key account's key is recorded when it first signs).
 

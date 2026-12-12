@@ -522,6 +522,7 @@ fn every_inbound_shape_and_authority_is_classified_quoted_counted_and_executed_a
             &pipeline,
             &view.zk().gas,
             payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture time"),
@@ -683,6 +684,7 @@ fn a_relayer_proof_is_charged_once_and_owes_no_self_claim_fee() {
         &iroha_config::parameters::actual::Pipeline::default(),
         &view.zk().gas,
         transaction.payload(),
+        &iroha_test_samples::sample_account_witness(&transaction.payload().authority),
         0,
         crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .expect("original committed fixture time"),
@@ -779,6 +781,7 @@ fn self_claim_pause_eligibility_uses_parent_time_not_fee_observation_horizon() {
                 &iroha_config::parameters::actual::Pipeline::default(),
                 &stx.zk.gas,
                 payload,
+                &iroha_test_samples::sample_account_witness(&payload.authority),
                 fee_observation_ms,
                 parent_time,
                 3,

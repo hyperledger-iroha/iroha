@@ -22,7 +22,7 @@ Purpose
       wrong ID that the single-key branch of `R` would give, which is why `D`
       applies first.
 
-    `crates/iroha_data_model/tests/account_rekey_vectors.rs` recomputes every
+    `crates/iroha_adoption_import/tests/account_rekey_vectors.rs` recomputes every
     vector with the Rust codec.
 
 Inputs

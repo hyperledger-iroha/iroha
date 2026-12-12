@@ -31748,12 +31748,13 @@ state_test! { sync controller_records_bind_and_are_never_overwritten
     );
     // A different record for a recorded ID is refused and the record kept
     // (reached only by a record that a test inserts without binding).
-    let bob = AccountId::new(KeyPair::random().public_key().clone());
+    let bob_key = KeyPair::random().public_key().clone();
+    let bob = AccountId::new(bob_key.clone());
     transaction
         .world
         .account_controllers
         .insert(bob.clone(), other.clone());
-    let bob_controller = AccountController::single(bob.controller().single_signatory().unwrap().clone());
+    let bob_controller = AccountController::single(bob_key);
     assert_eq!(
         transaction.world.record_account_controller(&bob, &bob_controller),
         Err(iroha_data_model::isi::error::AccountAdmissionError::AccountControllerConflict)

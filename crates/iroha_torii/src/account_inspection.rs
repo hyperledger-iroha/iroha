@@ -312,7 +312,7 @@ mod tests {
     use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
     use iroha_data_model::{
         NetworkId,
-        account::{Account, MultisigMember, MultisigPolicy},
+        account::{Account, AccountController, MultisigMember, MultisigPolicy},
         block::BlockHeader,
     };
 
@@ -344,16 +344,8 @@ mod tests {
     /// The JSON response for `literal` against `world`, and its length.
     fn respond(network: &NetworkId, literal: &str, world: &World) -> (norito::json::Value, usize) {
         let inspected = inspect(network, &body(network, literal)).unwrap();
-        projected_response(&inspected, world)
-    }
-
-    /// Collect the bounded response for a validated account and its committed record.
-    fn projected_response(
-        inspected: &InspectedAccount,
-        world: &World,
-    ) -> (norito::json::Value, usize) {
         let owner = crate::history_producer::HistoryProducerOwner::for_test();
-        let response = controller_projection(&owner, inspected, &world.view()).unwrap();
+        let response = controller_projection(&owner, &inspected, &world.view()).unwrap();
         let bytes = futures::executor::block_on(response.into_body().collect())
             .unwrap()
             .to_bytes();
@@ -362,15 +354,22 @@ mod tests {
     }
 
     /// A World whose genesis accounts carry their controller records.
-    fn world_with(accounts: &[&AccountId]) -> World {
-        World::with(
+    fn world_with(controllers: &[&AccountController]) -> World {
+        let mut world = World::with(
             [],
-            accounts
+            controllers
                 .iter()
-                .map(|account| Account::new((*account).clone()).build(account))
+                .map(|controller| {
+                    let account = controller.account_id().unwrap();
+                    Account::new(account.clone()).build(&account)
+                })
                 .collect::<Vec<_>>(),
             [],
-        )
+        );
+        world.record_account_controllers_for_tests(
+            controllers.iter().map(|controller| (*controller).clone()),
+        );
+        world
     }
 
     fn ml_dsa_87_policy(count: u8) -> MultisigPolicy {
@@ -411,9 +410,10 @@ mod tests {
     #[test]
     fn account_inspection_reports_a_single_key_record_as_recorded() {
         let network = network(0xb1);
+        let controller = AccountController::single(key(0xc1).public_key().clone());
         let account = account(0xc1);
         let literal = account.to_string();
-        let (json, _) = respond(&network, &literal, &world_with(&[&account]));
+        let (json, _) = respond(&network, &literal, &world_with(&[&controller]));
         assert_id_fields(&json, &account, &literal);
         assert_eq!(json["kind"].as_str(), Some("single_key"));
         assert_eq!(json["algorithm"].as_str(), Some("ed25519"));
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(json["controller"]["status"].as_str(), Some("recorded"));
         assert_eq!(
             json["controller"]["record"],
-            norito::json::to_value(account.controller()).unwrap()
+            norito::json::to_value(&controller).unwrap()
         );
         assert_eq!(json["controller"].as_object().unwrap().len(), 2);
         assert_eq!(json.as_object().unwrap().len(), 10);
@@ -452,24 +452,10 @@ mod tests {
         // response with one fewer member still carries the record.
         let mut under = None;
         for count in 1..=16 {
-            let account = AccountId::new_multisig(ml_dsa_87_policy(count));
+            let controller = AccountController::multisig(ml_dsa_87_policy(count));
+            let account = controller.account_id().unwrap();
             let literal = account.to_string();
-            // Before the ID cutover the literal contains the entire policy.
-            // Its request decoding budget can run out before the response
-            // reaches 64 KiB. Exercise the response bound independently with
-            // the same native address and committed controller.
-            let address = AccountAddress::from_i105(&literal).expect("canonical multisig literal");
-            let inspected = InspectedAccount {
-                request: norito::json::from_slice(&body(&network, &literal)).unwrap(),
-                account: address.to_account_id().unwrap(),
-                account_id_hex: address.canonical_hex().unwrap(),
-            };
-            assert_eq!(inspected.account, account);
-            let world = world_with(&[&account]);
-            let (json, len) = projected_response(&inspected, &world);
-            if count == 1 {
-                assert_eq!(respond(&network, &literal, &world), (json.clone(), len));
-            }
+            let (json, len) = respond(&network, &literal, &world_with(&[&controller]));
             assert_id_fields(&json, &account, &literal);
             assert_eq!(json["kind"].as_str(), Some("multisig"));
             assert!(json["curve_id"].is_null() && json["algorithm"].is_null());
@@ -477,7 +463,7 @@ mod tests {
                 Some("recorded") => {
                     assert_eq!(
                         json["controller"]["record"],
-                        norito::json::to_value(account.controller()).unwrap()
+                        norito::json::to_value(&controller).unwrap()
                     );
                     under = Some((count, len));
                 }
@@ -488,11 +474,10 @@ mod tests {
                     assert_eq!(json["controller"], norito::json!({ "status": "too_large" }));
                     assert_eq!(json.as_object().unwrap().len(), 10);
                     // The whole response with the record would exceed the bound.
+                    let inspected = inspect(&network, &body(&network, &literal)).unwrap();
                     assert!(
                         norito::json::to_vec(
-                            &inspected.response(AccountControllerReadView::of(Some(
-                                account.controller()
-                            )))
+                            &inspected.response(AccountControllerReadView::of(Some(&controller)))
                         )
                         .unwrap()
                         .len()
@@ -513,8 +498,9 @@ mod tests {
             id: &'a AccountId,
             controller: AccountControllerReadView<'a>,
         }
-        let account = AccountId::new_multisig(ml_dsa_87_policy(2));
-        let record = account.controller();
+        let controller = AccountController::multisig(ml_dsa_87_policy(2));
+        let account = controller.account_id().unwrap();
+        let record = &controller;
         let object = |controller| Object {
             id: &account,
             controller,
@@ -552,10 +538,11 @@ mod tests {
         let personalized_sm2 =
             iroha_crypto::PublicKey::from_bytes(Algorithm::Sm2, &payload).unwrap();
         for key in [ml_dsa.public_key(), &personalized_sm2] {
+            let controller = AccountController::single(key.clone());
             let account = AccountId::new(key.clone());
             let literal = account.to_string();
             assert!(body(&network, &literal).len() <= MAX_REQUEST_BYTES);
-            let (json, _) = respond(&network, &literal, &world_with(&[&account]));
+            let (json, _) = respond(&network, &literal, &world_with(&[&controller]));
             assert_id_fields(&json, &account, &literal);
             assert_eq!(
                 json["algorithm"].as_str(),

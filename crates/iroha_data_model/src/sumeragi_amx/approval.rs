@@ -122,11 +122,14 @@ impl AmxDebitApprovalV1 {
         .map_err(super::encoding)
     }
 
-    /// Exact live component scratch needed by one [`Self::matches_permission`] call.
+    /// Exact live component scratch needed by one [`Self::matches_permission`] call:
+    /// zero, since the account's I105 key is streamed from its 50 inline ID bytes.
     ///
     /// Physical producers reserve these bytes before comparison and retain the reservation
-    /// until it returns. Checked writers additionally charge their active codec context.
-    /// The context's own control backing must be admitted separately.
+    /// until it returns. The context's own control backing must be admitted separately.
+    ///
+    /// TODO(account-id cutover): phase 4 can drop this accessor and its consumers'
+    /// reservations, which are empty for every account.
     ///
     /// # Errors
     /// Rejects malformed expected consent or impossible canonical account geometry.
@@ -144,10 +147,9 @@ impl AmxDebitApprovalV1 {
     /// Compare one original direct permission without allocating a replacement token.
     ///
     /// The canonical JSON keys are written in their lexical order into a borrowed byte
-    /// comparator. Checked component writers stream even multisignature account text;
-    /// neither a controller graph, JSON value nor serialized permission is constructed.
-    /// The sole live allocation is the exact checked I105 scratch reported by
-    /// [`Self::permission_match_scratch_bytes`], charged to the active codec scope.
+    /// comparator. The account's I105 text is streamed from its inline ID bytes;
+    /// neither a JSON value nor a serialized permission is constructed, and nothing
+    /// is allocated ([`Self::permission_match_scratch_bytes`] is zero).
     /// Extra fields and changed terms fail this exact comparison.
     ///
     /// # Errors
@@ -333,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_native_debit_permission_comparison_measures_single_and_multisig_scratch() {
+    fn exact_native_debit_permission_comparison_needs_no_scratch_for_any_account() {
         use crate::account::{MultisigMember, MultisigPolicy};
         let single = approval();
         let mut multisig = single.clone();
@@ -352,22 +354,14 @@ mod tests {
             AccountId::new_multisig(MultisigPolicy::new(1, members).unwrap());
         for expected in [single, multisig] {
             let permission = expected.permission().unwrap();
-            let scratch = expected.permission_match_scratch_bytes().unwrap();
-            let limits =
-                |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 64);
-            let (result, usage) =
-                norito::core::with_decode_limits_measured(limits(scratch), || {
-                    expected.matches_permission(&permission)
-                });
-            assert!(result.unwrap());
-            assert_eq!(usage.total_allocated_bytes(), scratch);
-            let refused = norito::core::with_decode_limits_scope(limits(scratch - 1), || {
+            assert_eq!(expected.permission_match_scratch_bytes().unwrap(), 0);
+            // A zero allocation limit admits the comparison: it allocates nothing.
+            let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+            let (result, usage) = norito::core::with_decode_limits_measured(limits, || {
                 expected.matches_permission(&permission)
             });
-            assert!(
-                matches!(refused, Err(AmxError::Resource(_))),
-                "original matcher scratch refusal must retain its resource classification"
-            );
+            assert!(result.unwrap());
+            assert_eq!(usage.total_allocated_bytes(), 0);
         }
     }
 }

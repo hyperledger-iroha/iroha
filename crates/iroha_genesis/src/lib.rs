@@ -4220,7 +4220,7 @@ mod tests {
             assert!(
                 policy
                     .allowed_curves()
-                    .any(|curve| curve.algorithm() == Algorithm::BlsNormal)
+                    .any(|curve| curve.try_algorithm() == Some(Algorithm::BlsNormal))
             );
             assert!(
                 value.get("crypto").is_none(),

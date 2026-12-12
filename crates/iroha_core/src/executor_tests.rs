@@ -9137,6 +9137,7 @@ fn assert_direct_fee_exempt_draft(
         pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9161,6 +9162,7 @@ fn assert_direct_fee_exempt_draft(
         pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9208,6 +9210,7 @@ fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             0,
             None, /* World-only pre-genesis fee fixture */
             1,
@@ -9290,6 +9293,7 @@ fn missing_committed_policy_rejects_quotes_before_signing() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9474,6 +9478,7 @@ fn fee_quote_configuration_failure_has_stable_rejection_code() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,

@@ -18,16 +18,16 @@ use crate::privacy::{
     PrivateSettlementPolicyValidationErrorV1, PrivateSettlementValidityLimitsV1,
 };
 
-/// Canonical bytes one more signer can add to a signed transaction: its member key in the
-/// multisig authority and again in the authority witness, and its multisig signature entry
-/// (member index and signature), with their framing and length-prefix growth, for the largest
-/// supported signature algorithm (ML-DSA-87).
+/// Canonical bytes one more signer can add to a signed transaction. Only the
+/// authority witness carries the member key. The signature entry carries the
+/// member index and signature. This includes their framing and length-prefix
+/// growth for the largest supported signature algorithm (ML-DSA-87).
 ///
 /// Derived from actual signed transactions of every supported algorithm and pinned by
 /// `maximal_action_context_constants_are_the_measured_worst_case` in
 /// `tests/maximum_proof_transport_v1.rs`; a change to the signature or account encoding
 /// changes the measurement and must change this value.
-pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 17_085;
+pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 11_884;
 
 /// Canonical bytes of a signed transaction carrying one privacy action, beyond the action
 /// envelope and [`MAX_TRANSACTION_SIGNER_BYTES`] per signer.
@@ -39,7 +39,7 @@ pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 17_085;
 /// flags make mandatory (both at `u64::MAX`, so the relation holds whatever the flags say),
 /// no attachments, and the signature and authority framing, at the length prefixes of a
 /// transaction within the protocol transport limit. Derived and pinned by the same test.
-pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 9_852;
+pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 9_888;
 
 /// A concrete incompatibility between byte limits selected for the same height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -1380,7 +1380,7 @@ mod tests {
             - u64::from(limits.max_action_bytes)
             - MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES;
         let largest = spare / MAX_TRANSACTION_SIGNER_BYTES;
-        assert_eq!(largest, 45);
+        assert_eq!(largest, 65);
         let largest = NonZeroU64::new(largest).unwrap();
         assert_eq!(
             validate_privacy_action_context(transaction_cap, largest, &limits),

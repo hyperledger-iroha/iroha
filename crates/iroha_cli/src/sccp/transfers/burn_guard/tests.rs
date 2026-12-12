@@ -83,6 +83,18 @@ fn policy(algorithms: Vec<Algorithm>) -> CryptoAdmissionPolicyV1 {
     CryptoAdmissionPolicyV1::new(algorithms).unwrap()
 }
 
+/// A single-key recipient's algorithm is in its ID: no controller record is read.
+fn no_record(_: &AccountId) -> Result<AccountController> {
+    panic!("a single-key recipient needs no controller record")
+}
+
+/// The controller record Torii reports for `account`.
+fn record(
+    controller: &AccountController,
+) -> impl FnOnce(&AccountId) -> Result<AccountController> + '_ {
+    move |_| Ok(controller.clone())
+}
+
 #[test]
 fn burn_controller_requires_an_admitted_algorithm() {
     let key = iroha_crypto::KeyPair::from_seed(vec![19; 32], Algorithm::Ed25519);
@@ -92,12 +104,15 @@ fn burn_controller_requires_an_admitted_algorithm() {
         .canonical_bytes()
         .unwrap();
     let good = policy(vec![Algorithm::Ed25519]);
-    assert_eq!(require_controller(&bytes, &good).unwrap(), account);
-    assert!(require_controller(&bytes, &policy(vec![Algorithm::Secp256k1])).is_err());
-    assert!(require_controller(&[0; 1025], &good).is_err());
+    assert_eq!(
+        require_controller(&bytes, &good, no_record).unwrap(),
+        account
+    );
+    assert!(require_controller(&bytes, &policy(vec![Algorithm::Secp256k1]), no_record).is_err());
+    assert!(require_controller(&[0; 1025], &good, no_record).is_err());
     let mut malformed = bytes.clone();
     malformed.push(0);
-    assert!(require_controller(&malformed, &good).is_err());
+    assert!(require_controller(&malformed, &good, no_record).is_err());
 }
 
 #[test]
@@ -106,7 +121,7 @@ fn burn_multisig_checks_every_member_even_below_the_signing_threshold() {
 
     let ed = iroha_crypto::KeyPair::from_seed(vec![21; 32], Algorithm::Ed25519);
     let secp = iroha_crypto::KeyPair::from_seed(vec![22; 32], Algorithm::Secp256k1);
-    let account = AccountId::new_multisig(
+    let controller = AccountController::multisig(
         MultisigPolicy::new(
             1,
             vec![
@@ -116,16 +131,32 @@ fn burn_multisig_checks_every_member_even_below_the_signing_threshold() {
         )
         .unwrap(),
     );
+    let account = controller.account_id().unwrap();
     let bytes = AccountAddress::from_account_id(&account)
         .unwrap()
         .canonical_bytes()
         .unwrap();
     let permitted = policy(vec![Algorithm::Ed25519, Algorithm::Secp256k1]);
-    assert_eq!(require_controller(&bytes, &permitted).unwrap(), account);
+    assert_eq!(
+        require_controller(&bytes, &permitted, record(&controller)).unwrap(),
+        account
+    );
     assert!(
-        require_controller(&bytes, &policy(vec![Algorithm::Ed25519])).is_err(),
+        require_controller(
+            &bytes,
+            &policy(vec![Algorithm::Ed25519]),
+            record(&controller)
+        )
+        .is_err(),
         "one permitted signer cannot hide an inadmissible controller member"
     );
+    // No controller record: refused, whatever the policy admits.
+    assert!(
+        require_controller(&bytes, &permitted, |_| Err(eyre!("no controller record"))).is_err()
+    );
+    // A record that does not bind the recipient is refused.
+    let foreign = AccountController::single(ed.public_key().clone());
+    assert!(require_controller(&bytes, &permitted, record(&foreign)).is_err());
 }
 
 #[test]
@@ -141,10 +172,13 @@ fn burn_bls_requires_committed_membership_without_exempting_other_members() {
             .unwrap()
             .canonical_bytes()
             .unwrap();
-        assert!(require_controller(&bytes, &ed_permitted).is_err());
+        assert!(require_controller(&bytes, &ed_permitted, no_record).is_err());
         let bls_permitted = policy(vec![algorithm]);
-        assert_eq!(require_controller(&bytes, &bls_permitted).unwrap(), single);
-        let mixed = AccountId::new_multisig(
+        assert_eq!(
+            require_controller(&bytes, &bls_permitted, no_record).unwrap(),
+            single
+        );
+        let controller = AccountController::multisig(
             MultisigPolicy::new(
                 1,
                 vec![
@@ -154,14 +188,18 @@ fn burn_bls_requires_committed_membership_without_exempting_other_members() {
             )
             .unwrap(),
         );
+        let mixed = controller.account_id().unwrap();
         let bytes = AccountAddress::from_account_id(&mixed)
             .unwrap()
             .canonical_bytes()
             .unwrap();
-        assert!(require_controller(&bytes, &bls_permitted).is_err());
-        assert!(require_controller(&bytes, &ed_permitted).is_err());
+        assert!(require_controller(&bytes, &bls_permitted, record(&controller)).is_err());
+        assert!(require_controller(&bytes, &ed_permitted, record(&controller)).is_err());
         let both = policy(vec![Algorithm::Ed25519, algorithm]);
-        assert_eq!(require_controller(&bytes, &both).unwrap(), mixed);
+        assert_eq!(
+            require_controller(&bytes, &both, record(&controller)).unwrap(),
+            mixed
+        );
     }
 }
 

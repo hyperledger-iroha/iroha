@@ -90,6 +90,7 @@ import org.hyperledger.iroha.sdk.privacy.PrivacyExact12CapabilityAdmissionV1;
 import org.hyperledger.iroha.sdk.privacy.PrivacyExact12CapabilityManifestV1;
 import org.hyperledger.iroha.sdk.privacy.PrivacyExact12CapabilityTupleAdmissionV1;
 import org.hyperledger.iroha.android.client.stream.ToriiEventStreamClient;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.hyperledger.iroha.android.client.HttpTransportExecutor;
@@ -718,9 +719,10 @@ public final class HttpClientTransport implements IrohaClient {
         200);
   }
 
-  /** Quotes the exact unsigned transaction payload before signing. */
+  /** Quotes the exact unsigned payload and its transaction witness before signing. */
   public CompletableFuture<FeeQuoteResponse> quoteFees(
       final Map<String, Object> unsignedPayload,
+      final AuthorityWitness authorityWitness,
       final ToriiCanonicalRequestAuth canonicalAuth) {
     Objects.requireNonNull(unsignedPayload, "unsignedPayload");
     Objects.requireNonNull(canonicalAuth, "canonicalAuth");
@@ -742,6 +744,7 @@ public final class HttpClientTransport implements IrohaClient {
         FeePaymentJson.parse(unsignedPayload.get("fee_payment"), "unsignedPayload.fee_payment");
     final Map<String, Object> requestBody = new LinkedHashMap<>();
     requestBody.put("payload", unsignedPayload);
+    requestBody.put("authority_witness", authorityWitness.boundJson(canonicalAuthority));
     final byte[] body = encodeJsonBody(requestBody);
     return fetchJson(
             buildExactCanonicalJsonPostRequest(
@@ -3308,10 +3311,10 @@ public final class HttpClientTransport implements IrohaClient {
 
   private static boolean sameCanonicalAccountId(final String left, final String right) {
     try {
-      return AccountAddress.parseEncodedIgnoringCurveSupport(left, null)
+      return AccountAddress.parseEncoded(left, null)
           .canonicalHex()
           .equals(
-              AccountAddress.parseEncodedIgnoringCurveSupport(right, null).canonicalHex());
+              AccountAddress.parseEncoded(right, null).canonicalHex());
     } catch (final AccountAddress.AccountAddressException exception) {
       return false;
     }

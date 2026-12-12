@@ -577,7 +577,7 @@ fn routed_read_blanket_rejection_is_absent_repo_wide() {
 const CONTROLLER_BOUND_TEST_PHASE: usize = 256 * 1024;
 /// A two-member ML-DSA-87 multisig account whose recorded controller fits
 /// [`CONTROLLER_BOUND_TEST_PHASE`].
-fn controller_bound_test_account() -> AccountId {
+fn controller_bound_test_account() -> (AccountId, iroha_data_model::account::AccountController) {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     let policy = MultisigPolicy::new(
         1,
@@ -593,7 +593,11 @@ fn controller_bound_test_account() -> AccountId {
             .collect(),
     )
     .expect("policy");
-    AccountId::new_multisig(policy)
+    let controller = iroha_data_model::account::AccountController::multisig(policy);
+    (
+        controller.account_id().expect("policy commitment"),
+        controller,
+    )
 }
 /// The local account object a route bounded at `limit` body bytes serves.
 fn controller_bound_test_response(
@@ -625,8 +629,8 @@ fn controller_bound_test_response(
 #[test]
 fn account_object_controller_state_follows_the_configured_route_bound() {
     use iroha_torii_shared::{AccountControllerRead, AccountReadResponse};
-    let account = controller_bound_test_account();
-    let record = account.controller();
+    let (account, controller) = controller_bound_test_account();
+    let record = &controller;
     let respond = |record, format: ResponseFormat, limit: usize| {
         let response = controller_bound_test_response(&account, record, format, limit);
         let bytes =
@@ -664,8 +668,8 @@ fn account_object_controller_state_follows_the_configured_route_bound() {
 #[tokio::test]
 async fn account_fanout_over_different_route_bounds_is_a_route_conflict() {
     use iroha_torii_shared::{AccountControllerRead, AccountReadResponse};
-    let account = controller_bound_test_account();
-    let record = account.controller();
+    let (account, controller) = controller_bound_test_account();
+    let record = &controller;
     let exact = http_body_util::BodyExt::collect(
         controller_bound_test_response(
             &account,
@@ -697,7 +701,7 @@ async fn account_fanout_over_different_route_bounds_is_a_route_conflict() {
             for bound in bounds {
                 let response = controller_bound_test_response(
                     account,
-                    Some(account.controller()),
+                    Some(record),
                     ResponseFormat::Json,
                     bound,
                 );

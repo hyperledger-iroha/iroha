@@ -12,9 +12,9 @@ import org.junit.jupiter.api.Test;
 /** Java consumers use the canonical Kotlin owner-qualified settlement API. */
 final class BilateralSettlementJavaTest {
   private static final String ALICE =
-      "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+      "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
   private static final String BOB =
-      "sorauﾛ1P58ﾊt2MaｺxhpﾄｽﾅｲｼKヰkDﾑｱjｴｴ9GFﾉﾌkrｽRzﾑﾌxKBMEBH";
+      "soraQﾌﾋfhﾀﾄｲRRﾋｾS3nﾈ6oﾈﾖｹ1gXﾆYﾛﾕb5ヰ5Hﾒｲ5dk3EsDﾌYwD7Wｱﾎﾑｹﾅｹﾐ6vGRN5S9R3";
 
   @Test
   void javaRetainsTypedIdentityAndTheExactConsent() {

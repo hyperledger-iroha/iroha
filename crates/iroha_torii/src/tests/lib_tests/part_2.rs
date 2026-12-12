@@ -1362,6 +1362,10 @@ async fn fee_quote_returns_exact_routing_observation_and_fixed_point_intent() {
     .expect("build exact unsigned quote payload");
     let body = norito::json::to_vec(&FeeQuoteRequest {
         payload: payload.clone(),
+        authority_witness: iroha_data_model::account::AuthorityWitness::try_from_key(
+            caller_keypair.public_key(),
+        )
+        .expect("caller witness"),
     })
     .expect("encode exact fee quote request");
     let method = axum::http::Method::POST;
@@ -1397,6 +1401,69 @@ async fn fee_quote_returns_exact_routing_observation_and_fixed_point_intent() {
     ));
 }
 #[tokio::test]
+async fn fee_quote_requires_the_transaction_witness_even_for_an_authenticated_caller() {
+    use iroha_data_model::account::AuthorityWitness;
+
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let signer = checked_torii_test_ed25519_keypair(0x9d, "fee quote caller");
+    let foreign = checked_torii_test_ed25519_keypair(0x9e, "unrelated key");
+    let caller = AccountId::new(signer.public_key().clone());
+    let app = mk_app_state_for_tests_with_world(world_with_account(&caller));
+    let payload = TransactionBuilder::new(
+        *app.state.network_id_ref(),
+        caller.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([iroha_data_model::isi::Log::new(
+        iroha_data_model::Level::INFO,
+        "quote witness".to_owned(),
+    )])
+    .into_payload()
+    .unwrap();
+    let request = FeeQuoteRequest {
+        payload,
+        authority_witness: AuthorityWitness::try_from_key(foreign.public_key()).unwrap(),
+    };
+    let mut missing = norito::json::to_value(&request).unwrap();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("authority_witness")
+        .unwrap();
+    for (body, status) in [
+        (
+            norito::json::to_vec(&missing).unwrap(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            norito::json::to_vec(&request).unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let method = axum::http::Method::POST;
+        let uri: axum::http::Uri = "/v1/fees/quote".parse().unwrap();
+        let headers = signed_app_headers(&caller, &signer, &method, &uri, &body);
+        let response = handler_fee_quote(
+            State(app.clone()),
+            method,
+            uri,
+            headers,
+            axum::body::Bytes::from(body),
+        )
+        .await
+        .expect("typed invalid fee intent response")
+        .into_response();
+        assert_eq!(response.status(), status);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let envelope: ErrorEnvelope = norito::decode_from_bytes(&body).unwrap();
+        let fee = envelope.details.unwrap().fee.unwrap();
+        assert_eq!(fee.code, FeeRejectionCode::InvalidFeeIntent.as_str());
+        assert!(!fee.retryable);
+    }
+}
+#[tokio::test]
 async fn fee_quote_accepts_an_absent_authority_that_self_registers_first() {
     let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
     let caller_keypair =
@@ -1419,6 +1486,10 @@ async fn fee_quote_accepts_an_absent_authority_that_self_registers_first() {
     .expect("build self-registering unsigned quote payload");
     let body = norito::json::to_vec(&FeeQuoteRequest {
         payload: payload.clone(),
+        authority_witness: iroha_data_model::account::AuthorityWitness::try_from_key(
+            caller_keypair.public_key(),
+        )
+        .expect("caller witness"),
     })
     .expect("encode self-registering fee quote request");
     let method = axum::http::Method::POST;

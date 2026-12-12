@@ -3,12 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 use norito::json::Value;
 
 use super::*;
-use crate::account::{AccountId, MultisigMember, MultisigPolicy, address::CHAIN_DISCRIMINANT_SORA};
 
-pub(super) const SORA: u16 = CHAIN_DISCRIMINANT_SORA;
+/// Minamoto's chain discriminant (`sora`).
+pub(super) const SORA: u16 = 0x02F1;
 
 pub(super) fn vectors() -> Value {
     let path = concat!(
@@ -195,17 +196,16 @@ fn derived_accounts_enter_d_first() {
         let retired = bytes(entry, "retired_id_hex");
         assert_eq!(domain.owner(), text(entry, "owner"), "{case}");
 
-        // The predecessor's derivation is today's `AccountId::protocol`.
-        // TODO(account-id cutover): delete this pre-flip cross-check at the
-        // flip, when `AccountId::protocol` computes the protocol ID; the
-        // fixture's derived key below pins the predecessor derivation.
+        // The predecessor's derivation, which the fixture's derived key pins.
         let slices: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-        let today = AccountAddress::from_account_id(&AccountId::protocol(domain, &slices))
-            .and_then(|address| address.canonical_bytes())
-            .expect(case);
+        assert_eq!(
+            hex::encode(predecessor_non_signing_key(domain.as_bytes(), &slices)),
+            text(entry, "derived_ed25519_key_hex"),
+            "{case}"
+        );
         assert_eq!(
             PredecessorDerivation::NonSigningKey(fields.clone()).retired_id(domain),
-            today,
+            retired,
             "{case}"
         );
         let key: [u8; 32] = bytes(entry, "derived_ed25519_key_hex")
@@ -276,36 +276,34 @@ fn d_refuses_mismatches_conflicts_and_foreign_domains() {
     ));
 }
 
+/// A contract address and the Ed25519 key of its subject account before the
+/// cutover. The address is the one the data model derived before the cutover
+/// from the network of genesis hash `Hash::new(b"adoption re-keying contract
+/// subject")`, the Ed25519 deployer of seed `[7; 32]`, nonce 0 and the universal
+/// data space; the key is what `ContractAddress::subject_id` embedded for it
+/// (both cross-checked against the data model before the flip).
+const SUBJECT_ADDRESS: &str = "irohac1qyqqqqqqqqqqqqzdxunrxtm4v9a3nf9lfu7vy4w4y4rwlhcqard2w";
+const SUBJECT_KEY_HEX: &str = "aa04941eb843b682c7a85d20989703ab256f2d6612205f7cd9fd41dc472695c5";
+
 #[test]
 fn contract_subjects_derive_from_the_hash_to_point_key() {
-    use iroha_crypto::{Hash, HashOf, KeyPair};
+    use std::str::FromStr as _;
 
-    use crate::{block::BlockHeader, id::NetworkId, smart_contract::ContractAddress};
-
-    let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
-        Hash::new(b"adoption re-keying contract subject"),
-    ));
-    let deployer = AccountId::new(
-        KeyPair::from_seed(vec![7; 32], Algorithm::Ed25519)
-            .into_parts()
-            .0,
+    let address = ContractAddress::from_str(SUBJECT_ADDRESS).expect("a contract address");
+    assert_eq!(
+        hex::encode(predecessor_contract_subject_key(&address)),
+        SUBJECT_KEY_HEX
     );
-    let address = ContractAddress::derive(
-        &network,
-        &deployer,
-        0,
-        iroha_model_base::topology::DataSpaceId::UNIVERSAL,
-    )
-    .expect("derives");
     let predecessor = PredecessorDerivation::ContractSubject(address.clone());
     let retired = predecessor.retired_id(protocol_domains::CONTRACT_SUBJECT);
-    // TODO(account-id cutover): delete this pre-flip cross-check at the flip,
-    // when `ContractAddress::subject_id` returns the protocol ID.
     assert_eq!(
-        AccountAddress::from_account_id(&address.subject_id())
-            .and_then(|address| address.canonical_bytes())
-            .expect("encodes"),
-        retired
+        retired,
+        retired_ed25519_id(
+            &hex::decode(SUBJECT_KEY_HEX)
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes")
+        )
     );
 
     let fields = vec![address.as_str().as_bytes().to_vec()];
@@ -382,7 +380,10 @@ fn keyed_tables_are_rebuilt_in_new_id_order() {
         sorted.sort();
         sorted.into_iter().map(|(_, case)| case).collect()
     };
-    let rebuilt = rekey.rekey_account_keyed(rows.clone()).expect("maps");
+    let table = rekey
+        .account_table(rows.iter().map(|(retired, _)| retired.clone()), SORA)
+        .expect("a table");
+    let rebuilt = table.rekey_account_keyed(rows.clone(), Ok).expect("maps");
     assert_eq!(rebuilt.len(), rows.len());
     let new_order: Vec<String> = rebuilt.values().cloned().collect();
     assert_ne!(new_order, old_order, "the key order changes");
@@ -436,26 +437,261 @@ fn keyed_tables_list_every_refusal() {
         .expect("enters");
     assert_ne!(first, second);
 
+    // The account table refuses the invalid key and the collision, by old ID.
+    let ids = [
+        bytes(positive, "retired_id_hex"),
+        bytes(invalid, "input_hex"),
+        first.clone(),
+        second.clone(),
+    ];
+    let refusals = rekey.account_table(ids.clone(), SORA).expect_err("refused");
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    let (low, high) = if first < second {
+        (first.clone(), second.clone())
+    } else {
+        (second.clone(), first.clone())
+    };
+    let collision = refusals
+        .iter()
+        .position(|refusal| {
+            matches!(
+                refusal,
+                RekeyRefusal::Collision { first: a, second: b, .. } if *a == low && *b == high
+            )
+        })
+        .expect("the collision is listed");
+    let invalid_key = refusals
+        .iter()
+        .position(|refusal| {
+            matches!(refusal, RekeyRefusal::Controller { error, .. }
+                if error.code_str() == "ERR_INVALID_PUBLIC_KEY")
+        })
+        .expect("the invalid key is listed");
+    assert_eq!(
+        collision < invalid_key,
+        low < bytes(invalid, "input_hex"),
+        "{refusals:?}"
+    );
+    let mut reversed = ids;
+    reversed.reverse();
+    assert_eq!(
+        format!("{refusals:?}"),
+        format!(
+            "{:?}",
+            rekey.account_table(reversed, SORA).expect_err("refused")
+        )
+    );
+
+    // A keyed store lists a repeated key and a key outside the table.
+    let table = rekey
+        .account_table([bytes(positive, "retired_id_hex")], SORA)
+        .expect("a table");
     let rows = vec![
         (bytes(positive, "retired_id_hex"), 1),
         (bytes(positive, "retired_id_hex"), 2),
-        (bytes(invalid, "input_hex"), 3),
         (first.clone(), 4),
-        (second.clone(), 5),
     ];
-    let refusals = rekey.rekey_account_keyed(rows).expect_err("refused");
-    assert_eq!(refusals.len(), 3, "{refusals:?}");
+    let refusals = table.rekey_account_keyed(rows, Ok).expect_err("refused");
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    assert!(refusals.iter().any(|refusal| matches!(
+        refusal,
+        RekeyRefusal::DuplicateKey { retired } if *retired == bytes(positive, "retired_id_hex")
+    )));
+    assert!(refusals.iter().any(|refusal| matches!(
+        refusal,
+        RekeyRefusal::NotInAccountTable { retired } if *retired == first
+    )));
+}
+
+/// Review finding 6: two derived rows whose different predecessor fields
+/// carry the same adopted fields map two old IDs to one protocol ID. Before,
+/// each store was rebuilt through `R` alone, so asset rows with different
+/// definitions, faucet rows with different semantic hashes and rows in
+/// separate stores each succeeded. Now every public entry refuses: the
+/// account table lists the collision, and a table built without one of the
+/// two refuses every store that names it.
+#[test]
+fn colliding_derived_rows_refuse_every_public_entry() {
+    let root = vectors();
+    let positive = bytes(&list(&root, "positive")[0], "retired_id_hex");
+    let (rekey, first, second) = colliding_derived_rows();
+
+    let refusals = rekey
+        .account_table([first.clone(), second.clone(), positive.clone()], SORA)
+        .expect_err("the collision refuses the table");
     assert!(
-        matches!(&refusals[0], RekeyRefusal::DuplicateKey { retired } if *retired == bytes(positive, "retired_id_hex"))
+        matches!(refusals.as_slice(), [RekeyRefusal::Collision { .. }]),
+        "{refusals:?}"
     );
-    assert!(
-        matches!(&refusals[1], RekeyRefusal::Controller { error, .. } if error.code_str() == "ERR_INVALID_PUBLIC_KEY")
-    );
+
+    let table = rekey
+        .account_table([first.clone(), positive.clone()], SORA)
+        .expect("a table without the second");
+    // Asset rows of different definitions.
+    let assets = vec![
+        ((first.clone(), "xor#sora"), 1_u32),
+        ((second.clone(), "val#sora"), 2),
+    ];
     assert!(matches!(
-        &refusals[2],
-        RekeyRefusal::Collision { first: a, second: b, .. } if *a == first && *b == second
+        table.rekey_account_part_keyed(assets, Ok).expect_err("refused").as_slice(),
+        [RekeyRefusal::NotInAccountTable { retired }] if *retired == second
     ));
-    assert!(rekey.account_table([first, second], SORA).is_err());
+    // Separate stores.
+    assert!(table.rekey_account_keyed([(first.clone(), ())], Ok).is_ok());
+    assert!(matches!(
+        table.rekey_account_keyed([(second.clone(), ())], Ok).expect_err("refused").as_slice(),
+        [RekeyRefusal::NotInAccountTable { retired }] if *retired == second
+    ));
+    // Faucet markers with different semantic hashes: see
+    // `faucet::tests::colliding_derived_authorities_refuse_the_markers`.
+}
+
+/// Two derived rows with different predecessor fields and the same adopted
+/// fields, entered in `D`: two old IDs with one new ID.
+pub(super) fn colliding_derived_rows() -> (AdoptionRekey, Vec<u8>, Vec<u8>) {
+    let root = vectors();
+    let entry = &list(&root, "derived")[0];
+    let domain = domain_of(entry);
+    let fields = fields_of(entry);
+    let mut other_fields = fields.clone();
+    other_fields[0][0] ^= 1;
+    let mut rekey = AdoptionRekey::new();
+    let mut insert = |predecessor_fields: Vec<Vec<u8>>| {
+        rekey
+            .insert_derived(DerivedRow {
+                domain,
+                predecessor: PredecessorDerivation::NonSigningKey(predecessor_fields),
+                fields: fields.clone(),
+                stored: None,
+            })
+            .expect("enters")
+    };
+    let first = insert(fields.clone());
+    let second = insert(other_fields);
+    assert_ne!(first, second);
+    assert_eq!(rekey.rekey(&first), rekey.rekey(&second));
+    (rekey, first, second)
+}
+
+/// Review finding 6: the checkpoint reader maps every account nested in a
+/// stored value through the table; a nested account the table lacks refuses,
+/// and refusals are listed in the same order whatever the input order.
+#[test]
+fn nested_account_fields_map_through_the_table() {
+    let root = vectors();
+    let positives = list(&root, "positive");
+    let ids: Vec<Vec<u8>> = positives[..3]
+        .iter()
+        .map(|entry| bytes(entry, "retired_id_hex"))
+        .collect();
+    let outside = bytes(&positives[3], "retired_id_hex");
+    let table = AdoptionRekey::new()
+        .account_table(ids.clone(), SORA)
+        .expect("a table");
+    let map_nested = |nested: Vec<Vec<u8>>| -> Result<Vec<AccountIdBytes>, Vec<RekeyRefusal>> {
+        let mut refusals = Vec::new();
+        let mapped = nested
+            .iter()
+            .filter_map(|retired| {
+                table
+                    .new_id(retired)
+                    .map_err(|refusal| refusals.push(refusal))
+                    .ok()
+            })
+            .collect();
+        if refusals.is_empty() {
+            Ok(mapped)
+        } else {
+            Err(refusals)
+        }
+    };
+    let rows = vec![
+        (ids[0].clone(), vec![ids[1].clone(), ids[2].clone()]),
+        (ids[1].clone(), vec![]),
+    ];
+    let rebuilt = table.rekey_account_keyed(rows, map_nested).expect("maps");
+    let new = |retired: &[u8]| table.new_id(retired).expect("in the table");
+    assert_eq!(rebuilt[&new(&ids[0])], vec![new(&ids[1]), new(&ids[2])]);
+    assert!(rebuilt[&new(&ids[1])].is_empty());
+
+    let rows = vec![
+        (ids[0].clone(), vec![outside.clone()]),
+        (outside.clone(), vec![]),
+        (ids[2].clone(), vec![ids[0].clone(), outside.clone()]),
+        (ids[0].clone(), vec![]),
+    ];
+    let refusals = table
+        .rekey_account_keyed(rows.clone(), map_nested)
+        .expect_err("refused");
+    assert_eq!(refusals.len(), 3, "{refusals:?}");
+    assert!(refusals.iter().all(|refusal| matches!(
+        refusal,
+        RekeyRefusal::NotInAccountTable { retired } if *retired == outside
+    )));
+    for order in [rows.iter().rev().cloned().collect::<Vec<_>>(), {
+        let mut rotated = rows.clone();
+        rotated.rotate_left(1);
+        rotated
+    }] {
+        assert_eq!(
+            format!(
+                "{:?}",
+                table
+                    .rekey_account_keyed(order, map_nested)
+                    .expect_err("refused")
+            ),
+            format!("{refusals:?}")
+        );
+    }
+}
+
+/// Review finding 7 (section 9.3.3, I6; open item 45): an account whose policy
+/// encodes above the stored bound is not imported. The account table refuses
+/// it and lists it with its encoded length; it measures the policy before it
+/// renders the literal, so the refusal costs no quadratic conversion.
+#[test]
+fn an_oversize_policy_refuses_adoption_with_its_length() {
+    // Construct predecessor bytes directly. Section 7.1 admits fifty
+    // ML-DSA-87 members, then refuses the fifty-first at construction.
+    let algorithm = Algorithm::MlDsa87;
+    let curve = CurveId::from_algorithm(algorithm).as_u8();
+    let mut keys: Vec<_> = (1..=51)
+        .map(|seed| seeded_key(algorithm, seed).to_bytes().1.to_vec())
+        .collect();
+    keys.sort_unstable();
+    let members: Vec<_> = keys.iter().map(|key| (curve, 1, key.as_slice())).collect();
+    let fits = retired_multisig(1, 1, &members[..50]);
+    let controller = predecessor_controller(&fits).expect("largest homogeneous policy");
+    let policy = controller.multisig_policy().expect("multisig controller");
+    assert_eq!(policy.canonical_encoded_len(), 260_066);
+
+    let retired = retired_multisig(1, 1, &members);
+    let length = policy.canonical_encoded_len() + 5_201;
+    assert_eq!(
+        predecessor_controller(&retired),
+        Err(PredecessorAddressError::InvalidMultisigPolicy(
+            MultisigPolicyError::PolicyTooLarge {
+                encoded_bytes: length,
+                max_bytes: MULTISIG_POLICY_MAX_ENCODED_BYTES_V1,
+            },
+        ))
+    );
+    let root = vectors();
+    let positive = bytes(&list(&root, "positive")[0], "retired_id_hex");
+    let refusals = AdoptionRekey::new()
+        .account_table([positive.clone(), retired.clone()], SORA)
+        .expect_err("refused");
+    assert!(
+        matches!(
+            refusals.as_slice(),
+            [RekeyRefusal::OversizePolicy { retired: named, encoded_len }]
+                if *named == retired && *encoded_len == length
+        ),
+        "{refusals:?}"
+    );
+    assert!(refusals[0].to_string().contains(&length.to_string()));
+    // Every other account still maps.
+    assert!(AdoptionRekey::new().account_table([positive], SORA).is_ok());
 }
 
 #[test]
@@ -464,12 +700,15 @@ fn asset_keyed_tables_map_the_account_and_keep_the_rest() {
     let rekey = AdoptionRekey::new();
     let account = bytes(&list(&root, "positive")[0], "retired_id_hex");
     let other = bytes(&list(&root, "positive")[1], "retired_id_hex");
+    let table = rekey
+        .account_table([account.clone(), other.clone()], SORA)
+        .expect("a table");
     let rows = vec![
         ((account.clone(), "xor#sora"), 10_u32),
         ((account.clone(), "val#sora"), 20),
         ((other.clone(), "xor#sora"), 30),
     ];
-    let rebuilt = rekey.rekey_account_part_keyed(rows).expect("maps");
+    let rebuilt = table.rekey_account_part_keyed(rows, Ok).expect("maps");
     let new_account = rekey.rekey(&account).expect("maps");
     assert_eq!(rebuilt[&(new_account, "xor#sora")], 10);
     assert_eq!(rebuilt[&(new_account, "val#sora")], 20);
@@ -482,8 +721,8 @@ fn asset_keyed_tables_map_the_account_and_keep_the_rest() {
         ((account, "xor#sora"), 2),
     ];
     assert!(matches!(
-        rekey
-            .rekey_account_part_keyed(duplicate)
+        table
+            .rekey_account_part_keyed(duplicate, Ok)
             .expect_err("repeats")
             .as_slice(),
         [RekeyRefusal::DuplicateKey { .. }]
@@ -506,6 +745,7 @@ fn the_account_table_lists_literals_classes_and_derivations() {
         ]
     });
     let table = rekey.account_table(ids, SORA).expect("maps");
+    let table = table.rows();
     assert_eq!(table.len(), entries.len());
     let by_retired: BTreeMap<&[u8], &RekeyTableRow> = table
         .iter()
@@ -564,7 +804,7 @@ fn refusal_categories_use_the_vector_names() {
         assert_eq!(category.as_str(), name);
     }
     assert_eq!(
-        RetiredRefusalCategory::of(&AccountAddressError::DecodeResourceLimit),
+        RetiredRefusalCategory::of(&PredecessorAddressError::DecodeResourceLimit),
         RetiredRefusalCategory::ResourceLimit
     );
 }
@@ -650,7 +890,7 @@ fn refusals_name_their_inputs() {
     assert!(duplicate.contains("02ab"), "{duplicate}");
     let controller = RekeyRefusal::Controller {
         retired: vec![0x0a],
-        error: AccountAddressError::InvalidPublicKey,
+        error: PredecessorAddressError::InvalidPublicKey,
     }
     .to_string();
     assert!(controller.starts_with("account 0a "), "{controller}");
@@ -663,7 +903,7 @@ fn refusals_name_their_inputs() {
 /// before the flip.
 #[test]
 fn commitment_of_controller_is_the_section_3_commitment() {
-    use crate::account::commitment::{multisig_preimage, single_key_preimage};
+    use iroha_data_model::account::commitment::{multisig_preimage, single_key_preimage};
 
     let root = vectors();
     let mut printed = 0;

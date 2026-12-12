@@ -457,7 +457,14 @@ internal static class TransactionWireCodec
             layout);
 
         var payload = ReadPayload(payloadField, layout, parameterName);
-        if (payload.Authority is WireMultisigController)
+        // Section 5.3: a protocol authority is refused first (W1); a multisig authority needs a
+        // signature bundle (W2b), which is not modeled.
+        if (payload.Authority.AddressClass == AddressClass.Protocol)
+        {
+            throw new ArgumentException("A protocol account cannot be a transaction authority.", parameterName);
+        }
+
+        if (payload.Authority.AddressClass == AddressClass.MultiSig)
         {
             throw new ArgumentException(
                 "A multisig transaction authority requires a multisig signature bundle, which the managed decoder does not model.",

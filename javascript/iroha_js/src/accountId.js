@@ -1,25 +1,23 @@
 "use strict";
 
-// The JavaScript SDK's one owner of reads out of an account ID: class, curve,
-// key and multisig policy, and the account curve to `Algorithm` wire-tag
-// table every hand-written Norito `AccountId` writer uses
-// (specs/account_id_commitment.md section 6.7). The Rust native owner admits,
-// parses and renders identities; these readers work on canonical bytes it
-// already admitted and load no native code.
-//
-// TODO(account-id flip): until the flip an ID embeds its controller (header
-// 0x02 single key, 0x0A multisig). At the flip the class accessor tests header
-// 0x04 (accountIdCommitment.js), the key and policy readers are deleted, and
-// the Norito writers emit the 50 bytes as one byte-string field.
+// The JavaScript SDK's one owner of reads out of an account ID and of the
+// Norito `AccountId` value (specs/account_id_commitment.md section 6.7), plus
+// the account curve to `Algorithm` wire-tag table every hand-written Norito
+// `PublicKey` writer uses. An ID is the 50-byte commitment of section 2.3
+// (accountIdCommitment.js): a header byte, a curve byte and a 48-byte digest.
+// It carries no key or policy, so a carried key is bound by recomputing the ID
+// from it. Nothing here loads native code.
 
+import {
+  AccountIdBytes,
+  AccountIdClass as CommitmentClass,
+  AccountIdCommitmentError,
+  AccountIdCommitmentInputError,
+  algorithmOfAccountCurveId,
+} from "./accountIdCommitment.js";
 import { CurveId } from "./curveRegistry.js";
 
-export const AccountIdClass = Object.freeze({ SINGLE_KEY: 0, MULTISIG: 1 });
-
-const HEADER_CLASSES = new Map([
-  [0x02, AccountIdClass.SINGLE_KEY],
-  [0x0a, AccountIdClass.MULTISIG],
-]);
+export const AccountIdClass = Object.freeze({ SINGLE_KEY: 0, MULTISIG: 1, PROTOCOL: 2 });
 
 // Account curve identifier -> `iroha_crypto::Algorithm` wire tag, the first byte
 // of a Norito `PublicKey`. The numberings differ (spec section 3.2).
@@ -44,16 +42,14 @@ export const ACCOUNT_CURVE_WIRE_TAGS = Object.freeze(
 const CURVE_BY_WIRE_TAG = new Map([...ACCOUNT_CURVE_WIRE_TAGS].map(([curve, tag]) => [tag, curve]));
 
 /**
- * Raised when bytes are not a well-formed account ID of the current layout.
- * `reason` is "truncated", "trailing", "short-extended", "unknown-tag",
- * "key-too-long", "too-many-members" or "header", so callers can report the same
- * fault codes they always have.
+ * Raised when bytes are not exactly one account ID (section 2.3). `code` is the
+ * parser's stable `ERR_*` code.
  */
 export class AccountIdLayoutError extends Error {
-  constructor(message, reason = "header") {
+  constructor(message, code = "ERR_INVALID_LENGTH") {
     super(message);
     this.name = "AccountIdLayoutError";
-    this.reason = reason;
+    this.code = code;
   }
 }
 
@@ -67,17 +63,35 @@ export function accountCurveForWireTag(tag) {
   return CURVE_BY_WIRE_TAG.get(Number(tag));
 }
 
+function parsed(canonical) {
+  if (canonical == null || typeof canonical === "string") {
+    throw new TypeError("canonical account-ID bytes must be binary data");
+  }
+  try {
+    return AccountIdBytes.parse(Uint8Array.from(canonical));
+  } catch (error) {
+    if (error instanceof AccountIdCommitmentError) {
+      throw new AccountIdLayoutError(error.message, error.code);
+    }
+    throw error;
+  }
+}
+
 /**
- * `AccountIdClass.SINGLE_KEY` or `AccountIdClass.MULTISIG`, read from the header.
- * A single-key account is single-key whatever its curve or key width; the compact
- * and extended controller tags are a width detail, not a class.
+ * The canonical 50 ID bytes, parsed (section 2.3), as a fresh copy.
+ * @param {ArrayLike<number>} canonical
+ * @returns {Uint8Array}
+ */
+export function accountIdBytes(canonical) {
+  return parsed(canonical).bytes;
+}
+
+/**
+ * `AccountIdClass.SINGLE_KEY`, `MULTISIG` or `PROTOCOL`. The whole ID is parsed,
+ * so any malformed input is refused.
  */
 export function accountIdClass(canonical) {
-  const accountClass = canonical?.length ? HEADER_CLASSES.get(canonical[0]) : undefined;
-  if (accountClass === undefined) {
-    throw new AccountIdLayoutError("unsupported account id header");
-  }
-  return accountClass;
+  return parsed(canonical).accountClass.bits;
 }
 
 /** Whether the account is controlled by one key (Rust `AccountClass::SingleKey`). */
@@ -86,221 +100,76 @@ export function isSingleKeyAccountId(canonical) {
 }
 
 /**
- * The curve of a single-key account, read from admitted canonical ID bytes.
- * Throws `AccountIdLayoutError` for any other account.
- *
- * TODO(account-id flip): the curve is the ID's clear curve byte (byte 1).
+ * The clear curve byte of a single-key account ID. Throws `AccountIdLayoutError`
+ * for any other account.
  * @param {ArrayLike<number>} canonical
  * @returns {number}
  */
 export function singleKeyAccountCurve(canonical) {
-  if (!isSingleKeyAccountId(canonical)) {
-    throw new AccountIdLayoutError("account id is not single-key");
+  const id = parsed(canonical);
+  if (id.accountClass !== CommitmentClass.SINGLE_KEY) {
+    throw new AccountIdLayoutError("account id is not single-key", "ERR_UNEXPECTED_ACCOUNT_CLASS");
   }
-  return readAccountController(canonical).curve;
+  return id.curveId;
 }
 
 /**
  * Whether one key of `curve` controls the account: Rust
- * `AccountId::new(key) == account`, the binding step W4 and every carried key
- * check use (specs/account_id_commitment.md sections 5.3 and 6.2). Any input
- * that is not a single-key account bound to exactly these key bytes is
- * `false`; key admission is the caller's.
- *
- * TODO(account-id flip): compare with the commitment
- * `AccountIdBytes.singleKey(curve, key)`.
+ * `AccountId::new(key) == account`, the ID recomputed from the key equals the
+ * given bytes. Step W4 and every carried-key check use it
+ * (specs/account_id_commitment.md sections 5.3 and 6.2). Any input that is not
+ * exactly that ID is `false`; key admission is the caller's.
  * @param {ArrayLike<number>} canonical
  * @param {number} curve
  * @param {ArrayLike<number>} publicKey
  * @returns {boolean}
  */
 export function accountIdBindsSingleKey(canonical, curve, publicKey) {
-  let controller;
+  const algorithm = Number.isInteger(curve) ? algorithmOfAccountCurveId(curve) : undefined;
+  if (algorithm === undefined || canonical == null || typeof canonical === "string") {
+    return false;
+  }
+  let bound;
   try {
-    if (!isSingleKeyAccountId(canonical)) return false;
-    controller = readAccountController(canonical);
+    bound = AccountIdBytes.singleKey(algorithm, Uint8Array.from(publicKey)).bytes;
   } catch (error) {
-    if (error instanceof AccountIdLayoutError) return false;
+    if (error instanceof AccountIdCommitmentInputError || error instanceof TypeError) return false;
     throw error;
   }
-  const key = Uint8Array.from(publicKey);
-  return (
-    controller.curve === Number(curve) &&
-    controller.publicKey.length === key.length &&
-    controller.publicKey.every((byte, index) => byte === key[index])
-  );
+  const given = Uint8Array.from(canonical);
+  return given.length === bound.length && given.every((byte, index) => byte === bound[index]);
 }
-
-function u16(bytes, offset) {
-  return (bytes[offset] << 8) | bytes[offset + 1];
-}
-
-const PAYLOAD_FAULT = "invalid account address payload";
-const SINGLE_KEY_FAULT = "invalid single-key controller";
-const MULTISIG_FAULT = "invalid multisig account width";
 
 /**
- * Read the key or multisig policy that follows the header, in the order Rust's
- * `decode::controller` reads it: a missing byte or an unknown tag where the walk
- * meets it, and `checkCurve(curve)` as each curve byte is read, before anything
- * after that byte is checked. Bytes after the controller are not a fault here;
- * `end` is where the controller ends, so a caller can check keys and the policy
- * before trailing bytes, as Rust does.
- * Controller tag 0 is a key with a u8 length, 2 a key longer than 255 bytes with a
- * big-endian u16 length, 1 a multisig policy.
+ * The Norito `AccountId` payload in the default layout: the `Vec<u8>` of the
+ * 50 ID bytes, an 8-byte little-endian count then the bytes (section 2.3). A
+ * dense writer uses its varint count instead; the bytes are the same.
  * @param {ArrayLike<number>} canonical
- * @param {{checkCurve?: (curve: number) => void}} [options]
- * @returns {{controller: {kind: "single", curve: number, publicKey: Uint8Array}
- *   | {kind: "multisig", version: number, threshold: number,
- *      members: {curve: number, weight: number, publicKey: Uint8Array}[]}, end: number}}
- */
-export function readAccountControllerPrefix(canonical, { checkCurve } = {}) {
-  const bytes = Uint8Array.from(canonical);
-  if (bytes.length < 2) {
-    throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
-  }
-  const tag = bytes[1];
-  if (tag !== 0 && tag !== 1 && tag !== 2) {
-    throw new AccountIdLayoutError(PAYLOAD_FAULT, "unknown-tag");
-  }
-  if (tag === 1) {
-    return readMultisigController(bytes, checkCurve);
-  }
-  if (bytes.length < 3) {
-    throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
-  }
-  checkCurve?.(bytes[2]);
-  let length;
-  let cursor;
-  if (tag === 0) {
-    if (bytes.length < 4) {
-      throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
-    }
-    length = bytes[3];
-    cursor = 4;
-  } else {
-    if (bytes.length < 5) {
-      throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
-    }
-    length = u16(bytes, 3);
-    cursor = 5;
-    if (length <= 0xff) {
-      throw new AccountIdLayoutError(
-        "invalid single-key controller: short public keys must use the compact controller tag",
-        "short-extended",
-      );
-    }
-  }
-  if (bytes.length - cursor < length) {
-    throw new AccountIdLayoutError(SINGLE_KEY_FAULT, "truncated");
-  }
-  return {
-    controller: { kind: "single", curve: bytes[2], publicKey: bytes.subarray(cursor, cursor + length) },
-    end: cursor + length,
-  };
-}
-
-function readMultisigController(bytes, checkCurve) {
-  if (bytes.length < 4) {
-    throw new AccountIdLayoutError(PAYLOAD_FAULT, "truncated");
-  }
-  if (bytes.length < 7) {
-    throw new AccountIdLayoutError(MULTISIG_FAULT, "truncated");
-  }
-  const count = u16(bytes, 5);
-  let cursor = 7;
-  const members = [];
-  for (let index = 0; index < count; index += 1) {
-    if (cursor >= bytes.length) {
-      throw new AccountIdLayoutError(MULTISIG_FAULT, "truncated");
-    }
-    checkCurve?.(bytes[cursor]);
-    if (cursor + 5 > bytes.length) {
-      throw new AccountIdLayoutError(MULTISIG_FAULT, "truncated");
-    }
-    const length = u16(bytes, cursor + 3);
-    const start = cursor + 5;
-    if (start + length > bytes.length) {
-      throw new AccountIdLayoutError(MULTISIG_FAULT, "truncated");
-    }
-    members.push({
-      curve: bytes[cursor],
-      weight: u16(bytes, cursor + 1),
-      publicKey: bytes.subarray(start, start + length),
-    });
-    cursor = start + length;
-  }
-  return {
-    controller: { kind: "multisig", version: bytes[2], threshold: u16(bytes, 3), members },
-    end: cursor,
-  };
-}
-
-/**
- * Read the key or multisig policy out of admitted canonical account-ID bytes; the
- * whole input must be the controller.
- * @returns {{kind: "single", curve: number, publicKey: Uint8Array}
- *   | {kind: "multisig", version: number, threshold: number,
- *      members: {curve: number, weight: number, publicKey: Uint8Array}[]}}
- */
-export function readAccountController(canonical) {
-  const { controller, end } = readAccountControllerPrefix(canonical);
-  if (end !== canonical.length) {
-    throw new AccountIdLayoutError(
-      controller.kind === "single" ? SINGLE_KEY_FAULT : MULTISIG_FAULT,
-      "trailing",
-    );
-  }
-  return controller;
-}
-
-function pushU16(out, value) {
-  out.push((value >> 8) & 0xff, value & 0xff);
-}
-
-/**
- * Write the controller bytes that follow the header: the inverse of
- * `readAccountController`. A key longer than 255 bytes takes the extended tag 2.
- * Callers validate curves, keys, weights and thresholds; this only lays them out.
- * @param {{kind: "single", curve: number, publicKey: Uint8Array}
- *   | {kind: "multisig", version: number, threshold: number,
- *      members: {curve: number, weight: number, publicKey: Uint8Array}[]}} controller
  * @returns {Uint8Array}
  */
-export function encodeAccountController(controller) {
-  if (controller.kind === "single") {
-    const key = Uint8Array.from(controller.publicKey);
-    if (key.length > 0xffff) {
-      throw new AccountIdLayoutError("single-key controller key exceeds 65535 bytes", "key-too-long");
-    }
-    const extended = key.length > 0xff;
-    const out = [extended ? 2 : 0, controller.curve];
-    if (extended) {
-      pushU16(out, key.length);
-    } else {
-      out.push(key.length);
-    }
-    const prefix = Uint8Array.from(out);
-    const result = new Uint8Array(prefix.length + key.length);
-    result.set(prefix, 0);
-    result.set(key, prefix.length);
-    return result;
+export function encodeAccountIdNorito(canonical) {
+  const id = parsed(canonical).bytes;
+  const out = new Uint8Array(8 + id.length);
+  new DataView(out.buffer).setBigUint64(0, BigInt(id.length), true);
+  out.set(id, 8);
+  return out;
+}
+
+/**
+ * The canonical ID bytes of a default-layout Norito `AccountId`; the whole
+ * input is read. The counted bytes go to the section 2.3 parser, so any count
+ * other than 50 gets the parser's error for those bytes.
+ * @param {ArrayLike<number>} payload
+ * @returns {Uint8Array}
+ */
+export function decodeAccountIdNorito(payload) {
+  const data = Uint8Array.from(payload);
+  if (data.length < 8) {
+    throw new AccountIdLayoutError("Norito AccountId count is truncated");
   }
-  if (controller.members.length > 0xffff) {
-    throw new AccountIdLayoutError("multisig policy exceeds 65535 members", "too-many-members");
+  const count = new DataView(data.buffer).getBigUint64(0, true);
+  if (count !== BigInt(data.length - 8)) {
+    throw new AccountIdLayoutError("Norito AccountId count does not match its bytes");
   }
-  const out = [1, controller.version];
-  pushU16(out, controller.threshold);
-  pushU16(out, controller.members.length);
-  for (const member of controller.members) {
-    const key = Uint8Array.from(member.publicKey);
-    if (key.length > 0xffff) {
-      throw new AccountIdLayoutError("multisig member key exceeds 65535 bytes", "key-too-long");
-    }
-    out.push(member.curve);
-    pushU16(out, member.weight);
-    pushU16(out, key.length);
-    for (const byte of key) out.push(byte);
-  }
-  return Uint8Array.from(out);
+  return parsed(data.subarray(8)).bytes;
 }

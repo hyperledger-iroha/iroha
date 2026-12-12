@@ -215,8 +215,8 @@ public sealed class NewKaigi
 
 internal static class KaigiValidationV1
 {
-    // Preserve the complete controller, including multisig members, weights and threshold;
-    // network display prefixes are not part of the canonical account identity.
+    // The 50 ID bytes commit to the complete controller, including multisig members, weights
+    // and threshold; network display prefixes are not part of the canonical account identity.
     internal static string AccountIdentity(string account) => AccountAddress.Parse(account).CanonicalHex;
 
     internal const int MaximumProofBytes = 64 * 1024 * 1024;

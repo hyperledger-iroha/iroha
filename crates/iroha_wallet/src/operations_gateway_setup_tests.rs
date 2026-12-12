@@ -19,7 +19,10 @@ fn member(seed: u8) -> (AccountId, AccountController) {
             .public_key()
             .clone(),
     );
-    (controller.account_id(), controller)
+    (
+        controller.account_id().expect("fixture controller commits"),
+        controller,
+    )
 }
 
 fn request(config: &Config, now: u64) -> InitialGatewaySetupRequest {

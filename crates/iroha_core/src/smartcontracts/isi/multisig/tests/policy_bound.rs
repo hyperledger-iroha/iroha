@@ -150,14 +150,7 @@ fn policy_bound_keys(algorithm: Algorithm, count: usize, seed_base: u8) -> Vec<K
 
 /// R3 t1 for ML-DSA-87, the largest admitted key: grown from one member, every addition
 /// succeeds up to 50 members (260,066 bytes) and the 51st (265,267 bytes) is refused.
-///
-/// TODO(account-id cutover): un-ignore in the ID flip. Until then a multisig `AccountId`
-/// embeds its policy, and every rekey renders the old and new IDs as i105 text (the role
-/// suffix, permission JSON and the retail-fee digest) by repeated division of the whole
-/// encoding, so each addition near the bound costs minutes in a debug build. With the
-/// 50-byte ID the same run is ordinary.
 #[test]
-#[ignore = "TODO(account-id cutover): runs in the ID flip; embedded IDs near the 262,144-byte bound make each rekey render a ~260 KB ID"]
 fn add_signatory_grows_an_ml_dsa_87_policy_to_the_bound_and_refuses_the_51st_member() {
     let state = policy_bound_state(
         vec![Algorithm::Ed25519, Algorithm::MlDsa87],
@@ -173,10 +166,7 @@ fn add_signatory_grows_an_ml_dsa_87_policy_to_the_bound_and_refuses_the_51st_mem
 /// members and the next addition is refused. Growing from one member would take 3,317
 /// rekeys, each rewriting every member's index entry, so this run starts from a registered
 /// 3,300-member policy and adds the rest one at a time; registration meets the same bound.
-///
-/// TODO(account-id cutover): un-ignore in the ID flip, for the reason on the ML-DSA-87 test.
 #[test]
-#[ignore = "TODO(account-id cutover): runs in the ID flip; embedded IDs near the 262,144-byte bound make each rekey render a ~260 KB ID"]
 fn add_signatory_grows_an_ed25519_policy_to_the_bound_and_refuses_the_next_member() {
     let state = policy_bound_state(vec![Algorithm::Ed25519], "multisig-policy-bound-ed25519");
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
@@ -185,8 +175,7 @@ fn add_signatory_grows_an_ed25519_policy_to_the_bound_and_refuses_the_next_membe
     assert_eq!(grow_until_refused(&mut tx, &keys, 3_300), 3_318);
 }
 
-/// R3 at step 4, while the two tests above wait for the ID flip: the rekey writer's bound
-/// check on a small policy. A two-of-three Ed25519 account grows to five members; each
+/// A two-of-three Ed25519 account grows to five members. Each
 /// addition is checked against `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, keeps the threshold,
 /// rekeys the account and writes the new ID's record, and every earlier ID keeps its record.
 #[test]

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 mod binding_custody;
 pub use binding_custody::{
-    AllocatedAssetUidBindingV1, AssetUidBindingDecodeError, PendingAssetUidBindingDecodeV1,
+    AssetUidBindingDecodeError, PendingAssetUidBindingDecodeV1,
     decode_asset_uid_binding_with_owned_controls,
 };
 

@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Hyperledger.Iroha.Address;
+using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Numeric;
 using Hyperledger.Iroha.Transactions;
 
@@ -503,16 +504,8 @@ public sealed record class ToriiAccountFaucetPolicyV1
         FaucetAuthority = ToriiAccountFaucetMetadata.RequireCanonicalAccountId(
             faucetAuthority,
             nameof(faucetAuthority));
-        // TODO(account-id cutover, flip): an account id no longer carries a key; the Ed25519
-        // requirement moves to the bound key and this read of the account id is deleted.
-        var authority = AccountAddress.Parse(FaucetAuthority);
-        if (authority.AddressClass != AddressClass.SingleKey
-            || authority.CurveIdentifier != CurveId.Ed25519)
-        {
-            throw new ArgumentException(
-                "Faucet authority must be one canonical Ed25519 account.",
-                nameof(faucetAuthority));
-        }
+        // The authority is one Ed25519 account exactly when the Ed25519 key builds it
+        // (specs/account_id_commitment.md section 5.1); no key is read out of the id.
         _ = ToriiAccountOnboardingReceiptVerifier.RequireBoundEd25519AuthorityKey(
             faucetAuthorityPublicKey,
             FaucetAuthority,
@@ -5638,10 +5631,43 @@ public sealed record class ToriiContractCallRequest
     public FeePaymentIntent FeePayment { get; init; } = null!;
 }
 
-public sealed record class ToriiFeeQuoteRequest
+/// <summary>Fee quote for a draft and the Ed25519 witness the managed signer will attach.</summary>
+public sealed class ToriiFeeQuoteRequest
 {
+    private readonly string publicKeyMultihash;
+
+    /// <summary>Bind the transaction signing key to the draft before requesting a quote.</summary>
+    public ToriiFeeQuoteRequest(UnsignedTransactionPayload payload, byte[] authorityPublicKey)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        ArgumentNullException.ThrowIfNull(authorityPublicKey);
+        if (authorityPublicKey.Length != Ed25519Signer.PublicKeyLength)
+        {
+            throw new ArgumentException("Expected a 32-byte Ed25519 public key.", nameof(authorityPublicKey));
+        }
+
+        var key = authorityPublicKey.ToArray();
+        if (!AccountIdCodec.IsSingleKey(AccountIdCodec.Parse(payload.Authority), CurveId.Ed25519, key))
+        {
+            throw new ArgumentException(
+                "The transaction signing key must match the draft authority.", nameof(authorityPublicKey));
+        }
+
+        Payload = payload;
+        publicKeyMultihash = Ed25519Signer.PublicKeyMultihashPrefix + Convert.ToHexString(key);
+    }
+
+    /// <summary>The exact unsigned payload being quoted.</summary>
     [JsonPropertyName("payload")]
-    public UnsignedTransactionPayload Payload { get; init; } = null!;
+    public UnsignedTransactionPayload Payload { get; }
+
+    /// <summary>The transaction witness in the canonical AccountController JSON form.</summary>
+    [JsonPropertyName("authority_witness")]
+    public JsonObject AuthorityWitness => new()
+    {
+        ["kind"] = "Single",
+        ["payload"] = publicKeyMultihash,
+    };
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]

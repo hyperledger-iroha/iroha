@@ -340,7 +340,7 @@ public static partial class CanonicalRequest
         }
 
         var expectedAccount = AccountAddress.FromPublicKey(publicKey);
-        if (!account!.ControllerBytes().AsSpan().SequenceEqual(expectedAccount.ControllerBytes()))
+        if (account != expectedAccount)
         {
             _ = AccountAddress.TryGetI105Discriminant(accountId, out var discriminant);
             var expectedAccountId = expectedAccount.ToI105(discriminant);

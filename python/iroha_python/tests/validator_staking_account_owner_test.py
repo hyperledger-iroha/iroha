@@ -1,23 +1,22 @@
 """Validator-staking accounts are written, read and ordered through the account-ID owner.
 
-``validator_staking._account_encode``, ``_account_decode`` and ``_account_order`` take
-the Norito ``AccountId`` and the controller of an account from
-``iroha_torii_client._account_id`` (``specs/account_id_commitment.md`` section 6.7).
-The digests are what the staking encoder wrote over the owner corpus before it moved
-onto the owner. Native admission and I105 rendering are replaced by the canonical
-bytes themselves so the layout is observed without the native wheel.
+``validator_staking._account_encode`` and ``_account_decode`` take the Norito
+``AccountId`` from ``iroha_torii_client._account_id``: the counted 50 ID bytes
+(``specs/account_id_commitment.md`` section 2.3). ``_account_order`` is the Rust
+``AccountId`` order, the order of those bytes. I105 parsing and rendering are
+replaced by the canonical bytes themselves so the layout is observed without the
+native wheel.
 """
 
 from __future__ import annotations
 
-import hashlib
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "iroha_torii_client/tests"))
-from account_id_owner_test import CORPUS, OLD_SITE_DIGESTS  # noqa: E402
+from account_id_owner_test import CORPUS  # noqa: E402
 
 BY_LITERAL = {f"acct-{name}": data for name, data in CORPUS.items()}
 LITERAL_BY_CANONICAL = {data: literal for literal, data in BY_LITERAL.items()}
@@ -28,8 +27,6 @@ def staking(monkeypatch):
     from iroha_python import address
     from iroha_python import validator_staking as staking
 
-    monkeypatch.setattr(address, "_admit_canonical_address", lambda canonical: None)
-    monkeypatch.setattr(address, "_admit_account_public_key", lambda curve, public_key: None)
     monkeypatch.setattr(
         staking.AccountAddress,
         "from_i105",
@@ -46,9 +43,8 @@ def staking(monkeypatch):
 
 
 @pytest.mark.parametrize("literal", sorted(BY_LITERAL))
-def test_account_encoder_keeps_its_pre_owner_bytes(staking, literal):
-    encoded = staking._account_encode(literal)
-    assert hashlib.sha256(encoded).hexdigest() == OLD_SITE_DIGESTS[literal[len("acct-"):]]
+def test_account_encoder_writes_the_counted_id(staking, literal):
+    assert staking._account_encode(literal) == (50).to_bytes(8, "little") + BY_LITERAL[literal]
 
 
 @pytest.mark.parametrize("literal", sorted(BY_LITERAL))
@@ -56,22 +52,21 @@ def test_account_decoder_inverts_the_encoder(staking, literal):
     assert staking._account_decode(staking._account_encode(literal)) == literal
 
 
-def test_account_decoder_refuses_unknown_variants_and_trailing_bytes(staking):
+def test_account_decoder_refuses_other_counts_and_trailing_bytes(staking):
     encoded = staking._account_encode("acct-single-01")
     with pytest.raises(ValueError):
         staking._account_decode(encoded + b"\x00")
     with pytest.raises(ValueError):
-        staking._account_decode((2).to_bytes(4, "little") + encoded[4:])
+        staking._account_decode((49).to_bytes(8, "little") + encoded[8:-1])
+    with pytest.raises(ValueError):
+        staking._account_decode(encoded[:8] + b"\x02" + encoded[9:])
 
 
-def test_account_order_puts_single_keys_first_by_wire_tag_then_key(staking):
+def test_account_order_is_the_id_byte_order(staking):
     literals = sorted(BY_LITERAL)
     ordered = sorted(reversed(literals), key=staking._account_order)
-    singles = [literal for literal in ordered if "single" in literal]
-    assert ordered[: len(singles)] == singles
-    tags = {0x01: 0, 0x04: 1, 0x03: 2, 0x05: 3, 0x02: 4, 0x0A: 5, 0x0B: 6, 0x0C: 7,
-            0x0D: 8, 0x0E: 9, 0x0F: 10, 0x10: 11, 0x11: 12}
-    keys = [(tags[BY_LITERAL[literal][2]], BY_LITERAL[literal]) for literal in singles]
-    assert [tag for tag, _ in keys] == sorted(tag for tag, _ in keys)
-    # The two SM2 accounts are ordered by key payload; the shorter key is a prefix.
-    assert singles.index("acct-single-0f") + 1 == singles.index("acct-single-0f-long")
+    assert [BY_LITERAL[literal] for literal in ordered] == sorted(BY_LITERAL.values())
+    # Single-key IDs (0x04) sort before multisig (0x0C) and protocol (0x14) IDs.
+    assert [BY_LITERAL[literal][0] for literal in ordered] == sorted(
+        BY_LITERAL[literal][0] for literal in literals
+    )

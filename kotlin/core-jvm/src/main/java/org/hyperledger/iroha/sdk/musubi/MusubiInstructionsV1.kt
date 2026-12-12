@@ -6,6 +6,7 @@ package org.hyperledger.iroha.sdk.musubi
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.AccountIdBytes
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 import org.hyperledger.iroha.sdk.core.model.InstructionBox
 import org.hyperledger.iroha.sdk.core.model.NetworkId
@@ -835,18 +836,17 @@ object MusubiInstructionsV1 {
             }
 
             val payloads = ArrayList<ByteArray>(owners.size)
-            val orderKeys = ArrayList<MusubiAccountOrderKeyV1>(owners.size)
+            val orderKeys = ArrayList<AccountIdBytes>(owners.size)
             owners.forEachIndexed { index, owner ->
                 val canonical = requireCanonicalI105Address(
                     owner,
                     "recoverPackage.owners[$index]",
                 )
                 payloads += TransferWirePayloadEncoder.encodeAccountIdPayload(canonical)
-                orderKeys += musubiAccountOrderKeyV1(canonical)
+                orderKeys += AccountAddress.parseEncoded(canonical, null).idBytes
             }
-            require(orderKeys.zipWithNext().all { (left, right) ->
-                compareMusubiAccountOrderKeysV1(left, right) < 0
-            }) {
+            // `AccountId` order is the lexicographic order of the 50 ID bytes.
+            require(orderKeys.zipWithNext().all { (left, right) -> left < right }) {
                 "Musubi package recovery owners must be sorted and distinct in AccountId wire order"
             }
             this.owners = owners.toList()
@@ -1714,150 +1714,3 @@ private val PARLIAMENT_ACTION_DOMAIN =
 private val PROVIDER_BUNDLE_ATTESTATION_DIGEST_DOMAIN =
     "iroha.musubi.provider-bundle-attestation.digest.v1"
         .toByteArray(StandardCharsets.UTF_8)
-
-private class MusubiPublicKeyOrderKeyV1(
-    val algorithm: Int,
-    val payload: ByteArray,
-)
-
-private class MusubiMultisigMemberOrderKeyV1(
-    val publicKey: MusubiPublicKeyOrderKeyV1,
-    val weight: Int,
-    val canonicalSortKey: ByteArray,
-)
-
-private class MusubiAccountOrderKeyV1(
-    val variant: Int,
-    val publicKey: MusubiPublicKeyOrderKeyV1?,
-    val version: Int,
-    val threshold: Int,
-    val members: List<MusubiMultisigMemberOrderKeyV1>,
-)
-
-private fun musubiAccountOrderKeyV1(canonicalOwner: String): MusubiAccountOrderKeyV1 {
-    val address = AccountAddress.parseEncoded(canonicalOwner, null)
-    val single = address.singleKeyPayload()
-    if (single != null) {
-        return MusubiAccountOrderKeyV1(
-            variant = 0,
-            publicKey = MusubiPublicKeyOrderKeyV1(
-                musubiAlgorithmOrderV1(single.curveId),
-                single.publicKey,
-            ),
-            version = 0,
-            threshold = 0,
-            members = emptyList(),
-        )
-    }
-    val policy = requireNotNull(address.multisigPolicyPayload()) {
-        "Musubi package recovery owner has no canonical account controller"
-    }
-    val members = policy.members.map { member ->
-        val publicKey = MusubiPublicKeyOrderKeyV1(
-            musubiAlgorithmOrderV1(member.curveId),
-            member.publicKey,
-        )
-        MusubiMultisigMemberOrderKeyV1(
-            publicKey,
-            member.weight,
-            musubiMultisigMemberSortKeyV1(member.curveId, publicKey.payload),
-        )
-    }.sortedWith(Comparator { left, right ->
-        MusubiValidationV1.compareUnsignedBytes(
-            left.canonicalSortKey,
-            right.canonicalSortKey,
-        )
-    })
-    for (index in 1 until members.size) {
-        require(!members[index - 1].canonicalSortKey.contentEquals(members[index].canonicalSortKey)) {
-            "Musubi package recovery owner contains duplicate multisig members"
-        }
-    }
-    return MusubiAccountOrderKeyV1(
-        variant = 1,
-        publicKey = null,
-        version = policy.version,
-        threshold = policy.threshold,
-        members = members,
-    )
-}
-
-private fun musubiAlgorithmOrderV1(curveId: Int): Int = when (curveId and 0xff) {
-    0x01 -> 0
-    0x04 -> 1
-    0x03 -> 2
-    0x05 -> 3
-    0x02 -> 4
-    0x0a -> 5
-    0x0b -> 6
-    0x0c -> 7
-    0x0d -> 8
-    0x0e -> 9
-    0x0f -> 10
-    0x10 -> 11
-    0x11 -> 12
-    else -> throw IllegalArgumentException(
-        "Musubi package recovery owner uses an unsupported signing algorithm",
-    )
-}
-
-private fun musubiAlgorithmStaticNameV1(curveId: Int): String = when (curveId and 0xff) {
-    0x01 -> "ed25519"
-    0x04 -> "secp256k1"
-    0x03 -> "bls_normal"
-    0x05 -> "bls_small"
-    0x02 -> "ml-dsa"
-    0x0a -> "gost3410-2012-256-paramset-a"
-    0x0b -> "gost3410-2012-256-paramset-b"
-    0x0c -> "gost3410-2012-256-paramset-c"
-    0x0d -> "gost3410-2012-512-paramset-a"
-    0x0e -> "gost3410-2012-512-paramset-b"
-    0x0f -> "sm2"
-    0x10 -> "ml-dsa-87"
-    0x11 -> "aigis-sig2-sm3"
-    else -> throw IllegalArgumentException(
-        "Musubi package recovery owner uses an unsupported signing algorithm",
-    )
-}
-
-private fun musubiMultisigMemberSortKeyV1(curveId: Int, publicKey: ByteArray): ByteArray {
-    val algorithm = musubiAlgorithmStaticNameV1(curveId).toByteArray(StandardCharsets.UTF_8)
-    return ByteArray(algorithm.size + 1 + publicKey.size).also { key ->
-        System.arraycopy(algorithm, 0, key, 0, algorithm.size)
-        key[algorithm.size] = 0
-        System.arraycopy(publicKey, 0, key, algorithm.size + 1, publicKey.size)
-    }
-}
-
-private fun compareMusubiAccountOrderKeysV1(
-    left: MusubiAccountOrderKeyV1,
-    right: MusubiAccountOrderKeyV1,
-): Int {
-    left.variant.compareTo(right.variant).let { if (it != 0) return it }
-    if (left.variant == 0) {
-        return compareMusubiPublicKeyOrderKeysV1(
-            requireNotNull(left.publicKey),
-            requireNotNull(right.publicKey),
-        )
-    }
-    left.version.compareTo(right.version).let { if (it != 0) return it }
-    left.threshold.compareTo(right.threshold).let { if (it != 0) return it }
-    for (index in 0 until minOf(left.members.size, right.members.size)) {
-        compareMusubiPublicKeyOrderKeysV1(
-            left.members[index].publicKey,
-            right.members[index].publicKey,
-        ).let { if (it != 0) return it }
-        left.members[index].weight.compareTo(right.members[index].weight).let {
-            if (it != 0) return it
-        }
-    }
-    return left.members.size.compareTo(right.members.size)
-}
-
-private fun compareMusubiPublicKeyOrderKeysV1(
-    left: MusubiPublicKeyOrderKeyV1,
-    right: MusubiPublicKeyOrderKeyV1,
-): Int {
-    left.algorithm.compareTo(right.algorithm).let { if (it != 0) return it }
-    return MusubiValidationV1.compareUnsignedBytes(left.payload, right.payload)
-}

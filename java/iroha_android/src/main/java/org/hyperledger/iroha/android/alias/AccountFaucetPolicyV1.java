@@ -1,7 +1,6 @@
 package org.hyperledger.iroha.android.alias;
 
 import java.util.Objects;
-import org.hyperledger.iroha.android.address.AccountAddress;
 import org.hyperledger.iroha.android.address.AccountIdLiteral;
 import org.hyperledger.iroha.android.address.AssetDefinitionIdEncoder;
 import org.hyperledger.iroha.android.numeric.NumericV1;
@@ -30,13 +29,15 @@ public final class AccountFaucetPolicyV1 {
     this.faucetAuthority =
         AccountIdLiteral.requireCanonicalI105Address(faucetAuthority, "faucetAuthority");
     try {
-      if (!AccountAddress.parseEncoded(this.faucetAuthority, null)
-          .singleKeyPayloadIgnoringCurveSupport()
-          .isPresent()) {
+      // The ID names its class and holds no key; the key binding is checked below.
+      if (org.hyperledger.iroha.sdk.address.AccountAddress.parseEncoded(this.faucetAuthority, null)
+              .getIdBytes()
+              .getAccountClass()
+          != org.hyperledger.iroha.sdk.address.AccountIdClass.SINGLE_KEY) {
         throw new IllegalArgumentException(
             "faucetAuthority must be a single-signatory account");
       }
-    } catch (final AccountAddress.AccountAddressException error) {
+    } catch (final org.hyperledger.iroha.sdk.address.AccountAddressException error) {
       throw new IllegalArgumentException(
           "faucetAuthority must be a canonical single-signatory account", error);
     }

@@ -50,10 +50,13 @@ fn register_multisig(
     policy: MultisigPolicy,
 ) -> (AccountId, AccountController) {
     let controller = AccountController::multisig(policy);
-    let account = controller.account_id();
-    Register::account(NewAccount::with_revealed_controller(controller.clone()))
-        .execute(&holder(), stx)
-        .expect("register the multisig sender with its policy");
+    let account = controller.account_id().expect("fixture controller commits");
+    Register::account(
+        NewAccount::with_revealed_controller(controller.clone())
+            .expect("fixture controller commits"),
+    )
+    .execute(&holder(), stx)
+    .expect("register the multisig sender with its policy");
     assert_eq!(stx.world.account_controller(&account), Some(&controller));
     (account, controller)
 }
@@ -241,7 +244,9 @@ fn refunds_strand_retired_predecessors_refused_algorithms_protocol_accounts_and_
         (0x69, Algorithm::Ed25519),
         (0x6a, Algorithm::Secp256k1),
     ]));
-    let refused = refused_controller.account_id();
+    let refused = refused_controller
+        .account_id()
+        .expect("fixture controller commits");
     stx.world
         .account_controllers
         .insert(refused.clone(), refused_controller);

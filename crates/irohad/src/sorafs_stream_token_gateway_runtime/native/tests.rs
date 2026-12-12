@@ -78,7 +78,10 @@ fn account(seed: u8) -> AccountId {
 /// A gateway policy map entry: the account of `seed` with its single-key controller.
 fn member(seed: u8) -> (AccountId, AccountController) {
     let controller = AccountController::single(key(seed).public_key().clone());
-    (controller.account_id(), controller)
+    (
+        controller.account_id().expect("fixture controller commits"),
+        controller,
+    )
 }
 fn now_ms() -> u64 {
     SystemTime::now()

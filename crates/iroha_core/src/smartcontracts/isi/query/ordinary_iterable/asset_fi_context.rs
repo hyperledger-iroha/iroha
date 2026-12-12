@@ -257,23 +257,12 @@ pub(super) fn collect(
                 world,
                 address,
                 u64::try_from(state.height()).map_err(|_| Error::CapacityLimit)?,
-                |bytes| {
-                    execution_stats.record_preflighted_item(
-                        u64::try_from(bytes).map_err(|_| Error::CapacityLimit)?,
-                        Some(limits.execution_budget()),
-                    )
-                },
             ) {
                 Ok(value) => value,
-                Err(code::ContractObservationAttemptError::Admission(error)) => {
-                    return Err(error.into());
+                Err(ExecutionAttemptError::Deferred(original)) => {
+                    return Err(ExecutionAttemptError::Deferred(original));
                 }
-                Err(code::ContractObservationAttemptError::Native(
-                    ExecutionAttemptError::Deferred(original),
-                )) => return Err(ExecutionAttemptError::Deferred(original)),
-                Err(code::ContractObservationAttemptError::Native(
-                    ExecutionAttemptError::Rejected(_),
-                )) => None,
+                Err(ExecutionAttemptError::Rejected(_)) => None,
             };
             subject
                 .map(|subject| {

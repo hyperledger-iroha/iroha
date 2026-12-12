@@ -13235,12 +13235,52 @@
       "FeeQuoteRequest": {
         "additionalProperties": false,
         "properties": {
+          "authority_witness": {
+            "description": "The controller witness that the signer will attach to this payload. It must bind the authority even when a separate key authenticates the HTTP request.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "Single",
+                    "type": "string"
+                  },
+                  "payload": {
+                    "$ref": "#/components/schemas/NativePublicKeyV1"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "payload"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "Multisig",
+                    "type": "string"
+                  },
+                  "payload": {
+                    "$ref": "#/components/schemas/MultisigPolicy"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "payload"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "payload": {
             "$ref": "#/components/schemas/TransactionPayload"
           }
         },
         "required": [
-          "payload"
+          "payload",
+          "authority_witness"
         ],
         "type": "object"
       },
@@ -82900,7 +82940,7 @@
     },
     "/v1/fees/quote": {
       "post": {
-        "description": "Evaluates the exact unsigned TransactionPayload at a committed ledger observation. Empty or stale charge limits are replaced by Core's deterministic fixed-point limits; payer selection, sponsor program, revision, and gas bound are preserved. The returned intent must be inserted into the otherwise unchanged payload before signing.",
+        "description": "Evaluates an unsigned TransactionPayload and its authority_witness at a committed ledger observation. Per-byte charges include the payload frame and the bare Norito witness. Empty or stale charge limits are replaced by Core's deterministic fixed-point limits; payer selection, sponsor program, revision, and gas bound are preserved. The returned intent must be inserted into the otherwise unchanged payload before signing.",
         "operationId": "quoteFees",
         "parameters": [
           {

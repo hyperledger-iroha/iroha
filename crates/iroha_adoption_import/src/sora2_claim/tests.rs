@@ -1,18 +1,14 @@
 //! SORA 2 claim mapping against the re-keying vectors (section 9.3.5).
 
+use iroha_data_model::account::AccountController;
 use iroha_primitives::numeric::Numeric;
 use norito::json::Value;
 
 use super::*;
-use crate::account::{
-    AccountController,
-    adoption_rekey::{
-        DerivedRow, PredecessorDerivation, commitment_of_controller, retired_controller,
-        retired_literal,
-        tests::{
-            SORA, bytes, domain_of, fields_of, list, nested, rekey_with_derived, text, vectors,
-        },
-    },
+use crate::{
+    DerivedRow, PredecessorDerivation, commitment_of_controller, retired_controller,
+    retired_literal,
+    tests::{SORA, bytes, domain_of, fields_of, list, nested, rekey_with_derived, text, vectors},
 };
 
 /// The `test` chain's discriminant.
@@ -188,7 +184,11 @@ fn version_1_recipients_map_to_the_ids_the_import_gives_their_accounts() {
             Some(retired.as_slice()),
             "{case}"
         );
-        let row = table.iter().find(|row| row.retired == retired).expect(case);
+        let row = table
+            .rows()
+            .iter()
+            .find(|row| row.retired == retired)
+            .expect(case);
         assert_eq!(resolved.recipient.id(), row.new_id, "{case}");
         assert_eq!(
             resolved.recipient.id().to_i105(SORA),
@@ -1369,7 +1369,7 @@ fn surrounding_whitespace_is_read_with_both_trim_sets() {
         for padded in [format!("{c}{literal}"), format!("{literal}{c}")] {
             match resolve_recipient(ClaimRemarkVersion::V1, &padded, &rekey) {
                 Err(RecipientReview::RetiredLiteral(error)) => {
-                    assert!(!error.is_decode_resource_limit(), "U+{:04X}", u32::from(c));
+                    assert!(!error.is_resource_limit(), "U+{:04X}", u32::from(c));
                 }
                 other => panic!("U+{:04X}: {other:?}", u32::from(c)),
             }
@@ -1447,7 +1447,7 @@ const HALF_WIDTH_KANA_NFKC: [(char, char); 45] = [
 fn recipients_and_hashes_are_never_normalized_or_folded() {
     let root = vectors();
     let rekey = rekey_with_derived(&root);
-    let symbols: Vec<char> = crate::account::address::I105_SYMBOLS
+    let symbols: Vec<char> = iroha_data_model::account::address::I105_SYMBOLS
         .iter()
         .map(|symbol| symbol.chars().next().expect("a symbol"))
         .collect();
@@ -1601,7 +1601,7 @@ fn oversized_literals_are_resource_refusals() {
         matches!(
             resolve_recipient(ClaimRemarkVersion::V1, literal, &rekey),
             Err(RecipientReview::RetiredLiteral(error))
-                if error.is_decode_resource_limit()
+                if error.is_resource_limit()
                     && RetiredRefusalCategory::of(&error) == RetiredRefusalCategory::ResourceLimit
         )
     };
@@ -1615,7 +1615,7 @@ fn oversized_literals_are_resource_refusals() {
             matches!(
                 resolve_recipient(ClaimRemarkVersion::V1, &at_bound, &rekey),
                 Err(RecipientReview::RetiredLiteral(
-                    AccountAddressError::InvalidI105Char('0')
+                    PredecessorAddressError::InvalidI105Char('0')
                 ))
             ),
             "{sentinel}"
@@ -1699,64 +1699,48 @@ fn a_transaction_without_a_burn_is_refused() {
 #[test]
 fn a_version_1_policy_over_the_stored_policy_bound_is_reviewed() {
     use super::remark_v1::MAX_PAYLOAD_SYMBOLS;
-    use crate::account::{
-        MultisigMember, MultisigPolicy, adoption_rekey::tests::retired_multisig, curve::CurveId,
+    use iroha_data_model::account::{
+        MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigPolicyError, curve::CurveId,
     };
 
-    // TODO: use `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` once series step 4
-    // defines it (section 7.1).
-    const STORED_POLICY_BOUND: usize = 262_144;
-    let key = |index: usize| {
-        // Ed25519 refuses an all-zero seed, so the tail is never zero.
-        let mut seed = [1_u8; 32];
-        seed[..8].copy_from_slice(&(index as u64).to_be_bytes());
-        iroha_crypto::KeyPair::from_seed(seed.to_vec(), iroha_crypto::Algorithm::Ed25519)
-            .public_key()
-            .clone()
+    use crate::{
+        predecessor::{PredecessorAddressError, predecessor_i105},
+        tests::retired_multisig,
     };
-    let encoded = |policy: &MultisigPolicy| norito::codec::Encode::encode(policy).len();
-    // Add members until the policy encodes above the bound (the size per
-    // member is not constant, so it is not extrapolated).
-    let mut members = Vec::new();
-    let policy = loop {
-        let start = members.len();
-        members.extend(
-            (start..start + 256).map(|index| MultisigMember::new(key(index), 1).expect("a member")),
-        );
-        let policy = MultisigPolicy::new(1, members.clone()).expect("a policy");
-        if encoded(&policy) > STORED_POLICY_BOUND {
-            break policy;
-        }
-    };
-    let count = members.len();
-    let length = encoded(&policy);
-    assert!(
-        length > STORED_POLICY_BOUND,
-        "{count} members encode to {length} bytes"
-    );
 
-    let members: Vec<(u8, u16, Vec<u8>)> = policy
-        .members()
-        .iter()
-        .map(|member| {
-            let (algorithm, key) = member.public_key().to_bytes();
-            (
-                CurveId::from_algorithm(algorithm).as_u8(),
-                member.weight(),
-                key.to_vec(),
-            )
+    // The current policy constructor and retired_literal both enforce the
+    // stored bound. Build the original bytes directly, in canonical key order.
+    // Ed25519 admits 3,318 equal-size members under that bound.
+    let count = 3_319_usize;
+    let mut keys: Vec<_> = (0..count)
+        .map(|index| {
+            let mut seed = [1_u8; 32];
+            seed[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            iroha_crypto::KeyPair::from_seed(seed.to_vec(), iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .to_bytes()
+                .1
+                .to_vec()
         })
         .collect();
-    let borrowed: Vec<(u8, u16, &[u8])> = members
-        .iter()
-        .map(|(curve, weight, key)| (*curve, *weight, key.as_slice()))
-        .collect();
-    let retired = retired_multisig(1, 1, &borrowed);
-    assert_eq!(
-        retired_controller(&retired).expect("a valid retired ID"),
-        AccountController::Multisig(policy)
-    );
-    let literal = retired_literal(&retired, SORA).expect("encodes");
+    keys.sort_unstable();
+    let curve = CurveId::from_algorithm(iroha_crypto::Algorithm::Ed25519).as_u8();
+    let members: Vec<_> = keys.iter().map(|key| (curve, 1, key.as_slice())).collect();
+    let fits = retired_multisig(1, 1, &members[..count - 1]);
+    let accepted = retired_controller(&fits).expect("largest Ed25519 policy");
+    let policy = accepted.multisig_policy().expect("multisig");
+    assert!(policy.canonical_encoded_len() <= MULTISIG_POLICY_MAX_ENCODED_BYTES_V1);
+    let retired = retired_multisig(1, 1, &members);
+    assert!(matches!(
+        retired_controller(&retired),
+        Err(PredecessorAddressError::InvalidMultisigPolicy(
+            MultisigPolicyError::PolicyTooLarge {
+                encoded_bytes,
+                max_bytes: MULTISIG_POLICY_MAX_ENCODED_BYTES_V1,
+            }
+        )) if encoded_bytes > MULTISIG_POLICY_MAX_ENCODED_BYTES_V1
+    ));
+    let literal = predecessor_i105(&retired, SORA);
     assert!(literal.chars().count() > 2 * MAX_PAYLOAD_SYMBOLS);
 
     let rekey = AdoptionRekey::new();
@@ -2100,7 +2084,7 @@ fn numeric_sentinel_payloads_over_the_bound_are_resource_refusals() {
     assert!(matches!(
         resolve(&format!("n1{}", "!".repeat(MAX_PAYLOAD_SYMBOLS))),
         Err(RecipientReview::RetiredLiteral(
-            AccountAddressError::InvalidI105Char('!')
+            PredecessorAddressError::InvalidI105Char('!')
         ))
     ));
     // `n0` and `n01` are no sentinels (0 is `dev`; a leading zero), so only
@@ -2874,7 +2858,7 @@ fn version_1_length_is_checked_before_whitespace() {
         assert!(
             matches!(
                 resolve_recipient(ClaimRemarkVersion::V1, &literal, &rekey),
-                Err(RecipientReview::RetiredLiteral(error)) if error.is_decode_resource_limit()
+                Err(RecipientReview::RetiredLiteral(error)) if error.is_resource_limit()
             ),
             "{}",
             literal.len()

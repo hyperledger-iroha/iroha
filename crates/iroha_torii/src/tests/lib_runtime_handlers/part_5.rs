@@ -1252,7 +1252,17 @@ async fn trusted_internal_account_handler_emits_exact_json_and_norito_projection
         .with_metadata(metadata.clone())
         .with_uaid(Some(uaid))
         .build(&authority);
-    let app = native_ingress_app_with_world_for_test(World::with([domain], [account], []));
+    let controller = iroha_data_model::account::AccountController::single(
+        checked_torii_test_ed25519_keypair(
+            0x2b,
+            "derive trusted internal account projection fixture key",
+        )
+        .public_key()
+        .clone(),
+    );
+    let mut world = World::with([domain], [account], []);
+    world.record_account_controllers_for_tests([controller.clone()]);
+    let app = native_ingress_app_with_world_for_test(world);
     let json_response = super::handler_internal_account_get(
         State(app.clone()),
         HeaderMap::new(),
@@ -1273,12 +1283,12 @@ async fn trusted_internal_account_handler_emits_exact_json_and_norito_projection
         BTreeSet::from(["controller", "id", "metadata", "opaque_ids", "uaid"]),
         "the trusted projection must not expose account aliases or the legacy label field",
     );
-    // Genesis committed the account's controller record, and it fits (section 7.1).
+    // The account's controller record is committed, and it fits (section 7.1).
     assert_eq!(
         object.get("controller"),
         Some(&norito::json!({
             "status": "recorded",
-            "record": (norito::json::to_value(authority.controller()).expect("record JSON")),
+            "record": (norito::json::to_value(&controller).expect("record JSON")),
         }))
     );
     let decoded_json: super::InternalAccountReadResponse =
@@ -1289,7 +1299,7 @@ async fn trusted_internal_account_handler_emits_exact_json_and_norito_projection
     assert!(decoded_json.opaque_ids.is_empty());
     assert_eq!(
         decoded_json.controller,
-        iroha_torii_shared::AccountControllerRead::Recorded(authority.controller().clone())
+        iroha_torii_shared::AccountControllerRead::Recorded(controller.clone())
     );
     let norito_response = super::handler_internal_account_get(
         State(app),
@@ -2512,6 +2522,8 @@ fn native_ingress_with_registered_route_peers_and_chain_for_test(
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(genesis_key.public_key())
+                .expect("signer witness"),
             1_002,
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original native quote time"),
@@ -2626,6 +2638,10 @@ fn advance_registered_route_fixture_for_test(
                 view.pipeline(),
                 &view.zk().gas,
                 draft.payload(),
+                &iroha_data_model::account::AuthorityWitness::try_from_key(
+                    genesis_key.public_key(),
+                )
+                .expect("signer witness"),
                 created_ms,
                 iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original native quote time"),
@@ -2766,6 +2782,8 @@ fn executed_history_test_fixture(
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+                .expect("signer witness"),
             creation_time,
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original native quote time"),

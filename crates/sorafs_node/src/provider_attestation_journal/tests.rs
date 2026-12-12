@@ -2754,14 +2754,16 @@ async fn signer_validation_rechecks_eligibility_after_approval() {
         )
         .expect("fixture policy"),
     )
-    .account_id();
+    .account_id()
+    .expect("fixture controller commits");
     let other_key_account = iroha_data_model::account::AccountController::single(
         KeyPair::try_from_seed(vec![0x75; 32], Algorithm::Ed25519)
             .expect("substitute key")
             .public_key()
             .clone(),
     )
-    .account_id();
+    .account_id()
+    .expect("fixture controller commits");
     for substitute in [same_key_other_controller, other_key_account] {
         assert_ne!(&substitute, &signer.owner);
         let mut substituted_authority = FakeApprovalSigner::new(&fixture);

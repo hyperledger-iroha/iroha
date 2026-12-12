@@ -4100,52 +4100,14 @@ public final class MusubiModelsV1 {
     final AccountAddress leftAddress;
     final AccountAddress rightAddress;
     try {
-      leftAddress = AccountAddress.parseEncodedIgnoringCurveSupport(left, null);
-      rightAddress = AccountAddress.parseEncodedIgnoringCurveSupport(right, null);
+      leftAddress = AccountAddress.parseEncoded(left, null);
+      rightAddress = AccountAddress.parseEncoded(right, null);
     } catch (final AccountAddress.AccountAddressException error) {
       throw new IllegalArgumentException("maintainer account must be canonical I105", error);
     }
 
-    try {
-      final Optional<AccountAddress.SingleKeyPayload> leftSingle =
-          leftAddress.singleKeyPayloadIgnoringCurveSupport();
-      final Optional<AccountAddress.SingleKeyPayload> rightSingle =
-          rightAddress.singleKeyPayloadIgnoringCurveSupport();
-      if (leftSingle.isPresent() || rightSingle.isPresent()) {
-        if (!leftSingle.isPresent()) return 1;
-        if (!rightSingle.isPresent()) return -1;
-        return compareUnsignedBytes(
-            PublicKeyCodec.compactPublicKeyPayload(
-                leftSingle.get().curveId(), leftSingle.get().publicKey()),
-            PublicKeyCodec.compactPublicKeyPayload(
-                rightSingle.get().curveId(), rightSingle.get().publicKey()));
-      }
-
-      final AccountAddress.MultisigPolicyPayload leftPolicy =
-          leftAddress.multisigPolicyPayloadIgnoringCurveSupport().get();
-      final AccountAddress.MultisigPolicyPayload rightPolicy =
-          rightAddress.multisigPolicyPayloadIgnoringCurveSupport().get();
-      int comparison = Integer.compare(leftPolicy.version(), rightPolicy.version());
-      if (comparison != 0) return comparison;
-      comparison = Integer.compare(leftPolicy.threshold(), rightPolicy.threshold());
-      if (comparison != 0) return comparison;
-      final int common = Math.min(leftPolicy.members().size(), rightPolicy.members().size());
-      for (int index = 0; index < common; index++) {
-        final AccountAddress.MultisigMemberPayload leftMember = leftPolicy.members().get(index);
-        final AccountAddress.MultisigMemberPayload rightMember = rightPolicy.members().get(index);
-        comparison = compareUnsignedBytes(
-            PublicKeyCodec.compactPublicKeyPayload(
-                leftMember.curveId(), leftMember.publicKey()),
-            PublicKeyCodec.compactPublicKeyPayload(
-                rightMember.curveId(), rightMember.publicKey()));
-        if (comparison != 0) return comparison;
-        comparison = Integer.compare(leftMember.weight(), rightMember.weight());
-        if (comparison != 0) return comparison;
-      }
-      return Integer.compare(leftPolicy.members().size(), rightPolicy.members().size());
-    } catch (final AccountAddress.AccountAddressException error) {
-      throw new IllegalArgumentException("maintainer account must be canonical I105", error);
-    }
+    // Rust AccountId order: the 50 ID bytes, unsigned lexicographic.
+    return compareUnsignedBytes(leftAddress.canonicalBytes(), rightAddress.canonicalBytes());
   }
 
   static int compareAliasHistoryEntries(

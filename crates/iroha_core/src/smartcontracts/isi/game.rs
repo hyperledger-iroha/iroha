@@ -1,7 +1,7 @@
 //! Native, permissionless session lifecycle with wallet-bound funding and proof-only payouts.
 use super::{Error, Execute};
 use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
-use iroha_crypto::{Algorithm, Hash, Signature, derive_non_signing_ed25519_public_key};
+use iroha_crypto::{Algorithm, Hash, Signature};
 use iroha_data_model::{
     IntoKeyValue, NetworkId,
     account::{Account, AccountId},
@@ -53,14 +53,14 @@ pub fn game_custody_account_v1(
     session: &Hash,
     asset: &AssetDefinitionId,
 ) -> AccountId {
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        b"iroha:game:custody:v1",
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::GAME_CUSTODY,
         &[
             network.as_bytes(),
             session.as_ref(),
             asset.to_string().as_bytes(),
         ],
-    ))
+    )
 }
 /// Check one exact custody key or funded-wallet reference count.
 pub(crate) fn retained_game_account(world: &impl WorldReadOnly, account: &AccountId) -> bool {

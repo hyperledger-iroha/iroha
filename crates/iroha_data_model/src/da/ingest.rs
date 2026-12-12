@@ -2048,14 +2048,7 @@ mod pin_scope_tests {
             crate::account::protocol_domains::ESCROW_CUSTODY,
             &[b"da pin scope"],
         );
-        // TODO(account-id cutover): until `class` reads the header byte, a
-        // protocol ID is the single-key ID of a non-signing key, which no key
-        // binds; from the cutover it is refused as a protocol owner.
-        let expected = if protocol.class() == AccountClass::Protocol {
-            "a protocol account owner cannot sign a DA authorization"
-        } else {
-            "DA authorization signer key does not bind the single-key owner"
-        };
+        let expected = "a protocol account owner cannot sign a DA authorization";
         assert_eq!(
             refused(DaPinScopeAuthorizationV1::try_sign(
                 scope_owned_by(protocol),

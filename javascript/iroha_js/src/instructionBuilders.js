@@ -4030,14 +4030,25 @@ export function buildMultisigExecuteTriggerNorito(options, networkPrefix) {
 
 /**
  * Build a multisig registration instruction payload. `accountId` must be the
- * account the spec's policy commits to: since series step 4 the executor
- * refuses any other (specs/account_id_commitment.md section 7.3).
+ * account the spec's policy commits to (`spec.accountAddress()`); any other is
+ * refused here, as the executor refuses it (specs/account_id_commitment.md
+ * section 7.3).
  * @param {{ accountId: string, spec: MultisigSpec | object }} options
  * @returns {{Custom: {payload: {Register: {account: string, spec: object, uaid: null}}}}}
  */
 export function buildRegisterMultisigInstruction({ accountId, spec }) {
   const controller = normalizeAccountId(accountId, TEXT_ACCOUNT_ID);
-  const normalizedSpec = normalizeMultisigSpecPayload(spec, "spec");
+  const multisigSpec = normalizeMultisigSpec(spec, "spec");
+  const given = AccountAddress.parseEncoded(controller).address.canonicalBytes();
+  const committed = multisigSpec.accountAddress().canonicalBytes();
+  if (!Buffer.from(given).equals(Buffer.from(committed))) {
+    fail(
+      V_CODE_INVALID_ACCOUNT_ID,
+      `${TEXT_ACCOUNT_ID} is not the account the spec's policy commits to`,
+      TEXT_ACCOUNT_ID,
+    );
+  }
+  const normalizedSpec = multisigSpec.toPayload();
   return {
     Custom: {
       payload: {

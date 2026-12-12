@@ -258,11 +258,11 @@ public final class CanonicalRequestSignerTests {
 
   private static void canonicalHeadersUseAsciiHexForI105AndPreserveAlias() throws Exception {
     final String i105 =
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     final String canonicalHex =
-        "0x02000120ce7fa46c9dce7ea4b125e2e36bdb63ea33073e7590ac92816ae1e861b7048b03";
+        "0x0401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c3745";
     assert canonicalHex.equals(
-            AccountAddress.parseEncodedIgnoringCurveSupport(i105, null).canonicalHex())
+            AccountAddress.parseEncoded(i105, null).canonicalHex())
         : "shared I105 fixture must decode to the cross-SDK canonical bytes";
     final URI uri = new URI("https://torii.example/v1/accounts");
     final long timestampMs = 1_717_171_717_006L;

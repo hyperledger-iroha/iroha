@@ -140,7 +140,7 @@ class ExplicitChainContextJavaConsumerTest {
   public void transactionCodecPreservesExactTairaSponsorAcrossControllerOnlyWireIdentity()
       throws Exception {
     final String selector =
-        "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A/cbsi_web";
+        "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/cbsi_web";
     final FeeSponsorProgramId program = FeeSponsorProgramId.parse(selector);
     final FeePaymentIntent expectedFeePayment =
         FeePaymentIntent.sponsor(program, 1L, Collections.emptyList(), 9L);

@@ -1037,25 +1037,28 @@ mod tests {
         attestation.validate().expect("provider attestation");
         attestation
     }
-    fn oversized_account() -> AccountId {
+    /// A multisig account of 256 members: its ID is 50 bytes whatever its
+    /// controller size, so it stays within the Musubi account bound.
+    fn many_member_account() -> AccountId {
         let members = (0_u16..256)
             .map(|index| {
                 let mut seed = [0xB5; 32];
                 seed[..2].copy_from_slice(&index.to_le_bytes());
                 let keypair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Ed25519)
-                    .expect("oversized account keypair");
+                    .expect("many-member account keypair");
                 MultisigMember::new(keypair.public_key().clone(), 1)
-                    .expect("oversized account member")
+                    .expect("many-member account member")
             })
             .collect();
         let account = AccountId::new_multisig(
-            MultisigPolicy::new(1, members).expect("oversized account controller"),
+            MultisigPolicy::new(1, members).expect("many-member account controller"),
         );
+        assert_eq!(norito::codec::Encode::encode(&account).len(), 58);
         assert!(
             norito::to_bytes(&account)
                 .expect("account canonical encoding")
                 .len()
-                > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1
+                <= MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1
         );
         account
     }
@@ -1123,8 +1126,11 @@ mod tests {
         assert!(invalid_registration.validate().is_err());
     }
     #[test]
-    fn account_bearing_governance_instructions_enforce_the_shared_bound() {
-        let account = oversized_account();
+    fn account_bearing_governance_instructions_admit_every_fixed_size_account() {
+        // TODO(account-id cutover): the bound is vacuous for 50-byte IDs
+        // (`flip-open-points.md` item 12); drop it in step 3b's Musubi rework.
+        let account = many_member_account();
+        assert!(crate::musubi::validate_musubi_account_id_v1(&account).is_ok());
         let package = package();
         let invitation = InviteMusubiPackageMaintainerV1 {
             package: package.clone(),
@@ -1145,9 +1151,13 @@ mod tests {
             account,
             expected_governance_revision: 1,
         };
-        assert!(invitation.validate().is_err());
-        assert!(role.validate().is_err());
-        assert!(removal.validate().is_err());
+        invitation
+            .validate()
+            .expect("invitation of a many-member account");
+        role.validate().expect("role of a many-member account");
+        removal
+            .validate()
+            .expect("removal of a many-member account");
     }
     #[test]
     fn publish_namespace_is_explicit_in_wire_roundtrip() {

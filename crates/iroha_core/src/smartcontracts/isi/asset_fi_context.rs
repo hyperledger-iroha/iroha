@@ -371,16 +371,12 @@ fn current_snapshot_bounded(
             world,
             address,
             tx.block_height(),
-            |_| Ok::<(), core::convert::Infallible>(()),
         ) {
             Ok(subject) => subject,
-            Err(code::ContractObservationAttemptError::Native(
-                ExecutionAttemptError::Rejected(_),
-            )) => None,
-            Err(code::ContractObservationAttemptError::Native(
-                ExecutionAttemptError::Deferred(original),
-            )) => return Err(ExecutionAttemptError::Deferred(original)),
-            Err(code::ContractObservationAttemptError::Admission(never)) => match never {},
+            Err(ExecutionAttemptError::Rejected(_)) => None,
+            Err(ExecutionAttemptError::Deferred(original)) => {
+                return Err(ExecutionAttemptError::Deferred(original));
+            }
         };
         subject
             .map(|subject| {

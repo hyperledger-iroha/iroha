@@ -543,6 +543,19 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
     );
     Ok(())
 }
+/// The key of a sample validator account. An ID no longer holds its key, so
+/// the fixtures keep the sample key pairs that made `ALICE_ID` and `BOB_ID`.
+fn sample_validator_key(account: &AccountId) -> iroha_crypto::PublicKey {
+    [
+        &*iroha_test_samples::ALICE_KEYPAIR,
+        &*iroha_test_samples::BOB_KEYPAIR,
+    ]
+    .into_iter()
+    .map(iroha_crypto::KeyPair::public_key)
+    .find(|key| AccountId::new((*key).clone()) == *account)
+    .expect("a sample validator account")
+    .clone()
+}
 fn insert_active_public_lane_validator(
     state_transaction: &mut StateTransaction<'_, '_>,
     validator: AccountId,
@@ -554,7 +567,7 @@ fn insert_active_public_lane_validator(
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(sample_validator_key(&validator)),
             stake_account: validator.clone(),
             total_stake: bonded.clone(),
             self_stake: bonded.clone(),
@@ -622,7 +635,7 @@ fn insert_active_public_lane_validator_on_lane(
         PublicLaneValidatorRecord {
             lane_id,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(sample_validator_key(&validator)),
             stake_account: validator.clone(),
             total_stake: bonded.clone(),
             self_stake: bonded.clone(),
@@ -820,7 +833,7 @@ fn sample_inrou_replica_runtime_state_for(
     replica_slot: u16,
     validator_account_id: AccountId,
 ) -> SoraInrouReplicaRuntimeStateV1 {
-    let peer_id = PeerId::from(validator_account_id.expect_single_signatory().clone()).to_string();
+    let peer_id = PeerId::from(sample_validator_key(&validator_account_id)).to_string();
     SoraInrouReplicaRuntimeStateV1 {
         schema_version: SORA_INROU_REPLICA_RUNTIME_STATE_VERSION_V1,
         service_name,

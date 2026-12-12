@@ -409,8 +409,17 @@ program = client.get_fee_sponsor_program(
     f"{sponsor_account}/wallet_payments",
     canonical_auth=auth,
 )
-quote = client.quote_fees(unsigned_payload, canonical_auth=auth)
+# The witness the signed transaction will carry; the fee basis counts its bytes.
+witness = {"kind": "Single", "payload": wallet_public_key_multihash}
+quote = client.quote_fees(unsigned_payload, canonical_auth=auth, authority_witness=witness)
 ```
+
+`authority_witness` is required: the witness the signed transaction will carry,
+in its JSON form (`{"kind": "Single", "payload": "<key multihash>"}` or
+`{"kind": "Multisig", "payload": {"version": 1, "threshold": ..., "members":
+[{"public_key": ..., "weight": ...}]}}`). The client checks the witness structure. Torii
+requires it to bind the draft authority, even when a separate off-chain key
+authenticates the request.
 
 For sponsorship, `unsigned_payload["fee_payment"]` must name the exact program
 and non-zero immutable revision. Verify that `quote["intent"]` preserves the

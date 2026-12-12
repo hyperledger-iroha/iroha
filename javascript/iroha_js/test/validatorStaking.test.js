@@ -7,6 +7,9 @@ import { AccountAddress } from "../src/address.js";
 import { computeHashLiteralCrc } from "../src/hashLiteralCrc.js";
 import { NetworkId } from "../src/networkId.js";
 
+// RFC 8032 section 7.1 test 1 (section 10 vector V1's key).
+const RFC8032_ED25519_KEY_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
 const rows = new Map(readFileSync(new URL("../../../fixtures/validator_staking/norito_v1.tsv", import.meta.url), "utf8")
   .split("\n").filter((line) => line && !line.startsWith("#")).map((line) => {
     const [name, hex] = line.split("\t"); return [name, Buffer.from(hex, "hex")];
@@ -95,8 +98,7 @@ test("staking validator geometry and epoch units are exact without certifying ob
   assert.throws(() => encode("ValidatorGeneration", { ...generation, version: 1 }), /exact native fields/);
   assert.throws(() => encode("ValidatorGeneration", { ...generation, validators: [...generation.validators].reverse() }), /strictly ordered/);
   assert.throws(() => encode("ValidatorGeneration", { ...generation, validators: Array(4).fill(generation.validators[0]) }), /strictly ordered/);
-  const controller = AccountAddress.fromI105(plan().source_asset.account).controllerInfo();
-  const nonBlsPeer = { public_key: `ed0120${Buffer.from(controller.publicKey).toString("hex").toUpperCase()}` };
+  const nonBlsPeer = { public_key: `ed0120${RFC8032_ED25519_KEY_HEX.toUpperCase()}` };
   assert.throws(() => encode("ValidatorGeneration", { ...generation, validators: [nonBlsPeer, ...generation.validators.slice(1)] }), /BLS-normal/);
   assert.throws(() => encode("AuthorityGeneration", generation), /unknown staking value type/);
   assert.throws(() => decode("ValidatorGeneration", Buffer.concat([Buffer.of(2, 1, 0), rows.get("validator_generation")])), /network|NetworkId|trailing/i);
@@ -109,11 +111,11 @@ test("staking validator geometry and epoch units are exact without certifying ob
 
 
 test("staking scoped and multisig assets preserve canonical account controllers and source ordering", () => {
-  const value = plan(), controller = AccountAddress.fromI105(value.source_asset.account).controllerInfo();
-  const multisig = new AccountAddress(
-    { version: 0, classId: 1, normVersion: 1, extFlag: false },
-    { tag: 1, version: 1, threshold: 1, members: [{ curve: controller.curve, publicKey: controller.publicKey, weight: 1 }] },
-  ).toI105();
+  const value = plan();
+  const multisig = AccountAddress.fromMultisigPolicy({
+    threshold: 1,
+    members: [{ curve: 1, publicKey: Buffer.from(RFC8032_ED25519_KEY_HEX, "hex"), weight: 1 }],
+  }).toI105();
   const exact = { ...value, source_asset: { ...value.source_asset, account: multisig } };
   assert.equal(decode("MonetaryPlan", encode("MonetaryPlan", exact)).source_asset.account, multisig);
   const scope = { kind: "dataspace", value: 18446744073709551615n };

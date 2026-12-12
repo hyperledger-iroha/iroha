@@ -60,7 +60,12 @@ fn member(seed: u8) -> (AccountId, AccountController) {
             .public_key()
             .clone(),
     );
-    (controller.account_id(), controller)
+    (
+        controller
+            .account_id()
+            .expect("a test controller has its commitment"),
+        controller,
+    )
 }
 
 struct StorageState(CertifiedTestChain);

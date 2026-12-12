@@ -120,7 +120,7 @@ public sealed class AuthorityWitnessCodecTests
     public void AWitnessBindsOnlyTheAccountItBuilds()
     {
         var key = Convert.FromHexString(Rfc8032Test1);
-        var single = new WireSingleKeyController([0, .. key]);
+        var single = AccountAddress.FromCanonicalBytes(AccountIdCommitment.SingleKeyId(CurveId.Ed25519, key));
         Assert.True(AuthorityWitnessCodec.Binds(new WireSingleKeyWitness(CurveId.Ed25519, key), single));
 
         // Another key, another curve, a multisig witness of the same key.
@@ -133,9 +133,12 @@ public sealed class AuthorityWitnessCodecTests
 
         var multisig = AccountIdCodec.FromWitness(V5Witness());
         Assert.True(AuthorityWitnessCodec.Binds(V5Witness(), multisig));
-        // The members in another order, another threshold or another weight build another account.
+        // Another threshold or another weight builds another account; the members in another
+        // order are a malformed witness (W3), refused before any commitment is computed.
         var v5 = V5Witness();
-        Assert.False(AuthorityWitnessCodec.Binds(v5 with { Members = v5.Members.Reverse().ToList() }, multisig));
+        var reordered = Assert.Throws<ArgumentException>(
+            () => AuthorityWitnessCodec.Binds(v5 with { Members = v5.Members.Reverse().ToList() }, multisig));
+        Assert.Contains("canonical order", reordered.Message, StringComparison.Ordinal);
         Assert.False(AuthorityWitnessCodec.Binds(v5 with { Threshold = 1 }, multisig));
         Assert.False(AuthorityWitnessCodec.Binds(
             v5 with { Members = [v5.Members[0] with { Weight = 2 }, v5.Members[1], v5.Members[2]] },

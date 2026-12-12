@@ -2,8 +2,9 @@
 //! section 9.3.5, plan step 1).
 //!
 //! A version 1 recipient is a retired-layout literal. This parser decodes it
-//! as `specs/account_structure.md` §2.3 defines it, exactly as the claim path
-//! reads `sora_nexus_claim_recipient` today, validates its controller and
+//! with the predecessor decoder as `specs/account_structure.md` §2.3 defines
+//! it, exactly as the claim path read `sora_nexus_claim_recipient` before the
+//! cutover, validates its controller and
 //! applies `R`, with the derived table `D` first. It is selected by the
 //! remark's explicit version, reads a SORA 2 record rather than a Minamoto
 //! address, and only [`super::resolve_recipient`] calls it (section 9.3.6).
@@ -11,39 +12,33 @@
 //! TODO: delete this module at the version 1 issuance end (section 9.3.5, plan
 //! step 6), when the frozen recipient table replaces it.
 
+use iroha_data_model::account::{AccountController, address::write_i105_sentinel};
+
 use super::{
-    super::{AdoptionRekey, decode_retired_literal, rekey_controller_id, retired_controller},
+    super::{
+        AdoptionRekey, decode_retired_literal,
+        predecessor::{
+            NAMED_CHAINS, PREDECESSOR_MAX_I105_PAYLOAD_SYMBOLS, PredecessorAddressError,
+        },
+        rekey_controller_id, retired_controller,
+    },
     CLAIM_CHAIN_DISCRIMINANT, ClaimRecipient, RecipientReview, ResolvedRecipient,
     has_surrounding_whitespace,
-};
-use crate::account::{
-    AccountAddressError, AccountController,
-    address::{
-        CHAIN_DISCRIMINANT_DEV, CHAIN_DISCRIMINANT_SORA, CHAIN_DISCRIMINANT_TEST,
-        write_i105_sentinel,
-    },
 };
 
 /// The most I105 symbols a version 1 literal's payload may have after its
 /// chain sentinel: about 53 KiB of ID bytes, a policy of twenty ML-DSA-87
-/// members. The adoption import's predecessor decoder has the same bound. A
-/// longer literal goes to review as a resource refusal before any symbol is
-/// decoded: the retired decoder's work grows with the square of a literal's
-/// length, and a remark can be as long as a SORA 2 block allows.
-pub(super) const MAX_PAYLOAD_SYMBOLS: usize = 1 << 16;
+/// members; the predecessor decoder's bound. A longer literal goes to review as
+/// a resource refusal before any symbol is decoded: the decoder's work grows
+/// with the square of a literal's length, and a remark can be as long as a
+/// SORA 2 block allows.
+pub(super) const MAX_PAYLOAD_SYMBOLS: usize = PREDECESSOR_MAX_I105_PAYLOAD_SYMBOLS;
 
 /// The longest chain sentinel: `n` and five decimal digits.
 pub(super) const LONGEST_SENTINEL_SYMBOLS: usize = 6;
 
 /// The most decimal digits of a numeric chain sentinel.
 const NUMERIC_SENTINEL_DIGITS: usize = 5;
-
-/// The chains with a named sentinel (`sora`, `test`, `dev`).
-const NAMED_CHAINS: [u16; 3] = [
-    CHAIN_DISCRIMINANT_SORA,
-    CHAIN_DISCRIMINANT_TEST,
-    CHAIN_DISCRIMINANT_DEV,
-];
 
 /// Resolve a version 1 recipient: bound the literal, its surrounding
 /// whitespace included, then refuse that whitespace, then decode it. The bound
@@ -55,7 +50,7 @@ pub(super) fn resolve(
 ) -> Result<ResolvedRecipient, RecipientReview> {
     if exceeds_payload_bound(literal) {
         return Err(RecipientReview::RetiredLiteral(
-            AccountAddressError::DecodeResourceLimit,
+            PredecessorAddressError::DecodeResourceLimit,
         ));
     }
     if has_surrounding_whitespace(literal) {

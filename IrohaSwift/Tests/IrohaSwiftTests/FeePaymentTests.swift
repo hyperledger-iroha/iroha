@@ -152,7 +152,7 @@ final class FeePaymentTests: XCTestCase {
             in: intent.canonicalNorito(),
             compact: false
         )
-        XCTAssertEqual(canonicalProgram.controller, try address.noritoAccountControllerPayload())
+        XCTAssertEqual(canonicalProgram.controller, address.noritoAccountIdPayload(layout: .fixed))
         XCTAssertEqual(canonicalProgram.name, CanonicalNorito.encodeString("cbsi_web"))
 
         let compactProgram = try sponsorProgramFields(
@@ -161,11 +161,11 @@ final class FeePaymentTests: XCTestCase {
         )
         XCTAssertEqual(
             compactProgram.controller,
-            try address.compactNoritoAccountControllerPayload()
+            address.noritoAccountIdPayload()
         )
         XCTAssertEqual(compactProgram.name, CompactNorito.encodeString("cbsi_web"))
 
-        // AccountId's Norito form is controller-only: changing only the
+        // AccountId's Norito form is the 50 ID bytes alone: changing only the
         // presentation discriminant must not alter consensus-visible bytes.
         let soraProgram = try FeeSponsorProgramId(
             sponsor: address.toI105(networkPrefix: AccountId.defaultNetworkPrefix),

@@ -20803,22 +20803,20 @@ impl World {
             .map(|domain| (domain.id().clone(), domain))
             .collect();
         let mut account_pairs = BTreeMap::<AccountId, AccountValue>::new();
-        let mut controller_pairs = BTreeMap::<AccountId, AccountController>::new();
         let mut rekey_pairs = Vec::new();
         for account in accounts {
             if let Some(record) = AccountRekeyRecord::from_account(&account) {
                 rekey_pairs.push((record.label.clone(), record));
             }
             let (account_id, account_value) = account.into_key_value();
-            // A constructor-supplied account is a genesis account (write 1 of
-            // `specs/account_id_commitment.md` section 7.1).
-            // TODO(account-id cutover): the ID no longer embeds its controller; callers
-            // supply the controllers to record next to their accounts.
-            controller_pairs.insert(account_id.clone(), account_id.controller().clone());
+            // An account ID holds no controller, so a constructor-supplied account has
+            // no controller record: a single-key account gains it from its first
+            // transaction's witness (write 3 of `specs/account_id_commitment.md`
+            // section 7.1), the configured genesis account included.
             account_pairs.insert(account_id, account_value);
         }
         let accounts = account_pairs.into_iter().collect();
-        let account_controllers = controller_pairs.into_iter().collect();
+        let account_controllers = Storage::default();
         let account_rekey_records = rekey_pairs.into_iter().collect();
         let mut definition_pairs = BTreeMap::new();
         let mut definition_alias_bindings = BTreeMap::new();
@@ -21080,6 +21078,25 @@ impl World {
             world.roles.insert(role.id.clone(), role);
         }
         world
+    }
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    /// Record the controllers of test accounts directly, without the execution
+    /// writes of `specs/account_id_commitment.md` section 7.1: each controller
+    /// is recorded for the account it commits to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a controller commits to no account (a wiped key).
+    pub fn record_account_controllers_for_tests(
+        &mut self,
+        controllers: impl IntoIterator<Item = AccountController>,
+    ) {
+        for controller in controllers {
+            let id = controller
+                .account_id()
+                .expect("test controllers commit to an account");
+            self.account_controllers.insert(id, controller);
+        }
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Grant a role to an account in test/bench setup code.

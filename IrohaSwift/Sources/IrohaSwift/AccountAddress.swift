@@ -4,32 +4,26 @@ public enum AccountAddressError: Error, Equatable {
     case unknownAlgorithm(String)
     /// Known identity whose native operation is unavailable; fields are never parsed from text.
     case unsupportedImplementation(algorithm: String, operation: String)
-    /// Local native decoder capacity refusal; this category does not transport its resource owner.
+    /// Decoder resource refusal: an I105 payload over its symbol bound, or a native capacity
+    /// refusal, which does not transport its resource owner.
     case decodeResourceLimit
-    case keyPayloadTooLong(Int)
     case invalidHeaderVersion(UInt8)
     case invalidNormVersion(UInt8)
-    case invalidI105Prefix(UInt16)
-    case invalidI105Encoding
     case invalidLength
     case checksumMismatch
+    case invalidHexAddress
     case unexpectedNetworkPrefix(expected: UInt16, found: UInt16)
     case unknownAddressClass(UInt8)
     case unexpectedExtensionFlag
-    case unknownControllerTag(UInt8)
+    /// The curve byte does not match the class: zero for a single key, non-zero otherwise.
+    case invalidCurveByte(UInt8)
     case invalidPublicKey
     case unknownCurve(UInt8)
-    case unexpectedTrailingBytes
-    case invalidI105PrefixEncoding(UInt8)
     case missingI105Sentinel
-    case invalidI105Base
-    case invalidI105Digit(Int)
     case i105TooShort
     case invalidI105Char(Character)
     case unsupportedAddressFormat
-    case multisigMemberOverflow(Int)
-    case invalidMultisigPolicy(String)
-    /// Complete account admission requires the ABI-34 Rust address codec.
+    /// Key admission requires the ABI-34 Rust owner.
     case nativeBridgeUnavailable
 
     /// Stable Norito error code (`ERR_*`) that mirrors the Rust data model.
@@ -41,54 +35,60 @@ public enum AccountAddressError: Error, Equatable {
             return "ERR_UNSUPPORTED_IMPLEMENTATION"
         case .decodeResourceLimit:
             return "ERR_DECODE_RESOURCE_LIMIT"
-        case .keyPayloadTooLong:
-            return "ERR_KEY_PAYLOAD_TOO_LONG"
         case .invalidHeaderVersion:
             return "ERR_INVALID_HEADER_VERSION"
         case .invalidNormVersion:
             return "ERR_INVALID_NORM_VERSION"
-        case .invalidI105Prefix:
-            return "ERR_INVALID_I105_PREFIX"
-        case .invalidI105Encoding:
-            return "ERR_INVALID_I105_ENCODING"
         case .invalidLength:
             return "ERR_INVALID_LENGTH"
         case .checksumMismatch:
             return "ERR_CHECKSUM_MISMATCH"
+        case .invalidHexAddress:
+            return "ERR_INVALID_HEX_ADDRESS"
         case .unexpectedNetworkPrefix:
             return "ERR_UNEXPECTED_NETWORK_PREFIX"
         case .unknownAddressClass:
             return "ERR_UNKNOWN_ADDRESS_CLASS"
         case .unexpectedExtensionFlag:
             return "ERR_UNEXPECTED_EXTENSION_FLAG"
-        case .unknownControllerTag:
-            return "ERR_UNKNOWN_CONTROLLER_TAG"
+        case .invalidCurveByte:
+            return "ERR_INVALID_CURVE_BYTE"
         case .invalidPublicKey:
             return "ERR_INVALID_PUBLIC_KEY"
         case .unknownCurve:
             return "ERR_UNKNOWN_CURVE"
-        case .unexpectedTrailingBytes:
-            return "ERR_UNEXPECTED_TRAILING_BYTES"
-        case .invalidI105PrefixEncoding:
-            return "ERR_INVALID_I105_PREFIX_ENCODING"
         case .missingI105Sentinel:
             return "ERR_MISSING_I105_SENTINEL"
-        case .invalidI105Base:
-            return "ERR_INVALID_I105_BASE"
-        case .invalidI105Digit:
-            return "ERR_INVALID_I105_DIGIT"
         case .i105TooShort:
             return "ERR_I105_TOO_SHORT"
         case .invalidI105Char:
             return "ERR_INVALID_I105_CHAR"
         case .unsupportedAddressFormat:
             return "ERR_UNSUPPORTED_ADDRESS_FORMAT"
-        case .multisigMemberOverflow:
-            return "ERR_MULTISIG_MEMBER_OVERFLOW"
-        case .invalidMultisigPolicy:
-            return "ERR_INVALID_MULTISIG_POLICY"
         case .nativeBridgeUnavailable:
             return "ERR_NATIVE_BRIDGE_UNAVAILABLE"
+        }
+    }
+
+    /// The same refusal of the section 2.3 parser or the section 2.4 decoder.
+    init(_ error: AccountIdCommitmentError) {
+        switch error {
+        case .invalidLength: self = .invalidLength
+        case .unexpectedExtensionFlag: self = .unexpectedExtensionFlag
+        case let .unknownAddressClass(value): self = .unknownAddressClass(value)
+        case let .invalidHeaderVersion(value): self = .invalidHeaderVersion(value)
+        case let .invalidNormVersion(value): self = .invalidNormVersion(value)
+        case let .invalidCurveByte(value): self = .invalidCurveByte(value)
+        case .invalidHexAddress: self = .invalidHexAddress
+        case .checksumMismatch: self = .checksumMismatch
+        case let .unexpectedNetworkPrefix(expected, found):
+            self = .unexpectedNetworkPrefix(expected: expected, found: found)
+        case .missingI105Sentinel: self = .missingI105Sentinel
+        case .i105TooShort: self = .i105TooShort
+        // The decoder reports exactly one Unicode scalar.
+        case let .invalidI105Char(symbol): self = .invalidI105Char(symbol.first ?? "\u{FFFD}")
+        case .unsupportedAddressFormat: self = .unsupportedAddressFormat
+        case .decodeResourceLimit: self = .decodeResourceLimit
         }
     }
 }
@@ -106,37 +106,41 @@ public struct AccountAddressNetworkPrefix: Equatable {
     public let profileName: String?
 }
 
-public struct AccountAddress {
-    private let header: AddressHeader
-    private let controller: ControllerPayload
-    private let rawCanonicalBytes: Data?
+/// An account ID: the 50-byte commitment of `specs/account_id_commitment.md` section 2.
+///
+/// The ID commits to its controller and holds no key or policy. A signer's key or policy comes
+/// from what the caller holds or what a signed object carries, and is checked by building its ID
+/// (`AccountIdCodec.binds`). The class and, for a single key, the curve byte are the only reads
+/// out of an ID. `AccountIdBytes` is the codec: section 2.3 parsing, the canonical hex form and
+/// section 2.4 I105 text.
+public struct AccountAddress: Hashable, Sendable {
+    /// The 50 ID bytes.
+    public let idBytes: AccountIdBytes
 
-    struct ControllerInfo {
-        let algorithm: SigningAlgorithm
-        let publicKey: Data
+    /// The account named by `idBytes`.
+    public init(idBytes: AccountIdBytes) {
+        self.idBytes = idBytes
     }
 
-    public struct MultisigPolicyInfo {
-        public struct Member {
-            public let algorithm: String
-            public let weight: UInt16
-            public let publicKeyHex: String
+    /// The class the header names.
+    public var accountClass: AccountIdClass { idBytes.accountClass }
+
+    /// The algorithm the clear curve byte of a single-key ID names; `nil` for multisig and
+    /// protocol IDs and for a curve byte no algorithm has (such an ID parses, section 2.3).
+    public var singleKeyAlgorithm: SigningAlgorithm? {
+        idBytes.singleKeyAlgorithm.flatMap { name in
+            SigningAlgorithm.allCases.first { $0.wireName == name }
         }
-
-        public let version: UInt8
-        public let threshold: UInt16
-        public let totalWeight: UInt32
-        public let members: [Member]
-        public let ctap2CborHex: String
-        public let digestBlake2b256Hex: String
     }
 
+    /// The account of one single key (`AccountId::new`). The native owner admits the key first
+    /// (`connect_norito_account_public_key_admit_v1`); an SM2 key is the 65-byte SEC1 point,
+    /// committed together with its distinguishing identifier (`distid`, default
+    /// `Sm2Keypair.defaultDistid()`).
     public static func fromAccount(publicKey: Data, algorithm: String = SigningAlgorithm.mlDsa.wireName, distid: String? = nil) throws -> AccountAddress {
-        let header = try AddressHeader.new(version: 0, classId: .singleKey, normVersion: 1)
-        let controller = try ControllerPayload.singleKey(publicKey: publicKey, algorithm: algorithm, distid: distid)
-        var canonical = Data([header.encode()])
-        try controller.encode(into: &canonical)
-        return try fromCanonicalBytes(canonical)
+        let payload = try accountKeyPayload(publicKey: publicKey, algorithm: algorithm, distid: distid)
+        try admitPublicKey(payload, algorithm: algorithm)
+        return try fromAdmittedKey(payload, algorithm: algorithm)
     }
 
     /// Admit one account controller key without building an account: the native owner checks
@@ -144,171 +148,136 @@ public struct AccountAddress {
     /// canonical payload without an algorithm tag (an SM2 payload carries its distinguishing
     /// identifier), is a valid key of that curve.
     static func admitPublicKey(_ publicKey: Data, algorithm: String) throws {
-        let curve = try CurveId.from(algorithm: algorithm)
-        try NoritoNativeBridge.shared.admitAccountPublicKey(curveId: curve.rawValue, key: publicKey)
+        guard let curve = AccountIdCommitment.curveId(forAlgorithm: algorithm) else {
+            throw AccountAddressError.unknownAlgorithm(algorithm)
+        }
+        try NoritoNativeBridge.shared.admitAccountPublicKey(curveId: curve, key: publicKey)
     }
 
-    /// Validate the complete controller with the mandatory ABI-34 Rust owner.
+    /// The account of a key payload that has already been admitted (`fromAccount`,
+    /// `MultisigPolicyBuilder`). The commitment hashes the key bytes without reading them.
+    static func fromAdmittedKey(_ payload: Data, algorithm: String) throws -> AccountAddress {
+        do {
+            return AccountAddress(idBytes: try AccountIdBytes.singleKey(algorithm: algorithm, publicKey: payload))
+        } catch AccountIdCommitmentInputError.unknownAlgorithm(let name) {
+            throw AccountAddressError.unknownAlgorithm(name)
+        } catch {
+            throw AccountAddressError.invalidPublicKey
+        }
+    }
+
+    /// The canonical key payload of `publicKey`: the key itself, or for SM2 the big-endian
+    /// identifier length, the identifier and the 65-byte point.
+    static func accountKeyPayload(publicKey: Data, algorithm: String, distid: String?) throws -> Data {
+        guard AccountIdCommitment.curveId(forAlgorithm: algorithm) != nil else {
+            throw AccountAddressError.unknownAlgorithm(algorithm)
+        }
+        guard !publicKey.isEmpty else { throw AccountAddressError.invalidPublicKey }
+        guard algorithm == SigningAlgorithm.sm2.wireName else { return Data(publicKey) }
+        guard publicKey.count == Sm2Keypair.publicKeyLength,
+              let distidBytes = (distid ?? Sm2Keypair.defaultDistid()).data(using: .utf8),
+              distidBytes.count <= Int(UInt16.max) else {
+            throw AccountAddressError.invalidPublicKey
+        }
+        var payload = Data([UInt8(distidBytes.count >> 8), UInt8(distidBytes.count & 0xFF)])
+        payload.append(distidBytes)
+        payload.append(publicKey)
+        return payload
+    }
+
+    /// Parses exactly one ID (section 2.3).
     public static func fromCanonicalBytes(_ bytes: Data) throws -> AccountAddress {
-        guard !bytes.isEmpty else { throw AccountAddressError.invalidLength }
-        guard let _ = try NoritoNativeBridge.shared.renderAccountAddress(
-            canonicalBytes: bytes, networkPrefix: AccountId.defaultNetworkPrefix
-        ) else { throw AccountAddressError.nativeBridgeUnavailable }
-        return try decodeNativeValidatedCanonicalBytes(bytes)
+        do {
+            return AccountAddress(idBytes: try AccountIdBytes.parse(Data(bytes)))
+        } catch let error as AccountIdCommitmentError {
+            throw AccountAddressError(error)
+        }
     }
 
-    private static func decodeNativeValidatedCanonicalBytes(_ bytes: Data) throws -> AccountAddress {
-        // Public callers may pass a `Data` slice whose indices do not start at zero.
-        // Rebase once before the decoder uses wire-format offsets.
-        let bytes = Data(bytes)
-        guard !bytes.isEmpty else { throw AccountAddressError.invalidLength }
-        let header = try AddressHeader.decode(bytes[0])
-        let (controller, cursor) = try ControllerPayload.decode(bytes: bytes, cursor: 1)
-        guard cursor == bytes.count else { throw AccountAddressError.unexpectedTrailingBytes }
-        let canonicalHeader = try AddressHeader.new(
-            version: 0,
-            classId: controller.addressClass,
-            normVersion: 1
-        )
-        guard header.version == canonicalHeader.version else {
-            throw AccountAddressError.invalidHeaderVersion(header.version)
-        }
-        guard header.normVersion == canonicalHeader.normVersion else {
-            throw AccountAddressError.invalidNormVersion(header.normVersion)
-        }
-        guard header.classId.rawValue == canonicalHeader.classId.rawValue else {
-            throw AccountAddressError.unsupportedAddressFormat
-        }
-        try controller.validatePublicKeys()
-        return AccountAddress(
-            header: header,
-            controller: controller,
-            rawCanonicalBytes: bytes
-        )
-    }
-
-    static func parseCanonicalI105(_ input: String, expectedPrefix: UInt16? = nil) throws -> AccountAddress {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw AccountAddressError.invalidLength }
-        guard trimmed == input else { throw AccountAddressError.unsupportedAddressFormat }
-        if trimmed.lowercased().hasPrefix("0x") {
-            throw AccountAddressError.unsupportedAddressFormat
-        }
-        guard let parsed = try NoritoNativeBridge.shared.parseAccountAddress(
-            literal: trimmed, expectedPrefix: expectedPrefix
-        ) else { throw AccountAddressError.nativeBridgeUnavailable }
-        let address = try decodeNativeValidatedCanonicalBytes(parsed.canonicalBytes)
-        try ensureCanonicalI105Literal(trimmed, canonical: parsed.canonicalBytes, address: address)
-        return address
-    }
-
+    /// Parses an I105 literal (section 2.4), which must carry the sentinel of `expectedPrefix`
+    /// when one is given. Surrounding whitespace and the hex form are refused.
     public static func fromI105(_ encoded: String, expectedPrefix: UInt16? = nil) throws -> AccountAddress {
-        return try parseCanonicalI105(encoded, expectedPrefix: expectedPrefix)
+        try decodeI105(encoded, expectedPrefix: expectedPrefix).address
     }
 
-    /// The sentinel and chain discriminant of an I105 literal. A named sentinel (`sora`, `test`,
-    /// `dev`) is read from the text and its payload checksummed. A numeric sentinel's digits can
-    /// run into the payload (`n52…` may be chain 5 with a payload that starts with `2`), so such a
-    /// literal is decoded by the Rust owner, which tries every canonical reading of one to five
-    /// digits, and its sentinel is the text before the decoded address's payload.
+    /// The sentinel and chain discriminant of an I105 literal, read by decoding it completely
+    /// (section 2.4); a numeric sentinel is resolved over its canonical readings.
     public static func inspectI105NetworkPrefix(_ encoded: String,
                                                 expectedPrefix: UInt16? = nil) throws -> AccountAddressNetworkPrefix {
-        let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw AccountAddressError.invalidLength }
-        guard trimmed == encoded else { throw AccountAddressError.unsupportedAddressFormat }
-        let discriminant = try i105Discriminant(ofLiteral: trimmed, expectedDiscriminant: expectedPrefix)
+        let discriminant = try decodeI105(encoded, expectedPrefix: expectedPrefix).discriminant
         return AccountAddressNetworkPrefix(
-            sentinel: i105Sentinel(for: discriminant),
+            sentinel: AccountIdBytes.sentinel(for: discriminant),
             chainDiscriminant: discriminant,
             profileName: i105ProfileName(for: discriminant)
         )
     }
 
     public static func parseEncoded(_ input: String, expectedPrefix: UInt16? = nil) throws -> AccountAddress {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            return try AccountAddress.fromI105(input, expectedPrefix: expectedPrefix)
+        } catch AccountAddressError.missingI105Sentinel {
+            throw AccountAddressError.unsupportedAddressFormat
+        }
+    }
+
+    private static func decodeI105(
+        _ encoded: String,
+        expectedPrefix: UInt16?
+    ) throws -> (discriminant: UInt16, address: AccountAddress) {
+        let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw AccountAddressError.invalidLength }
-        guard trimmed == input else { throw AccountAddressError.unsupportedAddressFormat }
+        guard trimmed == encoded else { throw AccountAddressError.unsupportedAddressFormat }
         if trimmed.lowercased().hasPrefix("0x") {
             throw AccountAddressError.unsupportedAddressFormat
         }
         do {
-            return try AccountAddress.fromI105(trimmed, expectedPrefix: expectedPrefix)
-        } catch AccountAddressError.missingI105Sentinel {
-            throw AccountAddressError.unsupportedAddressFormat
-        } catch {
-            throw error
+            if let expectedPrefix {
+                let id = try AccountIdBytes.fromI105(trimmed, expectedDiscriminant: expectedPrefix)
+                return (expectedPrefix, AccountAddress(idBytes: id))
+            }
+            let decoded = try AccountIdBytes.fromI105(trimmed)
+            return (decoded.discriminant, AccountAddress(idBytes: decoded.id))
+        } catch let error as AccountIdCommitmentError {
+            throw AccountAddressError(error)
         }
     }
 
+    // The ID never fails to render. TODO(account-id cutover, phase 4): drop `throws` from
+    // `canonicalBytes`, `canonicalHex`, `toI105` and `displayFormats` with their call sites.
+
+    /// The 50 ID bytes.
     public func canonicalBytes() throws -> Data {
-        if let rawCanonicalBytes {
-            return rawCanonicalBytes
-        }
-        var bytes = Data()
-        bytes.append(header.encode())
-        try controller.encode(into: &bytes)
-        return bytes
+        idBytes.bytes
     }
 
+    /// `0x` and the 100 lowercase hex digits of the ID bytes.
     public func canonicalHex() throws -> String {
-        let canonical = try canonicalBytes()
-        return "0x" + canonical.map { String(format: "%02x", $0) }.joined()
+        idBytes.canonicalHex
     }
 
     public func toI105(networkPrefix: UInt16) throws -> String {
-        let canonical = try canonicalBytes()
-        return try encodeI105String(discriminant: networkPrefix, canonical: canonical)
+        idBytes.toI105(chainDiscriminant: networkPrefix)
     }
 
     public func toI105(chainDiscriminant: UInt16) throws -> String {
-        try toI105(networkPrefix: chainDiscriminant)
+        idBytes.toI105(chainDiscriminant: chainDiscriminant)
     }
 
     /// Returns canonical I105 output plus the UX warning required by
     /// `specs/sns/address_display_guidelines.md`.
     public func displayFormats(networkPrefix: UInt16 = 753) throws -> AccountAddressDisplayFormats {
-        let canonical = try canonicalBytes()
-        return AccountAddressDisplayFormats(
-            i105: try encodeI105String(discriminant: networkPrefix, canonical: canonical),
+        AccountAddressDisplayFormats(
+            i105: idBytes.toI105(chainDiscriminant: networkPrefix),
             networkPrefix: networkPrefix,
             i105Warning: AccountAddress.i105WarningMessage
         )
     }
 
-    public func multisigPolicyInfo() throws -> MultisigPolicyInfo? {
-        guard case let .multiSig(version, threshold, members) = controller else {
-            return nil
-        }
-        let ctap2 = encodeMultisigPolicyCTAP2(version: version, threshold: threshold, members: members)
-        let digest = blake2bMac256(ctap2, personal: AccountAddress.multisigPersonalisation)
-        let infoMembers = members.map { member -> MultisigPolicyInfo.Member in
-            MultisigPolicyInfo.Member(
-                algorithm: member.curve.algorithmIdentifier,
-                weight: member.weight,
-                publicKeyHex: "0x\(member.publicKey.hexUppercased())"
-            )
-        }
-        let totalWeight = members.reduce(UInt32(0)) { partial, member in
-            partial &+ UInt32(member.weight)
-        }
-        return MultisigPolicyInfo(
-            version: version,
-            threshold: threshold,
-            totalWeight: totalWeight,
-            members: infoMembers,
-            ctap2CborHex: "0x\(ctap2.hexUppercased())",
-            digestBlake2b256Hex: "0x\(digest.hexUppercased())"
-        )
-    }
-
-    func singleControllerInfo() -> ControllerInfo? {
-        switch controller {
-        case .singleKey(let curve, let publicKey):
-            let algorithm = curve.signingAlgorithm
-            return ControllerInfo(algorithm: algorithm, publicKey: publicKey)
-        case .multiSig:
-            return nil
-        }
+    /// The Norito `AccountId` payload in `layout`: the payload of a `Vec<u8>` holding the 50 ID
+    /// bytes (section 2.3), 58 bytes in either minor-0 layout and 51 in the dense one. An
+    /// enclosing value adds its own per-value length prefix.
+    public func noritoAccountIdPayload(layout: NoritoWireLayout = .compact) -> Data {
+        NoritoLayoutCodec.encodeBytesVec(idBytes.bytes, layout: layout)
     }
 
     static let multisigPersonalisation = Data("iroha-ms-policy".utf8)
@@ -317,355 +286,29 @@ public struct AccountAddress {
         "Render and validate them with the intended chain discriminant."
 }
 
-// MARK: - Internal components
-
-private struct AddressHeader {
-    let version: UInt8
-    let classId: AddressClass
-    let normVersion: UInt8
-    let extFlag: Bool
-
-    static func new(version: UInt8, classId: AddressClass, normVersion: UInt8) throws -> AddressHeader {
-        guard version <= 0b111 else { throw AccountAddressError.invalidHeaderVersion(version) }
-        guard normVersion <= 0b11 else { throw AccountAddressError.invalidNormVersion(normVersion) }
-        return AddressHeader(version: version, classId: classId, normVersion: normVersion, extFlag: false)
-    }
-
-    func encode() -> UInt8 {
-        var byte: UInt8 = (version & 0b111) << 5
-        byte |= (classId.rawValue & 0b11) << 3
-        byte |= (normVersion & 0b11) << 1
-        byte |= extFlag ? 1 : 0
-        return byte
-    }
-
-    static func decode(_ byte: UInt8) throws -> AddressHeader {
-        let version = (byte >> 5) & 0b111
-        let classBits = (byte >> 3) & 0b11
-        let normVersion = (byte >> 1) & 0b11
-        let extFlag = (byte & 1) == 1
-        if extFlag {
-            throw AccountAddressError.unexpectedExtensionFlag
-        }
-        guard let classId = AddressClass(rawValue: classBits) else {
-            throw AccountAddressError.unknownAddressClass(classBits)
-        }
-        return try AddressHeader.new(version: version, classId: classId, normVersion: normVersion)
+private func i105ProfileName(for discriminant: UInt16) -> String? {
+    switch discriminant {
+    case 0x02F1:
+        return "minamoto"
+    case 0x0171:
+        return "taira"
+    case 0x0000:
+        return "dev"
+    default:
+        return nil
     }
 }
 
-private extension CurveId {
-    var algorithmIdentifier: String {
-        switch self {
-        case .ed25519:
-            return "ed25519"
-        case .secp256k1:
-            return "secp256k1"
-        case .mldsa:
-            return "ml-dsa"
-        case .mldsa87:
-            return "ml-dsa-87"
-        case .aigisSig2Sm3:
-            return "aigis-sig2-sm3"
-        case .blsNormal:
-            return "bls_normal"
-        case .blsSmall:
-            return "bls_small"
-        case .gost256A:
-            return "gost3410-2012-256-paramset-a"
-        case .gost256B:
-            return "gost3410-2012-256-paramset-b"
-        case .gost256C:
-            return "gost3410-2012-256-paramset-c"
-        case .gost512A:
-            return "gost3410-2012-512-paramset-a"
-        case .gost512B:
-            return "gost3410-2012-512-paramset-b"
-        case .sm2:
-            return "sm2"
-        }
-    }
+// MARK: - Multisig policy CTAP2 encoding
 
-    var signingAlgorithm: SigningAlgorithm {
-        switch self {
-        case .ed25519:
-            return .ed25519
-        case .secp256k1:
-            return .secp256k1
-        case .mldsa:
-            return .mlDsa
-        case .mldsa87:
-            return .mlDsa87
-        case .aigisSig2Sm3:
-            return .aigisSig2Sm3
-        case .blsNormal:
-            return .blsNormal
-        case .blsSmall:
-            return .blsSmall
-        case .gost256A:
-            return .gost2012_256A
-        case .gost256B:
-            return .gost2012_256B
-        case .gost256C:
-            return .gost2012_256C
-        case .gost512A:
-            return .gost2012_512A
-        case .gost512B:
-            return .gost2012_512B
-        case .sm2:
-            return .sm2
-        }
-    }
-}
-
-private enum AddressClass: UInt8 {
-    case singleKey = 0
-    case multiSig = 1
-}
-
-private enum ControllerPayload {
-    case singleKey(curve: CurveId, publicKey: Data)
-    case multiSig(version: UInt8, threshold: UInt16, members: [MultisigMember])
-
-    var addressClass: AddressClass {
-        switch self {
-        case .singleKey:
-            return .singleKey
-        case .multiSig:
-            return .multiSig
-        }
-    }
-
-    struct MultisigMember {
-        let curve: CurveId
-        let weight: UInt16
-        let publicKey: Data
-    }
-
-    static func singleKey(publicKey: Data, algorithm: String, distid: String? = nil) throws -> ControllerPayload {
-        let curve = try CurveId.from(algorithm: algorithm)
-        guard !publicKey.isEmpty else {
-            throw AccountAddressError.invalidPublicKey
-        }
-        let payload = try canonicalPublicKeyPayload(publicKey: publicKey, curve: curve, distid: distid)
-        return .singleKey(curve: curve, publicKey: payload)
-    }
-
-    private static func canonicalPublicKeyPayload(publicKey: Data, curve: CurveId, distid: String?) throws -> Data {
-        if curve == .sm2 {
-            guard publicKey.count == Sm2Keypair.publicKeyLength else {
-                throw AccountAddressError.invalidPublicKey
-            }
-            let resolvedDistid = distid ?? Sm2Keypair.defaultDistid()
-            guard let distidBytes = resolvedDistid.data(using: .utf8),
-                  distidBytes.count <= Int(UInt16.max) else {
-                throw AccountAddressError.invalidPublicKey
-            }
-            var payload = Data()
-            var length = UInt16(distidBytes.count).bigEndian
-            withUnsafeBytes(of: &length) { payload.append(contentsOf: $0) }
-            payload.append(distidBytes)
-            payload.append(publicKey)
-            try validatePublicKey(curve: curve, publicKey: payload)
-            return payload
-        }
-        if publicKey.count != curve.expectedPublicKeyLength {
-            throw AccountAddressError.invalidPublicKey
-        }
-        try validatePublicKey(curve: curve, publicKey: publicKey)
-        return publicKey
-    }
-
-    static func validatePublicKey(curve: CurveId, publicKey: Data) throws {
-        do {
-            try AccountAddress.validateCompactNoritoPublicKey(curve: curve, publicKey: publicKey)
-        } catch {
-            throw AccountAddressError.invalidPublicKey
-        }
-    }
-
-    func validatePublicKeys() throws {
-        switch self {
-        case let .singleKey(curve, publicKey):
-            try Self.validatePublicKey(curve: curve, publicKey: publicKey)
-        case let .multiSig(_, _, members):
-            for member in members {
-                try Self.validatePublicKey(curve: member.curve, publicKey: member.publicKey)
-            }
-        }
-    }
-
-    func encode(into buffer: inout Data) throws {
-        switch self {
-        case .singleKey(let curve, let key):
-            guard key.count <= Int(UInt16.max) else {
-                throw AccountAddressError.keyPayloadTooLong(key.count)
-            }
-            if key.count <= Int(UInt8.max) {
-                buffer.append(ControllerPayloadTag.singleKey.rawValue)
-                buffer.append(curve.rawValue)
-                buffer.append(UInt8(key.count))
-            } else {
-                buffer.append(ControllerPayloadTag.singleKeyExtended.rawValue)
-                buffer.append(curve.rawValue)
-                var lengthBE = UInt16(key.count).bigEndian
-                withUnsafeBytes(of: &lengthBE) { buffer.append(contentsOf: $0) }
-            }
-            buffer.append(key)
-        case .multiSig(let version, let threshold, let members):
-            guard !members.isEmpty else {
-                throw AccountAddressError.invalidMultisigPolicy("InvalidMemberCount")
-            }
-            guard members.count <= multisigMemberMax,
-                  let memberCount = UInt16(exactly: members.count) else {
-                throw AccountAddressError.multisigMemberOverflow(members.count)
-            }
-            buffer.append(ControllerPayloadTag.multiSig.rawValue)
-            buffer.append(version)
-            var thresholdBE = threshold.bigEndian
-            withUnsafeBytes(of: &thresholdBE) { buffer.append(contentsOf: $0) }
-            // Final V1 addresses always carry the complete u16 big-endian count.
-            var memberCountBE = memberCount.bigEndian
-            withUnsafeBytes(of: &memberCountBE) { buffer.append(contentsOf: $0) }
-            for member in members {
-                buffer.append(member.curve.rawValue)
-                var weightBE = member.weight.bigEndian
-                withUnsafeBytes(of: &weightBE) { buffer.append(contentsOf: $0) }
-                guard member.publicKey.count <= 0xFFFF else {
-                    throw AccountAddressError.keyPayloadTooLong(member.publicKey.count)
-                }
-                var lengthBE = UInt16(member.publicKey.count).bigEndian
-                withUnsafeBytes(of: &lengthBE) { buffer.append(contentsOf: $0) }
-                buffer.append(member.publicKey)
-            }
-        }
-    }
-
-    static func decode(bytes: Data, cursor: Int) throws -> (ControllerPayload, Int) {
-        guard cursor < bytes.count else { throw AccountAddressError.invalidLength }
-        let tagValue = bytes[cursor]
-        guard let tag = ControllerPayloadTag(rawValue: tagValue) else {
-            throw AccountAddressError.unknownControllerTag(tagValue)
-        }
-        var cursor = cursor + 1
-        switch tag {
-        case .singleKey:
-            guard cursor < bytes.count else { throw AccountAddressError.invalidLength }
-            let curveRaw = bytes[cursor]
-            cursor += 1
-            let curve = try CurveId.decode(rawValue: curveRaw)
-            guard cursor < bytes.count else { throw AccountAddressError.invalidLength }
-            let length = Int(bytes[cursor])
-            cursor += 1
-            let end = cursor + length
-            guard end <= bytes.count else { throw AccountAddressError.invalidLength }
-            let key = bytes[cursor..<end]
-            return (.singleKey(curve: curve, publicKey: Data(key)), end)
-        case .singleKeyExtended:
-            guard cursor < bytes.count else { throw AccountAddressError.invalidLength }
-            let curveRaw = bytes[cursor]
-            cursor += 1
-            let curve = try CurveId.decode(rawValue: curveRaw)
-            guard cursor + 1 < bytes.count else { throw AccountAddressError.invalidLength }
-            let length = Int((UInt16(bytes[cursor]) << 8) | UInt16(bytes[cursor + 1]))
-            cursor += 2
-            guard length > Int(UInt8.max) else {
-                throw AccountAddressError.invalidLength
-            }
-            let end = cursor + length
-            guard end <= bytes.count else { throw AccountAddressError.invalidLength }
-            let key = bytes[cursor..<end]
-            return (.singleKey(curve: curve, publicKey: Data(key)), end)
-        case .multiSig:
-            guard cursor < bytes.count else { throw AccountAddressError.invalidLength }
-            let version = bytes[cursor]
-            cursor += 1
-            guard cursor + 1 < bytes.count else { throw AccountAddressError.invalidLength }
-            let threshold = (UInt16(bytes[cursor]) << 8) | UInt16(bytes[cursor + 1])
-            cursor += 2
-            guard threshold > 0 else {
-                throw AccountAddressError.invalidMultisigPolicy("ZeroThreshold")
-            }
-            if let decoded = try decodeMultisigMembers(
-                bytes: bytes, cursor: cursor, version: version, threshold: threshold
-            ) { return decoded }
-            throw AccountAddressError.invalidLength
-        }
-    }
-
-    private enum ControllerPayloadTag: UInt8 {
-        case singleKey = 0x00
-        case multiSig = 0x01
-        case singleKeyExtended = 0x02
-    }
-
-    private static func decodeMultisigMembers(
-        bytes: Data,
-        cursor: Int,
-        version: UInt8,
-        threshold: UInt16
-    ) throws -> (ControllerPayload, Int)? {
-        var cursor = cursor
-        guard version == 1 else { throw AccountAddressError.invalidMultisigPolicy("InvalidVersion") }
-        guard cursor + 1 < bytes.count else { return nil }
-        let memberCount = Int((UInt16(bytes[cursor]) << 8) | UInt16(bytes[cursor + 1]))
-        cursor += 2
-        guard memberCount > 0, memberCount <= multisigMemberMax else {
-            throw AccountAddressError.invalidMultisigPolicy("InvalidMemberCount")
-        }
-        guard memberCount <= (bytes.count - cursor) / 6 else { return nil }
-        var previousSortKey: Data?
-        var totalWeight: UInt64 = 0
-        var members: [MultisigMember] = []
-        members.reserveCapacity(memberCount)
-        for _ in 0..<memberCount {
-            guard cursor < bytes.count else {
-                return nil
-            }
-            let curveRaw = bytes[cursor]
-            cursor += 1
-            let curve = try CurveId.decode(rawValue: curveRaw)
-            guard cursor + 1 < bytes.count else {
-                return nil
-            }
-            let weight = (UInt16(bytes[cursor]) << 8) | UInt16(bytes[cursor + 1])
-            cursor += 2
-            guard cursor + 1 < bytes.count else {
-                return nil
-            }
-            let keyLength = Int((UInt16(bytes[cursor]) << 8) | UInt16(bytes[cursor + 1]))
-            cursor += 2
-            let end = cursor + keyLength
-            guard end <= bytes.count else {
-                return nil
-            }
-            let key = Data(bytes[cursor..<end])
-            cursor = end
-            guard weight > 0 else {
-                throw AccountAddressError.invalidMultisigPolicy("InvalidMember")
-            }
-            let algorithm = curve.signingAlgorithm
-            var sortKey = Data(algorithm.wireName.utf8)
-            sortKey.append(0); sortKey.append(key)
-            guard previousSortKey.map({ $0.lexicographicallyPrecedes(sortKey) }) ?? true else {
-                throw AccountAddressError.invalidMultisigPolicy("NonCanonicalMembers")
-            }
-            previousSortKey = sortKey
-            totalWeight += UInt64(weight)
-            members.append(MultisigMember(curve: curve, weight: weight, publicKey: key))
-        }
-
-        guard UInt64(threshold) <= totalWeight else {
-            throw AccountAddressError.invalidMultisigPolicy("ThresholdExceedsTotalWeight")
-        }
-        return (.multiSig(version: version, threshold: threshold, members: members), cursor)
-    }
-}
+// TODO(account-id cutover, phase 4): the CTAP2 policy encoding and its BLAKE2b digest are
+// deleted with Rust's `MultisigPolicy::encode_ctap2` and `digest_blake2b256`
+// (`specs/account_id_commitment.md` section 6.10). They depend on the policy, not on the ID.
 
 private func encodeMultisigPolicyCTAP2(
     version: UInt8,
     threshold: UInt16,
-    members: [ControllerPayload.MultisigMember]
+    members: [(curve: UInt8, weight: UInt16, publicKey: Data)]
 ) -> Data {
     var buffer = Data()
     cborAppendLength(into: &buffer, major: 0b101, length: 3)
@@ -678,7 +321,7 @@ private func encodeMultisigPolicyCTAP2(
     for member in members {
         cborAppendLength(into: &buffer, major: 0b101, length: 3)
         cborAppendUnsigned(into: &buffer, value: 0x01)
-        cborAppendUnsigned(into: &buffer, value: UInt64(member.curve.rawValue))
+        cborAppendUnsigned(into: &buffer, value: UInt64(member.curve))
         cborAppendUnsigned(into: &buffer, value: 0x02)
         cborAppendUnsigned(into: &buffer, value: UInt64(member.weight))
         cborAppendUnsigned(into: &buffer, value: 0x03)
@@ -686,6 +329,8 @@ private func encodeMultisigPolicyCTAP2(
     }
     return buffer
 }
+
+private let blake2bBlockLength = 128
 
 private func blake2bMac256(_ data: Data, personal: Data) -> Data {
     // The canonical policy preimage starts with the 128-byte empty-key MAC block.
@@ -746,371 +391,6 @@ private func cborAppendBytes(into buffer: inout Data, bytes: Data) {
     buffer.append(bytes)
 }
 
-/// Canonical curve identities exist independently of native implementation features.
-/// Complete key admission still belongs to the authenticated Rust bridge.
-private enum CurveId: UInt8 {
-    case ed25519 = 1
-    case secp256k1 = 4
-    case mldsa = 2
-    case mldsa87 = 16
-    case aigisSig2Sm3 = 17
-    case blsNormal = 3
-    case blsSmall = 5
-    case gost256A = 10
-    case gost256B = 11
-    case gost256C = 12
-    case gost512A = 13
-    case gost512B = 14
-    case sm2 = 15
-
-    static func decode(rawValue: UInt8) throws -> CurveId {
-        switch rawValue {
-        case CurveId.ed25519.rawValue:
-            return .ed25519
-        case CurveId.secp256k1.rawValue:
-            return .secp256k1
-        case CurveId.mldsa.rawValue:
-            return .mldsa
-        case CurveId.mldsa87.rawValue:
-            return .mldsa87
-        case CurveId.aigisSig2Sm3.rawValue:
-            return .aigisSig2Sm3
-        case CurveId.blsNormal.rawValue:
-            return .blsNormal
-        case CurveId.blsSmall.rawValue:
-            return .blsSmall
-        case CurveId.gost256A.rawValue:
-            return .gost256A
-        case CurveId.gost256B.rawValue:
-            return .gost256B
-        case CurveId.gost256C.rawValue:
-            return .gost256C
-        case CurveId.gost512A.rawValue:
-            return .gost512A
-        case CurveId.gost512B.rawValue:
-            return .gost512B
-        case CurveId.sm2.rawValue:
-            return .sm2
-        default:
-            throw AccountAddressError.unknownCurve(rawValue)
-        }
-    }
-
-    static func from(algorithm: String) throws -> CurveId {
-        switch algorithm {
-        case "ed25519": return .ed25519
-        case "secp256k1": return .secp256k1
-        case "ml-dsa": return .mldsa
-        case "ml-dsa-87": return .mldsa87
-        case "aigis-sig2-sm3": return .aigisSig2Sm3
-        case "bls_normal": return .blsNormal
-        case "bls_small": return .blsSmall
-        case "gost3410-2012-256-paramset-a": return .gost256A
-        case "gost3410-2012-256-paramset-b": return .gost256B
-        case "gost3410-2012-256-paramset-c": return .gost256C
-        case "gost3410-2012-512-paramset-a": return .gost512A
-        case "gost3410-2012-512-paramset-b": return .gost512B
-        case "sm2": return .sm2
-        default: throw AccountAddressError.unknownAlgorithm(algorithm)
-        }
-    }
-
-    var expectedPublicKeyLength: Int {
-        switch self {
-        case .ed25519:
-            return 32
-        case .secp256k1:
-            return 33
-        case .mldsa:
-            return 1_952
-        case .mldsa87:
-            return 2_592
-        case .aigisSig2Sm3:
-            return AigisSig2Sm3.publicKeyLength
-        case .blsNormal:
-            return 48
-        case .blsSmall:
-            return 96
-        case .gost256A, .gost256B, .gost256C:
-            return 64
-        case .gost512A, .gost512B:
-            return 128
-        case .sm2:
-            return 65
-        }
-    }
-}
-
-// MARK: - Encoding helpers
-
-private let base58Alphabet = Array("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz").map(String.init)
-private let irohaPoemKanaHalfwidth: [String] = [
-    "ｲ", "ﾛ", "ﾊ", "ﾆ", "ﾎ", "ﾍ", "ﾄ", "ﾁ", "ﾘ", "ﾇ", "ﾙ", "ｦ", "ﾜ", "ｶ", "ﾖ", "ﾀ",
-    "ﾚ", "ｿ", "ﾂ", "ﾈ", "ﾅ", "ﾗ", "ﾑ", "ｳ", "ヰ", "ﾉ", "ｵ", "ｸ", "ﾔ", "ﾏ", "ｹ", "ﾌ",
-    "ｺ", "ｴ", "ﾃ", "ｱ", "ｻ", "ｷ", "ﾕ", "ﾒ", "ﾐ", "ｼ", "ヱ", "ﾋ", "ﾓ", "ｾ", "ｽ",
-]
-private let multisigMemberMax = 0xFFFF
-private let blake2bBlockLength = 128
-private let compressedAlphabet: [String] = base58Alphabet + irohaPoemKanaHalfwidth
-private let compressedChecksumLength = 6
-private let compressedBase = compressedAlphabet.count
-private let i105DiscriminantSora: UInt16 = 0x02F1
-private let i105DiscriminantTest: UInt16 = 0x0171
-private let i105DiscriminantDev: UInt16 = 0x0000
-private let i105SentinelSora = "sora"
-private let i105SentinelTest = "test"
-private let i105SentinelDev = "dev"
-private let i105SentinelNumericPrefix = "n"
-
-private func lookupI105Digit(_ symbol: String) -> Int? {
-    if let canonical = compressedAlphabet.firstIndex(of: symbol) {
-        return canonical
-    }
-    return nil
-}
-
-private func ensureCanonicalI105Literal(_ literal: String, canonical: Data, address: AccountAddress) throws {
-    guard let discriminant = try? i105Discriminant(ofLiteral: literal, canonical: canonical) else {
-        throw AccountAddressError.unsupportedAddressFormat
-    }
-    let rendered = try address.toI105(networkPrefix: discriminant)
-    guard rendered == literal else { throw AccountAddressError.unsupportedAddressFormat }
-}
-
-/// The chain discriminant of an I105 literal, read as Rust's `decode_i105_literal` reads it: the
-/// payload is decoded first, then compared with `expectedDiscriminant`.
-private func i105Discriminant(ofLiteral literal: String, expectedDiscriminant: UInt16?) throws -> UInt16 {
-    if let named = namedI105Discriminant(literal) {
-        _ = try decodeI105Payload(String(literal.dropFirst(i105Sentinel(for: named).count)))
-        if let expectedDiscriminant, expectedDiscriminant != named {
-            throw AccountAddressError.unexpectedNetworkPrefix(expected: expectedDiscriminant, found: named)
-        }
-        return named
-    }
-    guard literal.hasPrefix(i105SentinelNumericPrefix) else {
-        throw AccountAddressError.missingI105Sentinel
-    }
-    guard let parsed = try NoritoNativeBridge.shared.parseAccountAddress(
-        literal: literal, expectedPrefix: expectedDiscriminant
-    ) else { throw AccountAddressError.nativeBridgeUnavailable }
-    return try i105Discriminant(ofLiteral: literal, canonical: parsed.canonicalBytes)
-}
-
-/// The chain discriminant of `literal`, the I105 spelling of `canonical` as the Rust owner decoded
-/// it. Rust keeps the one numeric reading that decodes to an address spelling the literal, so the
-/// payload is the rendering of `canonical` and the sentinel is the text before it.
-private func i105Discriminant(ofLiteral literal: String, canonical: Data) throws -> UInt16 {
-    let payload = try i105Payload(canonical: canonical)
-    guard literal.hasSuffix(payload) else { throw AccountAddressError.unsupportedAddressFormat }
-    let sentinel = String(literal.dropLast(payload.count))
-    if let named = namedI105Discriminant(sentinel), i105Sentinel(for: named) == sentinel {
-        return named
-    }
-    let digits = sentinel.dropFirst(i105SentinelNumericPrefix.count)
-    guard sentinel.hasPrefix(i105SentinelNumericPrefix),
-          (1...5).contains(digits.unicodeScalars.count),
-          digits.unicodeScalars.allSatisfy({ (0x30...0x39).contains($0.value) }),
-          let discriminant = UInt16(String(digits)),
-          i105Sentinel(for: discriminant) == sentinel
-    else { throw AccountAddressError.missingI105Sentinel }
-    return discriminant
-}
-
-/// The discriminant of the named sentinel (`sora`, `test`, `dev`) that starts `encoded`.
-private func namedI105Discriminant(_ encoded: String) -> UInt16? {
-    if encoded.hasPrefix(i105SentinelSora) {
-        return i105DiscriminantSora
-    }
-    if encoded.hasPrefix(i105SentinelTest) {
-        return i105DiscriminantTest
-    }
-    if encoded.hasPrefix(i105SentinelDev) {
-        return i105DiscriminantDev
-    }
-    return nil
-}
-
-/// The text after an I105 literal's sentinel: the base-105 digits of `canonical` (one `1` per
-/// leading zero byte) and its six checksum digits.
-private func i105Payload(canonical: Data) throws -> String {
-    let digits = try encodeBaseN(bytes: Array(canonical), base: compressedBase)
-    let checksum = compressedChecksumDigits(canonical: canonical)
-    let alphabet = compressedAlphabet
-    return (digits + checksum).map { alphabet[$0] }.joined()
-}
-
-private func encodeI105String(discriminant: UInt16,
-                              canonical: Data,
-                              fullWidth: Bool = false) throws -> String {
-    return try i105Sentinel(for: discriminant) + i105Payload(canonical: canonical)
-}
-
-private func decodeI105Payload(_ payload: String) throws -> Data {
-    let digits = try payload.map { symbol -> Int in
-        let string = String(symbol)
-        guard let value = lookupI105Digit(string) else {
-            throw AccountAddressError.invalidI105Char(symbol)
-        }
-        return value
-    }
-    guard digits.count > compressedChecksumLength else {
-        throw AccountAddressError.i105TooShort
-    }
-    let dataDigits = Array(digits.dropLast(compressedChecksumLength))
-    let checksumDigits = Array(digits.suffix(compressedChecksumLength))
-    let canonicalBytes = try decodeBaseN(digits: dataDigits, base: compressedBase)
-    let expected = compressedChecksumDigits(canonical: Data(canonicalBytes))
-    guard checksumDigits.elementsEqual(expected) else {
-        throw AccountAddressError.checksumMismatch
-    }
-    return Data(canonicalBytes)
-}
-
-private func encodeBaseN(bytes: [UInt8], base: Int) throws -> [Int] {
-    guard base >= 2 else { throw AccountAddressError.invalidI105Base }
-    if bytes.isEmpty { return [0] }
-    var value = bytes
-    var leadingZeros = 0
-    while leadingZeros < value.count && value[leadingZeros] == 0 {
-        leadingZeros += 1
-    }
-    var digits: [Int] = []
-    var start = leadingZeros
-    while start < value.count {
-        var remainder = 0
-        for idx in start..<value.count {
-            let acc = (remainder << 8) | Int(value[idx])
-            value[idx] = UInt8(acc / base)
-            remainder = acc % base
-        }
-        digits.append(remainder)
-        while start < value.count && value[start] == 0 {
-            start += 1
-        }
-    }
-    digits.append(contentsOf: Array(repeating: 0, count: leadingZeros))
-    if digits.isEmpty { digits.append(0) }
-    return digits.reversed()
-}
-
-private func decodeBaseN(digits: [Int], base: Int) throws -> [UInt8] {
-    guard base >= 2 else { throw AccountAddressError.invalidI105Base }
-    guard !digits.isEmpty else { throw AccountAddressError.invalidLength }
-    for digit in digits where digit < 0 || digit >= base {
-        throw AccountAddressError.invalidI105Digit(digit)
-    }
-    var value = digits
-    var leadingZeros = 0
-    while leadingZeros < value.count && value[leadingZeros] == 0 {
-        leadingZeros += 1
-    }
-    var bytes: [UInt8] = []
-    var start = leadingZeros
-    while start < value.count {
-        var remainder = 0
-        for idx in start..<value.count {
-            let acc = remainder * base + value[idx]
-            value[idx] = acc / 256
-            remainder = acc % 256
-        }
-        bytes.append(UInt8(remainder))
-        while start < value.count && value[start] == 0 {
-            start += 1
-        }
-    }
-    bytes.append(contentsOf: Array(repeating: 0, count: leadingZeros))
-    if bytes.isEmpty { bytes.append(0) }
-    return bytes.reversed()
-}
-
-private func i105Sentinel(for discriminant: UInt16) -> String {
-    switch discriminant {
-    case i105DiscriminantSora:
-        return i105SentinelSora
-    case i105DiscriminantTest:
-        return i105SentinelTest
-    case i105DiscriminantDev:
-        return i105SentinelDev
-    default:
-        return "\(i105SentinelNumericPrefix)\(discriminant)"
-    }
-}
-
-private func i105ProfileName(for discriminant: UInt16) -> String? {
-    switch discriminant {
-    case i105DiscriminantSora:
-        return "minamoto"
-    case i105DiscriminantTest:
-        return "taira"
-    case i105DiscriminantDev:
-        return "dev"
-    default:
-        return nil
-    }
-}
-
-private func convertToBase32(data: Data) -> [Int] {
-    var acc = 0
-    var bits = 0
-    var out: [Int] = []
-    for byte in data {
-        acc = (acc << 8) | Int(byte)
-        bits += 8
-        while bits >= 5 {
-            bits -= 5
-            out.append((acc >> bits) & 0x1F)
-        }
-    }
-    if bits > 0 {
-        out.append((acc << (5 - bits)) & 0x1F)
-    }
-    return out
-}
-
-private func bech32Polymod(values: [Int]) -> UInt32 {
-    let generators: [UInt32] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
-    var chk: UInt32 = 1
-    for value in values {
-        let top = chk >> 25
-        chk = ((chk & 0x1ff_ffff) << 5) ^ UInt32(value)
-        for (index, generator) in generators.enumerated() where ((top >> index) & 1) == 1 {
-            chk ^= generator
-        }
-    }
-    return chk
-}
-
-private func expandHrp(_ hrp: String) -> [Int] {
-    var out: [Int] = []
-    for character in hrp {
-        let code = Int(character.unicodeScalars.first!.value)
-        out.append(code >> 5)
-    }
-    out.append(0)
-    for character in hrp {
-        let code = Int(character.unicodeScalars.first!.value)
-        out.append(code & 0x1F)
-    }
-    return out
-}
-
-private func bech32mChecksum(data: Data) -> [Int] {
-    var values = expandHrp("snx")
-    values.append(contentsOf: convertToBase32(data: data))
-    values.append(contentsOf: Array(repeating: 0, count: compressedChecksumLength))
-    let polymod = bech32Polymod(values: values) ^ 0x2bc830a3
-    var checksum: [Int] = []
-    for i in 0..<compressedChecksumLength {
-        let shift = 5 * (compressedChecksumLength - 1 - i)
-        checksum.append(Int((polymod >> shift) & 0x1F))
-    }
-    return checksum
-}
-
-private func compressedChecksumDigits(canonical: Data) -> [Int] {
-    bech32mChecksum(data: canonical)
-}
-
 extension AccountAddressError {
     struct BridgePayload {
         let code: String
@@ -1140,10 +420,6 @@ extension AccountAddressError {
                let operation = fields["operation"] as? String {
                 return AccountAddressError.unsupportedImplementation(algorithm: algorithm, operation: operation)
             }
-        case "ERR_KEY_PAYLOAD_TOO_LONG":
-            if let length = intField("length", fields: fields) {
-                return AccountAddressError.keyPayloadTooLong(length)
-            }
         case "ERR_INVALID_HEADER_VERSION":
             if let value = uInt8Field("value", fields: fields) {
                 return AccountAddressError.invalidHeaderVersion(value)
@@ -1152,16 +428,12 @@ extension AccountAddressError {
             if let value = uInt8Field("value", fields: fields) {
                 return AccountAddressError.invalidNormVersion(value)
             }
-        case "ERR_INVALID_I105_PREFIX":
-            if let prefix = uInt16Field("prefix", fields: fields) {
-                return AccountAddressError.invalidI105Prefix(prefix)
-            }
-        case "ERR_INVALID_I105_ENCODING":
-            return AccountAddressError.invalidI105Encoding
         case "ERR_INVALID_LENGTH":
             return AccountAddressError.invalidLength
         case "ERR_CHECKSUM_MISMATCH":
             return AccountAddressError.checksumMismatch
+        case "ERR_INVALID_HEX_ADDRESS":
+            return AccountAddressError.invalidHexAddress
         case "ERR_UNEXPECTED_NETWORK_PREFIX":
             if let expected = uInt16Field("expected", fields: fields),
                let found = uInt16Field("found", fields: fields) {
@@ -1173,9 +445,9 @@ extension AccountAddressError {
             }
         case "ERR_UNEXPECTED_EXTENSION_FLAG":
             return AccountAddressError.unexpectedExtensionFlag
-        case "ERR_UNKNOWN_CONTROLLER_TAG":
+        case "ERR_INVALID_CURVE_BYTE":
             if let value = uInt8Field("value", fields: fields) {
-                return AccountAddressError.unknownControllerTag(value)
+                return AccountAddressError.invalidCurveByte(value)
             }
         case "ERR_INVALID_PUBLIC_KEY":
             return AccountAddressError.invalidPublicKey
@@ -1183,20 +455,8 @@ extension AccountAddressError {
             if let value = uInt8Field("value", fields: fields) {
                 return AccountAddressError.unknownCurve(value)
             }
-        case "ERR_UNEXPECTED_TRAILING_BYTES":
-            return AccountAddressError.unexpectedTrailingBytes
-        case "ERR_INVALID_I105_PREFIX_ENCODING":
-            if let value = uInt8Field("value", fields: fields) {
-                return AccountAddressError.invalidI105PrefixEncoding(value)
-            }
         case "ERR_MISSING_I105_SENTINEL":
             return AccountAddressError.missingI105Sentinel
-        case "ERR_INVALID_I105_BASE":
-            return AccountAddressError.invalidI105Base
-        case "ERR_INVALID_I105_DIGIT":
-            if let digit = intField("digit", fields: fields) {
-                return AccountAddressError.invalidI105Digit(digit)
-            }
         case "ERR_I105_TOO_SHORT":
             return AccountAddressError.i105TooShort
         case "ERR_INVALID_I105_CHAR":
@@ -1205,14 +465,6 @@ extension AccountAddressError {
             }
         case "ERR_UNSUPPORTED_ADDRESS_FORMAT":
             return AccountAddressError.unsupportedAddressFormat
-        case "ERR_MULTISIG_MEMBER_OVERFLOW":
-            if let count = intField("count", fields: fields) {
-                return AccountAddressError.multisigMemberOverflow(count)
-            }
-        case "ERR_INVALID_MULTISIG_POLICY":
-            if let detail = fields["policy_error"] as? String {
-                return AccountAddressError.invalidMultisigPolicy(detail)
-            }
         default:
             return nil
         }
@@ -1233,359 +485,6 @@ extension AccountAddressError {
         guard let value = intField(name, fields: fields) else { return nil }
         guard value >= 0, value <= Int(UInt16.max) else { return nil }
         return UInt16(value)
-    }
-}
-
-extension AccountAddress {
-    func noritoAccountControllerPayload() throws -> Data {
-        try noritoAccountControllerPayload(layout: .fixed)
-    }
-
-    /// Encode this address as the bare compact-Norito `AccountId` controller payload.
-    ///
-    /// `AccountId` is domainless in the first-release wire model. Exposing the
-    /// canonical controller encoder lets downstream SDK consumers embed typed
-    /// account identifiers in larger compact-Norito structures without
-    /// reimplementing single-key and multisig layouts.
-    public func compactNoritoAccountControllerPayload() throws -> Data {
-        try noritoAccountControllerPayload(layout: .compact)
-    }
-
-    /// Encode this address as the bare Norito `AccountId` controller payload in
-    /// `layout`. `.compact` is the layout every current ledger wire uses; the
-    /// owner of the enclosing payload names the layout.
-    public func noritoAccountControllerPayload(layout: NoritoWireLayout) throws -> Data {
-        var writer = NoritoLayoutWriter(layout: layout)
-        switch controller {
-        case .singleKey(let curve, let publicKey):
-            let keyPayload = try noritoPublicKeyPayload(
-                curve: curve,
-                publicKey: publicKey,
-                layout: layout
-            )
-            writer.writeEnumTag(0)
-            writer.writeField(keyPayload)
-        case .multiSig(let version, let threshold, let members):
-            let policyPayload = try noritoMultisigPolicyPayload(
-                version: version,
-                threshold: threshold,
-                members: members,
-                layout: layout
-            )
-            writer.writeEnumTag(1)
-            writer.writeField(policyPayload)
-        }
-        return writer.data
-    }
-
-    // Full AccountId frame callers still perform framing, checksum and byte-for-byte checks.
-    static func fromCanonicalCompactAccountPayload(
-        _ payload: Data,
-        layout: NoritoWireLayout = .compact
-    ) throws -> AccountAddress {
-        let (controller, addressClass) = try decodeCompactNoritoAccountControllerPayload(
-            payload,
-            layout: layout
-        )
-        let address = AccountAddress(header: try AddressHeader.new(version: 0,
-            classId: addressClass, normVersion: 1), controller: controller, rawCanonicalBytes: nil)
-        let validated = try fromCanonicalBytes(address.canonicalBytes())
-        guard try validated.noritoAccountControllerPayload(layout: layout) == payload else {
-            throw AccountAddressError.invalidLength
-        }
-        return validated
-    }
-
-    /// Returns whether `payload` is one exact `AccountId` controller encoding
-    /// supported by this SDK build in `layout` (compact-Norito unless the owner
-    /// of the enclosing payload names another varint-length layout).
-    static func isCanonicalCompactNoritoAccountControllerPayload(
-        _ payload: Data,
-        layout: NoritoWireLayout = .compact
-    ) -> Bool {
-        (try? fromCanonicalCompactAccountPayload(payload, layout: layout)) != nil
-    }
-
-    private static func decodeCompactNoritoAccountControllerPayload(
-        _ payload: Data,
-        layout: NoritoWireLayout
-    ) throws -> (ControllerPayload, AddressClass) {
-        var reader = CanonicalNoritoReader(data: payload)
-        let discriminant = try reader.readEnumTag(layout: layout)
-        let body = try reader.readField(layout: layout)
-        guard reader.remaining() == 0 else {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId contains trailing bytes"
-            )
-        }
-        switch discriminant {
-        case 0:
-            let key = try decodeCompactNoritoPublicKeyPayload(body, layout: layout)
-            return (
-                .singleKey(curve: key.curve, publicKey: key.publicKey),
-                .singleKey
-            )
-        case 1:
-            return (
-                try decodeCompactNoritoMultisigPolicyPayload(body, layout: layout),
-                .multiSig
-            )
-        default:
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId controller discriminant is unknown"
-            )
-        }
-    }
-
-    private static func decodeCompactNoritoPublicKeyPayload(
-        _ payload: Data,
-        layout: NoritoWireLayout
-    ) throws -> (curve: CurveId, publicKey: Data) {
-        var reader = CanonicalNoritoReader(data: payload)
-        let count = try reader.readCount(layout: layout)
-        // A dense byte element is one raw byte; the current layouts frame it.
-        let minimumElementBytes = layout == .dense ? 1 : 2
-        guard count > 1,
-              count <= UInt64(UInt16.max) + 1,
-              count <= UInt64(reader.remaining() / minimumElementBytes) else {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId public key length is invalid"
-            )
-        }
-        let bytes: Data
-        do {
-            bytes = try reader.readByteFields(count: Int(count), layout: layout)
-        } catch CanonicalNoritoDecodingError.invalidField {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId public key element is not canonical"
-            )
-        }
-        guard reader.remaining() == 0,
-              let algorithmByte = bytes.first,
-              let algorithm = SigningAlgorithm(noritoDiscriminant: algorithmByte),
-              let curve = try? CurveId.from(algorithm: algorithm.wireName) else {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId public key is unsupported"
-            )
-        }
-        let publicKey = Data(bytes.dropFirst())
-        try validateCompactNoritoPublicKey(curve: curve, publicKey: publicKey)
-        return (curve, publicKey)
-    }
-
-    fileprivate static func validateCompactNoritoPublicKey(
-        curve: CurveId,
-        publicKey: Data
-    ) throws {
-        let isValid: Bool
-        switch curve {
-        case .ed25519:
-            isValid = Ed25519PublicKeyAdmission.isValidPublicKey(publicKey)
-        case .secp256k1:
-            isValid = publicKey.count == 33
-                && (publicKey.first == 0x02 || publicKey.first == 0x03)
-                && publicKey.dropFirst().contains(where: { $0 != 0 })
-        case .aigisSig2Sm3:
-            isValid = AigisSig2Sm3.isValidPublicKey(publicKey)
-        case .mldsa, .mldsa87:
-            isValid = publicKey.count == curve.expectedPublicKeyLength
-                && publicKey.contains(where: { $0 != 0 })
-        case .blsNormal:
-            isValid = publicKey.count == 48
-                && publicKey.contains(where: { $0 != 0 })
-        case .blsSmall:
-            isValid = publicKey.count == 96
-                && publicKey.contains(where: { $0 != 0 })
-        case .gost256A, .gost256B, .gost256C:
-            isValid = publicKey.count == 64
-                && publicKey.contains(where: { $0 != 0 })
-        case .gost512A, .gost512B:
-            isValid = publicKey.count == 128
-                && publicKey.contains(where: { $0 != 0 })
-        case .sm2:
-            isValid = isCanonicalSm2PublicKeyEnvelope(publicKey)
-        }
-        guard isValid else {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId public key material is invalid"
-            )
-        }
-    }
-    private static func isCanonicalSm2PublicKeyEnvelope(_ payload: Data) -> Bool {
-        guard payload.count >= 2 + Sm2Keypair.publicKeyLength else {
-            return false
-        }
-        let distidLength = (Int(payload[payload.startIndex]) << 8)
-            | Int(payload[payload.index(after: payload.startIndex)])
-        guard distidLength <= Int(UInt16.max) / 8,
-              payload.count == 2 + distidLength + Sm2Keypair.publicKeyLength else {
-            return false
-        }
-        let distidStart = payload.index(payload.startIndex, offsetBy: 2)
-        let distidEnd = payload.index(distidStart, offsetBy: distidLength)
-        guard String(data: payload[distidStart..<distidEnd], encoding: .utf8) != nil else {
-            return false
-        }
-        let sec1 = payload[distidEnd...]
-        return sec1.first == 0x04
-            && sec1.dropFirst().contains(where: { $0 != 0 })
-    }
-
-    private static func compactNoritoMultisigMemberSortKey(
-        curve: CurveId,
-        publicKey: Data
-    ) throws -> Data {
-        let algorithm = curve.signingAlgorithm
-        var key = Data(algorithm.wireName.utf8)
-        key.append(0)
-        key.append(publicKey)
-        return key
-    }
-
-    private static func decodeCompactNoritoMultisigPolicyPayload(
-        _ payload: Data,
-        layout: NoritoWireLayout
-    ) throws -> ControllerPayload {
-        var policy = CanonicalNoritoReader(data: payload)
-
-        var version = CanonicalNoritoReader(data: try policy.readField(layout: layout))
-        let versionValue = try version.readUInt8()
-        guard versionValue == 1, version.remaining() == 0 else {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId multisig version is not canonical"
-            )
-        }
-
-        var threshold = CanonicalNoritoReader(data: try policy.readField(layout: layout))
-        let thresholdValue = try threshold.readUInt16LE()
-        guard thresholdValue > 0, threshold.remaining() == 0 else {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId multisig threshold is invalid"
-            )
-        }
-
-        var members = CanonicalNoritoReader(data: try policy.readField(layout: layout))
-        let memberCount = try members.readCount(layout: layout)
-        guard memberCount > 0,
-              memberCount <= UInt64(multisigMemberMax),
-              memberCount <= UInt64(members.remaining()) else {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId multisig member count is invalid"
-            )
-        }
-        var decodedMembers: [ControllerPayload.MultisigMember] = []
-        decodedMembers.reserveCapacity(Int(memberCount))
-        var totalWeight: UInt64 = 0
-        var previousSortKey: Data?
-        for _ in 0..<memberCount {
-            var member = CanonicalNoritoReader(data: try members.readField(layout: layout))
-            let key = try decodeCompactNoritoPublicKeyPayload(
-                member.readField(layout: layout),
-                layout: layout
-            )
-            var weight = CanonicalNoritoReader(data: try member.readField(layout: layout))
-            let weightValue = try weight.readUInt16LE()
-            let sortKey = try compactNoritoMultisigMemberSortKey(
-                curve: key.curve,
-                publicKey: key.publicKey
-            )
-            guard weightValue > 0,
-                  weight.remaining() == 0,
-                  member.remaining() == 0,
-                  previousSortKey.map({ $0.lexicographicallyPrecedes(sortKey) }) ?? true else {
-                throw CanonicalNoritoDecodingError.invalidField(
-                    "compact AccountId multisig member is not canonical"
-                )
-            }
-            totalWeight += UInt64(weightValue)
-            previousSortKey = sortKey
-            decodedMembers.append(ControllerPayload.MultisigMember(
-                curve: key.curve,
-                weight: weightValue,
-                publicKey: key.publicKey
-            ))
-        }
-        guard members.remaining() == 0,
-              policy.remaining() == 0,
-              UInt64(thresholdValue) <= totalWeight else {
-            throw CanonicalNoritoDecodingError.invalidField(
-                "compact AccountId multisig policy is invalid"
-            )
-        }
-        return .multiSig(
-            version: versionValue,
-            threshold: thresholdValue,
-            members: decodedMembers
-        )
-    }
-
-    private func noritoPublicKeyPayload(
-        curve: CurveId,
-        publicKey: Data,
-        layout: NoritoWireLayout
-    ) throws -> Data {
-        let algorithm = try noritoSigningAlgorithm(for: curve)
-        var bytes = Data([algorithm.noritoDiscriminant])
-        bytes.append(publicKey)
-        return NoritoLayoutCodec.encodeConstVec(bytes, layout: layout)
-    }
-
-    private func noritoMultisigPolicyPayload(
-        version: UInt8,
-        threshold: UInt16,
-        members: [ControllerPayload.MultisigMember],
-        layout: NoritoWireLayout
-    ) throws -> Data {
-        var writer = NoritoLayoutWriter(layout: layout)
-        writer.writeField(Data([version]))
-        var thresholdWriter = NoritoLayoutWriter(layout: layout)
-        thresholdWriter.writeUInt16LE(threshold)
-        writer.writeField(thresholdWriter.data)
-        let membersPayload = try NoritoLayoutCodec.encodeVec(members, layout: layout) { member in
-            var memberWriter = NoritoLayoutWriter(layout: layout)
-            memberWriter.writeField(try noritoPublicKeyPayload(
-                curve: member.curve,
-                publicKey: member.publicKey,
-                layout: layout
-            ))
-            var weightWriter = NoritoLayoutWriter(layout: layout)
-            weightWriter.writeUInt16LE(member.weight)
-            memberWriter.writeField(weightWriter.data)
-            return memberWriter.data
-        }
-        writer.writeField(membersPayload)
-        return writer.data
-    }
-
-    private func noritoSigningAlgorithm(for curve: CurveId) throws -> SigningAlgorithm {
-        switch curve {
-        case .ed25519:
-            return .ed25519
-        case .secp256k1:
-            return .secp256k1
-        case .mldsa:
-            return .mlDsa
-        case .mldsa87:
-            return .mlDsa87
-        case .aigisSig2Sm3:
-            return .aigisSig2Sm3
-        case .blsNormal:
-            return .blsNormal
-        case .blsSmall:
-            return .blsSmall
-        case .gost256A:
-            return .gost2012_256A
-        case .gost256B:
-            return .gost2012_256B
-        case .gost256C:
-            return .gost2012_256C
-        case .gost512A:
-            return .gost2012_512A
-        case .gost512B:
-            return .gost2012_512B
-        case .sm2:
-            return .sm2
-        }
     }
 }
 
@@ -1621,8 +520,14 @@ public struct MultisigMemberDescriptor: Sendable {
         self.weight = weight
         self.publicKey = publicKey
     }
+
+    fileprivate var commitmentMember: AccountIdCommitmentMember {
+        AccountIdCommitmentMember(algorithm: algorithm.wireName, publicKey: publicKey, weight: weight)
+    }
 }
 
+/// A multisig policy with its members in canonical order. The account ID commits to it; the
+/// policy itself travels with what the account signs (an authority witness, a carried policy).
 public struct MultisigPolicy: Sendable {
     public let version: UInt8
     public let threshold: UInt16
@@ -1635,6 +540,8 @@ public struct MultisigPolicy: Sendable {
 }
 
 public final class MultisigPolicyBuilder {
+    private static let maximumMembers = 0xFFFF
+
     private var version: UInt8 = 1
     private var threshold: UInt16?
     private var members: [MultisigMemberDescriptor] = []
@@ -1669,99 +576,72 @@ public final class MultisigPolicyBuilder {
     }
 
     public func build() throws -> MultisigPolicy {
-        try buildValidated().policy
+        try buildValidated(admittingKeysWith: AccountAddress.admitPublicKey).policy
     }
 
-    /// Return the canonical multisig account after validating its controller with the native account codec.
+    /// The multisig account the policy commits to, after the native owner admits every member key.
     public func buildAccountAddress() throws -> AccountAddress {
-        try buildValidated().address
+        try buildValidated(admittingKeysWith: AccountAddress.admitPublicKey).address
     }
 
-    private func buildValidated() throws -> (policy: MultisigPolicy, address: AccountAddress) {
+    /// Validates the policy shape, admits each member key with `admit` (key payload, canonical
+    /// algorithm name) and commits to the policy (`AccountIdBytes.multisig`).
+    func buildValidated(
+        admittingKeysWith admit: (Data, String) throws -> Void
+    ) throws -> (policy: MultisigPolicy, address: AccountAddress) {
         guard let resolvedThreshold = threshold else {
             throw MultisigBuilderError.thresholdNotSet
         }
         guard !members.isEmpty else {
             throw MultisigBuilderError.noMembers
         }
-        guard members.count <= multisigMemberMax else {
+        guard members.count <= Self.maximumMembers else {
             throw MultisigBuilderError.memberOverflow(members.count)
         }
-
-        guard version == 1, resolvedThreshold > 0 else {
+        guard version == AccountIdCommitment.multisigPolicyVersion, resolvedThreshold > 0 else {
             throw MultisigBuilderError.invalidPolicy("version and threshold must be canonical V1")
         }
-        let canonicalMembers = members.sorted { left, right in
-            let algorithmOrder = left.algorithm.wireName.compare(right.algorithm.wireName)
-            return algorithmOrder == .orderedSame
-                ? left.publicKey.lexicographicallyPrecedes(right.publicKey)
-                : algorithmOrder == .orderedAscending
+        let canonicalMembers = members.sorted {
+            AccountIdCommitment.compareMembers($0.commitmentMember, $1.commitmentMember) < 0
         }
-        var previousSortKey: Data?
         var totalWeight: UInt64 = 0
-        let payloadMembers = try canonicalMembers.map { descriptor -> ControllerPayload.MultisigMember in
+        for (index, descriptor) in canonicalMembers.enumerated() {
             guard descriptor.weight > 0 else { throw MultisigBuilderError.invalidPolicy("zero member weight") }
-            var sortKey = Data(descriptor.algorithm.wireName.utf8)
-            sortKey.append(0); sortKey.append(descriptor.publicKey)
-            guard previousSortKey != sortKey else { throw MultisigBuilderError.invalidPolicy("duplicate member") }
-            previousSortKey = sortKey
+            if index > 0,
+               AccountIdCommitment.compareMembers(
+                   canonicalMembers[index - 1].commitmentMember,
+                   descriptor.commitmentMember
+               ) == 0 {
+                throw MultisigBuilderError.invalidPolicy("duplicate member")
+            }
             totalWeight += UInt64(descriptor.weight)
-            let curve = curveId(for: descriptor.algorithm)
-            try ControllerPayload.validatePublicKey(
-                curve: curve,
-                publicKey: descriptor.publicKey
-            )
-            return ControllerPayload.MultisigMember(curve: curve,
-                                                    weight: descriptor.weight,
-                                                    publicKey: descriptor.publicKey)
+            try admit(descriptor.publicKey, descriptor.algorithm.wireName)
         }
         guard UInt64(resolvedThreshold) <= totalWeight else {
             throw MultisigBuilderError.invalidPolicy("threshold exceeds total member weight")
         }
-        var canonical = Data([try AddressHeader.new(version: 0, classId: .multiSig, normVersion: 1).encode()])
-        try ControllerPayload.multiSig(version: version, threshold: resolvedThreshold, members: payloadMembers)
-            .encode(into: &canonical)
-        let address = try AccountAddress.fromCanonicalBytes(canonical)
-        let cbor = encodeMultisigPolicyCTAP2(version: version,
-                                             threshold: resolvedThreshold,
-                                             members: payloadMembers)
-        let digest = blake2bMac256(cbor, personal: AccountAddress.multisigPersonalisation)
+        let id: AccountIdBytes
+        do {
+            id = try AccountIdBytes.multisig(
+                version: version,
+                threshold: resolvedThreshold,
+                members: canonicalMembers.map(\.commitmentMember)
+            )
+        } catch {
+            throw MultisigBuilderError.invalidPolicy("\(error)")
+        }
+        let cbor = encodeMultisigPolicyCTAP2(
+            version: version,
+            threshold: resolvedThreshold,
+            members: canonicalMembers.map { member in
+                (AccountIdCommitment.curveId(forAlgorithm: member.algorithm.wireName)!, member.weight, member.publicKey)
+            }
+        )
         let policy = MultisigPolicy(version: version,
                                     threshold: resolvedThreshold,
                                     members: canonicalMembers,
                                     ctap2Cbor: cbor,
-                                    digestBlake2b256: digest)
-        return (policy, address)
-    }
-
-    private func curveId(for algorithm: SigningAlgorithm) -> CurveId {
-        switch algorithm {
-        case .ed25519:
-            return .ed25519
-        case .mlDsa:
-            return .mldsa
-        case .mlDsa87:
-            return .mldsa87
-        case .aigisSig2Sm3:
-            return .aigisSig2Sm3
-        case .blsNormal:
-            return .blsNormal
-        case .blsSmall:
-            return .blsSmall
-        case .gost2012_256A:
-            return .gost256A
-        case .gost2012_256B:
-            return .gost256B
-        case .gost2012_256C:
-            return .gost256C
-        case .gost2012_512A:
-            return .gost512A
-        case .gost2012_512B:
-            return .gost512B
-        case .sm2:
-            return .sm2
-        case .secp256k1:
-            return .secp256k1
-        }
+                                    digestBlake2b256: blake2bMac256(cbor, personal: AccountAddress.multisigPersonalisation))
+        return (policy, AccountAddress(idBytes: id))
     }
 }

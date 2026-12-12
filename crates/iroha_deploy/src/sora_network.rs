@@ -409,7 +409,6 @@ const TAIRA_PARTICIPANT_LANES: [TairaParticipantLane; 5] = [
         lane_description: "External proof-of-concept restricted lane",
     },
 ];
-const LOCALNET_GAS_ACCOUNT_DOMAIN: &[u8] = b"iroha:localnet:gas-custody:v1";
 /// Default localnet client TTL (ms) to keep stress submissions from expiring prematurely.
 const LOCALNET_CLIENT_TTL_MS: u64 = 600_000;
 /// Default localnet client status timeout (ms); must stay <= TTL.
@@ -828,16 +827,9 @@ struct LocalnetTxGossipOverrides {
 }
 /// Protocol-owned custody has no signing scalar, including when genesis is public.
 pub(crate) fn localnet_gas_account_id(genesis_public_key: &iroha_crypto::PublicKey) -> AccountId {
-    AccountId::new(localnet_gas_account_key(genesis_public_key))
-}
-/// The derived non-signing key of the localnet gas custody account.
-pub(crate) fn localnet_gas_account_key(
-    genesis_public_key: &iroha_crypto::PublicKey,
-) -> iroha_crypto::PublicKey {
-    let genesis_identity = genesis_public_key.to_string();
-    iroha_crypto::derive_non_signing_ed25519_public_key(
-        LOCALNET_GAS_ACCOUNT_DOMAIN,
-        &[genesis_identity.as_bytes()],
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY,
+        &[genesis_public_key.to_string().as_bytes()],
     )
 }
 fn account_id_raw_string(account_id: &AccountId) -> String {

@@ -396,6 +396,7 @@ fn native_approval_policy_digest_names_the_completion_account() {
                 .clone(),
         )
         .account_id()
+        .expect("fixture controller commits")
     };
     let digest = native_provider_attestation_approval_policy_digest_v1(&account(1)).unwrap();
     assert_ne!(digest, [0; 32]);

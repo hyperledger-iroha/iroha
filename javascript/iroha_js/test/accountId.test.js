@@ -1,7 +1,8 @@
-// The account-ID owner module: class, curve, key and policy reads and the
-// curve-to-wire-tag table (specs/account_id_commitment.md section 6.7). The
-// corpus is the one python/iroha_torii_client/tests/account_id_owner_test.py
-// pins: all 13 curves, both single-key controller tags and multisig.
+// The account-ID owner module: class and curve reads, key binding by
+// recomputation, the Norito `AccountId` frame and the curve-to-wire-tag table
+// (specs/account_id_commitment.md sections 2.3 and 6.7). The corpus is the one
+// python/iroha_torii_client/tests/account_id_owner_test.py pins: all 13
+// curves, a long SM2 key, multisig and protocol IDs.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -13,13 +14,18 @@ import {
   accountCurveForWireTag,
   accountCurveWireTag,
   accountIdBindsSingleKey,
+  accountIdBytes,
   accountIdClass,
-  encodeAccountController,
+  decodeAccountIdNorito,
+  encodeAccountIdNorito,
   isSingleKeyAccountId,
-  readAccountController,
-  readAccountControllerPrefix,
   singleKeyAccountCurve,
 } from "../src/accountId.js";
+import {
+  AccountIdBytes,
+  algorithmOfAccountCurveId,
+  canonicalMultisigMembers,
+} from "../src/accountIdCommitment.js";
 import { CurveId, getCurveEntryByAlgorithm } from "../src/curveRegistry.js";
 
 const repo = new URL("../../../", import.meta.url);
@@ -30,21 +36,33 @@ const CURVE_KEY_LENGTHS = new Map([
   [0x0d, 128], [0x0e, 128], [0x0f, 65], [0x02, 1952], [0x10, 2592], [0x11, 1312],
 ]);
 
+// Section 10 vector V1 (Ed25519, RFC 8032 test 1 key) and its default-layout
+// Norito payload: the u64 count 50, then the ID.
+const hex = (text) => Uint8Array.from(Buffer.from(text, "hex"));
+const V1_KEY = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+const V1_ID = hex(
+  "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10",
+);
+const V1_NORITO = Uint8Array.from([...hex("3200000000000000"), ...V1_ID]);
+
 const key = (curve, length, seed = 0) =>
   Uint8Array.from({ length }, (_, index) => (index * 7 + curve * 13 + seed) % 237);
-const u16 = (value) => [value >> 8, value & 0xff];
 
-function single(curve, length) {
-  const head = length <= 0xff ? [0x02, 0x00, curve, length] : [0x02, 0x02, curve, ...u16(length)];
-  return Uint8Array.from([...head, ...key(curve, length)]);
-}
+const single = (curve, length) =>
+  AccountIdBytes.singleKey(algorithmOfAccountCurveId(curve), key(curve, length)).bytes;
 
 function multisig(version, threshold, members) {
-  const out = [0x0a, 0x01, version, ...u16(threshold), ...u16(members.length)];
-  for (const [curve, weight, length, seed] of members) {
-    out.push(curve, ...u16(weight), ...u16(length), ...key(curve, length, seed));
-  }
-  return Uint8Array.from(out);
+  return AccountIdBytes.multisig({
+    version,
+    threshold,
+    members: canonicalMultisigMembers(
+      members.map(([curve, weight, length, seed]) => ({
+        algorithm: algorithmOfAccountCurveId(curve),
+        publicKey: key(curve, length, seed),
+        weight,
+      })),
+    ),
+  }).bytes;
 }
 
 const CORPUS = new Map([
@@ -55,7 +73,16 @@ const CORPUS = new Map([
   ["single-0f-long", single(0x0f, 300)],
   ["multisig-one", multisig(1, 1, [[0x01, 1, 32, 1]])],
   ["multisig-mixed", multisig(1, 3, [[0x01, 1, 32, 2], [0x02, 2, 1952, 3], [0x0f, 3, 65, 4]])],
+  ["multisig-all", multisig(1, 7, [...CURVE_KEY_LENGTHS].map(([curve, length], index) => [curve, index + 1, length, index]))],
+  ["protocol", AccountIdBytes.protocol(new TextEncoder().encode("iroha:test:protocol"), [new TextEncoder().encode("field")]).bytes],
 ]);
+
+const counted = (count, bytes) => {
+  const out = new Uint8Array(8 + bytes.length);
+  new DataView(out.buffer).setBigUint64(0, BigInt(count), true);
+  out.set(bytes, 8);
+  return out;
+};
 
 function rustCurveWireTags() {
   const algorithms = /pub enum Algorithm \{([\s\S]*?)\n\}/.exec(read("crates/iroha_crypto/src/algorithm.rs"));
@@ -99,146 +126,118 @@ test("value codec curve tables are the owner's table", () => {
   assert.ok(getCurveEntryByAlgorithm("aigis-sig2-sm3"));
 });
 
-test("class accessor reads the header, not the key width", () => {
+test("corpus covers every curve and every class", () => {
+  assert.ok([...CORPUS.values()].every((bytes) => bytes.length === 50));
+  assert.deepEqual(new Set([...CORPUS.values()].map((bytes) => bytes[0])), new Set([0x04, 0x0c, 0x14]));
+  const curves = [...CORPUS].filter(([name]) => name.startsWith("single")).map(([, bytes]) => bytes[1]);
+  assert.deepEqual(new Set(curves), new Set(ACCOUNT_CURVE_WIRE_TAGS.keys()));
+  assert.equal(new Set([...CORPUS.values()].map((bytes) => Buffer.from(bytes).toString("hex"))).size, CORPUS.size);
+});
+
+test("V1 Norito payload is the counted ID", () => {
+  assert.deepEqual(AccountIdBytes.singleKey("ed25519", V1_KEY).bytes, V1_ID);
+  assert.deepEqual(encodeAccountIdNorito(V1_ID), V1_NORITO);
+  assert.deepEqual(decodeAccountIdNorito(V1_NORITO), V1_ID);
+});
+
+test("owner Norito codec writes and reads the counted ID for every class", () => {
   for (const [name, bytes] of CORPUS) {
-    const expected = name.startsWith("multisig") ? AccountIdClass.MULTISIG : AccountIdClass.SINGLE_KEY;
+    assert.deepEqual(encodeAccountIdNorito(bytes), counted(50, bytes), name);
+    assert.deepEqual(decodeAccountIdNorito(encodeAccountIdNorito(bytes)), bytes, name);
+  }
+  const vectors = JSON.parse(read("fixtures/account/id_commitment_vectors.json")).positive;
+  assert.ok(vectors.length > 0);
+  for (const vector of vectors) {
+    const bytes = hex(vector.id_hex);
+    assert.deepEqual(decodeAccountIdNorito(encodeAccountIdNorito(bytes)), bytes, vector.case_id);
+  }
+});
+
+test("class accessor reads the header", () => {
+  const classes = { single: AccountIdClass.SINGLE_KEY, multisig: AccountIdClass.MULTISIG, protocol: AccountIdClass.PROTOCOL };
+  for (const [name, bytes] of CORPUS) {
+    const expected = classes[name.split("-")[0]];
     assert.equal(accountIdClass(bytes), expected, name);
     assert.equal(isSingleKeyAccountId(bytes), expected === AccountIdClass.SINGLE_KEY, name);
+    assert.deepEqual(accountIdBytes(bytes), bytes, name);
   }
-  // ML-DSA (the default), ML-DSA-87, AIGIS and long SM2 keys use controller tag 2.
-  for (const name of ["single-02", "single-10", "single-11", "single-0f-long"]) {
-    assert.equal(CORPUS.get(name)[1], 2);
-    assert.equal(isSingleKeyAccountId(CORPUS.get(name)), true);
+  // The retired embedded-controller headers and malformed IDs are refused.
+  const v1 = [...V1_ID];
+  for (const bytes of [
+    [],
+    [0x02, 0x00, 0x01, 0x20, ...new Array(32).fill(0)],
+    [0x0a, ...new Array(49).fill(0)],
+    [0x04, 0x00, ...new Array(48).fill(0)],
+    v1.slice(0, -1),
+    [...v1, 0],
+  ]) {
+    assert.throws(() => accountIdClass(Uint8Array.from(bytes)), AccountIdLayoutError, `${bytes.slice(0, 4)}`);
   }
-  for (const header of [[], [0x00], [0x04], [0x0c], [0x03]]) {
-    assert.throws(() => accountIdClass(Uint8Array.from([...header, ...new Array(40).fill(0)])), AccountIdLayoutError);
-  }
+  assert.throws(() => accountIdClass("0401"), TypeError);
 });
 
-test("controller reader returns the key or the policy", () => {
-  assert.deepEqual(readAccountController(CORPUS.get("single-01")), {
-    kind: "single",
-    curve: 0x01,
-    publicKey: key(0x01, 32),
-  });
-  assert.deepEqual(readAccountController(CORPUS.get("single-11")).publicKey, key(0x11, 1312));
-  assert.deepEqual(readAccountController(CORPUS.get("multisig-mixed")), {
-    kind: "multisig",
-    version: 1,
-    threshold: 3,
-    members: [
-      { curve: 0x01, weight: 1, publicKey: key(0x01, 32, 2) },
-      { curve: 0x02, weight: 2, publicKey: key(0x02, 1952, 3) },
-      { curve: 0x0f, weight: 3, publicKey: key(0x0f, 65, 4) },
-    ],
-  });
-});
-
-test("controller reader refuses malformed widths", () => {
+test("layout errors carry the section 2.3 code of the first fault", () => {
   const cases = [
-    [[0x02, 0x02, 0x01, 0x00, 0x20, ...new Array(32).fill(0)], /invalid single-key controller: short public keys must use the compact controller tag/],
-    [[0x02, 0x02, 0x02, 0x07, 0xa0, ...new Array(1951).fill(0)], /invalid single-key controller/],
-    [[0x02, 0x00, 0x01, 0x20, ...new Array(31).fill(0)], /invalid single-key controller/],
-    [[0x02, 0x02, 0x02, 0x07], /invalid account address payload/],
-    [[0x02, 0x03, 0x01, 0x00], /invalid account address payload/],
-    [[0x02, 0x00], /invalid account address payload/],
-    [[...CORPUS.get("multisig-one")].slice(0, -1), /invalid multisig account width/],
-    [[...CORPUS.get("multisig-one"), 0], /invalid multisig account width/],
+    [[], "ERR_INVALID_LENGTH"],
+    [[...V1_ID].slice(0, -1), "ERR_INVALID_LENGTH"],
+    [[0x05, ...[...V1_ID].slice(1)], "ERR_UNEXPECTED_EXTENSION_FLAG"],
+    [[0x1c, ...[...V1_ID].slice(1)], "ERR_UNKNOWN_ADDRESS_CLASS"],
+    [[0x24, ...[...V1_ID].slice(1)], "ERR_INVALID_HEADER_VERSION"],
+    [[0x06, ...[...V1_ID].slice(1)], "ERR_INVALID_NORM_VERSION"],
+    [[0x04, 0x00, ...[...V1_ID].slice(2)], "ERR_INVALID_CURVE_BYTE"],
+    [[0x0c, 0x01, ...[...V1_ID].slice(2)], "ERR_INVALID_CURVE_BYTE"],
   ];
-  for (const [bytes, message] of cases) {
-    assert.throws(() => readAccountController(Uint8Array.from(bytes)), message);
-  }
-});
-
-test("controller reader names each layout fault", () => {
-  const cases = [
-    [[0x02], "truncated"],
-    [[0x02, 0x00], "truncated"],
-    [[0x02, 0x03], "unknown-tag"],
-    [[0x02, 0x00, 0x01, 0x20, ...new Array(31).fill(0)], "truncated"],
-    [[0x02, 0x00, 0x01, 0x20, ...new Array(33).fill(0)], "trailing"],
-    [[0x02, 0x02, 0x01, 0x00, 0x20, ...new Array(32).fill(0)], "short-extended"],
-    [[...CORPUS.get("multisig-one")].slice(0, -1), "truncated"],
-    [[...CORPUS.get("multisig-one"), 0], "trailing"],
-  ];
-  for (const [bytes, reason] of cases) {
+  for (const [bytes, code] of cases) {
     assert.throws(
-      () => readAccountController(Uint8Array.from(bytes)),
-      (error) => error instanceof AccountIdLayoutError && error.reason === reason,
-      `${bytes.slice(0, 6)} -> ${reason}`,
+      () => accountIdClass(Uint8Array.from(bytes)),
+      (error) => error instanceof AccountIdLayoutError && error.code === code,
+      code,
     );
   }
 });
 
-test("controller walk checks each curve where Rust does and leaves trailing bytes to the caller", () => {
-  class CurveFault extends Error {}
-  const checkCurve = (curve) => {
-    if (curve === 0x63) throw new CurveFault(String(curve));
-  };
-  const valid = [...CORPUS.get("single-01")];
-  const cases = [
-    // A curve fault comes before any missing byte after the curve.
-    [[0x02, 0x00, 0x63], CurveFault],
-    [[0x02, 0x00, 0x63, 0x20, 1, 2, 3], CurveFault],
-    [[0x02, 0x02, 0x63, 0x00, 0x20, ...new Array(32).fill(0)], CurveFault],
-    // Member 0's curve fault comes before member 1's missing bytes.
-    [[0x0a, 0x01, 0x01, 0, 1, 0, 2, 0x63, 0, 1, 0, 1, 7, 0x01, 0x00], CurveFault],
-    // Member 0's missing bytes come before member 1's curve.
-    [[0x0a, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 1, 0, 9, 7], AccountIdLayoutError],
-  ];
-  for (const [bytes, fault] of cases) {
-    assert.throws(() => readAccountControllerPrefix(Uint8Array.from(bytes), { checkCurve }), fault, `${bytes}`);
+test("Norito decoder reads exactly one counted ID", () => {
+  const id = CORPUS.get("single-01");
+  const encoded = encodeAccountIdNorito(id);
+  for (const bad of [
+    [...encoded, 0],
+    [...encoded].slice(0, -1),
+    [...encoded].slice(0, 7),
+    [...counted(49, id.subarray(0, 49))],
+    [...counted(51, Uint8Array.from([...id, 0]))],
+    [...counted(50, Uint8Array.from([0x02, ...id.subarray(1)]))],
+  ]) {
+    assert.throws(() => decodeAccountIdNorito(Uint8Array.from(bad)), AccountIdLayoutError, `${bad.length}`);
   }
-  // Without a curve check the same bytes are layout faults.
-  assert.throws(() => readAccountController(Uint8Array.from([0x02, 0x00, 0x63])), AccountIdLayoutError);
-  const trailing = readAccountControllerPrefix(Uint8Array.from([...valid, 0, 0]), { checkCurve });
-  assert.equal(trailing.end, valid.length);
-  assert.deepEqual(trailing.controller, readAccountController(Uint8Array.from(valid)));
-  const multisig = [...CORPUS.get("multisig-mixed")];
-  assert.equal(readAccountControllerPrefix(Uint8Array.from([...multisig, 9])).end, multisig.length);
+  assert.throws(() => encodeAccountIdNorito(id.subarray(0, 49)), AccountIdLayoutError);
 });
 
-test("controller writer is the reader's inverse on every corpus ID", () => {
-  for (const [name, bytes] of CORPUS) {
-    const controller = readAccountController(bytes);
-    assert.deepEqual(
-      Uint8Array.from([bytes[0], ...encodeAccountController(controller)]),
-      bytes,
-      name,
-    );
-  }
-  assert.throws(
-    () => encodeAccountController({ kind: "single", curve: 1, publicKey: new Uint8Array(0x10000) }),
-    (error) => error instanceof AccountIdLayoutError && error.reason === "key-too-long",
-  );
-});
-
-test("single-key curve accessor reads the curve and refuses other accounts", () => {
-  for (const [name, bytes] of CORPUS) {
-    if (name.startsWith("multisig")) {
-      assert.throws(() => singleKeyAccountCurve(bytes), AccountIdLayoutError, name);
-    } else {
-      assert.equal(singleKeyAccountCurve(bytes), readAccountController(bytes).curve, name);
-    }
-  }
-  assert.throws(() => singleKeyAccountCurve(Uint8Array.of(0x04, 0x01)), AccountIdLayoutError);
-});
-
-test("key binding is AccountId::new(key) == account for exactly the account's key", () => {
+test("binding and curve accessor recompute the ID", () => {
+  // AccountId::new(key) == account: the curve and every key byte, never a prefix.
   for (const [curve, length] of CURVE_KEY_LENGTHS) {
-    const account = single(curve, length);
+    const account = CORPUS.get(`single-${curve.toString(16).padStart(2, "0")}`);
     const own = key(curve, length);
+    assert.equal(singleKeyAccountCurve(account), curve);
     assert.equal(accountIdBindsSingleKey(account, curve, own), true, `curve ${curve}`);
-    const other = Uint8Array.from(own);
-    other[other.length - 1] ^= 1;
-    assert.equal(accountIdBindsSingleKey(account, curve, other), false, `other key ${curve}`);
-    assert.equal(accountIdBindsSingleKey(account, curve, own.subarray(1)), false, `short key ${curve}`);
+    assert.equal(accountIdBindsSingleKey(account, curve, own.subarray(0, -1)), false, `short key ${curve}`);
+    assert.equal(accountIdBindsSingleKey(account, curve, Uint8Array.from([...own, 0])), false, `long key ${curve}`);
+    assert.equal(accountIdBindsSingleKey(account, curve, key(curve, length, 1)), false, `other key ${curve}`);
     assert.equal(accountIdBindsSingleKey(account, curve === 0x01 ? 0x04 : 0x01, own), false, `curve ${curve}`);
   }
-  const member = key(0x01, 32, 1);
-  assert.equal(accountIdBindsSingleKey(CORPUS.get("multisig-one"), 0x01, member), false);
-  // Malformed or foreign bytes never bind; only layout faults are absorbed.
-  for (const bytes of [[], [0x02, 0x00], [0x02, 0x00, 0x01, 0x20, 1], [0x04, 0x01, ...new Array(48).fill(0)]]) {
-    assert.equal(accountIdBindsSingleKey(Uint8Array.from(bytes), 0x01, member), false, `${bytes.slice(0, 4)}`);
+  assert.equal(accountIdBindsSingleKey(CORPUS.get("single-0f-long"), 0x0f, key(0x0f, 300)), true);
+  assert.equal(accountIdBindsSingleKey(V1_ID, 0x01, V1_KEY), true);
+  // Multisig and protocol accounts, malformed bytes and unknown curves bind no key.
+  assert.equal(accountIdBindsSingleKey(CORPUS.get("multisig-one"), 0x01, key(0x01, 32, 1)), false);
+  assert.equal(accountIdBindsSingleKey(CORPUS.get("protocol"), 0x01, V1_KEY), false);
+  assert.equal(accountIdBindsSingleKey(V1_ID.subarray(0, 49), 0x01, V1_KEY), false);
+  assert.equal(accountIdBindsSingleKey(V1_ID, 0x06, V1_KEY), false);
+  assert.equal(accountIdBindsSingleKey(V1_ID, true, V1_KEY), false);
+  assert.equal(accountIdBindsSingleKey(V1_ID, 0x01, new Uint8Array(0x10000)), false);
+  for (const name of ["multisig-one", "protocol"]) {
+    assert.throws(
+      () => singleKeyAccountCurve(CORPUS.get(name)),
+      (error) => error instanceof AccountIdLayoutError && /not single-key/u.test(error.message),
+      name,
+    );
   }
 });

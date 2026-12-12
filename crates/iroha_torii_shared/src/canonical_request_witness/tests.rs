@@ -312,11 +312,8 @@ fn witness_size_arithmetic_is_pinned() {
     let ml_dsa_65_entry = entry_len(Algorithm::MlDsa);
     let ed25519_entry = entry_len(Algorithm::Ed25519);
 
-    // P3: the frame without `policy` and `signatures` and with a 50-byte
-    // subject ID, which a record field frames as `3a` and its 58-byte bare
-    // payload (section 2.3). Measured on this tree, whose subject ID still
-    // embeds the policy, by replacing the subject field's bytes.
-    const POST_FLIP_SUBJECT_FIELD: usize = 1 + 58;
+    // P3: measure the fixed fields, including the subject's framed
+    // 58-byte commitment payload (section 2.3).
     let witness_with =
         |policy: MultisigPolicy, signatures, nonce: String| CanonicalRequestWitnessV1 {
             schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
@@ -327,22 +324,15 @@ fn witness_size_arithmetic_is_pinned() {
             signatures,
             policy,
         };
-    let post_flip_frame = |witness: &CanonicalRequestWitnessV1| {
-        let step6_frame = norito::to_bytes(witness).expect("encode witness").len();
-        let step6_subject = framed_len(canonical_payload(&witness.subject_account).len());
-        step6_frame - step6_subject + POST_FLIP_SUBJECT_FIELD
-    };
     let fixed_part = |nonce: String| {
         let witness = witness_with(n_of_n(Algorithm::Ed25519, 1), Vec::new(), nonce);
         let policy = framed_len(witness.policy.canonical_encoded_len());
         let signatures = framed_len(canonical_payload(&witness.signatures).len());
-        (
-            post_flip_frame(&witness) - policy - signatures,
-            norito::to_bytes(&witness).expect("encode witness").len(),
-        )
+        assert_eq!(canonical_payload(&witness.subject_account).len(), 58);
+        norito::to_bytes(&witness).expect("encode witness").len() - policy - signatures
     };
-    let (fixed_max_nonce, step6_frame_max_nonce) = fixed_part("n".repeat(256));
-    let (fixed_client_nonce, step6_frame_client_nonce) = fixed_part("n".repeat(16));
+    let fixed_max_nonce = fixed_part("n".repeat(256));
+    let fixed_client_nonce = fixed_part("n".repeat(16));
 
     // P4: every one of the n_max ML-DSA-87 members signs.
     let worst = witness_with(
@@ -352,10 +342,7 @@ fn witness_size_arithmetic_is_pinned() {
             .collect(),
         "n".repeat(256),
     );
-    let worst_frame = post_flip_frame(&worst);
-    // The same witness as step 6 frames it, its subject ID still embedding
-    // the policy.
-    let worst_step6_frame = norito::to_bytes(&worst).expect("encode witness").len();
+    let worst_frame = norito::to_bytes(&worst).expect("encode witness").len();
     let signatures_field = framed_len(canonical_payload(&worst.signatures).len());
     assert_eq!(
         worst_frame,
@@ -421,7 +408,9 @@ fn witness_size_arithmetic_is_pinned() {
         vec![entry(0, Algorithm::MlDsa), entry(1, Algorithm::MlDsa)],
         "n".repeat(16),
     );
-    let two_of_three_frame = post_flip_frame(&two_of_three);
+    let two_of_three_frame = norito::to_bytes(&two_of_three)
+        .expect("encode witness")
+        .len();
 
     // P6: two ML-DSA-65 entries alone, as sequence elements.
     let two_ml_dsa_65_entries = 2 * ml_dsa_65_entry;
@@ -481,13 +470,10 @@ fn witness_size_arithmetic_is_pinned() {
         "P2 entry: ML-DSA-87 {ml_dsa_87_entry}, ML-DSA-65 {ml_dsa_65_entry}, Ed25519 {ed25519_entry}"
     );
     println!(
-        "P3 fixed part (post-flip subject): {fixed_max_nonce} (256-byte nonce), \
-         {fixed_client_nonce} (16-byte nonce); step-6 frame with a 1-of-1 Ed25519 policy and \
-         no entries: {step6_frame_max_nonce}, {step6_frame_client_nonce}"
+        "P3 fixed part: {fixed_max_nonce} (256-byte nonce), {fixed_client_nonce} (16-byte nonce)"
     );
     println!(
-        "P4 worst case: {worst_frame} bytes of 786432, base64 {}; as step 6 frames it \
-         (subject embeds the policy): {worst_step6_frame}",
+        "P4 ML-DSA-87: {worst_frame} bytes of 786432, base64 {}",
         base64_len(worst_frame)
     );
     println!(
@@ -538,22 +524,12 @@ fn witness_size_arithmetic_is_pinned() {
         (9_269, 6_633, 143),
         "P2"
     );
-    assert_eq!(
-        (
-            fixed_max_nonce,
-            fixed_client_nonce,
-            step6_frame_max_nonce,
-            step6_frame_client_nonce
-        ),
-        (404, 162, 547, 305),
-        "P3"
-    );
+    assert_eq!((fixed_max_nonce, fixed_client_nonce), (404, 162), "P3");
     assert_eq!(
         (worst_frame, base64_len(worst_frame)),
         (723_934, 965_248),
         "P4"
     );
-    assert_eq!(worst_step6_frame, 983_951, "P4 as step 6 frames it");
     assert_eq!(
         (
             worst_64_frame,

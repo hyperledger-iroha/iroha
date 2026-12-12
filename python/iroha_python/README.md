@@ -1632,9 +1632,11 @@ envelope, quote = TransactionDraft(config).register_domain("payments").quote_and
 )
 ```
 
-`quote_and_sign` calls account-signed `POST /v1/fees/quote`, verifies that the
-returned intent retained the payer, exact program/revision, and gas bound, and
-replaces only the charge maxima. Use
+`quote_and_sign` calls account-signed `POST /v1/fees/quote` with the signer's
+single-key `authority_witness` (the fee basis counts the witness bytes the
+signed transaction carries), verifies that the returned intent retained the
+payer, exact program/revision, and gas bound, and replaces only the charge
+maxima. Use
 `client.get_fee_sponsor_program(program_id, canonical_auth=auth)` to inspect the
 exact lifecycle record before constructing a sponsored draft. Metadata keys
 named `fee_sponsor`, `gas_asset_id`, or `gas_limit` are retired and rejected;

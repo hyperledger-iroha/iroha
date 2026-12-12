@@ -4,6 +4,7 @@ use super::super::tests::{
     account, archive_commitment, provider_bundle_binding, release_manifest, seed_ingress_binding,
 };
 use super::*;
+use crate::account::MultisigMember;
 use crate::sorafs::pin_registry::{
     PinManifestRecord, PinPolicy, PinStatus, ReplicationOrderCompletionRecord,
     ReplicationOrderRecord, ReplicationOrderStatus,
@@ -84,28 +85,30 @@ fn nested_comparator_container_is_admitted_before_any_element() {
 }
 
 #[test]
-fn account_keys_and_multisig_members_use_checked_borrowed_payloads() {
-    let keys = [account(11), account(12)];
-    let members = keys
-        .iter()
-        .map(|account| {
-            let AccountController::Single(key) = account.controller() else {
-                panic!("single-key fixture")
-            };
-            MultisigMember::new(key.clone(), 1).unwrap()
-        })
-        .collect();
-    let account = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
-    let mut geometry = SourceGeometry::new(SourceGeometryLimits {
-        elements: 7,
-        variable_bytes: 64,
-    });
-    geometry.admit(SourceShape::Account(&account)).unwrap();
-    assert_eq!(geometry.used().elements, 7);
-    assert_eq!(geometry.used().variable_bytes, 64);
-    let AccountController::Single(key) = keys[0].controller() else {
-        panic!("single-key fixture")
-    };
+fn accounts_are_one_node_of_their_id_bytes_and_keys_use_checked_borrowed_payloads() {
+    let single = account(11);
+    let key = iroha_crypto::KeyPair::from_seed(vec![12; 32], iroha_crypto::Algorithm::Ed25519)
+        .public_key()
+        .clone();
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(1, vec![MultisigMember::new(key.clone(), 1).unwrap()]).unwrap(),
+    );
+    // Every class is one node retaining its 50 ID bytes; a multisig ID no
+    // longer nests its members.
+    for account in [&single, &multisig] {
+        let mut geometry = SourceGeometry::new(SourceGeometryLimits {
+            elements: 1,
+            variable_bytes: 50,
+        });
+        geometry.admit(SourceShape::Account(account)).unwrap();
+        assert_eq!(geometry.used().elements, 1);
+        assert_eq!(geometry.used().variable_bytes, 50);
+        let mut short = SourceGeometry::new(SourceGeometryLimits {
+            elements: 1,
+            variable_bytes: 49,
+        });
+        assert!(short.admit(SourceShape::Account(account)).is_err());
+    }
     let mut discarded = key.clone();
     discarded.zeroize_for_confidential_discard();
     let mut geometry = SourceGeometry::new(allowance());
@@ -363,13 +366,18 @@ fn publication_shape_visits_governance_yank_and_optional_latest_version() {
 
 #[test]
 fn receipt_and_attestation_count_their_carried_signer_policy() {
-    let members = [account(21), account(22)]
-        .iter()
-        .map(|account| {
-            let AccountController::Single(key) = account.controller() else {
-                panic!("single-key fixture")
-            };
-            MultisigMember::new(key.clone(), 1).unwrap()
+    // The keys of the single-key fixture accounts `account(21)` and `account(22)`.
+    let members = [21_u8, 22]
+        .into_iter()
+        .map(|seed| {
+            let key = iroha_crypto::KeyPair::try_from_seed(
+                vec![seed; 32],
+                iroha_crypto::Algorithm::Ed25519,
+            )
+            .expect("fixture seed derives a checked keypair")
+            .public_key()
+            .clone();
+            MultisigMember::new(key, 1).unwrap()
         })
         .collect();
     let policy = MultisigPolicy::new(2, members).unwrap();

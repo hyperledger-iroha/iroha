@@ -2964,10 +2964,11 @@ fn ping_submits_single_log_instruction() {
 }
 #[test]
 fn multisig_register_run_defaults_to_domainless_home_domain() {
-    let account = AccountId::new(fixture_key_pair(0xD6).public_key().clone());
-    let mut ctx = CaptureContext::new(account.clone());
+    let key = fixture_key_pair(0xD6).public_key().clone();
+    let account = AccountId::new(key.clone());
+    let mut ctx = CaptureContext::new(account);
     let register = multisig::Register {
-        signatories: vec![account.to_string()],
+        signatories: vec![key],
         weights: vec![1],
         quorum: 1,
         transaction_ttl: std::time::Duration::from_millis(

@@ -434,9 +434,6 @@ fn account_address_error_fields(err: &AccountAddressError) -> Option<JsonMap> {
                 JsonValue::from(original.operation.to_string()),
             );
         }
-        KeyPayloadTooLong(len) => {
-            fields.insert("length".into(), JsonValue::from(u64::from(*len)));
-        }
         InvalidHeaderVersion(value) => {
             fields.insert("value".into(), JsonValue::from(u64::from(*value)));
         }
@@ -447,7 +444,7 @@ fn account_address_error_fields(err: &AccountAddressError) -> Option<JsonMap> {
             fields.insert("expected".into(), JsonValue::from(u64::from(*expected)));
             fields.insert("found".into(), JsonValue::from(u64::from(*found)));
         }
-        UnknownAddressClass(value) | UnknownControllerTag(value) => {
+        UnknownAddressClass(value) | InvalidCurveByte(value) => {
             fields.insert("value".into(), JsonValue::from(u64::from(*value)));
         }
         UnknownCurve(value) => {
@@ -456,12 +453,6 @@ fn account_address_error_fields(err: &AccountAddressError) -> Option<JsonMap> {
         InvalidI105Char(ch) => {
             fields.insert("char".into(), JsonValue::from(ch.to_string()));
         }
-        MultisigMemberOverflow(count) => {
-            fields.insert("count".into(), JsonValue::from(*count as u64));
-        }
-        InvalidMultisigPolicy(policy) => {
-            fields.insert("policy_error".into(), JsonValue::from(policy.to_string()));
-        }
         _ => {}
     }
     if fields.is_empty() {
@@ -469,6 +460,15 @@ fn account_address_error_fields(err: &AccountAddressError) -> Option<JsonMap> {
     } else {
         Some(fields)
     }
+}
+#[test]
+fn account_address_diagnostic_identifies_invalid_commitment_curve_byte() {
+    let bytes = encode_account_address_error(AccountAddressError::InvalidCurveByte(4));
+    let object: JsonValue = norito::json::from_slice(&bytes).expect("address diagnostic");
+    assert_eq!(
+        object.get("fields").and_then(|fields| fields.get("value")),
+        Some(&JsonValue::from(4_u64))
+    );
 }
 #[cfg(test)]
 #[test]

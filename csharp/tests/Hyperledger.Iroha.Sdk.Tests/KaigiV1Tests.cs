@@ -438,14 +438,10 @@ public sealed class KaigiV1Tests
 
         // Two valid multisig controllers with one signer but different weights
         // are distinct original accounts. A public-key-only projection loses this.
-        var key = subject.PublicKey;
-        var controller = new byte[12 + key.Length];
-        controller[0] = 0x0a; controller[1] = 1; controller[2] = 1;
-        controller[4] = 1; controller[6] = 1; controller[7] = 1;
-        controller[9] = 1; controller[11] = checked((byte)key.Length); key.CopyTo(controller, 12);
-        var first = AccountAddress.FromCanonicalBytes(controller).ToI105();
-        controller[9] = 2;
-        var second = AccountAddress.FromCanonicalBytes(controller).ToI105();
+        var key = Enumerable.Repeat((byte)0x5A, 32).ToArray();
+        var first = AccountAddress.FromMultisigPolicy(1, 1, [(CurveId.Ed25519, key, 1)]).ToI105();
+        var second = AccountAddress.FromMultisigPolicy(1, 1, [(CurveId.Ed25519, key, 2)]).ToI105();
+        Assert.NotEqual(first, second);
         entries[0]!["original_account"] = first;
         var retained = entries[0]!.DeepClone(); retained["original_account"] = second; retained["active_commitment"] = null;
         entries.Add(retained);

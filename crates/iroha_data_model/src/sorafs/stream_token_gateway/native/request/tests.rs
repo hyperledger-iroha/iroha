@@ -30,7 +30,7 @@ fn policy() -> StreamTokenGatewayPolicyV1 {
                 .public_key()
                 .clone(),
         );
-        (controller.account_id(), controller)
+        (controller.account_id().expect("live key"), controller)
     };
     let compliance_gateway_id = "gateway.request-test".to_owned();
     let mut policy = StreamTokenGatewayPolicyV1 {

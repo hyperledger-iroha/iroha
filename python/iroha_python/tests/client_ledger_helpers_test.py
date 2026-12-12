@@ -496,9 +496,9 @@ def test_prepared_transaction_signature_v1_shared_golden_is_exact() -> None:
         assert transcript_bytes.hex() == vector["transcript_hex"]
         digest = crypto_module.hash_blake2b_32(transcript_bytes)
         assert digest.hex() == vector["digest_hex"]
-        public_key = bytes.fromhex(
-            crypto_module.AccountId(vector["signer_account_id"]).public_key_hex
-        )
+        # The ID carries no key (section 6.2): the vector names the signer's key.
+        assert str(vector["signer_public_key"]).startswith("ed0120")
+        public_key = bytes.fromhex(str(vector["signer_public_key"])[len("ed0120") :])
         signature = bytes.fromhex(vector["server_signature_hex"])
         assert response_payload["server_signature"] == vector["server_signature_hex"].upper()
         assert crypto_module.verify_ed25519(public_key, digest, signature)

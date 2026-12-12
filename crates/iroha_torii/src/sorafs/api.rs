@@ -15578,7 +15578,9 @@ async fn sign_sorafs_appeal_finance_delivery(
     .with_instructions([InstructionBox::from(request.operation.clone())]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(signer.public_key()).ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let signer = signer.clone();
     let transaction = crate::panic_recovery::join_recoverable(
@@ -16431,7 +16433,10 @@ async fn sign_sorafs_proof_outcome_delivery(
     ))]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(&signer.public_key().ok()?)
+            .ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let transaction = crate::panic_recovery::join_recoverable(
         crate::panic_recovery::spawn_blocking_recoverable(move || signer.sign(payload)),
@@ -18245,7 +18250,10 @@ async fn sign_sorafs_repair_transaction(
     .with_instructions([InstructionBox::from(request.operation.clone())]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(&signer.public_key().ok()?)
+            .ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let transaction = crate::panic_recovery::join_recoverable(
         crate::panic_recovery::spawn_blocking_recoverable(move || signer.sign(payload)),

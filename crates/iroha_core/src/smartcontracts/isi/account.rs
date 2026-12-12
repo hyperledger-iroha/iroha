@@ -357,11 +357,13 @@ pub mod isi {
                 new_controller.clone(),
                 false,
             )?;
+            // `replace_account_controller` already committed to `new_controller`,
+            // so the event's own commitment cannot refuse it.
+            let event = AccountControllerReplaced::new(account, new_controller)
+                .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
             state_transaction
                 .world
-                .emit_events(Some(AccountEvent::ControllerReplaced(
-                    AccountControllerReplaced::new(account, new_controller),
-                )));
+                .emit_events(Some(AccountEvent::ControllerReplaced(event)));
             Ok(())
         }
     }
@@ -778,14 +780,14 @@ pub mod isi {
                 .world
                 .account_recovery_requests
                 .insert(alias.clone(), request.clone());
+            let replaced = AccountControllerReplaced::new(
+                current_account.clone(),
+                request.proposed_controller.clone(),
+            )
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
             state_transaction
                 .world
-                .emit_events(Some(AccountEvent::ControllerReplaced(
-                    AccountControllerReplaced::new(
-                        current_account.clone(),
-                        request.proposed_controller.clone(),
-                    ),
-                )));
+                .emit_events(Some(AccountEvent::ControllerReplaced(replaced)));
             state_transaction
                 .world
                 .emit_events(Some(AccountEvent::Recovery(
@@ -2434,7 +2436,6 @@ pub mod query {
                 vec![AccountControllerReplaced {
                     account: AccountId::new(replacement_key.public_key().clone()),
                     previous_account: account_id.clone(),
-                    previous_controller: account_id.controller().clone(),
                     new_controller,
                 }]
             );
@@ -2625,7 +2626,6 @@ pub mod query {
                 vec![AccountControllerReplaced {
                     account: replacement_account.clone(),
                     previous_account: owner_id.clone(),
-                    previous_controller: owner_id.controller().clone(),
                     new_controller: AccountController::single(replacement_key.public_key().clone()),
                 }]
             );

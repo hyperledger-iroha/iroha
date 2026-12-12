@@ -21,7 +21,7 @@ fn controller(seed: u8) -> AccountController {
 
 /// A policy map entry: the account of `controller`, with `controller`.
 fn entry(controller: AccountController) -> (AccountId, AccountController) {
-    (controller.account_id(), controller)
+    (controller.account_id().expect("live key"), controller)
 }
 
 /// The policy map entry of [`account`]`(seed)`.
@@ -378,7 +378,7 @@ fn operator_and_observer_controllers_pair_each_account_with_its_controller() {
         assert_eq!(*account, expected_account);
         assert_eq!(*controller, expected_controller);
         assert!(account.is_bound_to(controller));
-        assert_eq!(&controller.account_id(), *account);
+        assert_eq!(controller.account_id().as_ref(), Ok(*account));
     }
     assert!(operators.contains(&(&multisig, &AccountController::Multisig(multisig_policy))));
     let observers: Vec<_> = policy.observer_controllers().collect();

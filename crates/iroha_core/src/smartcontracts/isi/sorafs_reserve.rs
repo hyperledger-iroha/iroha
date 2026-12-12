@@ -1080,10 +1080,10 @@ pub(super) fn seed_verified_provider_bond_for_test(
     let policy = if let Some(policy) = read_policy(state_transaction.world())? {
         policy
     } else {
-        let custody_account = AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha:sorafs:test-reserve-custody:v1",
+        let custody_account = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::test_only::CORE_RESERVE_CUSTODY,
             &[],
-        ));
+        );
         if state_transaction
             .world
             .accounts()

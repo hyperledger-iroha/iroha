@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Protocol, Un
 from .address import (
     AccountAddress,
     AccountAddressError,
+    CurveId,
     normalize_i105_discriminant,
 )
 from .address import (
@@ -611,13 +612,18 @@ def _source_asset_owner(source_asset_id: Any) -> str:
     return parts[1]
 
 
-def _account_controller(
+def _single_key_account(
     account_id: str,
     expected_chain_discriminant: int,
-) -> tuple[str, bytes]:
-    from iroha_torii_client._account_id import AccountKey, read_account_controller
+) -> tuple[str, AccountAddress]:
+    """The signing algorithm and parsed ID of a single-key account.
 
-    from .address import AccountAddress, CurveId
+    The algorithm is the ID's clear curve byte. The ID carries no key: the key
+    comes from the configuration or the Connect approval and is bound by
+    :func:`_require_account_signing_key` (specs/account_id_commitment.md sections
+    6.4 and 6.7).
+    """
+
     from .crypto import SUPPORTED_CRYPTO_ALGORITHMS
 
     try:
@@ -635,17 +641,24 @@ def _account_controller(
             "missing_signing_public_key",
             "approved account must be a canonical single-key I105 account",
         ) from exc
-    # TODO(account-id cutover): at the flip the ID carries no key; the key comes
-    # from the configuration or the Connect approval and is bound by derivation
-    # (specs/account_id_commitment.md sections 6.4 and 6.7).
-    controller = read_account_controller(address.canonical_bytes())
-    if not isinstance(controller, AccountKey):
+    curve = address.curve
+    algorithm = next(
+        (name for name in SUPPORTED_CRYPTO_ALGORITHMS if curve is not None and _curve_of(name) == curve),
+        None,
+    )
+    if algorithm is None:
         raise NexusAppError(
             "missing_signing_public_key",
             "approved account must be a canonical single-key I105 account",
         )
-    algorithm = next(name for name in SUPPORTED_CRYPTO_ALGORITHMS if CurveId.from_algorithm(name) == controller.curve)
-    return algorithm, bytes(controller.public_key)
+    return algorithm, address
+
+
+def _curve_of(algorithm: str) -> Optional[CurveId]:
+    try:
+        return CurveId.from_algorithm(algorithm)
+    except AccountAddressError:
+        return None
 
 
 def _resolve_signing_public_key(
@@ -665,21 +678,32 @@ def _require_account_signing_key(
     expected_chain_discriminant: int,
     *sources: tuple[str, Optional[BytesLike]],
 ) -> bytes:
-    _, account_public_key = _account_controller(
+    """The one key that controls ``authority``, from the sources that name it.
+
+    Every supplied key must bind the account (``AccountId::new(key) == account``);
+    at least one source must supply it, since the ID carries none.
+    """
+
+    algorithm, address = _single_key_account(
         authority,
         expected_chain_discriminant,
     )
+    account_public_key: Optional[bytes] = None
     for field, value in sources:
         if value is None:
             continue
         supplied = _bytes(value, field)
-        if len(supplied) != len(account_public_key):
-            raise NexusAppError("invalid_signing_public_key", f"{field} must match the controller key length")
-        if supplied != account_public_key:
+        if not address.binds_single_key(supplied, algorithm):
             raise NexusAppError(
                 "approval_account_mismatch",
                 f"{field} does not control the approved/authority account",
             )
+        account_public_key = supplied if account_public_key is None else account_public_key
+    if account_public_key is None:
+        raise NexusAppError(
+            "missing_signing_public_key",
+            "an account public key is required: the account ID carries none",
+        )
     return account_public_key
 
 
@@ -1333,7 +1357,7 @@ class NexusAppClient:
             payload_hash_hex=payload_hash_hex,
             authority=authority,
             signing_public_key=signing_public_key,
-            signature_algorithm=_account_controller(authority, self.config.account_chain_discriminant)[0],
+            signature_algorithm=_single_key_account(authority, self.config.account_chain_discriminant)[0],
             native=native,
         )
         return NexusTransferDraft(
@@ -1383,7 +1407,7 @@ class NexusAppClient:
             ("Connect session signing_public_key", session.signing_public_key),
             ("config.signing_public_key", self.config.signing_public_key),
         )
-        expected, _ = _account_controller(signable.authority, self.config.account_chain_discriminant)
+        expected, _ = _single_key_account(signable.authority, self.config.account_chain_discriminant)
         _require_account_algorithm(signable.signature_algorithm, expected)
         response = self.connect_transport.request_signature(session, signable, self.config)
         signature = _normalize_signature(response, expected)
@@ -1407,7 +1431,7 @@ class NexusAppClient:
         """
 
         options = _transaction_wait_options(wait_options)
-        expected, _ = _account_controller(signable.authority, self.config.account_chain_discriminant)
+        expected, _ = _single_key_account(signable.authority, self.config.account_chain_discriminant)
         _require_account_algorithm(signable.signature_algorithm, expected)
         normalized = _normalize_signature(signature, expected)
         if self.transaction_codec is None or not hasattr(self.transaction_codec, "finalize_signed_transaction"):

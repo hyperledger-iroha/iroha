@@ -35,7 +35,7 @@ use iroha_data_model::smart_contract::manifest::{
 };
 use iroha_data_model::{
     Identifiable as _, ValidationFail,
-    account::AccountId,
+    account::{AccountId, AuthorityWitness},
     asset::{
         AssetBalancePolicy, AssetDefinition, ResolvedAssetDefinitionAliasV1,
         id::{AssetBalanceScope, AssetDefinitionId, AssetId},
@@ -4704,29 +4704,31 @@ pub(crate) fn compute_nexus_fee_amount(
 pub(crate) enum FeeQuoteSubject<'a> {
     /// A signed transaction, billed per byte by [`fee_metered_bytes`].
     Signed(&'a SignedTransaction),
-    /// An unsigned draft payload, quoted before it is signed.
-    Draft(&'a TransactionPayload),
+    /// An unsigned draft payload, quoted before it is signed, with the authority witness its
+    /// signer will attach (`specs/account_id_commitment.md` section 5.8).
+    Draft {
+        /// The unsigned payload.
+        payload: &'a TransactionPayload,
+        /// The witness the signed transaction will carry.
+        witness: &'a AuthorityWitness,
+    },
 }
 impl<'a> FeeQuoteSubject<'a> {
     /// The payload whose instructions, fee intent and authority the quote reads.
     pub(crate) fn payload(self) -> &'a TransactionPayload {
         match self {
             Self::Signed(transaction) => transaction.payload(),
-            Self::Draft(payload) => payload,
+            Self::Draft { payload, .. } => payload,
         }
     }
     /// The per-byte fee basis, from its one owner in the data model: [`fee_metered_bytes`] of a
     /// signed transaction and [`fee_metered_draft_bytes`] of a draft, which bill the same bytes
-    /// (`specs/account_id_commitment.md` section 5.8).
-    ///
-    /// TODO(account-id cutover): a draft carries no witness. At the flip
-    /// [`fee_metered_draft_bytes`] takes the witness the signer will attach, so `Draft` carries
-    /// it (supplied by the caller, with no default); otherwise strict admission would refuse a
-    /// transaction whose charge limits were quoted from its draft.
+    /// (`specs/account_id_commitment.md` section 5.8): the payload's canonical frame plus the
+    /// bare witness, the carried one or the one a draft's signer will attach.
     pub(crate) fn metered_bytes(self) -> Result<usize, norito::Error> {
         match self {
             Self::Signed(transaction) => fee_metered_bytes(transaction),
-            Self::Draft(payload) => fee_metered_draft_bytes(payload),
+            Self::Draft { payload, witness } => fee_metered_draft_bytes(payload, witness),
         }
     }
 }
@@ -5156,6 +5158,7 @@ pub fn quote_nexus_fee_admission_payload(
     pipeline: &Pipeline,
     zk_gas: &ConfidentialGas,
     payload: &TransactionPayload,
+    witness: &AuthorityWitness,
     observation_time_ms: u64,
     sccp_committed_time_ms: Option<u64>,
     next_block_height: u64,
@@ -5169,7 +5172,7 @@ pub fn quote_nexus_fee_admission_payload(
         nexus,
         pipeline,
         zk_gas,
-        FeeQuoteSubject::Draft(payload),
+        FeeQuoteSubject::Draft { payload, witness },
         observation_time_ms,
         sccp_committed_time_ms,
         next_block_height,
@@ -5286,6 +5289,7 @@ pub fn quote_nexus_fee_admission_draft(
     pipeline: &Pipeline,
     zk_gas: &ConfidentialGas,
     payload: &TransactionPayload,
+    witness: &AuthorityWitness,
     observation_time_ms: u64,
     sccp_committed_time_ms: Option<u64>,
     next_block_height: u64,
@@ -5324,7 +5328,10 @@ pub fn quote_nexus_fee_admission_draft(
             fees,
             pipeline,
             zk_gas,
-            FeeQuoteSubject::Draft(&candidate),
+            FeeQuoteSubject::Draft {
+                payload: &candidate,
+                witness,
+            },
             observation_time_ms,
             next_block_height,
             route_dataspace_id,
@@ -5339,7 +5346,10 @@ pub fn quote_nexus_fee_admission_draft(
                 fees,
                 pipeline,
                 zk_gas,
-                FeeQuoteSubject::Draft(&candidate),
+                FeeQuoteSubject::Draft {
+                    payload: &candidate,
+                    witness,
+                },
                 observation_time_ms,
                 next_block_height,
                 route_dataspace_id,

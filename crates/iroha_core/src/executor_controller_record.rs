@@ -345,13 +345,17 @@ impl<'world, W: WorldReadOnly> QuotedRecords<'world, W> {
     }
 
     /// A transaction-level write of `controller`'s record: charged when it is new.
+    /// A controller without a commitment is refused at execution and writes no
+    /// record, so it is not charged.
     fn charge(&mut self, controller: AccountController) {
         let gas = crate::gas::account_controller_record_gas(&controller);
         self.spend(gas);
         if self.exhausted {
             return;
         }
-        let id = controller.account_id();
+        let Ok(id) = controller.account_id() else {
+            return;
+        };
         if self.record(&id).is_none() {
             self.gas = self.gas.saturating_add(gas);
             self.spend(0);
@@ -361,9 +365,11 @@ impl<'world, W: WorldReadOnly> QuotedRecords<'world, W> {
 
     /// A write that instruction gas already pays: later writers only see its record.
     fn observe(&mut self, controller: &AccountController) {
-        let slot = self.records.entry(controller.account_id()).or_insert(None);
-        if slot.is_none() {
-            *slot = Some(controller.clone());
+        if let Ok(id) = controller.account_id() {
+            self.records
+                .entry(id)
+                .or_default()
+                .get_or_insert_with(|| controller.clone());
         }
     }
 
@@ -562,19 +568,22 @@ fn quoted_authority_record_gas(world: &impl WorldReadOnly, subject: FeeQuoteSubj
                 _ => return 0,
             }
         }
-        FeeQuoteSubject::Draft(payload) => {
-            // TODO(account-id cutover): a draft carries no witness. Before the flip its
-            // authority embeds its controller, so the quote prices write 3 from it; after
-            // the flip the quote takes the witness the draft will be signed with.
+        FeeQuoteSubject::Draft { payload, witness } => {
+            // The witness the draft's signer will attach, under the binding steps W1, W2
+            // to W4 that admission runs on it (section 5.3); a witness admission would
+            // refuse quotes `0`, as a refused signed witness does.
             let authority = &payload.authority;
-            if authority.class() != AccountClass::SingleKey
-                || world.account_controller(authority).is_some()
+            let witness = witness.view();
+            if authority.class() == AccountClass::Protocol
+                || witness.class() != authority.class()
+                || witness.check_structure().is_err()
+                || !witness.binds(authority)
             {
                 return 0;
             }
-            match authority.controller().single_signatory() {
-                Some(key) => AccountController::single(key.clone()),
-                None => return 0,
+            match authority_record_step(world.account_controller(authority), witness) {
+                Ok(AuthorityRecordStep::Write(controller)) => controller,
+                _ => return 0,
             }
         }
     };

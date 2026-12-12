@@ -151,7 +151,7 @@ struct TransactionInputValidator {
         }
         do {
             let prefix = try AccountAddress.inspectI105NetworkPrefix(checked).chainDiscriminant
-            let address = try AccountAddress.parseCanonicalI105(
+            let address = try AccountAddress.fromI105(
                 checked,
                 expectedPrefix: prefix
             )

@@ -320,7 +320,7 @@ public final class CanonicalRequestSigner {
 
   private static String canonicalAccountHeaderValue(final String accountId) {
     try {
-      return AccountAddress.parseEncodedIgnoringCurveSupport(accountId, null)
+      return AccountAddress.parseEncoded(accountId, null)
           .canonicalHex();
     } catch (AccountAddress.AccountAddressException ignored) {
       return accountId;
@@ -488,7 +488,7 @@ public final class CanonicalRequestSigner {
   private static String requireCanonicalAccountId(final String accountId) {
     requireExactNonBlank(accountId, "accountId");
     try {
-      AccountAddress.parseEncodedIgnoringCurveSupport(accountId, null);
+      AccountAddress.parseEncoded(accountId, null);
       return accountId;
     } catch (AccountAddress.AccountAddressException ignored) {
       if (isCanonicalAsciiAccountAlias(accountId)) {

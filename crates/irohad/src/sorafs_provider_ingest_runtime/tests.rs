@@ -175,7 +175,7 @@ impl ProviderIngestFinalizedCompletionAuthorityV1 for TestOwnerAuthorityV1 {
     }
 }
 enum TestMusubiSignerMutationV1 {
-    Owner(AccountId),
+    Owner(Box<AccountId>),
     AdapterRevision(u64),
 }
 struct TestMusubiAttestationSignerV1 {
@@ -235,7 +235,7 @@ impl TestMusubiAttestationSignerV1 {
                 .take()
             {
                 Some(TestMusubiSignerMutationV1::Owner(owner)) => {
-                    self.owner_authority.replace(owner);
+                    self.owner_authority.replace(*owner);
                 }
                 Some(TestMusubiSignerMutationV1::AdapterRevision(revision)) => {
                     self.adapter_revision.store(revision, Ordering::SeqCst);
@@ -816,6 +816,89 @@ fn test_completion_payload(
         .clone()
 }
 #[test]
+fn completion_witness_fits_the_reserve_for_a_large_key_and_a_full_controller_frame() {
+    use iroha_data_model::account::{AccountController, MultisigMember, MultisigPolicy};
+
+    let cap = provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1;
+    let key = KeyPair::from_seed(vec![0x87; 32], Algorithm::MlDsa87);
+    let single = AccountController::single(key.public_key().clone());
+    // 40 bytes of header, 6 of controller framing, 15 of policy framing,
+    // 25 Ed25519 members at 79 bytes each and 76 secp256k1 members at 81.
+    let members = [(Algorithm::Ed25519, 25_u8), (Algorithm::Secp256k1, 76)]
+        .into_iter()
+        .flat_map(|(algorithm, count)| {
+            (1..=count).map(move |seed| {
+                let pair = KeyPair::from_seed(vec![seed; 32], algorithm);
+                MultisigMember::new(pair.public_key().clone(), 1).expect("member")
+            })
+        })
+        .collect();
+    let full = AccountController::multisig(MultisigPolicy::new(1, members).expect("full policy"));
+    assert_eq!(
+        u64::try_from(norito::canonical_frame_len(&full).expect("controller frame")).unwrap(),
+        cap
+    );
+    for controller in [single, full] {
+        let account = controller.account_id().expect("account commitment");
+        let witness = AuthorityWitness::try_from_controller(&controller).expect("witness");
+        let frame = norito::canonical_frame_len(&controller).expect("controller frame");
+        assert!(witness.try_encoded_len().expect("bare witness") < frame);
+        assert_eq!(validate_completion_witness(&account, &witness), Ok(()));
+        let other = AccountId::new(
+            KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        assert_eq!(
+            validate_completion_witness(&other, &witness),
+            Err(ProviderIngestCompletionPayloadErrorV1::Rejected)
+        );
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
+fn completion_witness_counts_the_bare_bytes_at_the_limit_and_one_over() {
+    use iroha_crypto::{PublicKey, Sm2PrivateKey};
+
+    let cap = usize::try_from(
+        provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1,
+    )
+    .expect("8 KiB");
+    for bytes in [cap, cap + 1] {
+        // The single witness adds 19 bytes to this key. Its SM2 envelope
+        // adds two bytes of identifier length and a 65-byte point.
+        let distid = "x".repeat(bytes - 19 - 67);
+        let private = Sm2PrivateKey::from_seed(&distid, b"completion").expect("SM2 private key");
+        let encoded = iroha_crypto::sm::encode_sm2_public_key_payload(
+            &distid,
+            &private.public_key().to_sec1_bytes(false),
+        )
+        .expect("SM2 public key payload");
+        let public = PublicKey::from_bytes(Algorithm::Sm2, &encoded).expect("SM2 public key");
+        let witness = AuthorityWitness::try_from_key(&public).expect("SM2 witness");
+        assert_eq!(norito::codec::encode_adaptive(&witness).len(), bytes);
+        let expected = if bytes == cap {
+            Ok(())
+        } else {
+            Err(ProviderIngestCompletionPayloadErrorV1::Rejected)
+        };
+        assert_eq!(
+            validate_completion_witness(&AccountId::new(public), &witness),
+            expected
+        );
+    }
+    assert_eq!(
+        completion_encode_error(norito::Error::AllocationFailed { bytes: 1 }),
+        ProviderIngestCompletionPayloadErrorV1::Unavailable
+    );
+    assert_eq!(
+        completion_encode_error(norito::Error::NonCanonicalEncoding),
+        ProviderIngestCompletionPayloadErrorV1::Rejected
+    );
+}
+
+#[test]
 fn canonical_completion_payload_fixture_fits_production_floor() {
     assert_eq!(
         provider_ingest_outbox_defaults::MAX_SIGNED_TRANSACTION_BYTES_MIN,
@@ -1289,9 +1372,10 @@ async fn governed_musubi_signer_rejects_owner_rotation_after_external_approval()
     let (signer, owner_authority, payload) = test_musubi_signer_fixture();
     let replacement_key = KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Ed25519)
         .expect("derive replacement owner");
-    *signer.mutation.lock().expect("Musubi signer mutation lock") = Some(
-        TestMusubiSignerMutationV1::Owner(AccountId::new(replacement_key.public_key().clone())),
-    );
+    *signer.mutation.lock().expect("Musubi signer mutation lock") =
+        Some(TestMusubiSignerMutationV1::Owner(Box::new(AccountId::new(
+            replacement_key.public_key().clone(),
+        ))));
     let governed = test_governed_musubi_signer(
         Arc::clone(&signer),
         test_musubi_signer_binding(),

@@ -22,7 +22,6 @@ from .address import (
     AccountAddressError,
     CurveId,
     MultisigMember,
-    MultisigControllerPayload,
 )
 from .numeric_v1 import (
     INT_MAX,
@@ -566,7 +565,6 @@ _BASE_EXPORTS = [
     "AccountAddressError",
     "CurveId",
     "MultisigMember",
-    "MultisigControllerPayload",
     "CREATE_KAIGI_WIRE_ID_V1",
     "END_KAIGI_WIRE_ID_V1",
     "JOIN_KAIGI_WIRE_ID_V1",

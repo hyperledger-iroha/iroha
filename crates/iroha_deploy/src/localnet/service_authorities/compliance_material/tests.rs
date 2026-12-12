@@ -109,15 +109,25 @@ fn original_compliance_plan_has_disjoint_threshold_keys_and_finite_unchanged_int
         (3, 1)
     );
     trust.validate().unwrap();
-    // TODO(account-id cutover): the manifest's accounts no longer carry keys; this
-    // distinctness check reads each role key from its credential file instead.
+    // The manifest's accounts carry no keys: each role key is read from its credential file,
+    // and the manager's is the client key pair's (`specs/account_id_commitment.md` section 6.2).
     let mut keys = manifest
         .providers
         .iter()
-        .flat_map(|provider| &provider.authorities)
-        .map(|a| a.account.try_signatory().unwrap().clone())
+        .flat_map(|provider| {
+            provider.authorities.iter().map(|authority| {
+                provider_role_public_key(&prepared, &manifest, provider.provider_id, authority.role)
+                    .unwrap()
+            })
+        })
         .chain(std::iter::once(
-            manifest.manager.try_signatory().unwrap().clone(),
+            prepared
+                .context
+                .load_client_config()
+                .unwrap()
+                .key_pair
+                .public_key()
+                .clone(),
         ))
         .collect::<BTreeSet<_>>();
     for name in ["provider-advert.key", "provider-por-vrf.key"] {
@@ -136,7 +146,7 @@ fn original_compliance_plan_has_disjoint_threshold_keys_and_finite_unchanged_int
         );
     }
     for role in &manifest.network.authorities {
-        assert!(keys.insert(role.account.try_signatory().unwrap().clone()));
+        assert!(keys.insert(network_role_public_key(&prepared, &manifest, role.role).unwrap()));
     }
     let public_text = norito::json::to_json(&manifest).unwrap();
     for (filename, signer) in

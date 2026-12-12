@@ -932,7 +932,11 @@ mod tests {
     fn register_account_meters_the_revealed_controller_record() {
         let key = iroha_crypto::KeyPair::random().public_key().clone();
         let controller = AccountController::single(key);
-        let bare = iroha_data_model::account::NewAccount::new(controller.account_id());
+        let bare = iroha_data_model::account::NewAccount::new(
+            controller
+                .account_id()
+                .expect("a single key has its commitment"),
+        );
         let revealed = bare.clone().with_controller(Some(controller.clone()));
         let bare_gas = meter_instruction(
             &dm_isi::register::Register::account(bare).into(),
@@ -2319,12 +2323,8 @@ mod tests {
         use iroha_model_base::topology::DataSpaceId;
 
         let account = sample_account();
-        let replacement = sample_account();
-        let replacement_signatory = replacement
-            .controller()
-            .single_signatory()
-            .expect("sample account has a single signatory")
-            .clone();
+        let replacement_signatory = gen_account_in("wonderland").1.public_key().clone();
+        let replacement = AccountController::single(replacement_signatory.clone());
         let expected = BASE_CUSTOM.saturating_add(KAIGI_RECORD_READ_ESCROW);
         let controller_changes = [
             InstructionBox::from(dm_isi::AddSignatory::new(
@@ -2363,13 +2363,13 @@ mod tests {
         // instruction gas on top of the same base (write 4, open item 21).
         let replace: InstructionBox = ReplaceAccountController {
             account: account.clone(),
-            new_controller: replacement.controller().clone(),
+            new_controller: replacement.clone(),
         }
         .into();
         assert_eq!(
             meter_instruction(&replace, &DEFAULT_ZK_GAS)
                 .expect("gas attempt must complete in this fixture"),
-            expected.saturating_add(account_controller_record_gas(replacement.controller()))
+            expected.saturating_add(account_controller_record_gas(&replacement))
         );
 
         let unregister_account: InstructionBox = Unregister::account(account).into();

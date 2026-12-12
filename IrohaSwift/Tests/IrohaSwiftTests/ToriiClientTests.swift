@@ -268,6 +268,10 @@ final class ToriiClientTests: XCTestCase {
             .accountId(networkPrefix: AccountId.defaultNetworkPrefix)
     }
 
+    private var feeWitness: AuthorityWitness {
+        .single(algorithm: .ed25519, publicKey: try! Keypair(privateKeyBytes: canonicalSigningSeed).publicKey)
+    }
+
     private var canonicalReadAuth: ToriiCanonicalRequestAuth {
         ToriiCanonicalRequestAuth(
             accountId: authority,
@@ -9674,7 +9678,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         networkDomain.writeUInt32LE(0)
         networkDomain.writeField(networkId.bytes)
         let authorityPayload = try! AccountAddress.parseEncoded(authority)
-            .compactNoritoAccountControllerPayload()
+            .noritoAccountIdPayload()
         var feeAuthority = CompactNoritoWriter()
         feeAuthority.writeField(uint64(0))
         feeAuthority.writeField(Data([0]))
@@ -10980,11 +10984,49 @@ final class ToriiClientHeaderTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testFeeQuoteRejectsWitnessForAnotherAccountBeforeDispatch() async throws {
+        StubURLProtocol.handler = { _ in
+            XCTFail("A mismatched witness must fail before dispatch")
+            throw NSError(domain: "stub", code: -1)
+        }
+        let wrongKey = try Keypair(privateKeyBytes: Data(repeating: 0x42, count: 32))
+        await assertToriiInvalidPayload(contains: "authority_witness") {
+            _ = try await self.makeClient().quoteAndApplyFees(
+                unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                authorityWitness: .single(algorithm: .ed25519, publicKey: wrongKey.publicKey),
+                canonicalAuth: self.canonicalReadAuth
+            )
+        }
+        let draft = try CanonicalUnsignedTransactionTestSupport.genericPayload(authority: authority)
+        do {
+            _ = try await InstructionTransactionV1.quotedPayload(
+                draftFeePayment: .authority(chargeLimits: [], gasLimit: nil),
+                client: makeClient(),
+                transactionKey: wrongKey,
+                canonicalAuth: canonicalReadAuth,
+                chainDiscriminant: AccountId.defaultNetworkPrefix,
+                build: { _ in draft }
+            )
+            XCTFail("Expected transaction key binding rejection")
+        } catch SwiftTransactionEncoderError.invalidInput(let message) {
+            XCTAssertTrue(message.contains("transaction authority"))
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testFeeQuoteSendsOnlyCanonicalNetworkTransactionDomain() async throws {
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/fees/quote")
             let body = self.bodyJSON(from: request)
+            XCTAssertEqual(Set(body.keys), Set(["payload", "authority_witness"]))
+            let witness = try XCTUnwrap(body["authority_witness"] as? [String: String])
+            let key = try Keypair(privateKeyBytes: self.canonicalSigningSeed)
+            XCTAssertEqual(witness, [
+                "kind": "Single",
+                "payload": CanonicalNorito.publicKeyMultihash(algorithm: .ed25519, payload: key.publicKey)
+            ])
             let payload = body["payload"] as? [String: Any]
+            XCTAssertNil(payload?["authority_witness"])
             let domain = payload?["domain"] as? [String: Any]
             XCTAssertEqual(domain?["kind"] as? String, "network")
             XCTAssertEqual(
@@ -11020,6 +11062,7 @@ final class ToriiClientHeaderTests: XCTestCase {
 
         let quote = try await makeClient().quoteFees(
             unsignedPayload: try canonicalUnsignedFeePayload(),
+            authorityWitness: self.feeWitness,
             canonicalAuth: canonicalReadAuth
         )
 
@@ -11031,6 +11074,12 @@ final class ToriiClientHeaderTests: XCTestCase {
         let alias = "alice@paynet"
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Iroha-Account"), alias)
+            let body = self.bodyJSON(from: request)
+            let witness = try XCTUnwrap(body["authority_witness"] as? [String: String])
+            let transactionKey = try Keypair(privateKeyBytes: self.canonicalSigningSeed)
+            XCTAssertEqual(witness["payload"], CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519, payload: transactionKey.publicKey
+            ))
             let response = HTTPURLResponse(
                 url: request.url!,
                 statusCode: 200,
@@ -11052,17 +11101,16 @@ final class ToriiClientHeaderTests: XCTestCase {
                 )
             )
         }
-        let aliasAuth = ToriiCanonicalRequestAuth(
-            accountId: alias,
-            privateKey: canonicalReadAuth.privateKey
-        )
-
-        let quote = try await makeClient().quoteFees(
-            unsignedPayload: try canonicalUnsignedFeePayload(),
+        let aliasAuth = canonicalReadAuth(accountId: alias, privateKeyByte: 0x42)
+        let unsigned = try canonicalUnsignedFeePayload()
+        let result = try await makeClient().quoteAndApplyFees(
+            unsignedPayload: unsigned,
+            authorityWitness: self.feeWitness,
             canonicalAuth: aliasAuth
         )
 
-        XCTAssertEqual(quote.intent, .authority(chargeLimits: [], gasLimit: nil))
+        XCTAssertEqual(result.quote.intent, .authority(chargeLimits: [], gasLimit: nil))
+        XCTAssertEqual(result.payload, unsigned)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -11111,6 +11159,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             await XCTAssertThrowsErrorAsync(
                 try await makeClient().quoteFees(
                     unsignedPayload: try canonicalUnsignedFeePayload(),
+                    authorityWitness: self.feeWitness,
                     canonicalAuth: canonicalReadAuth
                 )
             ) { error in
@@ -11159,6 +11208,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         install(status: 200, body: body(padding: validQuote, to: maximumBytes))
         _ = try await makeClient().quoteFees(
             unsignedPayload: try canonicalUnsignedFeePayload(),
+            authorityWitness: self.feeWitness,
             canonicalAuth: canonicalReadAuth
         )
 
@@ -11166,6 +11216,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         await assertToriiInvalidPayload(contains: "response exceeded") {
             _ = try await self.makeClient().quoteFees(
                 unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                authorityWitness: self.feeWitness,
                 canonicalAuth: self.canonicalReadAuth
             )
         }
@@ -11174,6 +11225,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         do {
             _ = try await makeClient().quoteFees(
                 unsignedPayload: try canonicalUnsignedFeePayload(),
+                authorityWitness: self.feeWitness,
                 canonicalAuth: canonicalReadAuth
             )
             XCTFail("exact-limit error response must reach status handling")
@@ -11188,6 +11240,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         await assertToriiInvalidPayload(contains: "response exceeded") {
             _ = try await self.makeClient().quoteFees(
                 unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                authorityWitness: self.feeWitness,
                 canonicalAuth: self.canonicalReadAuth
             )
         }
@@ -11221,6 +11274,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         await assertToriiInvalidPayload(contains: "response Content-Type") {
             _ = try await self.makeClient().quoteFees(
                 unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                authorityWitness: self.feeWitness,
                 canonicalAuth: self.canonicalReadAuth
             )
         }
@@ -11458,6 +11512,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             await assertToriiInvalidPayload(contains: "domain") {
                 _ = try await makeClient().quoteFees(
                     unsignedPayload: try canonicalUnsignedFeePayload(domain: item.value),
+                    authorityWitness: self.feeWitness,
                     canonicalAuth: canonicalReadAuth
                 )
             }
@@ -11468,6 +11523,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             await assertToriiInvalidPayload(contains: alias) {
                 _ = try await makeClient().quoteFees(
                     unsignedPayload: payload,
+                    authorityWitness: self.feeWitness,
                     canonicalAuth: canonicalReadAuth
                 )
             }
@@ -11477,6 +11533,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         await assertToriiInvalidPayload(contains: "exact TransactionPayload field set") {
             _ = try await makeClient().quoteFees(
                 unsignedPayload: missingAttachments,
+                authorityWitness: self.feeWitness,
                 canonicalAuth: canonicalReadAuth
             )
         }

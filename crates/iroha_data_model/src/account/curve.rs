@@ -56,15 +56,6 @@ impl CurveId {
     pub const fn as_u8(self) -> u8 {
         self.0
     }
-    /// Convert the identifier back into an [`Algorithm`].
-    ///
-    /// TODO(account-id cutover): deleted in favour of [`Self::try_algorithm`];
-    /// no path from account ID bytes may reach its panic
-    /// (`specs/account_id_commitment.md` section 2.3).
-    pub fn algorithm(self) -> Algorithm {
-        self.try_algorithm()
-            .unwrap_or_else(|| unreachable!("unsupported curve id {}", self.0))
-    }
     /// The [`Algorithm`] assigned to this identifier, or `None` when none is.
     ///
     /// Total over every byte, so it is the reader for curve bytes taken from
@@ -116,8 +107,7 @@ impl CurveId {
     }
 }
 /// Admit `key` as a public key of `algorithm`: the one implementation of
-/// account key admission, shared by [`CurveId::admit_public_key`] and the
-/// account codec's key decode (`account/address/decode.rs`).
+/// account key admission behind [`CurveId::admit_public_key`].
 ///
 /// The algorithm must implement public-key parsing, reported with its fixed
 /// operation cause before the key is read or anything is allocated; the key
@@ -190,7 +180,6 @@ mod tests {
             let curve = CurveId::from_algorithm(algorithm);
             assert_eq!(curve.as_u8(), expected);
             assert_eq!(CurveId::try_from(expected).unwrap(), curve);
-            assert_eq!(curve.algorithm(), algorithm);
             assert_eq!(curve.try_algorithm(), Some(algorithm));
         }
         for byte in 0..=u8::MAX {
@@ -211,8 +200,8 @@ mod tests {
         assert_eq!(small, CurveId::BLS_SMALL);
         assert_eq!(CurveId::try_from(u8::from(normal)).unwrap(), normal);
         assert_eq!(CurveId::try_from(u8::from(small)).unwrap(), small);
-        assert_eq!(normal.algorithm(), Algorithm::BlsNormal);
-        assert_eq!(small.algorithm(), Algorithm::BlsSmall);
+        assert_eq!(normal.try_algorithm(), Some(Algorithm::BlsNormal));
+        assert_eq!(small.try_algorithm(), Some(Algorithm::BlsSmall));
     }
 
     use crate::account::{AccountAddress, AccountId};
@@ -224,63 +213,20 @@ mod tests {
             .clone()
     }
 
-    /// Today's account construction of a single-key controller: the canonical
-    /// address bytes that carry `key` under the curve byte `curve`, parsed into
-    /// an account.
-    ///
-    /// TODO(account-id cutover): the embedded-controller layout is deleted at
-    /// the flip (`specs/account_id_commitment.md` section 9.4) and this
-    /// reference with it; the explicit expectations of the tests remain.
-    fn construct_account(curve: u8, key: &[u8]) -> Result<AccountId, AccountAddressError> {
-        parse_account(&single_key_address_bytes(curve, key))
-    }
-
-    /// Parse canonical address bytes into an account.
-    fn parse_account(bytes: &[u8]) -> Result<AccountId, AccountAddressError> {
-        AccountAddress::from_canonical_bytes(bytes)?.to_account_id()
-    }
-
-    /// The canonical address bytes of a single-key controller that carry `key`
-    /// under the curve byte `curve`.
-    fn single_key_address_bytes(curve: u8, key: &[u8]) -> Vec<u8> {
-        let header =
-            AccountAddress::from_account_id(&AccountId::new(valid_key(Algorithm::Ed25519)))
-                .and_then(|address| address.canonical_bytes())
-                .expect("single-key address")[0];
-        let mut bytes = vec![header];
-        if let Ok(length) = u8::try_from(key.len()) {
-            bytes.extend([0x00, curve, length]);
-        } else {
-            let length = u16::try_from(key.len()).expect("key fits the extended controller form");
-            bytes.extend([0x02, curve]);
-            bytes.extend(length.to_be_bytes());
-        }
-        bytes.extend_from_slice(key);
-        bytes
-    }
-
-    /// Admit `key` and check that account construction agrees: the same
-    /// account on success, the same error code and text on refusal.
-    fn admit_as_account_construction_does(
-        curve: CurveId,
-        key: &[u8],
-    ) -> Result<PublicKey, AccountAddressError> {
+    /// Admit `key` under `curve`. An admitted key's account is the single-key
+    /// commitment that names the curve of the key's own algorithm: an ID
+    /// carries no key, so the curve byte and the algorithm are all it says
+    /// about the key (`specs/account_id_commitment.md` sections 2.2 and 2.3).
+    fn admit_and_commit(curve: CurveId, key: &[u8]) -> Result<PublicKey, AccountAddressError> {
         let admitted = curve.admit_public_key(key);
-        match (&admitted, construct_account(curve.as_u8(), key)) {
-            (Ok(public_key), Ok(account)) => {
-                assert_eq!(
-                    AccountId::new(public_key.clone()),
-                    account,
-                    "curve {curve:?}"
-                );
-            }
-            (Err(refusal), Err(construction)) => {
-                assert_eq!(refusal.code(), construction.code(), "curve {curve:?}");
-                assert_eq!(refusal.to_string(), construction.to_string());
-            }
-            (admitted, constructed) => {
-                panic!("curve {curve:?}: admission {admitted:?}, construction {constructed:?}")
-            }
+        if let Ok(public_key) = &admitted {
+            let account = AccountId::new(public_key.clone());
+            assert_eq!(account.curve_id(), Some(curve.as_u8()), "curve {curve:?}");
+            assert_eq!(
+                account.single_key_algorithm().ok(),
+                curve.try_algorithm(),
+                "curve {curve:?}"
+            );
         }
         admitted
     }
@@ -297,7 +243,7 @@ mod tests {
         for &algorithm in Algorithm::ALL {
             let key = valid_key(algorithm);
             let curve = CurveId::from_algorithm(algorithm);
-            let admitted = admit_as_account_construction_does(curve, key.to_bytes().1)
+            let admitted = admit_and_commit(curve, key.to_bytes().1)
                 .unwrap_or_else(|error| panic!("{algorithm}: {error}"));
             assert_eq!(admitted, key);
             assert_eq!(admitted.algorithm(), algorithm);
@@ -322,19 +268,19 @@ mod tests {
             ];
             for key in &wrong_length {
                 expect_invalid_key(
-                    admit_as_account_construction_does(curve, key),
+                    admit_and_commit(curve, key),
                     &format!("{algorithm}, {} bytes", key.len()),
                 );
             }
             // All-zero material of the right length is no canonical key of any
             // algorithm: no point, prefix, coefficient or identifier encodes it.
             expect_invalid_key(
-                admit_as_account_construction_does(curve, &vec![0; valid.len()]),
+                admit_and_commit(curve, &vec![0; valid.len()]),
                 &format!("{algorithm}, zero key"),
             );
             for (other, key) in keys.iter().filter(|(other, _)| other != algorithm) {
                 expect_invalid_key(
-                    admit_as_account_construction_does(curve, key),
+                    admit_and_commit(curve, key),
                     &format!("{other} key under the {algorithm} curve"),
                 );
             }
@@ -345,7 +291,7 @@ mod tests {
     fn admit_public_key_refuses_an_unassigned_curve_as_account_construction_does() {
         let key = valid_key(Algorithm::Ed25519);
         for byte in [0, 6, 9, 18, u8::MAX] {
-            let result = admit_as_account_construction_does(CurveId(byte), key.to_bytes().1);
+            let result = admit_and_commit(CurveId(byte), key.to_bytes().1);
             assert!(
                 matches!(result, Err(AccountAddressError::UnknownCurve(found)) if found == byte),
                 "curve byte {byte}: {result:?}"
@@ -371,19 +317,19 @@ mod tests {
     }
 
     #[test]
-    fn admit_public_key_reports_a_refused_key_budget_as_account_construction_does() {
+    fn admit_public_key_reports_a_refused_key_budget() {
         // No allocation budget: the retained key itself is refused, after the
-        // parser and the encoding checks passed.
+        // parser and the encoding checks passed. Parsing an ID retains no key,
+        // so only admission is charged.
         let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
         for &algorithm in Algorithm::ALL {
             let key = valid_key(algorithm);
             let curve = CurveId::from_algorithm(algorithm);
-            // Only the admission and the parse run under the budget.
-            let address = single_key_address_bytes(curve.as_u8(), key.to_bytes().1);
-            let (admitted, constructed) = norito::with_decode_limits_scope(refusing, || {
+            let id_bytes = *AccountId::new(key.clone()).id_bytes().as_bytes();
+            let (admitted, parsed) = norito::with_decode_limits_scope(refusing, || {
                 (
                     curve.admit_public_key(key.to_bytes().1),
-                    parse_account(&address),
+                    AccountAddress::from_canonical_bytes(&id_bytes),
                 )
             });
             let admitted = admitted.expect_err("the budget refuses the retained key");
@@ -391,19 +337,51 @@ mod tests {
                 admitted.is_decode_resource_limit(),
                 "{algorithm}: {admitted:?}"
             );
-            let constructed = constructed.expect_err("the budget refuses the account");
             assert!(
-                constructed.is_decode_resource_limit(),
-                "{algorithm}: {constructed:?}"
+                parsed.is_ok(),
+                "{algorithm}: an ID parses under any key budget"
             );
-            assert_eq!(admitted.code(), constructed.code(), "{algorithm}");
-            // The same refused charge: the key, not an earlier address field.
-            assert_eq!(admitted.to_string(), constructed.to_string(), "{algorithm}");
             // The same key outside the budget is admitted.
             let readmitted = curve
                 .admit_public_key(key.to_bytes().1)
                 .expect("the key is admitted outside the budget");
             assert_eq!(readmitted, key, "{algorithm}");
+        }
+    }
+
+    #[test]
+    fn admit_public_key_keeps_the_key_decoders_original_resource_cause() {
+        // Key admission is the account layer's one key decode: its refusal
+        // carries the key decoder's own resource fields, scoped exactly when
+        // the decoder's refusal is, never a fieldless bound.
+        let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        for &algorithm in Algorithm::ALL {
+            let key = valid_key(algorithm);
+            let curve = CurveId::from_algorithm(algorithm);
+            let (admitted, decoded) = norito::with_decode_limits_scope(refusing, || {
+                (
+                    curve.admit_public_key(key.to_bytes().1),
+                    PublicKey::from_bytes_for_decode(algorithm, key.to_bytes().1),
+                )
+            });
+            let admitted = admitted.expect_err("the budget refuses the retained key");
+            let decoded = decoded.expect_err("the key decoder refuses the retained key");
+            assert!(decoded.decode_resource_error().is_some(), "{algorithm}");
+            let (found, scoped) = match &admitted {
+                AccountAddressError::DecodeResource(resource) => (Some(*resource), false),
+                AccountAddressError::ScopedDecodeResource(origin) => (
+                    norito::core::Error::ScopedDecodeResource(origin.clone())
+                        .decode_resource_error(),
+                    true,
+                ),
+                other => panic!("{algorithm}: the key decoder's cause became {other:?}"),
+            };
+            assert_eq!(found, decoded.decode_resource_error(), "{algorithm}");
+            assert_eq!(
+                scoped,
+                matches!(decoded, norito::core::Error::ScopedDecodeResource(_)),
+                "{algorithm}"
+            );
         }
     }
 }

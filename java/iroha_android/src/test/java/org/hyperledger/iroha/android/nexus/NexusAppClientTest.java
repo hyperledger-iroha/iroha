@@ -59,9 +59,9 @@ public final class NexusAppClientTest {
       NetworkId.parse(
           "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0");
   private static final String ACCOUNT_ID =
-      "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+      "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
   private static final String DESTINATION_ACCOUNT_ID =
-      "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";
+      "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5";
 
   @Test
   public void transferInputRequiresCanonicalQuantityStrings() {
@@ -187,7 +187,7 @@ public final class NexusAppClientTest {
         }) {
       assertEquals(
           account,
-          AccountAddress.parseEncodedIgnoringCurveSupport(account, chainDiscriminant)
+          AccountAddress.parseEncoded(account, chainDiscriminant)
               .toI105(chainDiscriminant));
     }
     @SuppressWarnings("unchecked")
@@ -268,7 +268,7 @@ public final class NexusAppClientTest {
     final byte[] signingPublicKey =
         hexToBytes(string(approval, "signing_public_key_hex"));
     final String wrongChainDestination =
-        AccountAddress.parseEncodedIgnoringCurveSupport(destination, fixtureChain)
+        AccountAddress.parseEncoded(destination, fixtureChain)
             .toI105(fixtureChain + 1);
     final NexusAppClient client =
         new NexusAppClient(
@@ -308,7 +308,7 @@ public final class NexusAppClientTest {
     assertEquals("invalid_account_id", scopeError.code());
 
     final String wrongChainAuthority =
-        AccountAddress.parseEncodedIgnoringCurveSupport(authority, fixtureChain)
+        AccountAddress.parseEncoded(authority, fixtureChain)
             .toI105(fixtureChain + 1);
     final NexusAppClient approvalClient =
         new NexusAppClient(

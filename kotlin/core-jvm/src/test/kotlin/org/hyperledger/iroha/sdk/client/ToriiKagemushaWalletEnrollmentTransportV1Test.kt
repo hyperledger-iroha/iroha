@@ -34,7 +34,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
     // Public RFC8032 test key, never application account material.
     private val seed = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     private val publicKey = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-    private val account = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+    private val account = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
     private val dispatch = byteArrayOf(1, 2, 3)
     private val evidence = byteArrayOf(4, 5, 6)
     private fun auth() = ToriiCanonicalRequestAuth(account, RequestSigner { message ->
@@ -82,7 +82,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
         assertEquals("identity", first.headers["Accept-Encoding"]?.single())
         assertEquals("no-store", first.headers["Cache-Control"]?.single())
         assertEquals("is2", first.headers["X-Dataspace-Id"]?.single())
-        assertEquals("0x02000120d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        assertEquals("0x0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10",
             first.headers[CanonicalRequestSigner.HEADER_ACCOUNT]?.single())
         val nonce = first.headers[CanonicalRequestSigner.HEADER_NONCE]!!.single()
         assertFalse(nonce == second.headers[CanonicalRequestSigner.HEADER_NONCE]!!.single())

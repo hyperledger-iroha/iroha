@@ -104,6 +104,7 @@ pub fn verify_alias_attestation(
         iroha_data_model::account::SignerKeyError::NotSingleKey(_) => {
             AliasError::InvalidAttestation("attester must use a single signatory")
         }
+        // A carried `attester_key` that does not commit to the attester.
         iroha_data_model::account::SignerKeyError::MalformedKey
         | iroha_data_model::account::SignerKeyError::KeyMismatch => {
             AliasError::InvalidAttestation("attester key does not match the attester")

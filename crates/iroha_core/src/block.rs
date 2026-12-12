@@ -803,30 +803,34 @@ fn original_canonical_account_refusal_does_not_fall_through_to_alias_absence() {
     let world = crate::state::World::default();
     let account = iroha_test_samples::ALICE_ID.clone();
     let literal = account.to_string();
-    let read = || {
+    let read = |literal: &str| {
         parse_account_literal_with_world(
             &world.view(),
             world.view().dataspace_catalog(),
-            &literal,
+            literal,
             0,
         )
     };
-    assert_eq!(read().unwrap(), Some(account.clone()));
-    let refused = norito::with_decode_limits_scope(
-        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
-        read,
+    assert_eq!(read(&literal).unwrap(), Some(account.clone()));
+    // The ID parser's resource refusal: a payload over the bound. The parser
+    // reads no decode-limit scope, so the bound and an allocator refusal are
+    // its only resource causes, and both report `DecodeResourceLimit`.
+    let over = format!(
+        "{literal}{}",
+        "2".repeat(iroha_data_model::account::commitment::MAX_I105_PAYLOAD_SYMBOLS)
     );
+    let refused = read(&over);
     assert!(
         matches!(refused, Err(crate::sns::SnsError::Deferred(ref reason))
         if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
         "{refused:?}"
     );
-    assert_eq!(read().unwrap(), Some(account.clone()));
-    // B10: an observer-owned live scope's refusal arrives scoped and defers under the one rule.
+    assert_eq!(read(&literal).unwrap(), Some(account.clone()));
+    // B10: the same resource refusal still defers inside a live observer scope.
     let observed = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
         || {
-            norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(read()))
+            norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(read(&over)))
                 .expect("the observer returns the reader's own result")
         },
     );
@@ -835,7 +839,7 @@ fn original_canonical_account_refusal_does_not_fall_through_to_alias_absence() {
         if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
         "{observed:?}"
     );
-    assert_eq!(read().unwrap(), Some(account));
+    assert_eq!(read(&literal).unwrap(), Some(account));
     assert_eq!(
         parse_account_literal_with_world(
             &world.view(),

@@ -738,7 +738,7 @@ public final class AliasSetupModelsTests {
   public void feeSponsorProgramIdentityIgnoresI105Discriminant() throws Exception {
     final String sponsor = account(0x11);
     final String alternateSponsor =
-        AccountAddress.parseEncodedIgnoringCurveSupport(sponsor, null).toI105(42);
+        AccountAddress.parseEncoded(sponsor, null).toI105(42);
     final FeeSponsorProgramId program =
         new FeeSponsorProgramId(sponsor, "public-reset");
     final FeeSponsorProgramId alternateProgram =

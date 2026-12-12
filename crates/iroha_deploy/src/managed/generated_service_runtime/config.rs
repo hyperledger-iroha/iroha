@@ -65,20 +65,14 @@ fn raw_public(key: &iroha_crypto::PublicKey) -> Result<String> {
     }
     Ok(hex::encode(key.to_bytes().1))
 }
+/// A role's key, read from its generated credential (`role_path`) and bound to the role account:
+/// the account carries no key (`specs/account_id_commitment.md` section 6.2).
 fn role_key(
     authority: &ServiceAuthority,
     provider: ProviderId,
     role: Role,
-) -> Result<&iroha_crypto::PublicKey> {
-    // TODO(account-id cutover): the role account no longer carries its key; the
-    // generated runtime takes it from the role's credential (`role_path`), bound
-    // to the account with `bind_signer_key`.
-    authority
-        .provider_inventory(provider)?
-        .authority(role)?
-        .account
-        .try_signatory()
-        .ok_or_else(|| invalid("generated runtime role is not a direct key"))
+) -> Result<iroha_crypto::PublicKey> {
+    authority.provider_role_key(provider, role)
 }
 fn role_path(root: &Path, slot: u8, role: Role) -> PathBuf {
     root.join("runtime")
@@ -329,20 +323,21 @@ fn native_signers(
         bindings.push((
             label,
             &inventory.authority(role)?.account,
+            role_key(authority, plan.provider_id(), role)?,
             role_path(root, plan.slot(), role),
         ));
     }
     bindings.push((
         "reserve",
         authority.network_role(NetworkRole::ReserveOperations)?,
+        authority.network_role_key(NetworkRole::ReserveOperations)?,
         network_role_path(root, NetworkRole::ReserveOperations),
     ));
-    for (label, account, credential) in bindings {
-        // TODO(account-id cutover): the binding digest takes the key from the
-        // role's credential file, bound to `account` with `bind_signer_key`.
+    for (label, account, key, credential) in bindings {
+        // The binding digest takes the key from the role's credential, bound to `account`.
         let key = account
-            .try_signatory()
-            .ok_or_else(|| invalid("native runtime role is not a direct key"))?;
+            .bind_signer_key(&key)
+            .map_err(|_| invalid("native runtime role key does not bind its account"))?;
         let digest = Hash::new_from_chunks(&[
             b"iroha:generated-native-software-binding:v1\0",
             authority.config.network_id.as_bytes(),
@@ -542,7 +537,7 @@ fn configure_tokens(
     public_authority(
         observer,
         &policies.observer_authority,
-        role_key(authority, plan.provider_id(), Role::IssuerObserver)?,
+        &role_key(authority, plan.provider_id(), Role::IssuerObserver)?,
         policies,
     )?;
     text(
@@ -645,7 +640,7 @@ fn configure_ingest(
         || &selected.provider_owner != owner
         || &selected.completion_signer != signer
         || owner == signer
-        || selected.completion_signer.bind_signer_key(key).is_err()
+        || selected.completion_signer.bind_signer_key(&key).is_err()
         || plan.network_id() != authority.config.network_id
     {
         return Err(invalid(
@@ -759,7 +754,11 @@ fn configure_ingest(
         hex::encode(policy.policy_digest),
     );
     text(config, "completion_signer_algorithm", "ed25519");
-    text(config, "completion_signer_public_key_hex", raw_public(key)?);
+    text(
+        config,
+        "completion_signer_public_key_hex",
+        raw_public(&key)?,
+    );
     // Software checkpoint custody lives below the unchanged storage data directory. The native
     // owner opens it; the renderer neither initializes nor repairs retained execution history.
     let archive = section(config, &["finalized_archive"])?;

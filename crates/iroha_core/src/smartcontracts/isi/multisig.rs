@@ -477,7 +477,9 @@ fn rekey_multisig_account(
     spec: &MultisigSpec,
 ) -> Result<AccountId, InstructionExecutionError> {
     let controller = AccountController::multisig(spec.policy().clone());
-    let updated_account = controller.account_id();
+    let updated_account = controller
+        .account_id()
+        .map_err(|error| InstructionExecutionError::InvariantViolation(error.to_string().into()))?;
     ensure_controller_policy(
         &controller,
         state_transaction
@@ -1186,7 +1188,9 @@ pub(crate) fn replace_account_controller(
     // this same atomic instruction batch (as regulated recovery also does).
     require_no_outstanding_proposals(state_transaction, old_account)
         .map_err(map_validation_fail)?;
-    let new_account = new_controller.account_id();
+    let new_account = new_controller
+        .account_id()
+        .map_err(|error| InstructionExecutionError::InvariantViolation(error.to_string().into()))?;
     ensure_controller_policy(
         &new_controller,
         state_transaction
@@ -3417,8 +3421,10 @@ mod tests {
         collections::{BTreeMap, BTreeSet},
         num::{NonZeroU16, NonZeroU64},
     };
+    /// The single-key account of `key_pair`, remembered so that the spec builders
+    /// below can name it as a member by its key.
     fn new_account_id(key_pair: &KeyPair) -> AccountId {
-        AccountId::new(key_pair.public_key().clone())
+        iroha_test_samples::sample_account_of(key_pair.public_key())
     }
 
     fn test_nonce(hash: &HashOf<Vec<InstructionBox>>) -> MultisigProposalNonce {
@@ -3707,11 +3713,8 @@ mod tests {
         let members = signatories
             .iter()
             .map(|(account, weight)| {
-                let key = account
-                    .controller()
-                    .single_signatory()
-                    .expect("multisig test members are single-key accounts")
-                    .clone();
+                let key = iroha_test_samples::sample_account_key(account)
+                    .expect("multisig test members are single-key accounts of known keys");
                 MultisigMember::new(key, u16::from(*weight)).expect("member")
             })
             .collect();
@@ -3725,11 +3728,8 @@ mod tests {
         let mut members = spec.policy().members().to_vec();
         members.push(
             MultisigMember::new(
-                member
-                    .controller()
-                    .single_signatory()
-                    .expect("single-key member")
-                    .clone(),
+                iroha_test_samples::sample_account_key(member)
+                    .expect("single-key member of a known key"),
                 weight,
             )
             .expect("member"),

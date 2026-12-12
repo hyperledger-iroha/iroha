@@ -15,16 +15,16 @@ import org.hyperledger.iroha.android.model.InstructionBox;
 /** Shared Rust-wire parity and invariant tests for typed bilateral settlement construction. */
 public final class BilateralSettlementInstructionsTests {
   private static final String ALICE =
-      "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+      "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
   private static final String BOB =
-      "sorauﾛ1P58ﾊt2MaｺxhpﾄｽﾅｲｼKヰkDﾑｱjｴｴ9GFﾉﾌkrｽRzﾑﾌxKBMEBH";
+      "soraQﾌﾋfhﾀﾄｲRRﾋｾS3nﾈ6oﾈﾖｹ1gXﾆYﾛﾕb5ヰ5Hﾒｲ5dk3EsDﾌYwD7Wｱﾎﾑｹﾅｹﾐ6vGRN5S9R3";
   private static final String BOND = "7cgpbDVabB1g8uax9JkhGckEHwfe";
   private static final String USD = "4eaant86faGEgeH21U4qTTfpvwSb";
   private static final String EUR = "5n4HJrqdiJkuFTa2Kmx2DvXnBkos";
   private static final String REPO_INITIATOR = ALICE;
   private static final String REPO_COUNTERPARTY = BOB;
   private static final String REPO_CUSTODIAN =
-      "sorauﾛ1Q3ﾘヰｴﾀknﾀﾏｾｳﾚﾒﾎvﾘEPｶﾉPmｼMﾘｱﾂSNFsｶヱeﾒyヰﾜPD63RA";
+      "soraQﾌｷヱ9ﾅヰｺTﾘｦbQﾉﾘﾂZRﾐZq9vヱvMZﾈMXﾘヱNf4ﾌ1ﾐ2tkgﾍﾛｽﾑｻSﾃﾃHuSoKﾓﾍﾃｻJ65FRC";
 
   private BilateralSettlementInstructionsTests() {}
 

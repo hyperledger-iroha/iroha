@@ -35,10 +35,12 @@ field and the `TriggerId`/`Json` newtype fields; transaction metadata uses that 
 - The exact genesis-derived `NetworkId` for authenticated requests
 - A canonical, domainless I105 account ID and its 32-byte Ed25519 seed for signing
 
-Account construction, parsing, and every operation that admits account identities
-require the packaged ABI-34 Rust bridge for the current runtime identifier. Privacy
-and native SoraFS validation use the same bridge. Transport-only anonymous reads do
-not construct account identities.
+An account ID is the 50-byte commitment `header · curve_id · BLAKE2b-384(controller)` of
+`specs/account_id_commitment.md`; it carries no key or policy. Parsing an ID (I105 text,
+canonical hex or Norito bytes) is managed and complete. Building an ID from a public key
+(`AccountAddress.FromPublicKey`, `Ed25519KeyPair.ToAccountAddress`) admits the key through
+the packaged ABI-34 Rust bridge for the current runtime identifier. Privacy and native
+SoraFS validation use the same bridge.
 
 Identifier policies expose an immutable `ToriiRamFheProfile` through the existing
 `GetIdentifierPoliciesAsync()` response. Its unsigned dimensions, encrypted-input
@@ -274,7 +276,12 @@ automatically.
 
 ## Quote, sign, submit, and wait
 
-The guided ledger flow freezes the transaction draft before awaiting the fee quote,
+For a direct quote, call `ToriiClient.QuoteFeesAsync(payload, authorityPublicKey, cancellationToken)`.
+Pass the transaction signer's 32-byte Ed25519 public key. The SDK checks it against
+the draft authority and sends it as `authority_witness` so the fee covers the signed
+transaction's witness bytes. HTTP credentials can use a separate signing key.
+
+The guided ledger flow freezes the transaction draft and signing key before awaiting the fee quote,
 verifies that the quote preserves payer and gas invariants, signs that exact snapshot,
 submits it once, and waits for authoritative global finality:
 
@@ -530,8 +537,8 @@ roots retain their separate canonical Iroha Hash encoding.
 commitments. It rejects missing/unknown/duplicate fields, noncanonical scalars,
 invalid sequence bounds, effective participant limits, lifecycle mismatches and
 inconsistent roster ownership. Active private records reserve nullifier capacity
-for every live leave and host end. Identity comparisons retain the complete
-controller, including multisig policy, while ignoring network display prefixes. The redacted Torii
+for every live leave and host end. Identity comparisons use the 50 account ID bytes,
+which commit to the complete controller, while ignoring network display prefixes. The redacted Torii
 application call view does not provide this retained model. Decoding does not
 verify the response's authenticity, roster root, proof, canonical account order,
 or account-rekey authority; those remain with the trusted ledger and verifier.
@@ -541,14 +548,13 @@ transaction Name encoding. Canonical Unicode is retained exactly; there is no
 managed normalization or fallback. Kaigi domains use the same ABI-34 Rust
 UTS-46 validator as other domain instructions, accepting canonical ASCII labels
 including admitted IDNA A-labels and rejecting alternate spellings without
-normalization. Display text supports UTF-8. Account instruction
-encoding covers all eleven published controller curve IDs and complete canonical
-multisig policies with a u16 member count. Address decoding checks key envelopes;
-every public address constructor and parser additionally requires the ABI-34
-Rust address owner for complete key and policy admission. Missing native
-validation raises `NativeBridgeUnavailable`; structural checks cannot admit an
-account by themselves. Canonical I105 parsing rejects surrounding Unicode
-whitespace. Signature verification remains a separate operation.
+normalization. Display text supports UTF-8. Account instructions carry the 50
+account ID bytes. `AccountAddress.FromPublicKey` checks the key envelope and then
+requires the ABI-34 Rust key admission export; missing native validation raises
+`NativeBridgeUnavailable`. `AccountAddress.FromMultisigPolicy` hashes a policy whose
+members are in canonical order (`CanonicalMultisigMembers`); the node admits its keys at
+registration. Canonical I105 parsing rejects surrounding Unicode whitespace.
+Signature verification remains a separate operation.
 The C# SDK does not yet generate Kaigi proofs or expose a native Kaigi prover.
 
 The five transparent instructions and complex private-create bytes are pinned

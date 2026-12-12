@@ -161,13 +161,15 @@ fn gateway_check_compares_role_ids_and_leaves_shared_keys_to_the_policy() {
         .clone();
     assert_eq!(
         candidate.expected_operator,
-        AccountController::single(operator_key.clone()).account_id()
+        AccountController::single(operator_key.clone())
+            .account_id()
+            .expect("live key")
     );
     // A distinct threshold-one account over the operator's key.
     let shared = AccountController::multisig(
         MultisigPolicy::new(1, vec![MultisigMember::new(operator_key, 1).unwrap()]).unwrap(),
     );
-    candidate.expected_observer = shared.account_id();
+    candidate.expected_observer = shared.account_id().expect("live key");
     assert_ne!(candidate.expected_operator, candidate.expected_observer);
     envelope(StreamTokenGatewayActionV1::Check(candidate.clone()))
         .validate()

@@ -4209,9 +4209,10 @@ mod multisig {
     }
     #[derive(clap::Args, Debug)]
     pub struct Register {
-        /// List of signatories for the multisig account (canonical I105 literal)
+        /// Public keys of the multisig members (multihash literals). An account ID is a
+        /// commitment and does not show its key (`specs/account_id_commitment.md` section 7.3).
         #[arg(short, long, num_args(2..))]
-        pub signatories: Vec<String>,
+        pub signatories: Vec<PublicKey>,
         /// Relative weights of signatories' responsibilities
         #[arg(short, long, num_args(2..))]
         pub weights: Vec<u8>,
@@ -4232,35 +4233,21 @@ mod multisig {
             if self.signatories.len() != self.weights.len() {
                 return Err(eyre!("signatories and weights must be equal in length"));
             }
-            let mut signatories = Vec::with_capacity(self.signatories.len());
-            for literal in self.signatories {
-                let account = resolve_account_id(context, &literal)
-                    .wrap_err_with(|| format!("failed to resolve signatory `{literal}`"))?;
-                signatories.push(account);
-            }
             // A multisig policy's members are keys (`specs/account_id_commitment.md`
             // section 7.3).
-            // TODO(account-id cutover): after the flip a single-key ID no longer shows its
-            // key; take member keys on the command line then.
             let mut seen = BTreeSet::new();
-            let mut members = Vec::with_capacity(signatories.len());
-            for (account, weight) in signatories.into_iter().zip(self.weights) {
+            let mut members = Vec::with_capacity(self.signatories.len());
+            for (key, weight) in self.signatories.into_iter().zip(self.weights) {
                 if weight == 0 {
                     return Err(eyre!("signatory weights must be non-zero"));
                 }
-                if !seen.insert(account.clone()) {
+                if !seen.insert(key.clone()) {
                     return Err(eyre!("duplicate signatory entries are not allowed"));
                 }
-                let key = account
-                    .controller()
-                    .single_signatory()
-                    .ok_or_else(|| {
-                        eyre!("multisig signatory `{account}` must be a single-key account")
-                    })?
-                    .clone();
+                let literal = key.to_string();
                 members.push(
                     iroha::data_model::account::MultisigMember::new(key, u16::from(weight))
-                        .wrap_err_with(|| format!("invalid multisig signatory `{account}`"))?,
+                        .wrap_err_with(|| format!("invalid multisig signatory `{literal}`"))?,
                 );
             }
             let quorum =
@@ -4423,19 +4410,19 @@ mod multisig {
     }
     impl Run for Inspect {
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-            use iroha::data_model::prelude::FindAccountById;
+            use iroha::data_model::prelude::{FindAccountById, FindAccountController};
             let account_id = resolve_account_id(context, &self.account)
                 .wrap_err("failed to resolve --account")?;
             let client = context.client_from_config()?;
             let account: Account = client
                 .query_single(FindAccountById::new(account_id.clone()))
                 .wrap_err_with(|| format!("account `{account_id}` not found"))?;
-            // TODO(account-id cutover): the policy comes from the account's
-            // controller record, which `FindAccountById` then returns; the ID no
-            // longer embeds it.
-            let controller = account
-                .id()
-                .controller()
+            // The ID is a commitment: the policy is the account's controller record
+            // (`specs/account_id_commitment.md` section 7.1).
+            let controller_record = client
+                .query_single(FindAccountController::new(account_id.clone()))
+                .wrap_err_with(|| format!("account `{account_id}` has no controller record"))?;
+            let controller = controller_record
                 .multisig_policy()
                 .ok_or_else(|| eyre!("account `{}` is not multisig-controlled", account_id))?;
             let ctap2 = controller.encode_ctap2();

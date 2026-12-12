@@ -73,14 +73,8 @@ fn event_graph_retains_exact_original_layouts_through_publication_and_last_reade
     let DataEvent::Sccp(SccpEvent::ForgeryEvidenceRecorded(event)) = &graph.as_slice()[0] else {
         panic!("recorded event");
     };
+    // The offender's validator ID is 50 bytes inline in the offenders backing.
     let offenders_pointer = event.offenders.as_ptr();
-    let account_key_pointer = event.offenders[0]
-        .validator
-        .expect_single_signatory()
-        .borrowed_parts()
-        .unwrap()
-        .1
-        .as_ptr();
     let mut reader = None;
     assert_eq!(
         allocations_during(|| {
@@ -107,16 +101,6 @@ fn event_graph_retains_exact_original_layouts_through_publication_and_last_reade
         panic!("same recorded event");
     };
     assert_eq!(event.offenders.as_ptr(), offenders_pointer);
-    assert_eq!(
-        event.offenders[0]
-            .validator
-            .expect_single_signatory()
-            .borrowed_parts()
-            .unwrap()
-            .1
-            .as_ptr(),
-        account_key_pointer
-    );
     assert_eq!(budget.reserved_bytes(), exact);
     drop(last);
     assert_eq!(budget.reserved_bytes(), 0);

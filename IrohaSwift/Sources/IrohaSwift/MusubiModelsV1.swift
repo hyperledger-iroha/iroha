@@ -4137,135 +4137,18 @@ private func musubiMaintainerEntryLessThan(
     }
 }
 
-private struct MusubiMaintainerPublicKeyOrderV1 {
-    let algorithm: UInt8
-    let payload: [UInt8]
-}
-
-private struct MusubiMaintainerMultisigMemberOrderV1 {
-    let publicKey: MusubiMaintainerPublicKeyOrderV1
-    let weight: UInt16
-}
-
-private enum MusubiMaintainerAccountOrderV1 {
-    case single(MusubiMaintainerPublicKeyOrderV1)
-    case multisig(
-        version: UInt8,
-        threshold: UInt16,
-        members: [MusubiMaintainerMultisigMemberOrderV1]
-    )
-}
-
-private func musubiMaintainerAccountOrderKey(
-    _ canonicalAccount: String
-) throws -> MusubiMaintainerAccountOrderV1 {
-    let prefix = try AccountAddress.inspectI105NetworkPrefix(canonicalAccount).chainDiscriminant
-    let address = try AccountAddress.fromI105(canonicalAccount, expectedPrefix: prefix)
-    if let single = AccountIdCodec.singleKey(of: address) {
-        return .single(MusubiMaintainerPublicKeyOrderV1(
-            algorithm: single.algorithm.noritoDiscriminant,
-            payload: [UInt8](single.publicKey)
-        ))
-    }
-    guard let policy = try address.multisigPolicyInfo() else {
-        throw MusubiV1Error.invalidValue(
-            "Musubi maintainer account has no canonical account controller."
-        )
-    }
-    let members = try policy.members.map { member -> MusubiMaintainerMultisigMemberOrderV1 in
-        let body = member.publicKeyHex.hasPrefix("0x")
-            ? String(member.publicKeyHex.dropFirst(2))
-            : member.publicKeyHex
-        guard let publicKey = Data(hexString: body) else {
-            throw MusubiV1Error.invalidValue(
-                "Musubi maintainer account contains an invalid multisig public key."
-            )
-        }
-        return MusubiMaintainerMultisigMemberOrderV1(
-            publicKey: MusubiMaintainerPublicKeyOrderV1(
-                algorithm: try musubiMaintainerAlgorithmOrderV1(member.algorithm),
-                payload: [UInt8](publicKey)
-            ),
-            weight: member.weight
-        )
-    }
-    return .multisig(
-        version: policy.version,
-        threshold: policy.threshold,
-        members: members
-    )
-}
-
-private func musubiMaintainerAlgorithmOrderV1(_ algorithm: String) throws -> UInt8 {
-    switch algorithm {
-    case "ed25519": return 0
-    case "secp256k1": return 1
-    case "bls_normal": return 2
-    case "bls_small": return 3
-    case "mldsa", "ml-dsa": return 4
-    case "ml-dsa-87": return 11
-    case "aigis-sig2-sm3": return 12
-    case "gost3410-2012-256-paramset-a": return 5
-    case "gost3410-2012-256-paramset-b": return 6
-    case "gost3410-2012-256-paramset-c": return 7
-    case "gost3410-2012-512-paramset-a": return 8
-    case "gost3410-2012-512-paramset-b": return 9
-    case "sm2": return 10
-    default:
-        throw MusubiV1Error.invalidValue(
-            "Musubi maintainer account uses an unsupported signing algorithm."
-        )
-    }
-}
-
+/// Maintainer accounts sort in AccountId order: the order of the 50 ID bytes.
 private func musubiCompareMaintainerAccountIds(
     _ left: String,
     _ right: String
 ) throws -> Int {
-    try musubiCompareMaintainerAccountOrderKeys(
-        musubiMaintainerAccountOrderKey(left),
-        musubiMaintainerAccountOrderKey(right)
-    )
-}
-
-private func musubiCompareMaintainerAccountOrderKeys(
-    _ left: MusubiMaintainerAccountOrderV1,
-    _ right: MusubiMaintainerAccountOrderV1
-) -> Int {
-    switch (left, right) {
-    case (.single(let leftKey), .single(let rightKey)):
-        return musubiCompareMaintainerPublicKeys(leftKey, rightKey)
-    case (.single, .multisig):
-        return -1
-    case (.multisig, .single):
-        return 1
-    case let (
-        .multisig(leftVersion, leftThreshold, leftMembers),
-        .multisig(rightVersion, rightThreshold, rightMembers)
-    ):
-        if leftVersion != rightVersion { return leftVersion < rightVersion ? -1 : 1 }
-        if leftThreshold != rightThreshold { return leftThreshold < rightThreshold ? -1 : 1 }
-        for index in 0..<min(leftMembers.count, rightMembers.count) {
-            let keyOrder = musubiCompareMaintainerPublicKeys(
-                leftMembers[index].publicKey,
-                rightMembers[index].publicKey
-            )
-            if keyOrder != 0 { return keyOrder }
-            if leftMembers[index].weight != rightMembers[index].weight {
-                return leftMembers[index].weight < rightMembers[index].weight ? -1 : 1
-            }
-        }
-        if leftMembers.count == rightMembers.count { return 0 }
-        return leftMembers.count < rightMembers.count ? -1 : 1
+    func id(_ canonicalAccount: String) throws -> AccountIdBytes {
+        let prefix = try AccountAddress.inspectI105NetworkPrefix(canonicalAccount).chainDiscriminant
+        return try AccountAddress.fromI105(canonicalAccount, expectedPrefix: prefix).idBytes
     }
-}
-
-private func musubiCompareMaintainerPublicKeys(
-    _ left: MusubiMaintainerPublicKeyOrderV1,
-    _ right: MusubiMaintainerPublicKeyOrderV1
-) -> Int {
-    if left.algorithm != right.algorithm { return left.algorithm < right.algorithm ? -1 : 1 }
-    return musubiCompareUnsignedBytes(left.payload, right.payload)
+    let leftId = try id(left)
+    let rightId = try id(right)
+    return leftId == rightId ? 0 : (leftId < rightId ? -1 : 1)
 }
 
 private func musubiGenericPageItemsAreStrictlyOrdered<Item: Hashable>(

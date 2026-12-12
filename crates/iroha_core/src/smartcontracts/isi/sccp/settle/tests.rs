@@ -718,9 +718,10 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     // An unregistered multisig recipient is refused, never created
     // (`specs/account_id_commitment.md` section 7.3), so the maximal recipient registers
     // with its policy first.
-    Register::account(NewAccount::with_revealed_controller(
-        AccountController::multisig(multisig),
-    ))
+    Register::account(
+        NewAccount::with_revealed_controller(AccountController::multisig(multisig))
+            .expect("fixture controller commits"),
+    )
     .execute(&holder(), &mut stx)
     .expect("register the maximal multisig recipient with its policy");
     fund(&mut stx, ETH, 1, 10 * ONE_XOR);
@@ -1608,9 +1609,10 @@ fn a_void_never_releases_a_multisig_sender_inline() {
     // A multisig sender exists with its controller record: a multisig account is registered
     // with its policy and never created implicitly (`specs/account_id_commitment.md`
     // section 7.3).
-    Register::account(NewAccount::with_revealed_controller(
-        AccountController::multisig(policy),
-    ))
+    Register::account(
+        NewAccount::with_revealed_controller(AccountController::multisig(policy))
+            .expect("fixture controller commits"),
+    )
     .execute(&holder(), &mut stx)
     .expect("register the multisig sender with its policy");
     let by_multisig = seed_outbound(&mut stx, ETH, 0, &multisig, ONE_XOR);

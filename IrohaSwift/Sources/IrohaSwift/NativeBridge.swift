@@ -2223,7 +2223,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         }
         do {
             let prefix = try AccountAddress.inspectI105NetworkPrefix(authority, expectedPrefix: nil).chainDiscriminant
-            let address = try AccountAddress.parseCanonicalI105(authority, expectedPrefix: prefix)
+            let address = try AccountAddress.fromI105(authority, expectedPrefix: prefix)
             guard try address.toI105(networkPrefix: prefix) == authority else {
                 throw NativeBridgeError.authority
             }
@@ -3345,17 +3345,14 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         guard isAccountAddressCodecAvailable else { return false }
         let distid = Sm2Keypair.defaultDistid()
         let seed = Data(repeating: 0xA5, count: Sm2Keypair.privateKeyLength)
-        guard let pair = sm2KeypairFromSeed(distid: distid, seed: seed),
-              let authority = try? AccountId.makeI105(
-                publicKey: pair.publicKey,
-                algorithm: "sm2",
-                distid: distid
-              ) else {
+        guard let pair = sm2KeypairFromSeed(distid: distid, seed: seed) else {
             return false
         }
-        return (try? parseAccountAddress(
-            literal: authority,
-            expectedPrefix: AccountId.defaultNetworkPrefix
+        // Building the account admits the SM2 key through the native owner.
+        return (try? AccountId.makeI105(
+            publicKey: pair.publicKey,
+            algorithm: "sm2",
+            distid: distid
         )) != nil
         #else
         return false

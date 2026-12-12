@@ -296,7 +296,7 @@ enum ToriiPreparedAccountProtocolV1 {
   ) throws {
     let exactAuthority = try canonicalAccountId(expectedAuthority, field: "expectedAuthority")
     let address = try AccountAddress.parseEncoded(exactAuthority)
-    let expectedAuthorityWire = try AccountIdCodec.encode(address)
+    let expectedAuthorityWire = AccountIdCodec.encode(address)
     let expectedFeePayment = try feePayment.compactNorito()
     // The signer is the transaction's authority witness, which inspection bound to the
     // payload's authority; no key is read out of the account id.
@@ -1222,24 +1222,27 @@ public struct ToriiAccountFaucetPolicyV1: Equatable, Sendable {
       field: "faucetPolicy.faucetAuthority"
     )
     let address = try AccountAddress.parseEncoded(exactAuthority)
-    // TODO(account-id cutover, flip): an account id no longer carries a key; the Ed25519
-    // requirement moves to the bound `faucetAuthorityPublicKey` and this read is deleted.
-    guard let controller = AccountIdCodec.singleKey(of: address),
-      controller.algorithm == .ed25519,
-      Ed25519PublicKeyAdmission.isValidPublicKey(controller.publicKey)
-    else {
+    // The id names its class and curve only; the key is the bound `faucetAuthorityPublicKey`.
+    guard address.singleKeyAlgorithm == .ed25519 else {
       throw ToriiClientError.invalidPayload(
         "faucetPolicy.faucetAuthority must be one canonical Ed25519 account."
       )
     }
     guard
-      (try? ToriiAccountOnboardingReceiptVerifier.boundAuthorityKey(
+      let boundKey = try? ToriiAccountOnboardingReceiptVerifier.boundAuthorityKey(
         faucetAuthorityPublicKey,
         authority: address
-      )) != nil
+      )
     else {
       throw ToriiClientError.invalidPayload(
         "faucetPolicy.faucetAuthorityPublicKey must be the canonical multihash of the faucet authority's key."
+      )
+    }
+    guard boundKey.algorithm == .ed25519,
+      Ed25519PublicKeyAdmission.isValidPublicKey(boundKey.publicKey)
+    else {
+      throw ToriiClientError.invalidPayload(
+        "faucetPolicy.faucetAuthority must be one canonical Ed25519 account."
       )
     }
     guard AssetDefinitionAddressCodec.canonicalDefinitionLiteral(assetDefinitionId)

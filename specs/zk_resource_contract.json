@@ -615,6 +615,10 @@
           "name": "policy_bound_member_counts_are_computed_from_the_encoder"
         },
         {
+          "path": "crates/iroha_core/src/smartcontracts/isi/multisig/tests/policy_bound.rs",
+          "name": "add_signatory_grows_an_ml_dsa_87_policy_to_the_bound_and_refuses_the_51st_member"
+        },
+        {
           "path": "crates/iroha_core/src/state/deserialize_world_controller_record_tests.rs",
           "name": "an_over_bound_record_is_refused_at_the_write_and_fails_the_restore_at_decode"
         }
@@ -1073,20 +1077,20 @@
     {
       "id": "transaction.max_signer_bytes",
       "group": "transaction",
-      "what": "Canonical bytes one more signer adds to a signed transaction: its multisig member key in the authority and again in the authority witness and its signature entry (member index and signature) with their framing and length-prefix growth, for the largest supported signature algorithm (ML-DSA-87). The per-signer term of a maximal privacy action's required context.",
+      "what": "Canonical bytes one more signer adds to a signed transaction: its multisig member key in the authority witness and its signature entry (member index and signature) with their framing and length-prefix growth, for the largest supported signature algorithm (ML-DSA-87). The per-signer term of a maximal privacy action's required context.",
       "unit": "bytes",
-      "value": 17085,
+      "value": 11884,
       "source": "constant",
       "class": "consensus",
       "owner": {
         "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
         "symbol": "MAX_TRANSACTION_SIGNER_BYTES",
         "kind": "const",
-        "expr": "17_085"
+        "expr": "11_884"
       },
       "inclusive": true,
       "fixed": true,
-      "framing": "The largest step between consecutive signer counts measured over every supported algorithm, at the four-byte outer length prefixes of a transaction within the protocol transport limit; it includes the three-byte prefix growth the steady ML-DSA-87 step (17,082) can add.",
+      "framing": "The largest step between consecutive signer counts measured over every supported algorithm, at the four-byte outer length prefixes of a transaction within the protocol transport limit; it includes the three-byte prefix growth the steady ML-DSA-87 step (11,881) can add.",
       "enforcement": [
         {
           "stage": "follower",
@@ -1113,18 +1117,18 @@
       "group": "transaction",
       "what": "Canonical bytes of a signed transaction carrying one privacy action beyond the action envelope and the per-signer bytes: the Submit and executable framing, security domain, creation time, lifetime and nonce, the authority fee intent with its Nexus and PipelineGas charge limits at their largest amounts and a gas bound, the tx_sequence and expires_at_height metadata that the governed require_sequence and require_height_ttl flags make mandatory (both at u64::MAX, so the bound holds whatever the flags say), no attachments, and the signature and authority framing.",
       "unit": "bytes",
-      "value": 9852,
+      "value": 9888,
       "source": "constant",
       "class": "consensus",
       "owner": {
         "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
         "symbol": "MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES",
         "kind": "const",
-        "expr": "9_852"
+        "expr": "9_888"
       },
       "inclusive": true,
       "fixed": true,
-      "framing": "The largest one-signer remainder beyond the envelope (26,937 bytes, ML-DSA-87, with both flag-required metadata entries) less the per-signer bytes, at the four-byte outer length prefixes of a transaction within the protocol transport limit.",
+      "framing": "The largest one-signer remainder beyond the envelope (21,772 bytes, ML-DSA-87, with both flag-required metadata entries) less the per-signer bytes, at the four-byte outer length prefixes of a transaction within the protocol transport limit.",
       "enforcement": [
         {
           "stage": "follower",
@@ -13397,7 +13401,7 @@
     {
       "id": "proof_ceiling_leaves_one_mib_of_context",
       "expr": "transaction.max_tx_bytes - x509.max_proof_bytes == 1048576",
-      "why": "The transaction cap exceeds the proof ceiling by exactly 1 MiB, which holds the required context of a ceiling-proof transaction: up to the committed max_signatures signers of any supported algorithm with their authority, the whole statement with its encrypted outputs (at most 262,144 bytes), the 512-byte envelope allowance, the authority fee intent with its Nexus and PipelineGas charge limits, the lifetime and nonce, the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory, and the Submit and transaction framing. The largest measured case, the full statement with sixteen ML-DSA-87 signers, the largest admissible fee intent and both flag-required metadata entries, is 9,982,792 bytes, 502,968 below the cap; privacy_action_context_fits_transaction keeps this true for committed parameters. Larger multisig member sets and other metadata share the cap with no promise that a ceiling proof fits. These are transport sizes, not native proof catalog widths.",
+      "why": "The transaction cap exceeds the proof ceiling by exactly 1 MiB, which holds the required context of a ceiling-proof transaction: up to the committed max_signatures signers of any supported algorithm with their authority, the whole statement with its encrypted outputs (at most 262,144 bytes), the 512-byte envelope allowance, the authority fee intent with its Nexus and PipelineGas charge limits, the lifetime and nonce, the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory, and the Submit and transaction framing. At the defaults, the action ceiling plus the framing allowance and sixteen signer allowances requires 9,899,872 bytes. That leaves 585,888 bytes below the cap. The privacy_action_context_fits_transaction rule checks the bound for committed parameters. Larger multisig member sets and other metadata share the cap with no promise that a ceiling proof fits. These are transport sizes, not native proof catalog widths.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"
@@ -21255,17 +21259,8 @@
         ]
       },
       {
-        "reason": "Identity and asset shapes: multisig controller members, implicit account creations per transaction, asset name, description and address text lengths, the transfer-control reason length, and FI context assertion capsules and platform request envelopes. FI carriers are unauthenticated candidates until their native verifier succeeds; their byte caps do not authenticate ledger state. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. The I105 account-ID literal ceiling (16,384 payload symbols; an ID literal has at most 66) refuses a literal before its quadratic-time base conversion (specs/account_id_commitment.md section 2.3).",
+        "reason": "Identity and asset shapes: implicit account creations per transaction, asset name, description and address text lengths, the transfer-control reason length, and FI context assertion capsules and platform request envelopes. FI carriers are unauthenticated candidates until their native verifier succeeds; their byte caps do not authenticate ledger state. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. The I105 account-ID literal ceiling (16,384 payload symbols; an ID literal has at most 66) refuses a literal before its quadratic-time base conversion (specs/account_id_commitment.md section 2.3).",
         "files": [
-          {
-            "path": "crates/iroha_data_model/src/account/address.rs",
-            "symbols": [
-              "CONTROLLER_MULTISIG_MEMBER_MAX"
-            ],
-            "exprs": {
-              "CONTROLLER_MULTISIG_MEMBER_MAX": "u16::MAX as usize"
-            }
-          },
           {
             "path": "crates/iroha_data_model/src/account/admission.rs",
             "symbols": [
@@ -21332,26 +21327,6 @@
             }
           }
         ]
-      },
-      {
-        "path": "crates/iroha_data_model/src/account/adoption_rekey/sora2_claim.rs",
-        "reason": "The SORA 2 block at which burns start reserving Minamoto XOR (account_id_commitment.md §9.3.5). Earlier burns need eligibility review. This historical threshold determines which claims need review and has no role in transaction or block sizing.",
-        "symbols": [
-          "RESERVATION_START_BLOCK"
-        ],
-        "exprs": {
-          "RESERVATION_START_BLOCK": "25_867_650"
-        }
-      },
-      {
-        "path": "crates/iroha_data_model/src/account/adoption_rekey/sora2_claim/remark_v1.rs",
-        "reason": "The version 1 SORA 2 claim reader bounds the retired I105 payload after the chain sentinel before quadratic decoding. It sends longer remarks to review during adoption. The node does not run this predecessor reader on submitted transactions or blocks.",
-        "symbols": [
-          "MAX_PAYLOAD_SYMBOLS"
-        ],
-        "exprs": {
-          "MAX_PAYLOAD_SYMBOLS": "1 << 16"
-        }
       },
       {
         "path": "crates/iroha_data_model/src/bech32.rs",
@@ -23673,15 +23648,6 @@
             ],
             "exprs": {
               "ZK_ACE_PACKED_LIMB_BYTES": "7"
-            }
-          },
-          {
-            "path": "crates/iroha_data_model/src/account/i105_json.rs",
-            "symbols": [
-              "I105_CHECKSUM_LEN"
-            ],
-            "exprs": {
-              "I105_CHECKSUM_LEN": "6"
             }
           },
           {
@@ -29549,12 +29515,6 @@
               }
             },
             {
-              "path": "crates/iroha_data_model/src/account/i105_json.rs",
-              "sites": {
-                "self.bits >= 5": 1
-              }
-            },
-            {
               "path": "crates/iroha_data_model/src/bech32.rs",
               "sites": {
                 "(33..=126).contains(&byte)": 1,
@@ -29857,12 +29817,6 @@
               "path": "crates/iroha_core/src/smartcontracts/isi/musubi/current_providers.rs",
               "sites": {
                 "self.phase <= 6": 1
-              }
-            },
-            {
-              "path": "crates/iroha_data_model/src/account/address/decode.rs",
-              "sites": {
-                "(2..=256).contains(&base)": 2
               }
             },
             {
@@ -31345,12 +31299,6 @@
               "path": "crates/iroha_core/src/state.rs",
               "sites": {
                 "block_height.saturating_mul(100).max(1)": 1
-              }
-            },
-            {
-              "path": "crates/iroha_data_model/src/account/address/compliance_vectors.rs",
-              "sites": {
-                "multisig_truncated.truncate(multisig_truncated.len().saturating_sub(4))": 1
               }
             },
             {

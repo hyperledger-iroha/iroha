@@ -382,17 +382,36 @@ pub fn validate_account_transaction_envelope_v1(payload: &TransactionPayload) ->
             return Err(Error::Transaction);
         }
         let frame = bounded_frame(payload)?;
-        let payload = norito::decode_canonical::<TransactionPayload>(&frame)
+        let mut payload = norito::decode_canonical::<TransactionPayload>(&frame)
             .map_err(|_| Error::Transaction)?;
+        // The payload carries no key, and a signed transaction carries its authority's witness.
+        // Every account ID is 50 bytes and every Ed25519 witness has one layout, so the
+        // placeholder key's account and witness give the exact canonical envelope layout.
+        let placeholder = envelope_placeholder_key();
+        payload.authority = AccountId::new(placeholder.clone());
         let builder = TransactionBuilder::from_payload(payload).map_err(|_| Error::Transaction)?;
         // The ordinary builder has no multisig authorization. A single Ed25519 signature is
         // always 64 bytes, so this private, invalid placeholder has its exact canonical layout.
         // Neither this synthetic transaction nor its bytes may escape as signing authority.
         let entry = TransactionEntrypoint::External(
-            builder.build_with_signature(Signature::from_bytes(&[0; 64])),
+            builder
+                .try_build_with_signature(Signature::from_bytes(&[0; 64]), placeholder)
+                .map_err(|_| Error::Transaction)?,
         );
         bounded_entry(&entry).map(|_| ())
     })
+}
+
+/// The Ed25519 key whose account and witness stand in for an authority's own when only the
+/// signed envelope's layout is counted. It authorizes nothing. Its seed is a fixed public
+/// constant: key generation refuses an all-zero Ed25519 seed.
+fn envelope_placeholder_key() -> &'static iroha_crypto::PublicKey {
+    static KEY: std::sync::LazyLock<iroha_crypto::PublicKey> = std::sync::LazyLock::new(|| {
+        iroha_crypto::KeyPair::from_seed(vec![0x01; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    });
+    &KEY
 }
 
 /// The first-release native profile has one Ed25519 account and no algorithm fallback.

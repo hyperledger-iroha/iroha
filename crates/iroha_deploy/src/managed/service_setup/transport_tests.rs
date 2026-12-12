@@ -1,5 +1,7 @@
 //! Real bounded loopback refusals before signing; no transport response invents native proof.
-use super::tests::{fixture, gateway, ingest, member, options, reputation, reputation_labels};
+use super::tests::{
+    fixture, gateway, ingest, manager_member, options, reputation, reputation_labels,
+};
 use super::*;
 use crate::managed::native_operation::Fees;
 use crate::managed::native_operation::attempts::metadata;
@@ -126,8 +128,7 @@ fn changed_generated_roles_refuse_before_http_or_original_publication() {
             0,
         ),
     );
-    policy.operators =
-        std::collections::BTreeMap::from([member(&owner.inner.authority.config.account)]);
+    policy.operators = std::collections::BTreeMap::from([manager_member(&owner.inner.authority)]);
     policy.qualification.policy_digest = policy.calculate_policy_digest().unwrap();
     let mut peers = UnavailablePeers::start(&prepared);
     assert!(

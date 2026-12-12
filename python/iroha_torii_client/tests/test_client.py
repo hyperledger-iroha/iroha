@@ -1896,6 +1896,12 @@ def _sponsored_fee_quote_fixture() -> tuple[Dict[str, Any], Dict[str, Any]]:
     return draft, quote
 
 
+# The witness a fee quote names, in its JSON form (spec section 11 item 10): the
+# Ed25519 base point, a prime-order key.
+_FEE_QUOTE_KEY = "ed0120" + "58" + "66" * 31
+_FEE_QUOTE_WITNESS = {"kind": "Single", "payload": _FEE_QUOTE_KEY}
+
+
 def _authority_fee_quote_fixture() -> tuple[Dict[str, Any], Dict[str, Any]]:
     intent = _authority_fee_payment()
     draft = {"authority": CANONICAL_OWNER, "fee_payment": copy.deepcopy(intent)}
@@ -1950,11 +1956,14 @@ def test_fee_quote_posts_exact_payload_with_authority_signature() -> None:
     client = ToriiClient("https://node.test", session=session)
     draft = {"authority": CANONICAL_OWNER, "fee_payment": _authority_fee_payment()}
 
-    assert client.quote_fees(draft, canonical_auth=auth) == quote
+    assert client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS) == quote
 
     call = session.calls[0]
     assert call["url"] == "https://node.test/v1/fees/quote"
-    assert json.loads(call["data"].decode("utf-8")) == {"payload": draft}
+    assert json.loads(call["data"].decode("utf-8")) == {
+        "payload": draft,
+        "authority_witness": _FEE_QUOTE_WITNESS,
+    }
     assert call["headers"]["X-Iroha-Account"] == CANONICAL_OWNER_HEADER
     assert call["headers"]["X-Iroha-Timestamp-Ms"] == "123"
     assert call["headers"]["X-Iroha-Nonce"] == "fee-quote-nonce"
@@ -1973,6 +1982,7 @@ def test_fee_quote_accepts_parameterized_json_media_type() -> None:
     result = ToriiClient("https://node.test", session=session).quote_fees(
         draft,
         canonical_auth=_governance_auth(),
+        authority_witness=_FEE_QUOTE_WITNESS,
     )
 
     assert result == quote
@@ -2011,6 +2021,7 @@ def test_fee_quote_rejects_non_json_whole_field_media_type(
         ToriiClient("https://node.test", session=session).quote_fees(
             draft,
             canonical_auth=_governance_auth(),
+            authority_witness=_FEE_QUOTE_WITNESS,
         )
     assert response.was_closed
 
@@ -2032,7 +2043,7 @@ def test_fee_quote_uses_controller_identity_and_allows_alias_auth() -> None:
         signer=lambda _message: b"signature",
         public_key=bytes(32),
     )
-    assert client.quote_fees(draft, canonical_auth=alternate_auth) == quote
+    assert client.quote_fees(draft, canonical_auth=alternate_auth, authority_witness=_FEE_QUOTE_WITNESS) == quote
 
     alias_auth = ToriiCanonicalRequestAuth(
         network_id=GOVERNANCE_NETWORK_ID,
@@ -2040,7 +2051,7 @@ def test_fee_quote_uses_controller_identity_and_allows_alias_auth() -> None:
         signer=lambda _message: b"signature",
         public_key=bytes(32),
     )
-    assert client.quote_fees(draft, canonical_auth=alias_auth) == quote
+    assert client.quote_fees(draft, canonical_auth=alias_auth, authority_witness=_FEE_QUOTE_WITNESS) == quote
     assert session.calls[1]["headers"]["X-Iroha-Account"] == "payer@taira"
     assert session.calls[0]["stream"] is True
     assert first_response.was_closed
@@ -2094,7 +2105,7 @@ def test_fee_quote_rejects_non_exact_bounded_json_response(
     )
 
     with pytest.raises(RuntimeError, match=pattern):
-        client.quote_fees(_authority_fee_quote_fixture()[0], canonical_auth=auth)
+        client.quote_fees(_authority_fee_quote_fixture()[0], canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS)
     assert response.was_closed
 
 
@@ -2119,9 +2130,9 @@ def test_fee_quote_enforces_actual_response_body_ceiling(extra_byte: bool) -> No
 
     if extra_byte:
         with pytest.raises(RuntimeError, match="65536-byte size bound"):
-            client.quote_fees(draft, canonical_auth=auth)
+            client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS)
     else:
-        assert client.quote_fees(draft, canonical_auth=auth) == quote
+        assert client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS) == quote
     assert response.was_closed
 
 
@@ -2419,6 +2430,7 @@ def test_fee_quote_rejects_authority_substitution_before_dispatch() -> None:
         client.quote_fees(
             {"authority": CANONICAL_OWNER},
             canonical_auth=auth,
+            authority_witness=_FEE_QUOTE_WITNESS,
         )
 
     assert session.calls == []
@@ -2469,6 +2481,7 @@ def test_fee_quote_rejects_substituted_selection(
         client.quote_fees(
             {"authority": CANONICAL_OWNER, "fee_payment": requested},
             canonical_auth=auth,
+            authority_witness=_FEE_QUOTE_WITNESS,
         )
 
 
@@ -6953,3 +6966,59 @@ def test_sccp_evidence_response_errors_preserve_original_codec_cause(
     with pytest.raises(RuntimeError, match="sumeragi evidence listing.items") as raised:
         _read_sccp_evidence(source)
     assert isinstance(raised.value.__cause__, cause)
+
+
+@pytest.mark.parametrize(
+    "witness",
+    [
+        None,
+        _FEE_QUOTE_KEY,
+        {"kind": "single", "payload": _FEE_QUOTE_KEY},
+        {"kind": "Single", "payload": _FEE_QUOTE_KEY.lower()},
+        {"kind": "Single", "payload": _FEE_QUOTE_KEY + "00"},
+        {"kind": "Single", "payload": "ed011f" + "AB" * 31},
+        {"kind": "Single", "payload": _FEE_QUOTE_KEY, "extra": True},
+        {"kind": "Multisig", "payload": {"version": 1, "threshold": 2,
+                                         "members": [{"public_key": _FEE_QUOTE_KEY, "weight": 1}]}},
+        {"kind": "Multisig", "payload": {"version": 1, "threshold": 1,
+                                         "members": [{"public_key": _FEE_QUOTE_KEY, "weight": True}]}},
+    ],
+)
+def test_fee_quote_requires_a_well_formed_authority_witness(witness: Any) -> None:
+    session = RecordingSession()
+    client = ToriiClient("https://node.test", session=session)
+    # A W3 refusal is an AuthorityWitnessError (a ValueError); a shape refusal a TypeError.
+    with pytest.raises((TypeError, ValueError), match="quote_fees.authority_witness"):
+        client.quote_fees(
+            _authority_fee_quote_fixture()[0],
+            canonical_auth=_governance_auth(),
+            authority_witness=witness,
+        )
+    assert session.calls == []
+
+
+def test_fee_quote_names_a_multisig_witness_canonically() -> None:
+    from iroha_torii_client._authority_witness import (
+        AuthorityWitnessMember,
+        multisig_authority_witness,
+    )
+
+    draft, quote = _authority_fee_quote_fixture()
+    session = RecordingSession()
+    session.queue(StubResponse(payload=quote))
+    witness = {
+        "kind": "Multisig",
+        "payload": {"version": 1, "threshold": 1, "members": [{"public_key": _FEE_QUOTE_KEY, "weight": 1}]},
+    }
+    assert ToriiClient("https://node.test", session=session).quote_fees(
+        draft, canonical_auth=_governance_auth(), authority_witness=witness
+    ) == quote
+    assert json.loads(session.calls[0]["data"].decode("utf-8"))["authority_witness"] == witness
+    typed = multisig_authority_witness(
+        1, 1, [AuthorityWitnessMember("ed25519", bytes.fromhex(_FEE_QUOTE_KEY[6:]), 1)]
+    )
+    session.queue(StubResponse(payload=quote))
+    ToriiClient("https://node.test", session=session).quote_fees(
+        draft, canonical_auth=_governance_auth(), authority_witness=typed
+    )
+    assert json.loads(session.calls[1]["data"].decode("utf-8"))["authority_witness"] == witness

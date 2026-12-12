@@ -8,13 +8,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import org.hyperledger.iroha.sdk.address.AccountIdCodec
-import org.hyperledger.iroha.sdk.address.AccountIdController
-import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
+import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.client.JsonEncoder
 import org.hyperledger.iroha.sdk.client.JsonParser
-import org.hyperledger.iroha.sdk.norito.NoritoDecoder
+import org.hyperledger.iroha.sdk.norito.NoritoAdapters
+import org.hyperledger.iroha.sdk.norito.NoritoEncoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
@@ -62,22 +61,39 @@ class MusubiSignerPolicyV1Test {
     }
 
     /**
-     * A record writes the same `MultisigPolicy` bytes that the account-id owner writes inside a
-     * multisig account id (enum tag 1, then the sized policy), whose bytes are pinned against Rust.
+     * A record writes the `MultisigPolicy` layout that the account-id owner wrote inside a
+     * multisig account id before the flip, whose bytes were pinned against Rust: the sized
+     * version and threshold, then the sized member sequence, each member its sized compact public
+     * key and sized weight. The account id now commits to the policy and no longer holds it, so
+     * this reference encoder keeps that layout here.
      */
     @Test
-    fun policyBytesAreTheMultisigPolicyLayoutOfTheAccountIdOwner() {
+    fun policyBytesAreTheRustMultisigPolicyLayout() {
         val policy = MusubiSignerPolicyV1(2, canonicalMembers())
-        val accountPayload = AccountIdCodec.encodePayload(
-            AccountIdController.multisig(MultisigPolicyPayload.of(1, 2, policy.members.map { it.memberPayload })),
-            NoritoHeader.COMPACT_LEN,
-        )
-        val decoder = NoritoDecoder(accountPayload, NoritoHeader.COMPACT_LEN)
-        assertEquals(1L, decoder.readUInt(32))
-        val length = decoder.readLength(true)
-        val embedded = decoder.readBytes(length.toInt())
-        assertEquals(0, decoder.remaining())
-        assertContentEquals(embedded, musubiSignerPolicyBareV1(policy))
+        val flags = NoritoHeader.COMPACT_LEN
+        val body = NoritoEncoder(flags)
+        writeSized(body, NoritoEncoder(flags).also { NoritoAdapters.uint(8).encode(it, 1L) }.toByteArray())
+        writeSized(body, NoritoEncoder(flags).also { NoritoAdapters.uint(16).encode(it, 2L) }.toByteArray())
+        val members = NoritoEncoder(flags)
+        members.writeCount(policy.members.size.toLong())
+        for (member in policy.members) {
+            val payload = member.memberPayload
+            val encoded = NoritoEncoder(flags)
+            writeSized(encoded, NoritoEncoder(flags).also {
+                NoritoAdapters.byteVecAdapter().encode(it, compactPublicKeyPayload(payload.curveId, payload.publicKey))
+            }.toByteArray())
+            writeSized(encoded, NoritoEncoder(flags).also {
+                NoritoAdapters.uint(16).encode(it, payload.weight.toLong())
+            }.toByteArray())
+            writeSized(members, encoded.toByteArray())
+        }
+        writeSized(body, members.toByteArray())
+        assertContentEquals(body.toByteArray(), musubiSignerPolicyBareV1(policy))
+    }
+
+    private fun writeSized(encoder: NoritoEncoder, payload: ByteArray) {
+        encoder.writeLength(payload.size.toLong(), true)
+        encoder.writeBytes(payload)
     }
 
     /**

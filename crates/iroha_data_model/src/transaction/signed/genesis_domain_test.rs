@@ -66,8 +66,20 @@ fn genesis_transaction_builder_cannot_be_reconstructed_as_an_ordinary_draft() {
         hostile.clone().try_sign(key_pair.private_key()),
         Err(TransactionSignatureError::GenesisDomainNotAllowed)
     ));
+    // The multisig form checks the policy first, then the payload state.
+    let policy = crate::account::MultisigPolicy::new(
+        1,
+        vec![crate::account::MultisigMember::new(key_pair.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
+    let mut hostile_multisig = TransactionBuilder::new(
+        test_network_id(0x1F),
+        AccountId::new_multisig(policy.clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    );
+    hostile_multisig.payload.domain = TransactionDomain::Genesis;
     assert!(matches!(
-        hostile.try_sign_multisig([key_pair.private_key()]),
+        hostile_multisig.try_sign_multisig_with_policy(&policy, [key_pair.private_key()]),
         Err(TransactionSignatureError::GenesisDomainNotAllowed)
     ));
 }

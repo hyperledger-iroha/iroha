@@ -1302,9 +1302,24 @@ Submission locally verifies Ed25519 authority/signature binding, uses native
 finalization, and requires Torii's final transaction and entrypoint hashes to
 match. `IrohaSDK` forwards the same prepare, submit, and finality methods.
 
-For locally assembled transactions, build the complete unsigned payload first,
-then call `quoteAndApplyFees(unsignedPayload:canonicalAuth:)`. Sign the returned
-payload without changing any other field. `quoteFees` and
+For a locally assembled transaction, give `quoteFees` or `quoteAndApplyFees`
+the witness you will attach when signing. For example, for Ed25519 use the
+transaction key even if a separate off-chain key authenticates the HTTP request.
+
+```swift
+let result = try await torii.quoteAndApplyFees(
+    unsignedPayload: unsigned,
+    authorityWitness: .single(algorithm: .ed25519, publicKey: transactionKey.publicKey),
+    canonicalAuth: auth
+)
+```
+
+For multisig, pass `AuthorityWitness(policy: spec.policy)`. The SDK checks that
+the witness commits to `unsigned["authority"]` before dispatch. The quote body
+contains `payload` and `authority_witness` as separate fields. Sign `result.payload`
+unchanged. The Ed25519 convenience method `InstructionTransactionV1.quotedPayload`
+also takes a separate `transactionKey: Keypair` to sign its local drafts.
+`quoteFees` and
 `getFeeSponsorProgram` expose the underlying account-signed
 `/v1/fees/quote` and exact program lookup routes. Transaction metadata named
 `fee_sponsor`, `gas_asset_id`, or `gas_limit` is retired and rejected.
@@ -1626,15 +1641,21 @@ Combine users can call `accountTransferHistoryPublisher` for the same flow.
 ### Account addresses
 
 ```swift
-let address = try AccountAddress.fromAccount(publicKey: Data(repeating: 0, count: 32))
-print(try address.canonicalHex())
+let address = try AccountAddress.fromAccount(publicKey: signingKey.publicKey(), algorithm: "ed25519")
+print(try address.canonicalHex())          // 0x and 100 lowercase hex digits
 print(try address.toI105(networkPrefix: 753))
 ```
 
-Account addresses are domainless and accept no domain label or selector. Alias
-labels and routing context are managed separately. Account addresses validate
-public key lengths for known algorithms (ed25519 requires 32 bytes; secp256k1
-requires 33 bytes when enabled) and reject empty keys.
+An account ID is 50 bytes: a header, a curve byte and the BLAKE2b-384 commitment to the
+account's single key, multisig policy or protocol domain (`specs/account_id_commitment.md`).
+`AccountAddress` wraps those bytes (`idBytes`); it holds no key or policy, so a signer's key
+travels next to the account and is checked by commitment, never read out of the ID.
+`fromAccount` admits the key through the native owner
+(`connect_norito_account_public_key_admit_v1`) before committing to it, and
+`MultisigPolicyBuilder.buildAccountAddress()` does the same for every member. Parsing,
+rendering and the Norito form (the `Vec<u8>` of the 50 bytes,
+`noritoAccountIdPayload(layout:)`) are pure Swift. Account addresses are domainless and accept
+no domain label or selector; alias labels and routing context are managed separately.
 
 ### Pipeline submission defaults
 
@@ -2473,7 +2494,7 @@ The layout is chosen explicitly and never guessed from payload bytes:
   dense header, truncated input and a checksum mismatch. Decoders written for
   the current layouts refuse a dense frame instead of reading it.
 - A headerless payload's owner names it. The public encoders
-  `AccountAddress.noritoAccountControllerPayload(layout:)` and
+  `AccountAddress.noritoAccountIdPayload(layout:)` and
   `CanonicalNorito.encodeAccountId(_:layout:)` take `layout:`, and so do the
   SDK's internal fee-payment, metadata, executable, transaction-payload and
   signed-transaction codecs that the transaction builders and inspectors use.

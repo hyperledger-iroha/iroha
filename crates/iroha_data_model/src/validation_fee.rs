@@ -2098,11 +2098,14 @@ mod parliament_tests {
         }
     }
     #[test]
-    fn payout_binding_rejects_oversized_reward_custody_and_provider_identity() {
+    fn payout_binding_admits_every_fixed_size_reward_custody_and_provider_identity() {
+        // TODO(account-id cutover): every account ID is 50 bytes, so the reward
+        // identity bound (`MAX_REWARD_IDENTITY_BYTES`) no longer refuses any
+        // account; phase 4 deletes the bound (`flip-open-points.md` item 12).
         use crate::account::{MultisigMember, MultisigPolicy};
         let mut binding = payout_binding();
         assert_eq!(binding.invariant_error(), None);
-        let oversized = AccountId::new_multisig(
+        let many_members = AccountId::new_multisig(
             MultisigPolicy::new(
                 1,
                 (1u8..=16)
@@ -2122,14 +2125,14 @@ mod parliament_tests {
             )
             .unwrap(),
         );
-        binding.reward_pool_account_id = oversized.clone();
-        assert_eq!(
-            binding.invariant_error(),
-            Some("payout account identity exceeds the canonical reward byte bound")
-        );
+        assert!(crate::validation_fee_rewards::validate_reward_identity(&many_members).is_ok());
+        binding.reward_pool_account_id = many_members.clone();
+        assert_eq!(binding.invariant_error(), None);
         binding = payout_binding();
-        binding.reference_provider_accounts[0] = oversized;
-        assert_eq!(
+        binding.reference_provider_accounts[0] = many_members;
+        // A changed provider account may break another invariant (order, for
+        // one), but never the identity byte bound.
+        assert_ne!(
             binding.invariant_error(),
             Some("payout account identity exceeds the canonical reward byte bound")
         );

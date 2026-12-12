@@ -2,7 +2,7 @@
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
-    account::{AccountClass, AccountId},
+    account::AccountId,
     block::BlockHeader,
     da::prelude::*,
     sorafs::pin_registry::{ManifestDigest, StorageClass},
@@ -238,13 +238,7 @@ fn request_signing_constructors_refuse_a_key_that_cannot_witness_the_owner() {
         iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
         &[b"da ingest request"],
     );
-    // TODO(account-id cutover): until `class` reads the header byte, a protocol
-    // ID is the single-key ID of a non-signing key, which no key binds.
-    let expected = if protocol.class() == AccountClass::Protocol {
-        PROTOCOL
-    } else {
-        UNBOUND
-    };
+    let expected = PROTOCOL;
     let mut protocol_request = intent_owned_by(protocol);
     assert_eq!(
         refusal(protocol_request.try_add_signature(&own).unwrap_err()),

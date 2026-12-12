@@ -3,17 +3,55 @@ import Foundation
 /// The controller a signed transaction, signed query or sealed commitment carries next to its
 /// authority (`specs/account_id_commitment.md` section 5.2; Rust `account/witness.rs`). It is
 /// outside the signed payload and the transaction hash, and it must build the authority.
-enum AuthorityWitness: Equatable, Sendable {
+public enum AuthorityWitness: Equatable, Sendable {
     /// A single key: its algorithm and the key bytes without an algorithm tag.
     case single(algorithm: SigningAlgorithm, publicKey: Data)
     /// A multisig policy, members in the order the witness carries them.
     case multisig(version: UInt8, threshold: UInt16, members: [Member])
 
     /// One multisig member: algorithm, key bytes and weight.
-    struct Member: Equatable, Sendable {
-        let algorithm: SigningAlgorithm
-        let publicKey: Data
-        let weight: UInt16
+    public struct Member: Equatable, Sendable {
+        public let algorithm: SigningAlgorithm
+        public let publicKey: Data
+        public let weight: UInt16
+
+        public init(algorithm: SigningAlgorithm, publicKey: Data, weight: UInt16) {
+            self.algorithm = algorithm
+            self.publicKey = publicKey
+            self.weight = weight
+        }
+    }
+
+    /// Carry exactly the policy from a registration or a verified multisig spec response.
+    public init(policy: MusubiSignerPolicyV1) {
+        self = .multisig(version: policy.version, threshold: policy.threshold, members: policy.members.map {
+            Member(algorithm: $0.algorithm, publicKey: Data($0.publicKeyPayload), weight: $0.weight)
+        })
+    }
+
+    /// The fee quote carries the transaction witness beside the payload, in the
+    /// AccountController JSON form. HTTP authentication has its own credentials.
+    func feeQuoteJSON(binding account: AccountAddress) throws -> ToriiJSONValue {
+        guard AccountIdCodec.binds(self, account: account) else {
+            throw ToriiClientError.invalidPayload("authority_witness must bind unsignedPayload.authority.")
+        }
+        switch self {
+        case let .single(algorithm, publicKey):
+            try AccountAddress.admitPublicKey(publicKey, algorithm: algorithm.wireName)
+            let text = CanonicalNorito.publicKeyMultihash(algorithm: algorithm, payload: publicKey)
+            return .object(["kind": .string("Single"), "payload": .string(text)])
+        case let .multisig(_, threshold, members):
+            let policy = try MusubiSignerPolicyV1(threshold: threshold, members: members.map { member in
+                let text = CanonicalNorito.publicKeyMultihash(algorithm: member.algorithm, payload: member.publicKey)
+                return try MusubiSignerPolicyMemberV1(publicKey: text, weight: member.weight)
+            })
+            try policy.requireStoredSize()
+            for member in members {
+                try AccountAddress.admitPublicKey(member.publicKey, algorithm: member.algorithm.wireName)
+            }
+            let json = try JSONDecoder().decode(ToriiJSONValue.self, from: JSONEncoder().encode(policy))
+            return .object(["kind": .string("Multisig"), "payload": json])
+        }
     }
 
     private static let singleTag: UInt32 = 0
@@ -55,7 +93,7 @@ enum AuthorityWitness: Equatable, Sendable {
 
     /// Strictly decodes exactly one witness in `layout`. The decoder checks framing and the
     /// algorithm wire tag and validates no key, as Rust does; `AccountIdCodec.binds` admits a
-    /// witness by comparing the account it builds.
+    /// witness by comparing the account id it commits to.
     static func decode(_ data: Data, layout: NoritoWireLayout = .compact) throws -> AuthorityWitness {
         var reader = CanonicalNoritoReader(data: Data(data))
         let witness: AuthorityWitness

@@ -29,6 +29,10 @@ pub struct ClientBuilder {
     pub torii_request_timeout: Duration,
     /// The configured account authority.
     pub account: AccountId,
+    /// The policy of a multisig `account`, `None` for a single-key account. A commitment ID
+    /// carries no policy (`specs/account_id_commitment.md` section 6.2), so a multisig
+    /// account context supplies it; `build` binds it to `account`.
+    pub account_multisig_policy: Option<MultisigPolicy>,
     /// The configured HTTP headers.
     pub headers: HashMap<String, String>,
     // Typed credential from Config or the setter, kept outside mutable defaults until build.
@@ -58,6 +62,7 @@ impl fmt::Debug for ClientBuilder {
             )
             .field("network_id", &self.network_id)
             .field("account", &self.account)
+            .field("account_multisig_policy", &self.account_multisig_policy)
             .field("headers", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -98,6 +103,10 @@ impl ClientBuilder {
             chain,
             network_id,
             account,
+            // `Config` names no policy: a multisig account context sets
+            // `account_multisig_policy` on the builder before `build`.
+            // TODO(account-id cutover): a client config key for the policy (lane client).
+            account_multisig_policy: None,
             account_chain_discriminant,
             key_pair,
             torii_url: torii_api_url,
@@ -138,6 +147,7 @@ impl ClientBuilder {
             transaction_status_timeout: client.transaction_status_timeout,
             torii_request_timeout: client.torii_request_timeout,
             account: client.account.clone(),
+            account_multisig_policy: client.account_multisig_policy.clone(),
             headers,
             configured_api_token,
             operator_key_pair: client.operator_key_pair.clone(),
@@ -207,7 +217,11 @@ impl ClientBuilder {
         if !self.http_transport_policy.permits_url(&self.torii_url) {
             return Err(AuthorityContextError::DirectLoopbackEndpoint.into());
         }
-        validate_authority(&self.account, &self.key_pair)?;
+        validate_authority(
+            &self.account,
+            self.account_multisig_policy.as_ref(),
+            &self.key_pair,
+        )?;
         if self.account_chain_discriminant == 0 {
             return Err(AuthorityContextError::InvalidAddressDiscriminant.into());
         }
@@ -246,6 +260,7 @@ impl ClientBuilder {
             transaction_status_timeout: self.transaction_status_timeout,
             torii_request_timeout: self.torii_request_timeout,
             account: self.account,
+            account_multisig_policy: self.account_multisig_policy,
             headers: self.headers,
             has_configured_api_token,
             operator_key_pair: self.operator_key_pair,
@@ -392,8 +407,16 @@ pub(super) fn validate_endpoint(endpoint: &Url) -> core::result::Result<(), Auth
 
 pub(super) fn validate_authority(
     account: &AccountId,
+    multisig_policy: Option<&MultisigPolicy>,
     key_pair: &KeyPair,
 ) -> core::result::Result<AccountSigningCapability, AuthorityContextError> {
+    // The policy must be present exactly for a multisig ID and bind it (section 5.1); a
+    // protocol account never signs.
+    if account.class() != iroha_data_model::account::AccountClass::Protocol {
+        account
+            .bind_signer_policy(multisig_policy)
+            .map_err(|_| AuthorityContextError::AccountMultisigPolicyMismatch)?;
+    }
     match account.class() {
         // The key must be the account's single key (`AccountId::new(key) ==
         // account`, `specs/account_id_commitment.md` section 6.2). A protocol
@@ -406,16 +429,11 @@ pub(super) fn validate_authority(
             Ok(AccountSigningCapability::Direct)
         }
         iroha_data_model::account::AccountClass::Multisig => {
-            // TODO(account-id cutover): an ID no longer carries its policy. The
-            // builder then takes the multisig policy the caller holds, binds it
-            // with `account.bind_signer_policy(Some(&policy))` and checks the
-            // membership against that policy.
-            if !account.multisig_policy().is_some_and(|policy| {
-                policy
-                    .members()
-                    .iter()
-                    .any(|member| member.public_key() == key_pair.public_key())
-            }) {
+            // The policy was bound to the ID above.
+            if multisig_policy
+                .and_then(|policy| policy.member_index(key_pair.public_key()))
+                .is_none()
+            {
                 return Err(AuthorityContextError::AccountSigningKeyNotMultisigMember);
             }
             Ok(AccountSigningCapability::MultisigMember)

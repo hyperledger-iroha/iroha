@@ -1,6 +1,12 @@
 /** Canonical Norito value and frame primitives shared by metadata and ledger codecs. */
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
-import { accountCurveForWireTag, accountCurveWireTag } from "./accountId.js";
+import {
+  AccountIdLayoutError,
+  accountCurveForWireTag,
+  accountCurveWireTag,
+  accountIdBytes,
+} from "./accountId.js";
+import { AccountIdBytes, algorithmOfAccountCurveId } from "./accountIdCommitment.js";
 import {
   parseStrictLosslessJson,
   stringifyStrictLosslessIntegerJson,
@@ -401,27 +407,11 @@ function decodeMetadataValue(payload, context) {
   return Object.fromEntries(entries);
 }
 
+// A Norito `AccountId` is the `Vec<u8>` of its 50 ID bytes in both layouts; only
+// the count's width changes (specs/account_id_commitment.md section 2.3).
 function encodeAccountIdValue(value, context) {
   const literal = normalizeAccountId(value, context);
-  const address = AccountAddress.fromI105(literal);
-  const controller = address.controllerInfo();
-  if (!controller || typeof controller.tag !== JS_TYPE_NUMBER) {
-    rejectError(`${context} could not resolve account controller information`);
-  }
-  switch (controller.tag) {
-    case 0:
-      return Buffer.concat([
-        encodeNoritoEnumTag(0),
-        encodeNoritoField(encodePublicKeyValue(controller, context)),
-      ]);
-    case 1:
-      return Buffer.concat([
-        encodeNoritoEnumTag(1),
-        encodeNoritoField(encodeMultisigPolicyPayload(controller, context)),
-      ]);
-    default:
-      rejectError(`${context}${TEXT_USES_UNSUPPORTED}account controller tag ${controller.tag}`);
-  }
+  return encodeNoritoByteVec(AccountAddress.fromI105(literal).canonicalBytes());
 }
 
 /**
@@ -429,40 +419,27 @@ function encodeAccountIdValue(value, context) {
  * `AccountId::new(key)`, for comparison with a carried authority (step W4 of
  * specs/account_id_commitment.md section 5.3). The caller has already admitted
  * the key; this loads no native code and checks nothing else.
- *
- * TODO(account-id flip): emit the 50-byte commitment
- * `AccountIdBytes.singleKey(curve, key)` as one byte-string field.
  */
 function encodeSingleKeyAccountIdValue(curve, publicKey, context) {
-  return Buffer.concat([
-    encodeNoritoEnumTag(0),
-    encodeNoritoField(
-      encodeConstVecU8Value(
-        Buffer.concat([Buffer.of(algorithmTagForCurveId(curve, context)), Buffer.from(publicKey)]),
-      ),
-    ),
-  ]);
+  const algorithm = algorithmOfAccountCurveId(curve);
+  if (algorithm === undefined) {
+    rejectError(`${context}${TEXT_USES_UNSUPPORTED}account curve ${curve}`);
+  }
+  return encodeNoritoByteVec(AccountIdBytes.singleKey(algorithm, Uint8Array.from(publicKey)).bytes);
 }
 
 function decodeAccountIdValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const kind = reader.readEnumTag("kind");
-  const controllerPayload = readNoritoField(reader, "payload");
-  reader.assertEof();
-  let header;
-  let controller;
-  if (kind === 0) {
-    const { curve, publicKey } = decodePublicKeyValue(controllerPayload, context);
-    header = { version: 0, classId: 0, normVersion: 1, extFlag: false };
-    controller = { tag: 0, curve, publicKey };
-  } else if (kind === 1) {
-    const policy = decodeMultisigPolicyPayload(controllerPayload, context);
-    header = { version: 0, classId: 1, normVersion: 1, extFlag: false };
-    controller = { tag: 1, ...policy };
-  } else {
-    rejectError(`${context}${TEXT_USES_UNSUPPORTED}account controller variant ${kind}`);
+  const bytes = decodeNoritoByteVec(payload, context);
+  let canonical;
+  try {
+    canonical = accountIdBytes(bytes);
+  } catch (error) {
+    if (error instanceof AccountIdLayoutError) {
+      rejectError(`${context} is not an account ID: ${error.message}`);
+    }
+    throw error;
   }
-  return new AccountAddress(header, controller).toI105();
+  return AccountAddress.fromCanonicalBytes(canonical).toI105();
 }
 
 function encodePublicKeyValue(controller, context) {

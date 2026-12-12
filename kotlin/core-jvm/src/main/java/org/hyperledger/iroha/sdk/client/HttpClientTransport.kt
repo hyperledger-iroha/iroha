@@ -1766,12 +1766,14 @@ class HttpClientTransport private constructor(
     }
 
     /**
-     * Quote the exact unsigned payload. Capacity responses (HTTP 429) get at most four freshly
+     * Quote the unsigned payload with the transaction's [authorityWitness]. The HTTP signer may
+     * use a separate off-chain key. Capacity responses (HTTP 429) get at most four freshly
      * signed attempts within 15 seconds (or the shorter configured timeout), honoring Retry-After.
      * Explicit single-use authentication, other errors and transaction submissions are not retried.
      */
     fun quoteFees(
         unsignedPayload: Map<String, Any?>,
+        authorityWitness: AuthorityWitness,
         canonicalAuth: ToriiCanonicalRequestAuth,
     ): CompletableFuture<FeeQuoteResponse> {
         requireNetworkTransactionDomain(unsignedPayload)
@@ -1796,7 +1798,9 @@ class HttpClientTransport private constructor(
             "HttpClientTransport refuses insecure transport for signed fee quotes; use https " +
                 "or explicitly enable local development HTTP for the configured local origin."
         }
-        val body = encodeJsonBody(linkedMapOf("payload" to unsignedPayload))
+        val body = encodeJsonBody(
+            linkedMapOf("payload" to unsignedPayload, "authority_witness" to authorityWitness.boundJson(authority)),
+        )
         val operation = synchronized(lifecycleLock) {
             check(!closed) { "HTTP client is closed" }
             FeeQuoteRetryV1(scheduler, config.requestTimeout(), !canonicalAuth.hasExplicitFreshness,

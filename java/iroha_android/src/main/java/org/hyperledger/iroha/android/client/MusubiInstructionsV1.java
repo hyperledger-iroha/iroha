@@ -1454,86 +1454,15 @@ public final class MusubiInstructionsV1 {
     return value;
   }
 
+  /** Rust {@code AccountId} order: the 50 ID bytes, unsigned lexicographic. */
   private static int compareAccountIds(final String left, final String right) {
     try {
-      final AccountAddress leftAddress = AccountAddress.parseEncoded(left, null);
-      final AccountAddress rightAddress = AccountAddress.parseEncoded(right, null);
-      final AccountAddress.SingleKeyPayload leftSingle =
-          leftAddress.singleKeyPayload().orElse(null);
-      final AccountAddress.SingleKeyPayload rightSingle =
-          rightAddress.singleKeyPayload().orElse(null);
-      if (leftSingle != null && rightSingle == null) return -1;
-      if (leftSingle == null && rightSingle != null) return 1;
-      if (leftSingle != null) return comparePublicKeys(leftSingle, rightSingle);
-
-      final AccountAddress.MultisigPolicyPayload leftPolicy =
-          leftAddress.multisigPolicyPayload().orElse(null);
-      final AccountAddress.MultisigPolicyPayload rightPolicy =
-          rightAddress.multisigPolicyPayload().orElse(null);
-      if (leftPolicy == null || rightPolicy == null) {
-        throw new IllegalArgumentException("Musubi owner has an unsupported account controller");
-      }
-      int comparison = Integer.compare(leftPolicy.version(), rightPolicy.version());
-      if (comparison != 0) return comparison;
-      comparison = Integer.compare(leftPolicy.threshold(), rightPolicy.threshold());
-      if (comparison != 0) return comparison;
-      final List<AccountAddress.MultisigMemberPayload> leftMembers =
-          canonicalMultisigMembers(leftPolicy.members());
-      final List<AccountAddress.MultisigMemberPayload> rightMembers =
-          canonicalMultisigMembers(rightPolicy.members());
-      final int common = Math.min(leftMembers.size(), rightMembers.size());
-      for (int index = 0; index < common; index++) {
-        comparison = compareMultisigMembers(leftMembers.get(index), rightMembers.get(index));
-        if (comparison != 0) return comparison;
-      }
-      return Integer.compare(leftMembers.size(), rightMembers.size());
+      return compareUnsignedBytes(
+          AccountAddress.parseEncoded(left, null).canonicalBytes(),
+          AccountAddress.parseEncoded(right, null).canonicalBytes());
     } catch (final AccountAddress.AccountAddressException error) {
       throw new IllegalArgumentException("Musubi owner is not a canonical AccountId", error);
     }
-  }
-
-  private static List<AccountAddress.MultisigMemberPayload> canonicalMultisigMembers(
-      final List<AccountAddress.MultisigMemberPayload> members) {
-    final List<AccountAddress.MultisigMemberPayload> canonical = new ArrayList<>(members);
-    Collections.sort(
-        canonical,
-        (left, right) ->
-            compareUnsignedBytes(
-                canonicalMultisigMemberSortKey(left), canonicalMultisigMemberSortKey(right)));
-    return canonical;
-  }
-
-  private static byte[] canonicalMultisigMemberSortKey(
-      final AccountAddress.MultisigMemberPayload member) {
-    final String algorithm = PublicKeyCodec.algorithmForCurveId(member.curveId());
-    if (algorithm == null) {
-      throw new IllegalArgumentException("Musubi owner uses an unsupported multisig curve");
-    }
-    final byte[] algorithmBytes = algorithm.getBytes(StandardCharsets.UTF_8);
-    final byte[] publicKey = member.publicKey();
-    final byte[] sortKey = new byte[algorithmBytes.length + 1 + publicKey.length];
-    System.arraycopy(algorithmBytes, 0, sortKey, 0, algorithmBytes.length);
-    sortKey[algorithmBytes.length] = 0;
-    System.arraycopy(publicKey, 0, sortKey, algorithmBytes.length + 1, publicKey.length);
-    return sortKey;
-  }
-
-  private static int comparePublicKeys(
-      final AccountAddress.SingleKeyPayload left,
-      final AccountAddress.SingleKeyPayload right) {
-    return compareUnsignedBytes(
-        PublicKeyCodec.compactPublicKeyPayload(left.curveId(), left.publicKey()),
-        PublicKeyCodec.compactPublicKeyPayload(right.curveId(), right.publicKey()));
-  }
-
-  private static int compareMultisigMembers(
-      final AccountAddress.MultisigMemberPayload left,
-      final AccountAddress.MultisigMemberPayload right) {
-    int comparison = compareUnsignedBytes(
-        PublicKeyCodec.compactPublicKeyPayload(left.curveId(), left.publicKey()),
-        PublicKeyCodec.compactPublicKeyPayload(right.curveId(), right.publicKey()));
-    if (comparison != 0) return comparison;
-    return Integer.compare(left.weight(), right.weight());
   }
 
   private static int compareUnsignedBytes(final byte[] left, final byte[] right) {

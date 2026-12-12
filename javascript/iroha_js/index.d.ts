@@ -192,10 +192,9 @@ export const AccountAddressErrorCode: {
   readonly UNEXPECTED_NETWORK_PREFIX: "ERR_UNEXPECTED_NETWORK_PREFIX";
   readonly UNKNOWN_ADDRESS_CLASS: "ERR_UNKNOWN_ADDRESS_CLASS";
   readonly UNEXPECTED_EXTENSION_FLAG: "ERR_UNEXPECTED_EXTENSION_FLAG";
-  readonly UNKNOWN_CONTROLLER_TAG: "ERR_UNKNOWN_CONTROLLER_TAG";
   readonly INVALID_PUBLIC_KEY: "ERR_INVALID_PUBLIC_KEY";
   readonly UNKNOWN_CURVE: "ERR_UNKNOWN_CURVE";
-  readonly UNEXPECTED_TRAILING_BYTES: "ERR_UNEXPECTED_TRAILING_BYTES";
+  readonly INVALID_CURVE_BYTE: "ERR_INVALID_CURVE_BYTE";
   readonly I105_TOO_SHORT: "ERR_I105_TOO_SHORT";
   readonly INVALID_I105_CHAR: "ERR_INVALID_I105_CHAR";
   readonly UNSUPPORTED_ADDRESS_FORMAT: "ERR_UNSUPPORTED_ADDRESS_FORMAT";
@@ -237,23 +236,10 @@ export interface AccountAddressDisplay {
 }
 
 /** Normalized admitted controller with frozen records and caller-owned key-byte copies. */
-export type AccountAddressControllerInfo =
-  | {
-      readonly tag: 0;
-      readonly curve: number;
-      readonly publicKey: Uint8Array;
-    }
-  | {
-      readonly tag: 1;
-      readonly version: number;
-      readonly threshold: number;
-      readonly members: ReadonlyArray<{
-        readonly curve: number;
-        readonly weight: number;
-        readonly publicKey: Uint8Array;
-      }>;
-    };
-
+/**
+ * One canonical account ID: the 50-byte commitment of
+ * specs/account_id_commitment.md section 2. It carries no key or policy.
+ */
 export class AccountAddress {
   static fromAccount(options: {
     publicKey:
@@ -264,6 +250,20 @@ export class AccountAddress {
       | number[]
       | string;
     algorithm?: CryptoAlgorithm;
+  }): AccountAddress;
+  /**
+   * The ID of a multisig policy: version 1, a threshold from 1 to the total
+   * weight and 1 to 65,535 members in any order. The ID commits to the
+   * canonical member order, so a repeated key is refused.
+   */
+  static fromMultisigPolicy(policy: {
+    version?: 1;
+    threshold: number;
+    members: ReadonlyArray<{
+      curve: number;
+      weight: number;
+      publicKey: Buffer | Uint8Array | ArrayBuffer | ArrayBufferView | number[] | string;
+    }>;
   }): AccountAddress;
   static fromCanonicalBytes(
     bytes: Buffer | Uint8Array | ArrayBuffer | ArrayBufferView,
@@ -280,8 +280,7 @@ export class AccountAddress {
     input: string,
     expectedPrefix?: number | string | bigint,
   ): { address: AccountAddress; chainDiscriminant?: number };
-  /** Return a fresh controller snapshot; mutable key-byte copies never alias the account. */
-  controllerInfo(): AccountAddressControllerInfo;
+  /** The 50 ID bytes, as a fresh copy. */
   canonicalBytes(): Uint8Array;
   canonicalHex(): string;
   toI105(prefix?: number | string | bigint): string;
@@ -343,6 +342,8 @@ export class MultisigSpec {
     requestedTtlMs?: number | bigint | null;
     nowMs?: number | bigint;
   }): MultisigProposalTtlPreview;
+  /** The account the policy controls; its ID is the policy's commitment. */
+  accountAddress(): AccountAddress;
   toPayload(): MultisigSpecPayload;
   toJSON(prettyPrinted?: boolean): string;
 }
@@ -1189,6 +1190,22 @@ export interface CanonicalRequestOptions {
 export interface RequiredCanonicalRequestOptions {
   signal?: AbortSignal;
   canonicalAuth: CanonicalRequestAuth;
+}
+
+/**
+ * JSON form of an `AuthorityWitness` (the `AccountController` JSON): each key is
+ * the canonical `PublicKey` multihash text (lowercase header, uppercase payload).
+ */
+export type AuthorityWitnessJson =
+  | { kind: "Single"; payload: string }
+  | {
+      kind: "Multisig";
+      payload: { version: number; threshold: number; members: { public_key: string; weight: number }[] };
+    };
+
+/** Fee quote options: the witness the signed transaction will carry is billed (spec section 5.8). */
+export interface FeeQuoteOptions extends RequiredCanonicalRequestOptions {
+  authorityWitness: AuthorityWitnessJson;
 }
 
 export interface AbortSignalOptions {
@@ -10865,7 +10882,7 @@ export declare class ToriiClient {
   preparePublicLanePlan(request: StakingPreparationRequestV1, xorAssetDefinitionId: string, options?: { signal?: AbortSignal }): Promise<StakingPreparationV1>;
   quoteFees(
     payload: Record<string, unknown> | TransactionPayloadDraftResult,
-    options: RequiredCanonicalRequestOptions,
+    options: FeeQuoteOptions,
   ): Promise<FeeQuoteResponse>;
   getValidationFeeCurrentPolicyProofPage(
     binding: ValidationFeeLedgerBindingV1,
@@ -12472,7 +12489,7 @@ export function feePaymentFromQuote(
 ): BrowserFeePayment;
 
 /**
- * Quote a service-authored twin payload and build the wallet-authored payload
+ * Quote the wallet draft as that account and build the wallet-authored payload
  * with the quoted charge kinds and assets and scaled maxima.
  */
 export function prepareExternalSignerTransactionPayload(
@@ -12480,6 +12497,8 @@ export function prepareExternalSignerTransactionPayload(
   input: TransactionPayloadDraftInput,
   options: {
     canonicalAuth: CanonicalRequestAuth;
+    /** The transaction witness must bind the wallet authority, even with an off-chain HTTP key. */
+    authorityWitness: AuthorityWitnessJson;
     /** Multiplier for quoted maxima in basis points; default 20000 (2x), minimum 10000. */
     feeLimitMarginBps?: number;
     signal?: AbortSignal;
@@ -13342,7 +13361,7 @@ export function buildMultisigExecuteTriggerNorito(
 
 /**
  * Build a multisig registration instruction payload. `accountId` must be the account the
- * spec's policy commits to; the executor refuses any other.
+ * spec's policy commits to (`spec.accountAddress()`); any other is refused.
  */
 export function buildRegisterMultisigInstruction({
   accountId,

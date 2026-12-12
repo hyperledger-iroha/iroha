@@ -22,7 +22,7 @@ fn proof_digest_helper_is_domain_and_length_separated() {
 }
 use crate::privacy::{PrivacyEncryptionKeyV1, PrivacyRecipientIdV1};
 use crate::{
-    account::{AccountController, MultisigMember, MultisigPolicy},
+    account::{MultisigMember, MultisigPolicy},
     block::BlockHeader,
 };
 use iroha_crypto::{Algorithm, HashOf, HybridKeyPair, KeyPair};
@@ -938,14 +938,7 @@ fn confidential_canonical_staging_preserves_audit_commitment_bytes() {
 #[test]
 fn audit_commitment_material_confidential_discard_scrubs_secret_projection() {
     fn account_is_scrubbed(account: &AccountId) -> bool {
-        match account.controller() {
-            AccountController::Single(key) => key
-                .try_to_bytes()
-                .map_or(true, |(_, payload)| payload.iter().all(|byte| *byte == 0)),
-            AccountController::Multisig(policy) => {
-                policy.version() == 0 && policy.threshold() == 0 && policy.members().is_empty()
-            }
-        }
+        account.id_bytes().as_bytes().iter().all(|byte| *byte == 0)
     }
 
     let (_, plaintext) = audit_plaintext_fixture();
@@ -1056,13 +1049,9 @@ fn public_key_is_scrubbed(key: &PublicKey) -> bool {
         .map_or(true, |(_, payload)| payload.iter().all(|byte| *byte == 0))
 }
 
+/// A discarded account is its 50 ID bytes, all zero.
 fn account_is_scrubbed(account: &AccountId) -> bool {
-    match account.controller() {
-        AccountController::Single(key) => public_key_is_scrubbed(key),
-        AccountController::Multisig(policy) => {
-            policy.version() == 0 && policy.threshold() == 0 && policy.members().is_empty()
-        }
-    }
+    account.id_bytes().as_bytes().iter().all(|byte| *byte == 0)
 }
 
 fn note_opening_is_scrubbed(opening: &PrivateSettlementAuditNoteOpeningV1) -> bool {
@@ -1185,10 +1174,10 @@ fn auditor_plaintext_confidential_discard_scrubs_every_secret_field_idempotently
             && !output.note.active
             && output.note.dummy_domain.is_some()
     }));
-    assert!(matches!(
-        plaintext.recipient.controller(),
-        AccountController::Multisig(policy) if !policy.members().is_empty()
-    ));
+    assert_eq!(
+        plaintext.recipient.class(),
+        crate::account::AccountClass::Multisig
+    );
 
     plaintext.zeroize_for_confidential_discard();
     assert_secret_fields_are_scrubbed(&plaintext);
@@ -3464,9 +3453,6 @@ fn replace_sponsor(
 
 #[test]
 fn sponsor_policy_and_validate_sponsor_follow_the_sponsor_controller() {
-    // TODO(account-id cutover): a protocol sponsor is refused with
-    // `SponsorWitness` by its class. No protocol ID exists before the cutover,
-    // so that row is not exercised here.
     let mut settlement = manifest(2);
     assert_eq!(settlement.sponsor_policy(), Ok(None));
     assert_eq!(settlement.validate_sponsor(), Ok(()));
@@ -3483,6 +3469,20 @@ fn sponsor_policy_and_validate_sponsor_follow_the_sponsor_controller() {
             .collect();
     let within = MultisigPolicy::new(2, members.clone()).expect("sponsor policy");
     let single = settlement.sponsor.clone();
+
+    let protocol = AccountId::protocol(
+        crate::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+        &[b"sponsor"],
+    );
+    replace_sponsor(&mut settlement, protocol, None);
+    assert_eq!(
+        settlement.sponsor_policy(),
+        Err(SignerPolicyError::ProtocolAccount)
+    );
+    assert_eq!(
+        settlement.validate_sponsor(),
+        Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+    );
 
     // A single-key sponsor carrying a policy is refused before its geometry is read.
     replace_sponsor(&mut settlement, single.clone(), Some(within.clone()));
@@ -3701,9 +3701,6 @@ fn sponsor_policy_follows_the_sponsor_in_codec_json_and_bundle_id() {
 
 #[test]
 fn audit_authorizations_name_the_policy_of_their_account() {
-    // TODO(account-id cutover): a protocol authorized account is refused with
-    // `ProtocolAccount` by its class. No protocol ID exists before the cutover,
-    // so that row is not exercised here.
     let signing = KeyPair::from_seed(vec![0xC1; 32], Algorithm::Ed25519);
     let mut payer = placeholder_payer_authorization(&signing);
     let mut view_key = placeholder_view_key_authorization(&signing);
@@ -3745,6 +3742,21 @@ fn audit_authorizations_name_the_policy_of_their_account() {
     assert_eq!(
         carrying.account_policy(),
         Err(SignerPolicyError::PolicyPresence(single.class()))
+    );
+
+    let protocol = AccountId::protocol(
+        crate::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+        &[b"audit"],
+    );
+    payer.body.payer = protocol.clone();
+    view_key.body.authorized_account = protocol;
+    assert_eq!(
+        payer.account_policy(),
+        Err(SignerPolicyError::ProtocolAccount)
+    );
+    assert_eq!(
+        view_key.account_policy(),
+        Err(SignerPolicyError::ProtocolAccount)
     );
 
     // Multisig accounts: no policy, another policy, then their own.

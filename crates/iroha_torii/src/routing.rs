@@ -3655,8 +3655,12 @@ fn sign_app_api_transaction(
         .try_sign(private_key)
         .map_err(|err| app_api_transaction_signing_error(context, err))
 }
+/// Quote a Torii-built draft's fee intent. `witness` is the witness the
+/// signed transaction will carry: the fee basis is the payload frame plus its
+/// bare encoding (`specs/account_id_commitment.md` section 5.8).
 fn quote_app_api_transaction_builder(
     builder: TransactionBuilder,
+    witness: &iroha_data_model::account::AuthorityWitness,
     queue: &Queue,
     state: &CoreState,
     context: &str,
@@ -3700,6 +3704,7 @@ fn quote_app_api_transaction_builder(
             quote_view.pipeline(),
             &quote_view.zk().gas,
             &payload,
+            witness,
             observation_time_ms,
             sccp_committed_time_ms,
             next_block_height,
@@ -3770,11 +3775,73 @@ fn quote_and_sign_app_api_transaction(
     state: &CoreState,
     context: &str,
 ) -> Result<SignedTransaction> {
+    let public_key = PublicKey::from_private_key(private_key)
+        .map_err(|err| app_api_transaction_signing_error(context, err))?;
+    let witness =
+        app_api_authority_witness(state, &builder.payload().authority, Some(&public_key), context)?;
     sign_app_api_transaction(
-        quote_app_api_transaction_builder(builder, queue, state, context)?,
+        quote_app_api_transaction_builder(builder, &witness, queue, state, context)?,
         private_key,
         context,
     )
+}
+/// The witness a Torii-built draft of `authority` is quoted with: the
+/// presented key's when the request carries one (its binding to `authority`
+/// is checked where the key is decoded), otherwise the authority's controller
+/// record. A controller comes only from a carried key or the record.
+fn app_api_authority_witness(
+    state: &CoreState,
+    authority: &AccountId,
+    presented: Option<&PublicKey>,
+    context: &str,
+) -> Result<iroha_data_model::account::AuthorityWitness> {
+    let malformed = |_| {
+        conversion_error(format!(
+            "failed to quote {context} transaction fees: the signer's key is malformed"
+        ))
+    };
+    if let Some(key) = presented {
+        return iroha_data_model::account::AuthorityWitness::try_from_key(key).map_err(malformed);
+    }
+    let world = state.world_view();
+    // TODO(account-id cutover): an authority without a controller record (no
+    // transaction yet) can be quoted only through a route that presents its key.
+    let controller = world.account_controller(authority).ok_or_else(|| {
+        conversion_error(format!(
+            "failed to quote {context} transaction fees: the authority has no controller record; present its public key"
+        ))
+    })?;
+    iroha_data_model::account::AuthorityWitness::try_from_controller(controller).map_err(malformed)
+}
+/// Quote a draft that Torii returns for local signing and whose request
+/// presents no key: the witness comes from the authority's controller record
+/// ([`app_api_authority_witness`]).
+fn quote_app_api_draft_of_recorded_authority(
+    builder: TransactionBuilder,
+    queue: &Queue,
+    state: &CoreState,
+    context: &str,
+) -> Result<TransactionBuilder> {
+    let witness = app_api_authority_witness(state, &builder.payload().authority, None, context)?;
+    quote_app_api_transaction_builder(builder, &witness, queue, state, context)
+}
+/// A draft has neither field. For a submission require both before reading
+/// the key for the quote. Decode the signature only after the quote.
+fn app_api_presented_signer<'a>(
+    public_key_hex: Option<&str>,
+    signature_b64: Option<&'a str>,
+    signer: &AccountId,
+) -> Result<Option<(PublicKey, &'a str)>> {
+    if public_key_hex.is_none() && signature_b64.is_none() {
+        return Ok(None);
+    }
+    app_api_detached_authority_fields(
+        public_key_hex,
+        signature_b64,
+        signer,
+        "public_key_hex does not match signer_account_id",
+    )
+    .map(Some)
 }
 fn decode_app_api_detached_signature(signature_b64: &str) -> Result<Signature> {
     use base64::Engine as _;
@@ -3802,6 +3869,21 @@ fn decode_app_api_detached_authority_signature(
     expected_authority: &AccountId,
     mismatch_message: &'static str,
 ) -> Result<(PublicKey, Signature)> {
+    let (key, encoded) = app_api_detached_authority_fields(
+        public_key_hex,
+        signature_b64,
+        expected_authority,
+        mismatch_message,
+    )?;
+    Ok((key, decode_app_api_detached_signature(encoded)?))
+}
+/// Validate field presence in request order and bind the key to the authority.
+fn app_api_detached_authority_fields<'a>(
+    public_key_hex: Option<&str>,
+    signature_b64: Option<&'a str>,
+    expected_authority: &AccountId,
+    mismatch_message: &'static str,
+) -> Result<(PublicKey, &'a str)> {
     let public_key_hex = public_key_hex
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -3810,6 +3892,17 @@ fn decode_app_api_detached_authority_signature(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| conversion_error("signature_b64 is required".to_owned()))?;
+    let public_key =
+        decode_app_api_detached_authority_key(public_key_hex, expected_authority, mismatch_message)?;
+    Ok((public_key, signature_b64))
+}
+/// Decode an Ed25519 `public_key_hex` and check that it controls
+/// `expected_authority`.
+fn decode_app_api_detached_authority_key(
+    public_key_hex: &str,
+    expected_authority: &AccountId,
+    mismatch_message: &'static str,
+) -> Result<PublicKey> {
     let public_key_bytes = hex::decode(public_key_hex)
         .map_err(|err| conversion_error(format!("invalid public_key_hex: {err}")))?;
     let public_key =
@@ -3818,7 +3911,7 @@ fn decode_app_api_detached_authority_signature(
     if AccountId::new(public_key.clone()) != *expected_authority {
         return Err(conversion_error(mismatch_message.to_owned()));
     }
-    Ok((public_key, decode_app_api_detached_signature(signature_b64)?))
+    Ok(public_key)
 }
 #[cfg(all(feature = "app_api", test))]
 mod app_api_transaction_signing_tests {
@@ -14750,8 +14843,19 @@ async fn submit_asset_transfer_request(
     let now_ms = current_time_millis();
     let (mut transfer, signing_state) =
         normalize_asset_transfer_request_shape(chain_id.as_ref(), request)?;
+    let presented_key = match &signing_state {
+        AssetTransferSigningState::Submit { public_key, .. } => Some(public_key),
+        AssetTransferSigningState::Prepare => None,
+    };
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &transfer.authority,
+        presented_key,
+        "asset transfer",
+    )?;
     let builder = quote_app_api_transaction_builder(
         transfer.transaction_builder(*state.network_id_ref()),
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         "asset transfer",
@@ -15094,8 +15198,13 @@ mod asset_transfer_request_tests {
             .expect("registered scoped transfer route");
         assert!(matches!(route, RoutingPlan::Single(route)
             if route.route.dataspace_id == DataSpaceId::new(10)));
-        let builder = quote_app_api_transaction_builder(builder, queue, state, "asset transfer")
-            .expect("quote the exact fixture payload before signing");
+        let witness = iroha_data_model::account::AuthorityWitness::try_from_key(
+            authority_keypair.public_key(),
+        )
+        .expect("fixture witness");
+        let builder =
+            quote_app_api_transaction_builder(builder, &witness, queue, state, "asset transfer")
+                .expect("quote the exact fixture payload before signing");
         request.fee_payment = builder.payload().fee_payment.clone();
         let signature = Signature::try_new(
             authority_keypair.private_key(),
@@ -16059,7 +16168,13 @@ pub fn prepare_contract_call_request(
         dm::TransactionBuilder::from_payload(payload)
             .map_err(|error| app_api_transaction_signing_error("/v1/contracts/call", error))?
     } else {
-        quote_app_api_transaction_builder(builder, queue.as_ref(), state.as_ref(), "/v1/contracts/call")?
+        // Detached calls above always include their prepared payload.
+        quote_app_api_draft_of_recorded_authority(
+            builder,
+            queue.as_ref(),
+            state.as_ref(),
+            "/v1/contracts/call",
+        )?
     };
     validate_current_prepared_transaction_payload(
         builder.payload(), queue.as_ref(), state.as_ref(),
@@ -21917,6 +22032,25 @@ dataspace_catalog,
         home_domain: Option<DomainId>,
         spec: &MultisigSpec,
     ) {
+        use iroha_data_model::account::AccountController;
+
+        // Model registration and the members' earlier transactions. Drafts
+        // without a presented key quote against these recorded controllers.
+        world
+            .insert_account_controller_for_testing(
+                multisig_account_id,
+                &AccountController::multisig(spec.policy().clone()),
+            )
+            .expect("record the multisig policy");
+        for member in spec.policy().members() {
+            let key = member.public_key();
+            world
+                .insert_account_controller_for_testing(
+                    &dm::AccountId::new(key.clone()),
+                    &AccountController::single(key.clone()),
+                )
+                .expect("record the signer's key");
+        }
         world.smart_contract_state_mut_for_testing().insert(
             multisig_account_state_contract_key(multisig_account_id),
             norito::to_bytes(&MultisigAccountState::new(
@@ -23538,14 +23672,11 @@ None,
             [multisig_account, signer_one_account, signer_two_account],
             [],
         );
-        let account_state = MultisigAccountState::new(
-            multisig_account_id.clone(),
-            domain_id.clone(),
-            spec.transaction_ttl_ms,
-        );
-        world.smart_contract_state_mut_for_testing().insert(
-            multisig_account_state_contract_key(&multisig_account_id),
-            norito::to_bytes(&account_state).expect("encode account state"),
+        insert_native_multisig_account_state(
+            &mut world,
+            &multisig_account_id,
+            Some(domain_id.clone()),
+            &spec,
         );
         let state = build_state(world);
         let alias_literal = format!("{label_name}@{domain_id}");
@@ -26096,20 +26227,27 @@ pub async fn handle_post_contract_call_multisig_propose(
         .with_fee_payment_intent(fee_payment.clone())
         .with_metadata(tx_metadata.clone())
         .with_instructions(transaction_instructions);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_CONTRACTS_CALL_MULTISIG_PROPOSE,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_CONTRACTS_CALL_MULTISIG_PROPOSE,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -26278,20 +26416,27 @@ pub async fn handle_post_contract_call_multisig_approve(
     let builder = builder
         .with_fee_payment_intent(fee_payment)
         .with_instructions([dm::InstructionBox::from(approve_instruction)]);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_CONTRACTS_CALL_MULTISIG_APPROVE,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_CONTRACTS_CALL_MULTISIG_APPROVE,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -26390,20 +26535,27 @@ pub async fn handle_post_multisig_cancel(
     let mut builder = dm::TransactionBuilder::new(*state.network_id_ref(), signer_account_id.clone(), fee_payment.clone());
     builder.set_creation_time(Duration::from_millis(creation_time_ms));
     let builder = builder.with_instructions(instructions);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_MULTISIG_CANCEL,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_MULTISIG_CANCEL,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -26574,20 +26726,27 @@ pub async fn handle_post_multisig_propose(
         .with_fee_payment_intent(fee_payment.clone())
         .with_metadata(tx_metadata.clone())
         .with_instructions(transaction_instructions);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_MULTISIG_PROPOSE,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_MULTISIG_PROPOSE,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -26709,20 +26868,27 @@ pub async fn handle_post_multisig_approve(
     let builder = builder
         .with_fee_payment_intent(fee_payment)
         .with_instructions([dm::InstructionBox::from(approve_instruction)]);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_MULTISIG_APPROVE,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_MULTISIG_APPROVE,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -27155,8 +27321,19 @@ instruction: iroha_data_model::isi::InstructionBox,
     let builder = builder
         .with_fee_payment_intent(auth.fee_payment)
         .with_instructions([instruction]);
-    let builder =
-        quote_app_api_transaction_builder(builder, queue.as_ref(), state.as_ref(), endpoint)?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &auth.signer_account_id,
+        detached_signer.as_ref(),
+        endpoint,
+    )?;
+    let builder = quote_app_api_transaction_builder(
+        builder,
+        &witness,
+        queue.as_ref(),
+        state.as_ref(),
+        endpoint,
+    )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let (submitted, tx_hash_hex, transaction_payload_b64, signing_message_b64) =
         // The signer check admits a key and a signature together or neither.
@@ -29074,7 +29251,7 @@ pub async fn handle_post_vk_register(
         id,
         record: vk_record,
     };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), req.authority.clone())
             .with_instructions(core::iter::once(dm::InstructionBox::from(isi))),
         queue.as_ref(),
@@ -29112,7 +29289,7 @@ pub async fn handle_post_vk_update(
         id,
         record: vk_record,
     };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), req.authority.clone())
             .with_instructions(core::iter::once(dm::InstructionBox::from(isi))),
         queue.as_ref(),
@@ -30810,7 +30987,7 @@ pub async fn handle_post_contract_alias_set(
         )),
         None => dm::InstructionBox::from(SetContractAlias::clear(contract_address.clone())),
     };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority)
             .with_instructions(std::iter::once(instruction)),
         queue.as_ref(),
@@ -54319,7 +54496,7 @@ pub async fn handle_post_space_directory_manifest_publish(
         });
     }
     let isi = PublishSpaceDirectoryManifest { manifest };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority)
             .with_instructions([InstructionBox::from(isi)]),
         queue.as_ref(),
@@ -54354,7 +54531,7 @@ pub async fn handle_post_space_directory_manifest_revoke(
         revoked_epoch,
         reason,
     };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority)
             .with_instructions([InstructionBox::from(isi)]),
         queue.as_ref(),
@@ -60564,7 +60741,7 @@ pub async fn handle_post_v1_subscription_plan(
             IrohaJson::new(plan),
         )),
     ];
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority.clone())
             .with_instructions(instructions),
         queue.as_ref(),
@@ -61148,7 +61325,7 @@ pub async fn handle_post_v1_subscription_usage(
         delta,
     };
     let instruction = ExecuteTrigger::new(trigger_id).with_args(usage_args);
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority.clone())
             .with_instructions([InstructionBox::from(instruction)]),
         queue.as_ref(),

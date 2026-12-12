@@ -4,7 +4,7 @@ use crate::smartcontracts::isi::helpers::ensure_custody_account;
 use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
 use eyre::Result;
 use iroha_crypto::{
-    Algorithm, derive_non_signing_ed25519_public_key,
+    Algorithm,
     soranet::certificate::{validate_quic_multiaddr, validate_tls_server_name},
 };
 #[cfg(test)]
@@ -65,7 +65,6 @@ impl VerifiedVpnNumericBatch {
         (self.purpose, self.legs)
     }
 }
-const VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN: &str = "iroha-soranet-vpn-lease-v1";
 const VPN_MAX_SIGNED_QUOTE_BYTES_V1: usize = 32 * 1024;
 const VPN_MAX_RELAY_ENDPOINT_BYTES_V1: usize = 1_024;
 const VPN_MAX_TLS_SERVER_NAME_BYTES_V1: usize = 253;
@@ -530,11 +529,10 @@ pub fn vpn_lease_custody_account_id(
     asset_definition: &AssetDefinitionId,
 ) -> AccountId {
     let asset_definition = asset_definition.to_string();
-    let public_key = derive_non_signing_ed25519_public_key(
-        VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN.as_bytes(),
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::VPN_LEASE_CUSTODY,
         &[network_id.as_bytes(), lease_id, asset_definition.as_bytes()],
-    );
-    AccountId::new(public_key)
+    )
 }
 fn transfer_numeric_asset_for_vpn(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -931,7 +929,9 @@ mod tests {
             vpn_lease_custody_account_id(&vpn_test_network_id(0x22), &lease_id, &asset_definition);
         assert_ne!(first, different_network);
         let mut public_seed_material = Vec::new();
-        public_seed_material.extend_from_slice(VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN.as_bytes());
+        public_seed_material.extend_from_slice(
+            iroha_data_model::account::protocol_domains::VPN_LEASE_CUSTODY.as_bytes(),
+        );
         public_seed_material.extend_from_slice(network_id.as_bytes());
         public_seed_material.extend_from_slice(&lease_id);
         public_seed_material.extend_from_slice(asset_definition.to_string().as_bytes());

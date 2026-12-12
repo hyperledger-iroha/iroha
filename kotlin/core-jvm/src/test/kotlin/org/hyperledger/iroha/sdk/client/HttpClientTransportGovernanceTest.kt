@@ -31,7 +31,7 @@ class HttpClientTransportGovernanceTest {
     @Test
     fun getGovernanceContractParsesResponse() {
         val contractAddress = "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
-        val owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        val owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         val u64Max = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
         val executor = StubResponseExecutor(
             statusCode = 200,
@@ -112,7 +112,7 @@ class HttpClientTransportGovernanceTest {
     @Test
     fun governanceContractResponseRejectsShapeAndCrossFieldDrift() {
         val contractAddress = "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
-        val owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        val owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         val active = """
             {
               "found": true,

@@ -1,7 +1,5 @@
 package org.hyperledger.iroha.sdk.address
 
-import java.io.File
-import org.hyperledger.iroha.sdk.client.JsonParser
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import kotlin.test.Test
@@ -47,23 +45,21 @@ class AccountAddressTest {
     }
 
     @Test
-    fun multisigConstructionMatchesFullRustPoliciesForEveryMemberOrder() {
-        val path = "fixtures/account/address_vectors.json"
-        val file = generateSequence(File(".").canonicalFile) { it.parentFile }
-            .map { File(it, path) }.first(File::isFile)
-        val fixture = JsonParser.parse(file.readText(Charsets.UTF_8)) as Map<*, *>
-        val cases = ((fixture["cases"] as Map<*, *>)["positive"] as List<*>)
-            .map { it as Map<*, *> }.filter { it["category"] == "multisig" }
-        assertTrue(cases.isNotEmpty())
+    fun multisigConstructionMatchesTheCommitmentVectorsForEveryMemberOrder() {
+        val cases = NativeAccountFixtures.commitmentPositives.filter { it["class"] == "multisig" }
+        assertEquals(listOf("V5", "V6", "V8"), cases.map { it["case_id"] })
         for (vector in cases) {
             val controller = vector["controller"] as Map<*, *>
             val original = (controller["members"] as List<*>).map {
                 val member = it as Map<*, *>
-                MultisigMemberPayload(1, (member["weight"] as Number).toInt(), hex(member["public_key_hex"] as String))
+                MultisigMemberPayload(
+                    (member["curve_id"] as Number).toInt(),
+                    (member["weight"] as Number).toInt(),
+                    hex(member["public_key_hex"] as String),
+                )
             }
-            val encodings = vector["encodings"] as Map<*, *>
-            val canonical = hex(encodings["canonical_hex"] as String)
-            val i105 = (encodings["i105"] as Map<*, *>)["string"] as String
+            val canonical = hex(vector["id_hex"] as String)
+            val i105 = (vector["i105"] as Map<*, *>)["sora"] as String
             for (rotation in original.indices) {
                 for (members in listOf(original.drop(rotation) + original.take(rotation),
                     (original.drop(rotation) + original.take(rotation)).reversed())) {
@@ -74,37 +70,28 @@ class AccountAddressTest {
                     assertEquals(i105, address.toI105Default())
                     assertEquals(members, callerMembers)
                     assertEquals(members, policy.members)
-                    val decoded = assertNotNull(address.multisigPolicyPayload())
-                    assertEquals(original.map { it.weight }, decoded.members.map { it.weight })
-                    original.zip(decoded.members).forEach { (expected, actual) ->
-                        assertContentEquals(expected.publicKey, actual.publicKey)
-                    }
                 }
             }
         }
     }
 
     @Test
-    fun multisigExternalEncodingsRejectReorderedDuplicatedAndUnsupportedPolicies() {
+    fun multisigPoliciesRejectUnsupportedVersionsThresholdsAndDuplicates() {
         val members = listOf(
             MultisigMemberPayload(1, 1, TestEd25519Keys.publicKey(0x11)),
             MultisigMemberPayload(1, 2, TestEd25519Keys.publicKey(0x22)),
         )
-        val canonical = AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, 2, members)).canonicalBytes
-        val header = canonical.copyOfRange(0, 7)
-        val first = canonical.copyOfRange(7, 44)
-        val second = canonical.copyOfRange(44, 81)
-        for (malformed in listOf(header + second + first, header + first + first,
-            canonical.copyOf().also { it[2] = 2 })) {
-            assertFailsWith<AccountAddressException> { AccountAddress.fromCanonicalBytes(malformed) }
-        }
         for (version in listOf(0, 2, 257)) {
-            assertFailsWith<AccountAddressException> {
+            val error = assertFailsWith<AccountAddressException> {
                 AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(version, 2, members))
             }
+            assertEquals(AccountAddressErrorCode.INVALID_MULTISIG_POLICY, error.code)
         }
-        assertFailsWith<AccountAddressException> {
-            AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, 65537, members))
+        for (threshold in listOf(0, 4, 65537)) {
+            val error = assertFailsWith<AccountAddressException> {
+                AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, threshold, members))
+            }
+            assertEquals(AccountAddressErrorCode.INVALID_MULTISIG_POLICY, error.code)
         }
         for (duplicateWeight in listOf(1, 2)) {
             assertFailsWith<AccountAddressException> {
@@ -112,6 +99,56 @@ class AccountAddressTest {
                     listOf(members[0], MultisigMemberPayload(1, duplicateWeight, members[0].publicKey))))
             }
         }
+    }
+
+    /**
+     * Pure JVM: every parser, text and hex refusal of `fixtures/account/id_commitment_vectors.json`
+     * reaches the caller with its `ERR_*` code before any native call. Hex is not an account
+     * literal, so the hex vector is refused as a format.
+     */
+    @Test
+    fun commitmentNegativeVectorsAreRefusedWithTheirCodesWithoutNative() {
+        var checked = 0
+        for (vector in NativeAccountFixtures.commitmentNegatives) {
+            val name = vector["case_id"] as String
+            if (vector["outcome"] != "error") continue
+            val error = when (vector["layer"]) {
+                "id_bytes" -> assertFailsWith<AccountAddressException>(name) {
+                    AccountAddress.fromCanonicalBytes(hex(vector["input_hex"] as String))
+                }
+                "i105" -> assertFailsWith<AccountAddressException>(name) {
+                    AccountAddress.fromI105(vector["input"] as String, (vector["chain_discriminant"] as Number).toInt())
+                }
+                "hex" -> {
+                    val refused = assertFailsWith<AccountAddressException>(name) {
+                        AccountAddress.parseEncoded(vector["input"] as String, null)
+                    }
+                    assertEquals(AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT, refused.code, name)
+                    checked++
+                    continue
+                }
+                else -> continue
+            }
+            assertEquals(vector["expected_error"], error.codeValue, name)
+            checked++
+        }
+        assertEquals(13, checked)
+    }
+
+    @Test
+    fun i105LiteralsDecodeWithoutNativeUntilTheValidator() {
+        val v1 = NativeAccountFixtures.commitmentPositives.single { it["case_id"] == "V1" }
+        val literal = (v1["i105"] as Map<*, *>)["sora"] as String
+        assertEquals(753, AccountAddress.detectI105Discriminant(literal))
+        assertEquals(369, AccountAddress.detectI105Discriminant((v1["i105"] as Map<*, *>)["test"] as String))
+        val wrongChain = assertFailsWith<AccountAddressException> { AccountAddress.fromI105(literal, 369) }
+        assertEquals(AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX, wrongChain.code)
+        val badPrefix = assertFailsWith<AccountAddressException> { AccountAddress.fromI105(literal, 65536) }
+        assertEquals(AccountAddressErrorCode.INVALID_I105_PREFIX, badPrefix.code)
+        val oversized = assertFailsWith<AccountAddressException> {
+            AccountAddress.fromI105("sora" + "1".repeat(AccountIdCommitment.MAX_I105_PAYLOAD_SYMBOLS + 1), null)
+        }
+        assertEquals(AccountAddressErrorCode.DECODE_RESOURCE_LIMIT, oversized.code)
     }
 
     @Test
@@ -128,21 +165,29 @@ class AccountAddressTest {
 
     @Test
     fun mixedI105LiteralRoundTripsToOriginalCanonicalPayload() {
+        // V1 of `fixtures/account/id_commitment_vectors.json`, the RFC 8032 TEST 1 key.
         val literal =
-            "sorauﾛ1PﾜdﾎｼﾋﾉNｸdﾁﾑkiﾇ3ｵﾓaPBQDTｲKqｼqｵrﾗｶwSQ1ﾌﾅQU61Y7"
+            "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
         val address = AccountAddress.fromI105(literal, AccountAddress.DEFAULT_I105_DISCRIMINANT)
         assertEquals(
-            "0x02000120bc717326224e4b4119298e7b1db8133cb27d6cdf6b3e04d75a6d27b29a34c1cf",
+            "0x0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10",
             address.canonicalHex(),
         )
         assertEquals(literal, address.toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT))
+        val parsed = AccountIdCodec.parseField(literal, AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        assertEquals(address, parsed)
+        val payload = AccountIdCodec.encodePayload(parsed, 0)
+        val decoded = AccountIdCodec.decodePayload(payload, 0)
+        assertEquals(literal, AccountIdCodec.renderField(decoded, AccountAddress.DEFAULT_I105_DISCRIMINANT))
+        assertFailsWith<IllegalArgumentException> { AccountIdCodec.parseField(literal, 369) }
+        assertFailsWith<IllegalArgumentException> { AccountIdCodec.decodePayload(payload + 0.toByte(), 0) }
     }
 
     @Test
     fun rejectsNonCanonicalFullwidthKanaPayload() {
         val literal =
-            "sorauﾛ1PﾜdﾎｼﾋﾉNｸdﾁﾑkiﾇ3ｵﾓaPBQDTｲKqｼqｵrﾗｶwSQ1ﾌﾅQU61Y7"
-        val nonCanonical = literal.replaceFirst("ﾛ", "ロ")
+            "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
+        val nonCanonical = literal.replaceFirst("ｺ", "コ")
 
         val error = assertFailsWith<AccountAddressException> {
             AccountAddress.fromI105(nonCanonical, AccountAddress.DEFAULT_I105_DISCRIMINANT)
@@ -152,16 +197,16 @@ class AccountAddressTest {
 
     @Test
     fun rejectsRetiredDomainSelectorPrefix() {
-        val canonical = AccountAddress.fromAccount(TestEd25519Keys.publicKey(0x01), "ed25519")
-            .canonicalBytes
+        val canonical = AccountIdBytes.singleKey("ed25519", TestEd25519Keys.publicKey(0x01)).bytes
         val selectorPrefixed =
             byteArrayOf(canonical[0], 0x01) +
                 ByteArray(12) { (it + 1).toByte() } +
                 canonical.copyOfRange(1, canonical.size)
 
-        assertFailsWith<AccountAddressException> {
+        val error = assertFailsWith<AccountAddressException> {
             AccountAddress.fromCanonicalBytes(selectorPrefixed)
         }
+        assertEquals(AccountAddressErrorCode.INVALID_LENGTH, error.code)
     }
 
     @Test
@@ -172,7 +217,8 @@ class AccountAddressTest {
 
         val secpKey = NativeAccountFixtures.singleKey("secp256k1")
         val secpAddress = AccountAddress.fromAccount(secpKey, "secp256k1")
-        assertEquals(0x04, secpAddress.singleKeyPayload()?.curveId)
+        assertEquals(0x04, secpAddress.idBytes.curveId)
+        assertEquals("secp256k1", AccountIdCodec.singleKeyAlgorithm(secpAddress))
 
         val blsKey = NativeAccountFixtures.singleKey("bls_normal")
         assertFailsWith<AccountAddressException> {
@@ -180,7 +226,7 @@ class AccountAddressTest {
         }
 
         val blsAddress = AccountAddress.fromAccount(blsKey, "bls_normal")
-        assertEquals(0x03, blsAddress.singleKeyPayload()?.curveId)
+        assertEquals(0x03, blsAddress.idBytes.curveId)
 
         val encoded = encodePublicKeyMultihash(0x04, secpKey)
         val decoded = assertNotNull(decodePublicKeyLiteral(encoded))
@@ -199,7 +245,7 @@ class AccountAddressTest {
         val key = ByteArray(MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH) { 0x02 }
 
         val address = AccountAddress.fromAccount(key, "ml-dsa")
-        assertEquals(0x02, address.singleKeyPayload()?.curveId)
+        assertEquals(0x02, address.idBytes.curveId)
         val crossSuite = assertFailsWith<AccountAddressException> {
             AccountAddress.fromAccount(key, "ml-dsa-87")
         }
@@ -268,6 +314,6 @@ class AccountAddressTest {
         val key = NativeAccountFixtures.singleKey("gost3410-2012-256-paramset-a")
 
         val address = AccountAddress.fromAccount(key, "gost3410-2012-256-paramset-a")
-        assertEquals(0x0A, address.singleKeyPayload()?.curveId)
+        assertEquals(0x0A, address.idBytes.curveId)
     }
 }

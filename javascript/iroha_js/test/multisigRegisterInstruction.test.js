@@ -32,8 +32,11 @@ test("multisig register builder sends the policy spec of the data model", () => 
     .addMember(multihash(BOB_KEY), 1)
     .build();
 
+  // The account is the policy's commitment: the fixed 50-byte multisig ID.
+  const multisigId = spec.accountAddress().toI105();
+  assert.equal(spec.accountAddress().canonicalBytes().length, 50);
   const payload = buildRegisterMultisigInstruction({
-    accountId: CONTROLLER_ID,
+    accountId: multisigId,
     spec,
   });
 
@@ -41,7 +44,7 @@ test("multisig register builder sends the policy spec of the data model", () => 
     Custom: {
       payload: {
         Register: {
-          account: CONTROLLER_ID,
+          account: multisigId,
           spec: spec.toPayload(),
           uaid: null,
         },
@@ -50,6 +53,35 @@ test("multisig register builder sends the policy spec of the data model", () => 
   });
   assert.deepEqual(Object.keys(spec.toPayload()), ["policy", "transaction_ttl_ms"]);
   assert.deepEqual(Object.keys(spec.toPayload().policy), ["version", "threshold", "members"]);
+});
+
+test("multisig register builder refuses an account the policy does not commit to", () => {
+  const spec = new MultisigSpecBuilder()
+    .setThreshold(1)
+    .setTransactionTtlMs(10_000)
+    .addMember(multihash(ALICE_KEY), 1)
+    .build();
+  const other = new MultisigSpecBuilder()
+    .setThreshold(1)
+    .setTransactionTtlMs(10_000)
+    .addMember(multihash(BOB_KEY), 1)
+    .build();
+  for (const accountId of [CONTROLLER_ID, ALICE_ID, other.accountAddress().toI105()]) {
+    assert.throws(
+      () => buildRegisterMultisigInstruction({ accountId, spec }),
+      (error) =>
+        error instanceof ValidationError &&
+        error.code === ValidationErrorCode.INVALID_ACCOUNT_ID &&
+        /not the account the spec's policy commits to/.test(error.message),
+    );
+  }
+  // The TTL cap is not part of the policy, so it does not change the account.
+  const longer = new MultisigSpecBuilder()
+    .setThreshold(1)
+    .setTransactionTtlMs(20_000)
+    .addMember(multihash(ALICE_KEY), 1)
+    .build();
+  assert.equal(longer.accountAddress().toI105(), spec.accountAddress().toI105());
 });
 
 test("multisig register builder refuses the retired signatories and quorum spec", () => {

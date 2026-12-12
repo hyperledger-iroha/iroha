@@ -28143,7 +28143,14 @@ macro_rules! iso_payment_submission_handlers {
                         ),
                     ));
                 }
-                transaction_payload.fee_payment = match quote_internal_fee_payment(&app, &transaction_payload) {
+                let witness = match runtime.authority_witness() {
+                    Ok(witness) => witness,
+                    Err(err) => {
+                        runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                        return Err(Error::Query(map_iso_error(err)));
+                    }
+                };
+                transaction_payload.fee_payment = match quote_internal_fee_payment(&app, &transaction_payload, &witness) {
                     Ok(intent) => intent,
                     Err(err) => {
                         runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
@@ -33446,22 +33453,29 @@ fn fee_quote_routing_decision_from_parts(
         _ => Err(FeeRejectionCode::InvalidProgramConfiguration),
     }
 }
+/// Quote the fee intent of a payload Torii builds and its runtime signer signs.
+/// `witness` is the witness that signer attaches: the fee basis is the payload
+/// frame plus its bare encoding (`specs/account_id_commitment.md` section 5.8).
 pub(crate) fn quote_internal_fee_payment(
     app: &AppState,
     payload: &TransactionPayload,
+    witness: &iroha_data_model::account::AuthorityWitness,
 ) -> Result<iroha_data_model::transaction::FeePaymentIntent, Error> {
     quote_internal_fee_payment_from_parts(
         app.state.network_id_ref(),
         app.queue.as_ref(),
         app.state.as_ref(),
         payload,
+        witness,
     )
 }
+/// [`quote_internal_fee_payment`] from its parts.
 pub(crate) fn quote_internal_fee_payment_from_parts(
     network_id: &NetworkId,
     queue: &Queue,
     state: &CoreState,
     payload: &TransactionPayload,
+    witness: &iroha_data_model::account::AuthorityWitness,
 ) -> Result<iroha_data_model::transaction::FeePaymentIntent, Error> {
     let rejected = |code: FeeRejectionCode, reason: &str| {
         Error::Query(iroha_data_model::ValidationFail::QueryFailed(
@@ -33509,6 +33523,7 @@ pub(crate) fn quote_internal_fee_payment_from_parts(
         quote_view.pipeline(),
         &quote_view.zk().gas,
         payload,
+        witness,
         ledger_time_ms,
         sccp_committed_time_ms,
         next_block_height,
@@ -33709,8 +33724,12 @@ async fn handler_fee_quote(
             ));
         }
     };
+    // HTTP authentication may use an off-chain signing key. The quote must
+    // bill the transaction's controller witness, even for an exempt payload.
     if request.payload.domain != TransactionDomain::Network(*app.state.network_id_ref())
         || request.payload.authority != *caller
+        || request.authority_witness.check_structure().is_err()
+        || !request.authority_witness.binds(&request.payload.authority)
     {
         return Ok(fee_quote_rejection_response(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -33753,6 +33772,7 @@ async fn handler_fee_quote(
             quote_view.pipeline(),
             &quote_view.zk().gas,
             &request.payload,
+            &request.authority_witness,
             ledger_time_ms,
             sccp_committed_time_ms,
             next_block_height,

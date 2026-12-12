@@ -238,8 +238,7 @@ public enum ConnectCrypto {
     /// `AccountId::new(key)` is `account`, a single-key account.
     private static func boundApprovalKey(account: AccountAddress,
                                          accountPublicKey: Data) -> (algorithm: SigningAlgorithm, publicKey: Data)? {
-        guard AccountIdCodec.singleKey(of: account) != nil,
-              let key = decodeAccountPublicKeyFrame(accountPublicKey),
+        guard let key = decodeAccountPublicKeyFrame(accountPublicKey),
               AccountIdCodec.binds(.single(algorithm: key.algorithm, publicKey: key.publicKey), account: account)
         else { return nil }
         return key

@@ -41,7 +41,6 @@ mod multihash;
 pub mod native_commitment;
 /// Lane privacy commitment registry (NX-10).
 pub mod privacy;
-mod protocol_key;
 mod public_key_text;
 /// RAM-LFE commitment and evaluation interfaces.
 pub mod ram_lfe;
@@ -204,7 +203,6 @@ pub use privacy::{
     CommitmentScheme, LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment, MerkleWitness,
     PrivacyError, PrivacyWitness, lane_merkle_leaf_hash, lane_merkle_node_hash,
 };
-pub use protocol_key::derive_non_signing_ed25519_public_key;
 pub use public_key_text::{PublicKeyText, public_key_text_parts};
 pub use ram_lfe::*;
 #[cfg(feature = "sm")]

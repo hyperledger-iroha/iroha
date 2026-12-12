@@ -99,6 +99,36 @@ mod tests {
     }
 
     #[test]
+    fn faucet_advertisement_fits_the_sm2_key_ceiling() {
+        let distid = "x".repeat(usize::from(u16::MAX) / 8);
+        let private = iroha_crypto::Sm2PrivateKey::from_seed(&distid, b"faucet-sm2")
+            .expect("maximum SM2 distinguishing identifier");
+        let payload = iroha_crypto::sm::encode_sm2_public_key_payload(
+            &distid,
+            &private.public_key().to_sec1_bytes(false),
+        )
+        .expect("SM2 payload");
+        assert_eq!(payload.len(), iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES);
+        let public = PublicKey::from_bytes(Algorithm::Sm2, &payload).expect("SM2 faucet key");
+        let other = key(0x61);
+        let policy = AccountFaucetAdvertisement {
+            authority: AccountId::new(public.clone()),
+            authority_public_key: public,
+            ..advertisement(&other, &other)
+        };
+        let text = norito::json::to_json(&policy).expect("encode faucet advertisement");
+        println!("SM2 faucet advertisement: {} UTF-8 bytes", text.len());
+        assert!(text.len() <= ACCOUNT_FAUCET_POLICY_MAX_BYTES);
+        let decoded: AccountFaucetAdvertisement =
+            norito::json::from_str(&text).expect("decode faucet advertisement");
+        assert_eq!(decoded, policy);
+        assert_eq!(
+            decoded.bound_authority_public_key(),
+            Ok(&policy.authority_public_key)
+        );
+    }
+
+    #[test]
     fn json_carries_the_authority_key_after_the_authority() {
         let authority = key(0x61);
         let policy = advertisement(&authority, &authority);

@@ -530,12 +530,7 @@ fn pending_challenge_retains_challenger_until_permissionless_expiry_settles() {
 fn pending_challenge_blocks_native_multisig_controller_rekey() {
     let mut fixture = Fixture::new(1);
     let initial_signer = account(&fixture.outsider);
-    let added_signatory = fixture
-        .juror_id(0)
-        .controller()
-        .single_signatory()
-        .expect("juror is a single-signatory account")
-        .clone();
+    let added_signatory = fixture.jurors[0].public_key().clone();
     let member = MultisigMember::new(fixture.outsider.public_key().clone(), 1)
         .expect("valid multisig member");
     let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");

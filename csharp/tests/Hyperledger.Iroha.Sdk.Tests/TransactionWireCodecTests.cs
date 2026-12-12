@@ -20,6 +20,7 @@ public sealed class TransactionWireCodecTests
         1,
         2,
         [new WireMultisigWitnessMember(CurveId.Ed25519, KeyA[1..], 1), new WireMultisigWitnessMember(CurveId.Ed25519, KeyB[1..], 2)]);
+    private static readonly AccountAddress SingleA = AccountIdCodec.FromWitness(WitnessA);
     private static readonly byte[] AssetDefinition = Enumerable.Range(0x10, 16).Select(static value => (byte)value).ToArray();
     private static readonly byte[] CodeHash = Enumerable.Repeat((byte)0x0f, 32).ToArray();
 
@@ -43,10 +44,10 @@ public sealed class TransactionWireCodecTests
             Assert.Equal(payload.Metadata, decoded.Metadata);
             Assert.Equal(payload.FeePayment.GetType(), decoded.FeePayment.GetType());
             Assert.Equal(payload.Executable.GetType(), decoded.Executable.GetType());
-            Assert.Equal(payload.Authority.GetType(), decoded.Authority.GetType());
+            Assert.Equal(payload.Authority, decoded.Authority);
 
             var signature = Enumerable.Range(0, 64).Select(static value => (byte)(value + 1)).ToArray();
-            if (payload.Authority is not WireSingleKeyController)
+            if (payload.Authority.AddressClass != AddressClass.SingleKey)
             {
                 // A multisig authority signs with a bundle, which the managed decoder does not model.
                 var bundled = TransactionWireCodec.EncodeSignedTransaction(
@@ -382,7 +383,7 @@ public sealed class TransactionWireCodecTests
     {
         var writer = new CanonicalNoritoWriter(layout);
         writer.WriteField(TransactionWireCodec.EncodeDomain(layout, NetworkIdBytes));
-        writer.WriteField(AccountIdCodec.Encode(layout, new WireSingleKeyController(KeyA)));
+        writer.WriteField(AccountIdCodec.Encode(layout, SingleA));
         writer.WriteField(TransactionWireCodec.EncodeUInt64(layout, 1));
         writer.WriteField(executable
             ?? TransactionWireCodec.EncodeExecutable(layout, new WireInstructionsExecutable([])));
@@ -399,11 +400,8 @@ public sealed class TransactionWireCodecTests
     // both fee payers. None carries an instruction payload that would bind it to a layout.
     private static WireTransactionPayload[] ModeledPayloads(NoritoWireLayout layout)
     {
-        var single = new WireSingleKeyController(KeyA);
-        var multisig = new WireMultisigController(
-            1,
-            2,
-            [new WireMultisigMember(KeyA, 1), new WireMultisigMember(KeyB, 2)]);
+        var single = SingleA;
+        var multisig = AccountIdCodec.FromWitness(MultisigWitness);
         var call = new WireContractInvocation("irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh", CodeHash, "run", [1, 2, 3, 4]);
         var bareCall = call with { Arguments = null };
         WireFeeChargeLimit[] limits =

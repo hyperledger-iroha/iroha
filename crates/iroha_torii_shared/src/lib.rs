@@ -1,6 +1,6 @@
 //! Constant values used in Torii that might be re-used by client libraries as well.
 use iroha_data_model::{
-    account::{AccountAlias, AccountController, AccountId, OpaqueAccountId},
+    account::{AccountAlias, AccountController, AccountId, AuthorityWitness, OpaqueAccountId},
     asset::{AssetDefinitionId, AssetId},
     nexus::{FeeDebitSource, FeeSponsorProgramId, UniversalAccountId},
     prelude::Quantity,
@@ -93,6 +93,9 @@ pub const NORITO_V1_WEBSOCKET_SUBPROTOCOL: &str = "iroha-norito-v1";
 /// The draft fixes every non-fee transaction field and selects the payer,
 /// sponsor-program revision, and gas bound. Before signing, replace only its
 /// `fee_payment` field with the response's fixed-point [`FeePaymentIntent`].
+/// The fee basis is the payload's canonical frame plus the bare encoding of
+/// the witness the signer will attach (`specs/account_id_commitment.md`
+/// section 5.8), so the request names that witness.
 #[derive(
     JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize, Debug, Clone, PartialEq, Eq,
 )]
@@ -102,6 +105,10 @@ pub const NORITO_V1_WEBSOCKET_SUBPROTOCOL: &str = "iroha-norito-v1";
 pub struct FeeQuoteRequest {
     /// Exact canonical unsigned transaction payload to evaluate.
     pub payload: TransactionPayload,
+    /// Witness of the authority's controller that the signed transaction
+    /// will carry. The quote refuses a malformed witness or one that does
+    /// not bind `payload.authority`, independently of HTTP authentication.
+    pub authority_witness: AuthorityWitness,
 }
 /// Ledger observation used for a deterministic fee quote.
 #[derive(

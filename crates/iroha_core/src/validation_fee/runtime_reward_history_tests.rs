@@ -12,7 +12,9 @@ use iroha_data_model::{
 fn replace(old: u8, new: u8) -> iroha_data_model::isi::InstructionBox {
     ReplaceAccountController {
         account: account(old),
-        new_controller: account(new).controller().clone(),
+        new_controller: iroha_data_model::account::AccountController::single(
+            key_pair(new).public_key().clone(),
+        ),
     }
     .into()
 }

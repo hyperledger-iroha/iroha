@@ -1035,7 +1035,7 @@ class TransactionFixtureParityTest {
 
     companion object {
         private const val CANONICAL_AUTHORITY =
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         private const val TEST_NETWORK_ID =
             "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
         private const val SIGNED_SCHEMA = "iroha.transaction.SignedTransaction.v1"

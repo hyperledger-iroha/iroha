@@ -196,7 +196,7 @@ public final class NoritoCodecAdapterTests {
     // guards the cross-SDK CustomInstruction schema and nested Json field layout, not just a Java
     // encode/decode round trip.
     final String goldenAccount =
-        "testuﾛ1PﾀUﾒtBｷﾒﾗjdﾗshyｱﾕmｼxhGv9ﾘﾅﾆｴZｴd96oBｲﾓﾌRF1ULM8";
+        "testQﾌﾓﾛAWZﾌEwﾕｹBFﾍLﾃsRiRaﾘzbkﾘﾗﾗyヱｸﾕwﾋ8KWDｵｲﾇYDRF8ﾉｷヰﾀｸﾅVnzﾇ8sJ8Q229";
     final byte[] goldenInner =
         Base64.getDecoder()
             .decode(

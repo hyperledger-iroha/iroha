@@ -62,7 +62,7 @@ final class HttpClientTransportApplicationPostAuthTests {
     try {
       final KeyPair keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
       return new ToriiCanonicalRequestAuth(
-          "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+          "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
           message -> {
             try {
               final Signature signer = Signature.getInstance("Ed25519");

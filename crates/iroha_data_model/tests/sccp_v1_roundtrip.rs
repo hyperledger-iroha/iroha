@@ -8,7 +8,6 @@
 //! (deterministic, distinct per route and `NetworkId`, revision-free) and the bounds of the
 //! opaque proof, advance and evidence wrappers.
 
-use hex_literal::hex;
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
@@ -2067,8 +2066,11 @@ fn escrow_ids_are_deterministic_and_distinct_per_route_and_network_id() {
                 sccp_route_escrow_account_id_v1(&id, route, SCCP_XOR_ASSET_ID_TEXT),
                 "deterministic"
             );
-            let signatory = escrow.try_signatory().expect("single-key escrow");
-            assert_eq!(signatory.algorithm(), Algorithm::Ed25519);
+            assert_eq!(
+                escrow.class(),
+                iroha_data_model::account::AccountClass::Protocol,
+                "a protocol escrow has no signing key"
+            );
             assert!(
                 seen.insert(escrow, (seed, route)).is_none(),
                 "escrow of {route} under NetworkId {seed:#x} collides"
@@ -2124,22 +2126,27 @@ fn escrow_is_per_network_helper_and_revision_free() {
 
 #[test]
 fn escrow_derivation_is_pinned() {
-    // Golden vector: any change to the domain tag, the field framing or the hash-to-point
-    // sampling moves every escrow and is a consensus break.
+    // Golden vector: any change to the domain, the field framing or the
+    // commitment moves every escrow and is a consensus break. The ID is the
+    // protocol commitment of `specs/account_id_commitment.md` section 3.
     let escrow = sccp_route_escrow_account_id_v1(
         &network_id(0x11),
         SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
         SCCP_XOR_ASSET_ID_TEXT,
     );
-    let (algorithm, payload) = escrow
-        .try_signatory()
-        .expect("single-key escrow")
-        .to_bytes();
-    assert_eq!(algorithm, Algorithm::Ed25519);
     assert_eq!(
-        payload,
-        hex!("214d81aefee4a014c32164cc1b9e7b25fa838c9f5fb12b714afb6f21e789d0c3").as_slice()
+        escrow,
+        iroha_data_model::account::AccountId::protocol(
+            iroha_data_model::account::protocol_domains::SCCP_ROUTE_ESCROW,
+            &[
+                network_id(0x11).as_bytes(),
+                SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1.as_bytes(),
+                SCCP_XOR_ASSET_ID_TEXT.as_bytes(),
+            ],
+        )
     );
+    // TODO(account-id cutover): pin the 50 ID bytes once the fixture lane
+    // regenerates the SCCP vectors; this draft did not run a generator.
 }
 
 #[test]

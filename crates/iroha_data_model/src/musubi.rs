@@ -23,7 +23,7 @@ mod text_validation;
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     NetworkId,
-    account::{AccountController, AccountId, MultisigMember, MultisigPolicy, SignerPolicyError},
+    account::{AccountId, MultisigPolicy, SignerPolicyError},
     sorafs::{
         capacity::ProviderId,
         pin_registry::{
@@ -3822,26 +3822,8 @@ fn maintainer_cursor_key_is_canonical_v1(raw: &str) -> bool {
     else {
         return false;
     };
-    // TODO(account-id cutover): an ID carries no policy to normalize; the
-    // check reduces to the exact decode of the fixed-size ID.
-    if let AccountController::Multisig(policy) = account_id.controller() {
-        let Ok(members) = policy
-            .members()
-            .iter()
-            .map(|member| MultisigMember::new(member.public_key().clone(), member.weight()))
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            return false;
-        };
-        let Ok(normalized) =
-            MultisigPolicy::from_serialized(policy.version(), policy.threshold(), members)
-        else {
-            return false;
-        };
-        if &normalized != policy {
-            return false;
-        }
-    }
+    // An ID carries no policy to normalize: the exact decode of the fixed
+    // 50 bytes is the whole check.
     if validate_musubi_account_id_v1(&account_id).is_err() || account_id.encode() != encoded_account
     {
         return false;

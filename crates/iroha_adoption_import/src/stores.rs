@@ -7,8 +7,9 @@
 //! verify them, so the import does not re-key them: adoption is refused while
 //! the store holds a row, waits until the store is empty, or deletes the rows.
 //! A rule whose remedy the spec leaves open (open items 16 and 17) refuses
-//! until the owner decides, because the import never drops a value silently
-//! (section 9.3.1, step 4).
+//! until the owner decides, and a deletion the spec only proposes refuses
+//! until the owner authorizes it, because the import never drops a value
+//! silently (section 9.3.1, step 4).
 //!
 //! The list is the spec's, not an inventory of a chain: which stores are
 //! non-empty at `H` is read from State by the adoption owner (open item 19).
@@ -213,8 +214,8 @@ pub const NON_CARRIED_STORES: &[NonCarriedStore] = &[
     NonCarriedStore {
         store: "records reported and not yet re-read",
         records: "retail fee receipts, FI receipts, SoraFS moderation commitments and PoP \
-                  bindings, multisig terminal-execution and approval-outcome keys, faucet claim \
-                  markers, fee-sponsor allocations, reward exposure archives and journals",
+                  bindings, multisig terminal-execution and approval-outcome keys, fee-sponsor \
+                  allocations, reward exposure archives and journals",
         rule: StoreRule::RefuseUnlessEmpty,
         basis: RuleBasis::Open,
         reason: "reported to hash account bytes and unconfirmed (9.3.4, open item 16); \
@@ -225,7 +226,8 @@ pub const NON_CARRIED_STORES: &[NonCarriedStore] = &[
 /// The import's verdict over [`NON_CARRIED_STORES`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreVerdict {
-    /// Non-empty stores that refuse adoption.
+    /// Non-empty stores that refuse adoption, including stores whose proposed
+    /// deletion the owner has not authorized.
     pub refused: Vec<&'static str>,
     /// Non-empty stores that adoption waits on.
     pub waiting: Vec<&'static str>,
@@ -241,10 +243,18 @@ impl StoreVerdict {
     }
 }
 
-/// The verdict at `H`, given which stores of [`NON_CARRIED_STORES`] hold rows.
-/// A store that is not in State never holds rows; an open rule refuses.
+/// The verdict at `H`, given which stores of [`NON_CARRIED_STORES`] hold rows
+/// and which deletions the owner has authorized. A store that is not in State
+/// never holds rows; an open rule refuses. A store whose rows the import would
+/// delete is deleted only when its rule is stated or the owner has authorized
+/// the deletion (`deletion_authorized`); otherwise it refuses, because a
+/// proposed deletion is still an owner decision (retained `Oracle/` rows: open
+/// item 16).
 #[must_use]
-pub fn store_verdict(holds_rows: impl Fn(&NonCarriedStore) -> bool) -> StoreVerdict {
+pub fn store_verdict(
+    holds_rows: impl Fn(&NonCarriedStore) -> bool,
+    deletion_authorized: impl Fn(&NonCarriedStore) -> bool,
+) -> StoreVerdict {
     let mut verdict = StoreVerdict::default();
     for store in NON_CARRIED_STORES {
         if store.rule == StoreRule::NotInState || !holds_rows(store) {
@@ -253,7 +263,12 @@ pub fn store_verdict(holds_rows: impl Fn(&NonCarriedStore) -> bool) -> StoreVerd
         match store.rule {
             StoreRule::RefuseUnlessEmpty => verdict.refused.push(store.store),
             StoreRule::WaitUntilEmpty => verdict.waiting.push(store.store),
-            StoreRule::DeleteAtImport => verdict.deleted.push(store.store),
+            StoreRule::DeleteAtImport
+                if store.basis == RuleBasis::Stated || deletion_authorized(store) =>
+            {
+                verdict.deleted.push(store.store);
+            }
+            StoreRule::DeleteAtImport => verdict.refused.push(store.store),
             StoreRule::NotInState => {}
         }
     }
@@ -317,11 +332,11 @@ mod tests {
 
     #[test]
     fn the_verdict_refuses_waits_and_deletes_by_rule() {
-        let empty = store_verdict(|_| false);
+        let empty = store_verdict(|_| false, |_| false);
         assert_eq!(empty, StoreVerdict::default());
         assert!(empty.proceeds());
 
-        let all = store_verdict(|_| true);
+        let all = store_verdict(|_| true, |_| true);
         assert!(all.refused.contains(&"vpn_leases"));
         assert!(all.refused.contains(&"kagemusha_wallet_ledger"));
         assert!(all.waiting.contains(&"oracle_observations"));
@@ -329,10 +344,33 @@ mod tests {
         assert!(!all.refused.contains(&"AliasStorage"));
         assert!(!all.waiting.contains(&"streaming ticket routes"));
         assert!(!all.proceeds());
+    }
 
-        // Deleting the retained observations alone does not stop adoption.
-        let oracle_only = store_verdict(|entry| entry.store.contains("Oracle/"));
-        assert!(oracle_only.proceeds());
-        assert_eq!(oracle_only.deleted.len(), 1);
+    /// Review finding 8: open item 16 leaves the deletion of the retained
+    /// oracle reference observations to the owner, so a checkpoint that holds
+    /// them refuses until the owner authorizes it; then the rows are deleted
+    /// and adoption proceeds.
+    #[test]
+    fn retained_oracle_rows_refuse_until_the_owner_authorizes_their_deletion() {
+        const ORACLE: &str = "smart_contract_state Oracle/ rows";
+        let held = |entry: &NonCarriedStore| entry.store == ORACLE;
+        let unauthorized = store_verdict(held, |_| false);
+        assert_eq!(unauthorized.refused, [ORACLE]);
+        assert!(unauthorized.deleted.is_empty());
+        assert!(!unauthorized.proceeds());
+        // Authorizing another store's deletion does not authorize this one.
+        let elsewhere = store_verdict(held, |entry| entry.store != ORACLE);
+        assert_eq!(elsewhere, unauthorized);
+        let authorized = store_verdict(held, |entry| entry.store == ORACLE);
+        assert_eq!(authorized.deleted, [ORACLE]);
+        assert!(authorized.refused.is_empty());
+        assert!(authorized.proceeds());
+        // Every deletion the spec only proposes needs the owner.
+        for entry in NON_CARRIED_STORES {
+            if entry.rule == StoreRule::DeleteAtImport && entry.basis != RuleBasis::Stated {
+                let verdict = store_verdict(|other| other.store == entry.store, |_| false);
+                assert_eq!(verdict.refused, [entry.store]);
+            }
+        }
     }
 }

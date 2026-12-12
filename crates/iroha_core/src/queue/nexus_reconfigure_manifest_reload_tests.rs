@@ -77,9 +77,9 @@ fn nexus_reconfigure_does_not_revive_unknown_manifest_without_explicit_reload() 
 
 #[test]
 fn nexus_reconfiguration_uses_state_authority_instead_of_empty_or_stale_queue_cache() {
-    let (canonical_validator, _) = gen_account_in("wonderland");
-    let (stale_validator, _) = gen_account_in("wonderland");
-    let registry = |validator: AccountId| {
+    let (canonical_validator, canonical_keys) = gen_account_in("wonderland");
+    let (stale_validator, stale_keys) = gen_account_in("wonderland");
+    let registry = |validator: AccountId, validator_key: &iroha_crypto::PublicKey| {
         let lane = LaneConfig::default();
         let directory = tempdir().expect("original authority manifest source");
         let source = iroha_data_model::nexus::NativeLaneManifestV1 {
@@ -87,15 +87,7 @@ fn nexus_reconfiguration_uses_state_authority_instead_of_empty_or_stale_queue_ca
             version: Some(iroha_data_model::nexus::NativeLaneManifestV1::VERSION),
             validators: Some(vec![
                 iroha_data_model::nexus::NativeLaneValidatorBindingV1 {
-                    peer_id: Some(
-                        PeerId::new(
-                            validator
-                                .try_signatory()
-                                .expect("single-key fixture validator")
-                                .clone(),
-                        )
-                        .to_string(),
-                    ),
+                    peer_id: Some(PeerId::new(validator_key.clone()).to_string()),
                     validator: Some(validator.to_string()),
                     torii_url: None,
                 },
@@ -136,7 +128,10 @@ fn nexus_reconfiguration_uses_state_authority_instead_of_empty_or_stale_queue_ca
                 LiveQueryStore::start_test(),
             );
             if state_has_authority {
-                state.install_lane_manifests_for_testing(&registry(canonical_validator.clone()));
+                state.install_lane_manifests_for_testing(&registry(
+                    canonical_validator.clone(),
+                    canonical_keys.public_key(),
+                ));
             }
             let installed = state.lane_manifests.read().clone();
             let nexus = state.nexus_snapshot();
@@ -145,7 +140,7 @@ fn nexus_reconfiguration_uses_state_authority_instead_of_empty_or_stale_queue_ca
             if queue_is_stale {
                 queue
                     .install_lane_manifests_for_testing(
-                        &registry(stale_validator.clone()),
+                        &registry(stale_validator.clone(), stale_keys.public_key()),
                         &state.ivm_execution_budget(),
                     )
                     .expect("original fixture pool admits privacy projection");

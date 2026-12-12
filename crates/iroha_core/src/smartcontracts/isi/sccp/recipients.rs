@@ -31,7 +31,6 @@ use iroha_data_model::{
     Registrable,
     account::{
         Account, AccountAddress, AccountAddressError, AccountClass, AccountController, AccountId,
-        NewAccount,
     },
     bridge::SccpNetworkV1,
     isi::{Register, error::AccountAdmissionError},
@@ -257,7 +256,7 @@ pub fn ensure_refund_sender_registered(
         return ensure_registered(state_transaction, sender);
     };
     register_account(
-        &Register::account(NewAccount::with_revealed_controller(record)),
+        &Register::account(Account::new(sender.clone()).with_controller(Some(record))),
         sender,
         state_transaction,
         RegistrationRecordGas::SccpRefund,

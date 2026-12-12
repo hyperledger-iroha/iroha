@@ -1884,7 +1884,7 @@ mod tests {
             )
             .expect("policy"),
         );
-        let multisig = controller.account_id();
+        let multisig = controller.account_id().expect("fixture controller commits");
         let admission = |error: InstructionExecutionError| match error {
             InstructionExecutionError::AccountAdmission(error) => error,
             other => panic!("expected an admission refusal, got {other:?}"),
@@ -1912,9 +1912,12 @@ mod tests {
         assert!(tx.world.account_controller(&single).is_none());
         // Registered with its controller, the ID is a repetition before any controller check,
         // even with a controller that binds another ID.
-        Register::account(NewAccount::with_revealed_controller(controller.clone()))
-            .execute(&authority, &mut tx)
-            .expect("register the multisig account");
+        Register::account(
+            NewAccount::with_revealed_controller(controller.clone())
+                .expect("fixture controller commits"),
+        )
+        .execute(&authority, &mut tx)
+        .expect("register the multisig account");
         assert_eq!(tx.world.account_controller(&multisig), Some(&controller));
         let other = AccountController::single(members[1].public_key().clone());
         let duplicate =
@@ -1934,9 +1937,12 @@ mod tests {
             .expect("unregister");
         assert!(tx.world.account(&multisig).is_err());
         assert_eq!(tx.world.account_controller(&multisig), Some(&controller));
-        Register::account(NewAccount::with_revealed_controller(controller.clone()))
-            .execute(&authority, &mut tx)
-            .expect("re-register with the same controller");
+        Register::account(
+            NewAccount::with_revealed_controller(controller.clone())
+                .expect("fixture controller commits"),
+        )
+        .execute(&authority, &mut tx)
+        .expect("re-register with the same controller");
         assert!(tx.world.account(&multisig).is_ok());
         assert_eq!(tx.world.account_controller(&multisig), Some(&controller));
     }
@@ -3084,10 +3090,6 @@ mod tests {
             rekey_record.active_account_id, account_id,
             "rekey record should point at the multisig account"
         );
-        assert!(
-            rekey_record.active_signatory.is_none(),
-            "multisig rekey records should not invent a single-key signatory"
-        );
         assert_eq!(
             tx.world
                 .account(&account_id)
@@ -3219,11 +3221,6 @@ mod tests {
         );
         assert!(rekey_record.previous_account_ids.is_empty());
         assert!(rekey_record.transition_provenance.is_empty());
-        assert_eq!(
-            rekey_record.active_signatory,
-            Some(first_keypair.public_key().clone()),
-            "rekey record must retain the existing controller"
-        );
     }
     #[test]
     fn set_account_label_rejects_global_registrar_repointing_existing_alias() {
@@ -3356,10 +3353,6 @@ mod tests {
             banking_record.active_account_id, account_id,
             "banking rekey record should resolve to the multisig account"
         );
-        assert!(
-            banking_record.active_signatory.is_none(),
-            "multisig alias records should not expose a single-key signatory"
-        );
         let issuance_record = tx
             .world
             .account_rekey_records
@@ -3368,10 +3361,6 @@ mod tests {
         assert_eq!(
             issuance_record.active_account_id, account_id,
             "issuance rekey record should resolve to the multisig account"
-        );
-        assert!(
-            issuance_record.active_signatory.is_none(),
-            "multisig alias records should not expose a single-key signatory"
         );
         assert!(
             tx.world

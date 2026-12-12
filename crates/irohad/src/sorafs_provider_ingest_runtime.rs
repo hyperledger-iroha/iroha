@@ -40,7 +40,7 @@ use iroha_data_model::musubi::{
 };
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountId, AuthorityWitness},
     isi::sorafs::CompleteReplicationOrder,
     musubi::MusubiArchiveCommitmentV1,
     sorafs::{
@@ -2020,9 +2020,35 @@ fn validate_completion_order_binding(
     }
     Ok(())
 }
+/// Count the same bare witness as the fee meter within the reserved envelope.
+fn validate_completion_witness(
+    authority: &AccountId,
+    witness: &AuthorityWitness,
+) -> std::result::Result<(), ProviderIngestCompletionPayloadErrorV1> {
+    if !witness.binds(authority) {
+        return Err(ProviderIngestCompletionPayloadErrorV1::Rejected);
+    }
+    let bytes = witness.try_encoded_len().map_err(completion_encode_error)?;
+    let bytes =
+        u64::try_from(bytes).map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+    if bytes > provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1 {
+        return Err(ProviderIngestCompletionPayloadErrorV1::Rejected);
+    }
+    Ok(())
+}
+
+fn completion_encode_error(error: norito::Error) -> ProviderIngestCompletionPayloadErrorV1 {
+    if iroha_data_model::transaction::signed::EncodeRefusal::classify(&error).is_local() {
+        ProviderIngestCompletionPayloadErrorV1::Unavailable
+    } else {
+        ProviderIngestCompletionPayloadErrorV1::Rejected
+    }
+}
+
 #[derive(Clone)]
 struct NativeCompletionPayloadBuilderV1 {
     network_id: NetworkId,
+    completion_witness: Arc<AuthorityWitness>,
     state: Arc<State>,
     queue: Arc<Queue>,
     ttl: Duration,
@@ -2146,22 +2172,33 @@ impl NativeCompletionPayloadBuilderV1 {
         let next_height = height
             .checked_add(1)
             .ok_or(ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        // The qualified signer supplies its public key even on first use,
+        // before the completion authority has published a controller record.
+        let witness = self.completion_witness.as_ref();
+        validate_completion_witness(&payload.authority, witness)?;
         let quote = iroha_core::executor::quote_nexus_fee_admission_draft(
             view.world(),
             &view.nexus,
             &view.pipeline,
             &view.zk.gas,
             &payload,
+            witness,
             payload.creation_time_ms,
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Unavailable)?,
             next_height,
             Some(route.route.dataspace_id),
         )
-        .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        .map_err(|error| match error {
+            iroha_core::execution_attempt::ExecutionAttemptError::Deferred(_) => {
+                ProviderIngestCompletionPayloadErrorV1::Unavailable
+            }
+            iroha_core::execution_attempt::ExecutionAttemptError::Rejected(_) => {
+                ProviderIngestCompletionPayloadErrorV1::Rejected
+            }
+        })?;
         payload.fee_payment = quote.recommended_intent;
-        let encoded = norito::to_bytes(&payload)
-            .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        let encoded = norito::to_bytes(&payload).map_err(completion_encode_error)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
         if encoded_len
@@ -3248,8 +3285,16 @@ fn assemble_native_provider_ingest_runtime(
         Arc::clone(&context.state),
         Duration::from_millis(config.source_operation_timeout_ms),
     ));
+    let completion_witness = AuthorityWitness::try_from_key(
+        &qualification
+            .expected_signer_binding
+            .qualification
+            .public_key,
+    )
+    .wrap_err("read the qualified completion signer's public key")?;
     let payload_builder = Arc::new(NativeCompletionPayloadBuilderV1 {
         network_id: context.network_id,
+        completion_witness: Arc::new(completion_witness),
         state: Arc::clone(&context.state),
         queue: Arc::clone(&context.queue),
         ttl: Duration::from_millis(config.completion_transaction_ttl_ms),

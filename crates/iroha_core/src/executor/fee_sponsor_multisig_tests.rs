@@ -101,11 +101,8 @@ fn company(tx: &mut StateTransaction<'_, '_>, f: &Fixture, seed: u8) -> AccountI
         1,
         vec![
             MultisigMember::new(
-                f.beneficiary
-                    .controller()
-                    .single_signatory()
-                    .unwrap()
-                    .clone(),
+                iroha_test_samples::sample_account_key(&f.beneficiary)
+                    .expect("the beneficiary is a generated sample account"),
                 1,
             )
             .unwrap(),

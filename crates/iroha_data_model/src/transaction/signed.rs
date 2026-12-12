@@ -2402,9 +2402,8 @@ impl SignedSealedTransactionCommitment {
     /// (`UnsupportedImplementation` or `MalformedAuthorityWitness`) and the
     /// signature verified under it.
     ///
-    /// TODO(account-id cutover): until the flip the binding compares the
-    /// bytes with the key the authority embeds; from it, their commitment with
-    /// the ID bytes.
+    /// The binding compares the commitment of the carried bytes with the ID
+    /// bytes.
     ///
     /// # Errors
     ///
@@ -2706,6 +2705,25 @@ impl<'a> ReferencedMembers<'a> {
     }
 }
 impl<'a> ReferencedKeys<'a> {
+    /// Complete step A of section 5.3 after every referenced algorithm has
+    /// passed policy and implementation checks. Decode exactly the keys used
+    /// for verification, including when a batch supplies the signature result.
+    ///
+    /// # Errors
+    ///
+    /// The same first key error as [`SignedTransaction::verify_signature`].
+    pub fn check_key_encodings(&self) -> Result<(), TransactionSignatureError> {
+        match *self {
+            Self::Single { algorithm, key } => AuthorityWitnessRef::Single { algorithm, key }
+                .single_public_key()
+                .map(drop),
+            Self::Multisig(members) => members
+                .iter()
+                .try_for_each(|member| member.public_key().map(drop)),
+        }
+        .map_err(witness_key_error_to_signature_error)
+    }
+
     /// The owned form: for a multisig authority it allocates the list of
     /// referenced members. Step A takes it only after its algorithm check.
     #[must_use]
@@ -2844,9 +2862,7 @@ impl CarriedAuthorityWitness<'_> {
     /// The serialization error, including a refusal by an exhausted
     /// encode-work budget: a local refusal, never a property of the witness.
     pub fn encoded_len(&self) -> Result<usize, norito::Error> {
-        let _canonical_flags =
-            norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        norito::core::encoded_payload_len(self.0)
+        self.0.try_encoded_len()
     }
 }
 impl core::fmt::Debug for CarriedAuthorityWitness<'_> {
@@ -2985,42 +3001,48 @@ impl MultisigSignatures {
     }
 }
 /// Bytes the Nexus per-byte fee bills for `transaction`
-/// (`specs/account_id_commitment.md` section 5.8).
+/// (`specs/account_id_commitment.md` section 5.8): the canonical frame length
+/// of the payload plus the witness term, the length of the carried witness's
+/// bare Norito encoding ([`CarriedAuthorityWitness::encoded_len`]).
 ///
 /// This is the one owner of the fee basis of a signed transaction. Core's fee
 /// admission, the generic carrier's fee bound, settlement, the execution fee
 /// meter and the Nexus fee receipt check all bill this number, and a quote of
 /// the transaction's unsigned draft bills [`fee_metered_draft_bytes`] of the
-/// same payload, which is equal. The primary signature and the multisig bundle
-/// are not billed.
+/// same payload and the same witness, which is equal. The primary signature
+/// and the multisig bundle are not billed.
 ///
 /// # Errors
 ///
-/// The serialization error when the payload cannot be measured.
+/// As [`fee_metered_draft_bytes`].
 pub fn fee_metered_bytes(transaction: &SignedTransaction) -> Result<usize, norito::core::Error> {
-    fee_metered_draft_bytes(transaction.payload())
+    fee_metered_draft_bytes(transaction.payload(), &transaction.authority_witness)
 }
 
 /// Bytes the Nexus per-byte fee bills for the transaction an unsigned draft
-/// `payload` becomes once it is signed (`specs/account_id_commitment.md`
-/// section 5.8): today the canonical frame length of the payload, so a quote
-/// of the draft and every billing site of the signed transaction
-/// ([`fee_metered_bytes`]) bill the same bytes.
+/// `payload` becomes once its signer attaches `witness`
+/// (`specs/account_id_commitment.md` section 5.8): the canonical frame length
+/// of the payload plus the length of the witness's bare Norito encoding
+/// ([`CarriedAuthorityWitness::encoded_len`]). A quote of the draft and every
+/// billing site of the signed transaction ([`fee_metered_bytes`]) bill the
+/// same bytes.
 ///
-/// TODO(account-id cutover): at the flip the basis adds the witness term, the
-/// length of the witness's bare Norito encoding
-/// ([`CarriedAuthorityWitness::encoded_len`]). This function then takes the
-/// witness the signer will attach, with no default, and
-/// [`fee_metered_bytes`] passes the transaction's carried witness, so the
-/// term is added here once. Before the flip `payload.authority` embeds the
-/// controller, and billing the carried witness as well would bill the key
-/// twice.
+/// The witness is required: a draft quoted without the witness its signer
+/// will attach would bill fewer bytes than its execution.
 ///
 /// # Errors
 ///
-/// The serialization error when the payload cannot be measured.
-pub fn fee_metered_draft_bytes(payload: &TransactionPayload) -> Result<usize, norito::core::Error> {
-    norito::canonical_frame_len(payload)
+/// The serialization error when the payload or the witness cannot be
+/// measured, or an overflow of the sum as `LengthMismatch`.
+pub fn fee_metered_draft_bytes(
+    payload: &TransactionPayload,
+    witness: &AuthorityWitness,
+) -> Result<usize, norito::core::Error> {
+    let payload = norito::canonical_frame_len(payload)?;
+    let witness = witness.try_encoded_len()?;
+    payload
+        .checked_add(witness)
+        .ok_or(norito::core::Error::LengthMismatch)
 }
 
 impl norito::json::FastJsonWrite for TransactionEntrypoint {
@@ -3558,31 +3580,18 @@ impl TransactionBuilder {
         let entry_hash = HashOf::new(&ExternalEntrypointRef(&self.payload));
         HashOf::from_untyped_unchecked(Hash::from(entry_hash))
     }
-    /// Build a signed transaction from a signature produced by an external signer.
-    ///
-    /// The signature is not trusted blindly by this constructor. Callers that
-    /// receive signatures over the wire should verify the returned transaction
-    /// with [`SignedTransaction::verify_signature`] before submitting it.
-    ///
-    /// The transaction carries the authority's witness (section 5.2), read
-    /// from the controller its `AccountId` embeds.
-    ///
-    /// TODO(account-id cutover): an ID no longer yields its controller, so
-    /// this is deleted at the flip, after a series commit has moved every
-    /// caller to [`Self::try_build_with_signature`] (section 4).
-    ///
-    /// # Panics
-    ///
-    /// Only for an authority whose key was wiped by
-    /// `AccountId::zeroize_for_confidential_discard`, which no builder holds.
-    #[must_use]
-    pub fn build_with_signature(self, signature: Signature) -> SignedTransaction {
-        let witness = AuthorityWitness::try_from_controller(self.payload.authority.controller())
-            .expect("a transaction authority's keys expose their algorithm and payload");
-        self.build_with_witness(signature, witness)
+    /// The signed transaction of `signature` carrying the witness that
+    /// `original` carries, unchecked: a sizing projection of a continuation
+    /// of `original` for the same authority, never a signed value.
+    pub(crate) fn build_with_witness_of(
+        self,
+        signature: Signature,
+        original: &SignedTransaction,
+    ) -> SignedTransaction {
+        self.build_with_witness(signature, original.authority_witness.clone())
     }
     /// The signed transaction of `signature` carrying `witness`, unchecked.
-    fn build_with_witness(
+    pub(crate) fn build_with_witness(
         self,
         signature: Signature,
         witness: AuthorityWitness,
@@ -3667,58 +3676,6 @@ impl TransactionBuilder {
     pub fn sign(self, private_key: &iroha_crypto::PrivateKey) -> SignedTransaction {
         self.try_sign(private_key)
             .expect("signing should succeed for a valid private key and transaction payload")
-    }
-    /// Try to sign a transaction whose authority uses a multisig controller,
-    /// with the policy its `AccountId` embeds.
-    ///
-    /// Signs as [`Self::try_sign_multisig_with_policy`] with that policy, so
-    /// it names each signer by its member index and attaches the policy as
-    /// the witness. It therefore refuses at construction what admission
-    /// refused before the transaction carried a witness
-    /// (`specs/account_id_commitment.md` section 4): a single-key authority,
-    /// and a signer that is not a member of the policy.
-    ///
-    /// TODO(account-id cutover): an ID no longer yields its policy, so this is
-    /// deleted at the flip, after a series commit has moved every caller to
-    /// [`Self::try_sign_multisig_with_policy`] (section 4).
-    ///
-    /// # Errors
-    ///
-    /// The payload-state errors first, as before; then
-    /// [`TransactionSignatureError::AuthorityPolicyMismatch`] for a single-key
-    /// authority, which no policy controls;
-    /// [`TransactionSignatureError::UnknownMultisigSigner`] for a signer that
-    /// is not a member; otherwise as [`Self::try_sign_multisig_with_policy`].
-    #[allow(single_use_lifetimes)]
-    pub fn try_sign_multisig<'a>(
-        self,
-        signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
-    ) -> Result<SignedTransaction, TransactionSignatureError> {
-        self.validate_payload_state()?;
-        let Some(policy) = self.payload.authority.multisig_policy().cloned() else {
-            return Err(TransactionSignatureError::AuthorityPolicyMismatch);
-        };
-        self.try_sign_multisig_with_policy(&policy, signers)
-    }
-    /// Sign a transaction whose authority uses a multisig controller, with
-    /// the policy its `AccountId` embeds.
-    ///
-    /// TODO(account-id cutover): deleted with [`Self::try_sign_multisig`];
-    /// callers move to [`Self::sign_multisig_with_policy`].
-    ///
-    /// # Panics
-    ///
-    /// Panics where [`Self::try_sign_multisig`] returns an error, including
-    /// for a single-key authority and for a signer that is not a member of
-    /// the policy.
-    #[must_use]
-    #[allow(single_use_lifetimes)]
-    pub fn sign_multisig<'a>(
-        self,
-        signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
-    ) -> SignedTransaction {
-        self.try_sign_multisig(signers)
-            .expect("multisig signing requires at least one valid signer")
     }
     /// Try to sign a transaction whose authority is controlled by `policy`
     /// (`specs/account_id_commitment.md` section 5.2).
@@ -3846,7 +3803,8 @@ impl TransactionBuilder {
     ///
     /// Checks that the authority is single-key and that
     /// `AccountId::new(signer) == payload.authority`; the signature itself is
-    /// not verified, as in [`Self::build_with_signature`].
+    /// not verified. Callers that receive signatures over the wire verify the
+    /// result with [`SignedTransaction::verify_signature`] before submitting it.
     ///
     /// # Errors
     ///
@@ -3864,9 +3822,6 @@ impl TransactionBuilder {
             AccountClass::Multisig => {
                 return Err(TransactionSignatureError::UnsupportedMultisigAuthority);
             }
-            // TODO(account-id cutover): reachable once IDs carry their class;
-            // until then a protocol account reports `SingleKey` and is refused
-            // below by the same binding check.
             AccountClass::Protocol => {
                 return Err(TransactionSignatureError::AuthorityKeyMismatch);
             }

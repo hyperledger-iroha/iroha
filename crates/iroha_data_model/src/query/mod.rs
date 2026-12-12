@@ -3457,9 +3457,8 @@ impl SignedQuery {
     /// decodes the key with [`AuthorityWitnessRef::single_public_key`]
     /// (`InvalidSignatureMaterial`) and verifies the signature under it.
     ///
-    /// TODO(account-id cutover): until the flip the binding compares the
-    /// bytes with the key the authority embeds; from it, their commitment with
-    /// the ID bytes.
+    /// The binding compares the commitment of the carried bytes with the ID
+    /// bytes.
     ///
     /// # Errors
     ///
@@ -4007,8 +4006,8 @@ mod candidate {
         fn authority_key_errors_map_in_section_5_5_terms() {
             use crate::account::{AccountClass, SignerKeyError};
 
-            // A protocol authority cannot reach the binding before the flip,
-            // so the mapping is pinned directly.
+            // A protocol authority is refused by its class before the
+            // binding, so the mapping is pinned directly.
             for class in [AccountClass::Protocol, AccountClass::Multisig] {
                 assert_eq!(
                     super::super::query_authority_key_error(SignerKeyError::NotSingleKey(class)),

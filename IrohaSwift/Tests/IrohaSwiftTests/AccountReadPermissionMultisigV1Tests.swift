@@ -65,7 +65,7 @@ final class AccountReadPermissionMultisigV1Tests: XCTestCase {
     /// The source account's own `MultisigPolicy` frame, read from its `AccountController`.
     private func sourcePolicy() throws -> Data {
         var controller = CanonicalNoritoReader(
-            data: try AccountIdCodec.encode(try AccountAddress.fromI105(source))
+            data: AccountIdCodec.encode(try AccountAddress.fromI105(source))
         )
         XCTAssertEqual(try controller.readEnumTag(layout: .compact), 1)
         let policy = try controller.readField(layout: .compact)

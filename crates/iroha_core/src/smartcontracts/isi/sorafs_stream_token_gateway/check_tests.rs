@@ -555,7 +555,12 @@ fn threshold_one_over(seed: u8) -> AccountController {
 
 /// A gateway policy map entry: `controller`'s account with `controller`.
 fn entry(controller: AccountController) -> (AccountId, AccountController) {
-    (controller.account_id(), controller)
+    (
+        controller
+            .account_id()
+            .expect("a test controller has its commitment"),
+        controller,
+    )
 }
 
 /// Evaluate `instruction`'s Check at the next height, as its expected observer executing it.
@@ -614,7 +619,7 @@ fn native_gateway_policy_with_a_key_shared_between_operators_and_observers_is_no
     // The same observer account carried with account 4's controller: the carried keys are
     // disjoint, and the observer's binding refuses it.
     let mut hidden = shared.clone();
-    hidden.observers = BTreeMap::from([(threshold_one_over(2).account_id(), member(4).1)]);
+    hidden.observers = BTreeMap::from([(threshold_one_over(2).account_id().unwrap(), member(4).1)]);
     hidden.qualification.policy_digest = hidden.calculate_policy_digest().unwrap();
     assert_eq!(
         hidden.validate(),
@@ -690,7 +695,7 @@ fn native_gateway_check_refuses_shared_key_roles_and_roles_outside_the_policy() 
     let Action::Check(check) = &mut shared.request.action else {
         unreachable!()
     };
-    check.expected_observer = threshold_one_over(2).account_id();
+    check.expected_observer = threshold_one_over(2).account_id().unwrap();
     assert_ne!(check.expected_observer, check.expected_operator);
     assert!(
         fixture

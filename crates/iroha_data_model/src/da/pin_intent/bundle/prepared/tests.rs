@@ -1,6 +1,6 @@
 //! Verify physical accounting against actual canonical records and independently calculated layouts.
 use super::*;
-use crate::account::{AccountController, AccountId, MultisigMember, MultisigPolicy};
+use crate::account::{AccountId, MultisigMember, MultisigPolicy};
 use crate::da::{
     ingest::{DaIngestSignatureV1, DaPinScopeSignatureV1},
     pin_intent::tests::test_intent,
@@ -95,20 +95,6 @@ fn expected_bytes(v: &DaPinIntentBundle) -> usize {
                 .alias
                 .as_ref()
                 .map_or(0, String::len);
-        for owner in [
-            &row.authorization.owner,
-            &row.pin_scope_authorization.scope.owner,
-        ] {
-            owner
-                .controller()
-                .for_each_admission_clone_layout(|layout| total += layout.size())
-                .unwrap();
-            if let AccountController::Multisig(policy) = owner.controller() {
-                total += Layout::array::<AllocationCharge>(policy.members().len())
-                    .unwrap()
-                    .size();
-            }
-        }
         let ingest = &row.authorization.signatures;
         let scope = &row.pin_scope_authorization.signatures;
         total += Layout::array::<DaIngestSignatureV1>(ingest.len())

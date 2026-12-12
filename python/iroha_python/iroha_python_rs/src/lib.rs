@@ -806,16 +806,6 @@ fn parse_asset_id(value: &str) -> PyResult<AssetId> {
     };
     Ok(AssetId::with_scope(definition, account, scope))
 }
-// TODO(account-id cutover): an ID no longer yields a key, so its one caller,
-// `AccountId.public_key_hex`, is removed from the Python API
-// (`specs/account_id_commitment.md` section 6.7, bridge ABI 34).
-fn require_single_signatory<'a>(account: &'a AccountId, context: &str) -> PyResult<&'a PublicKey> {
-    account.try_signatory().ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "{context} requires a single-key account controller"
-        ))
-    })
-}
 /// The algorithm of a single-key `account`, read from its curve rather than
 /// from a key in the ID (`specs/account_id_commitment.md` section 6.2).
 fn require_single_key_algorithm(
@@ -9653,14 +9643,6 @@ impl PyAccountId {
     #[getter]
     fn value(&self) -> String {
         self.inner.to_string()
-    }
-    // TODO(account-id cutover): removed with the embedded key; see
-    // `require_single_signatory`.
-    #[getter]
-    fn public_key_hex(&self) -> PyResult<String> {
-        let signatory = require_single_signatory(&self.inner, "AccountId")?;
-        let (_, bytes) = public_key_to_bytes(signatory, "account signatory public key")?;
-        Ok(hex::encode(bytes))
     }
     fn __str__(&self) -> String {
         self.value()

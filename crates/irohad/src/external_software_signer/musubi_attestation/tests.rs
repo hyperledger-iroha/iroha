@@ -48,7 +48,9 @@ fn provider_owner_controller() -> AccountController {
     )
 }
 fn provider_owner() -> AccountId {
-    provider_owner_controller().account_id()
+    provider_owner_controller()
+        .account_id()
+        .expect("fixture controller commits")
 }
 /// The custody purpose for completion signer `signer`, each account carried with its controller.
 fn purpose(signer: &AccountController) -> SignerPurposeBindingV1 {
@@ -57,7 +59,10 @@ fn purpose(signer: &AccountController) -> SignerPurposeBindingV1 {
         provider_id: [7; 32],
         provider_owner_account_id: norito::encode_canonical(&provider_owner()).unwrap(),
         provider_owner_controller: norito::encode_canonical(&provider_owner_controller()).unwrap(),
-        completion_signer_account_id: norito::encode_canonical(&signer.account_id()).unwrap(),
+        completion_signer_account_id: norito::encode_canonical(
+            &signer.account_id().expect("fixture controller commits"),
+        )
+        .unwrap(),
         completion_signer_controller: norito::encode_canonical(signer).unwrap(),
         policy_id: policy().policy_id,
         policy_revision: policy().revision,
@@ -134,7 +139,11 @@ pub fn service_fixture() -> (
     let key = KeyPair::from_seed(vec![17; 32], Algorithm::Ed25519);
     let signer = AccountController::single(key.public_key().clone());
     let service = provision(parent.path(), "primary", &signer, key);
-    (parent, service, payload(signer.account_id()))
+    (
+        parent,
+        service,
+        payload(signer.account_id().expect("fixture controller commits")),
+    )
 }
 fn adapter(
     clients: Vec<SoftwareSignerClientV1>,
@@ -397,7 +406,7 @@ async fn musubi_software_multisig_uses_same_sorted_complete_controller_set() {
         .is_err()
     );
     let adapter = adapter(services.iter().rev().map(client).collect());
-    let payload = payload(owner.account_id());
+    let payload = payload(owner.account_id().expect("fixture controller commits"));
     // One member committed before the coordinator lost its result. The complete
     // retry must combine that exact durable approval with the remaining members.
     let partial_client = client(&services[1]);
@@ -513,7 +522,7 @@ async fn musubi_software_mldsa_approves_the_canonical_typed_hash() {
     let key = KeyPair::from_seed(vec![61; 32], Algorithm::MlDsa);
     let signer = AccountController::single(key.public_key().clone());
     let service = provision(parent.path(), "post-quantum", &signer, key);
-    let payload = payload(signer.account_id());
+    let payload = payload(signer.account_id().expect("fixture controller commits"));
     let attestation = adapter(vec![client(&service)])
         .approve_payload(payload.clone(), [62; 32])
         .await
@@ -751,7 +760,7 @@ async fn musubi_software_multisig_attestation_carries_the_bound_controller_polic
         .enumerate()
         .map(|(i, key)| provision(parent.path(), &format!("carried-{i}"), &signer, key))
         .collect();
-    let payload = payload(signer.account_id());
+    let payload = payload(signer.account_id().expect("fixture controller commits"));
     let attestation = adapter(services.iter().map(client).collect())
         .approve_payload(payload.clone(), [69; 32])
         .await

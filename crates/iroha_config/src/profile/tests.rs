@@ -308,10 +308,10 @@ fn protocol_custody_account_is_keyless_and_profile_scoped() {
     assert_ne!(sora, protocol_custody_account(ProfileId::IrohaDevV1));
     assert_eq!(
         sora,
-        AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha:config:profile:protocol-custody:v1",
-            &[b"sora-nexus-v1"],
-        ))
+        AccountId::protocol(
+            iroha_data_model::account::protocol_domains::PROFILE_PROTOCOL_CUSTODY,
+            &[b"sora-nexus-v1"]
+        )
     );
     assert_ne!(sora, defaults::governance::bond_escrow_account_id());
     let _default = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
@@ -319,7 +319,7 @@ fn protocol_custody_account_is_keyless_and_profile_scoped() {
     );
     assert_ne!(
         sora,
-        AccountId::parse_encoded(defaults::pipeline::GAS_TECH_ACCOUNT_ID).unwrap()
+        AccountId::parse_encoded(&defaults::pipeline::gas_tech_account()).unwrap()
     );
 }
 
@@ -340,10 +340,10 @@ fn keyless_role_accounts_are_distinct_and_profile_scoped() {
     );
     assert_eq!(
         keyless_role_account(ProfileId::SoraNexusV1, KeylessRole::BondEscrow),
-        AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha:config:profile:keyless-role:v1",
-            &[b"sora-nexus-v1", b"gov.bond_escrow_account"],
-        ))
+        AccountId::protocol(
+            iroha_data_model::account::protocol_domains::PROFILE_KEYLESS_ROLE,
+            &[b"sora-nexus-v1", b"gov.bond_escrow_account"]
+        )
     );
     assert!(
         KeylessRole::ALL

@@ -2,6 +2,7 @@ package org.hyperledger.iroha.sdk.core.model.instructions
 
 import java.io.File
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.AccountIdClass
 import org.hyperledger.iroha.sdk.client.JsonParser
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -28,7 +29,8 @@ class CanonicalMultisigWireParityTest {
             assertEquals(join, KaigiWirePayloadEncoderV1.decode(join.wireName, join.payloadBytes))
         }
         val large = positives.map { it as Map<*, *> }.single { it["name"] == "members-256" }
-        assertEquals(256, AccountAddress.fromI105(large["i105"] as String, 753).multisigPolicyPayload()!!.members.size)
+        // The ID commits to the 256-member policy and holds only its class.
+        assertEquals(AccountIdClass.MULTISIG, AccountAddress.fromI105(large["i105"] as String, 753).idBytes.accountClass)
     }
 
     @Test

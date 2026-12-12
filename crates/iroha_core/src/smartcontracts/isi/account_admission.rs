@@ -486,8 +486,21 @@ mod tests {
                 "account `{multisig}` is not a single-key account"
             )))
         );
-        // TODO(account-id cutover): a protocol ID reports its class from the header byte;
-        // until then `AccountId::protocol` is a single-key ID and this arm is unreachable.
+        // A protocol ID reports its class from its header byte.
+        let protocol = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+            &[b"implicit admission"],
+        );
+        assert_eq!(
+            ensure_controller_allowed_for_implicit_admission(&protocol, &allowed),
+            Err(AccountAdmissionError::ProtocolAccountNotCreated)
+        );
+        assert_eq!(
+            ensure_clear_curve_admitted(&protocol, &allowed),
+            Err(AccountAdmissionError::InvalidAccountController(format!(
+                "account `{protocol}` is not a single-key account"
+            )))
+        );
     }
     #[test]
     fn fixture_keypair_uses_checked_seed_derivation() {

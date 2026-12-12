@@ -36,6 +36,7 @@ import org.hyperledger.iroha.sdk.alias.*
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.core.model.FeeChargeKind
 import org.hyperledger.iroha.sdk.core.model.FeeChargeLimit
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
@@ -50,6 +51,8 @@ import org.hyperledger.iroha.sdk.core.model.WirePayload
 import org.hyperledger.iroha.sdk.nexus.UaidPortfolioQuery
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
@@ -514,7 +517,7 @@ class HttpClientTransportTest {
                     {
                       "policy_id": "phone#retail",
                       "program_id": "identifier_lookup_retail",
-                      "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                      "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                       "active": true,
                       "normalization": "phone_e164",
                       "resolver_public_key": "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
@@ -575,8 +578,8 @@ class HttpClientTransportTest {
                 "",
             ),
             "identifier policy list.items[0].owner" to canonical.replace(
-                "\"owner\": \"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"",
-                "\"owner\": \" sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"",
+                "\"owner\": \"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"",
+                "\"owner\": \" soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"",
             ),
             "identifier policy list.items[0].normalization" to canonical.replace(
                 "\"normalization\": \"phone_e164\"",
@@ -2275,7 +2278,7 @@ class HttpClientTransportTest {
         assertEquals(1, response.items.size)
         val item = response.items.first()
         assertEquals("identifier_lookup_retail", item.programId)
-        assertEquals("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", item.owner)
+        assertEquals("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", item.owner)
         assertTrue(item.active)
         assertEquals(item.resolverPublicKey, item.outputOpeningPublicKey)
         assertEquals("signed", item.verificationMode)
@@ -2301,8 +2304,8 @@ class HttpClientTransportTest {
                 "\"program_id\": \" identifier_lookup_retail\"",
             ),
             "ram-lfe program policy list.items[0].owner" to canonical.replace(
-                "\"owner\": \"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"",
-                "\"owner\": \"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV \"",
+                "\"owner\": \"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"",
+                "\"owner\": \"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ \"",
             ),
             "ram-lfe program policy list.items[0].resolver_public_key" to canonical.replace(
                 "\"resolver_public_key\": \"ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29\"",
@@ -2359,7 +2362,7 @@ class HttpClientTransportTest {
               "items": [
                 {
                   "program_id": "identifier_lookup_retail",
-                  "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                  "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                   "active": true,
                   "resolver_public_key": "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
                   "output_opening_public_key": "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
@@ -2704,7 +2707,7 @@ class HttpClientTransportTest {
             "fee_payment" to testFeePayment(9_000L).toJsonMap(),
         )
 
-        val quote = transport.quoteFees(unsignedPayload, auth).join()
+        val quote = transport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x18), auth).join()
 
         assertIs<FeePaymentIntent.Authority>(quote.intent)
         assertEquals(9_000L, quote.intent.gasLimit)
@@ -2715,16 +2718,54 @@ class HttpClientTransportTest {
         @Suppress("UNCHECKED_CAST")
         val request = JsonParser.parse(readBody(executor.lastRequest)) as Map<String, Any?>
         assertEquals(unsignedPayload, request["payload"])
+        assertEquals(setOf("payload", "authority_witness"), request.keys)
+        assertEquals(
+            mapOf("kind" to "Single", "payload" to encodePublicKeyMultihash(1, TestEd25519Keys.publicKey(0x18))),
+            request["authority_witness"],
+        )
         assertCanonicalSignature(executor.lastRequest, keyPair.public, 1_700_000_000_020L, "fee-quote-1")
 
         val requestCount = executor.requestCount
         assertFailsWith<IllegalArgumentException> {
+            transport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x19), auth)
+        }
+        assertFailsWith<IllegalArgumentException> {
             transport.quoteFees(
-                unsignedPayload,
+                unsignedPayload, TestEd25519Keys.witness(0x18),
                 ToriiCanonicalRequestAuth(testAccountId(0x19), RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
             )
         }
         assertEquals(requestCount, executor.requestCount)
+    }
+
+    @Test
+    fun quoteFeesCarriesTheBoundMultisigPolicyIndependentlyOfHttpAuthentication() {
+        val key = TestEd25519Keys.publicKey(0x18)
+        val witness = AuthorityWitness.multisig(
+            1, 300, listOf(AuthorityWitnessMember(SigningAlgorithm.ED25519, key, 300)),
+        )
+        val authority = witness.account().toI105Default()
+        val executor = StubResponseExecutor(200, authorityFeeQuoteResponse(authority), contentType = "application/json")
+        val signer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val auth = ToriiCanonicalRequestAuth(
+            authority, RequestSigner.ed25519(signer.private), TestEd25519Keys.rawPublicKey(signer.public),
+        )
+        val payload = mapOf(
+            "domain" to mapOf("kind" to "network", "value" to verifyingKeyNetworkId.literal),
+            "authority" to authority,
+            "fee_payment" to testFeePayment(9_000L).toJsonMap(),
+        )
+        HttpClientTransport(executor, signedClientConfig("https://torii.example")).use { transport ->
+            assertFailsWith<IllegalArgumentException> {
+                transport.quoteFees(payload, TestEd25519Keys.witness(0x18), auth)
+            }
+            assertEquals(0, executor.requestCount)
+            transport.quoteFees(payload, witness, auth).join()
+            val request = JsonParser.parse(readBody(executor.lastRequest)) as Map<*, *>
+            val member = mapOf("public_key" to encodePublicKeyMultihash(1, key), "weight" to 300L)
+            val policy = mapOf("version" to 1L, "threshold" to 300L, "members" to listOf(member))
+            assertEquals(mapOf("kind" to "Multisig", "payload" to policy), request["authority_witness"])
+        }
     }
 
     @Test
@@ -2756,13 +2797,13 @@ class HttpClientTransportTest {
         )
 
         assertFailsWith<IllegalArgumentException> {
-            refusingTransport.quoteFees(unsignedPayload, ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)))
+            refusingTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1a), ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)))
         }
         assertFailsWith<IllegalArgumentException> {
-            remoteTransport.quoteFees(unsignedPayload, ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)))
+            remoteTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1a), ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)))
         }
         allowingTransport.quoteFees(
-            unsignedPayload,
+            unsignedPayload, TestEd25519Keys.witness(0x1a),
             ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_021L, "fee-quote-local", TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
 
@@ -2797,11 +2838,11 @@ class HttpClientTransportTest {
         )
 
         transport.quoteFees(
-            unsignedPayload,
+            unsignedPayload, TestEd25519Keys.witness(0x1d),
             ToriiCanonicalRequestAuth(canonicalAuthority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
         transport.quoteFees(
-            unsignedPayload,
+            unsignedPayload, TestEd25519Keys.witness(0x1d),
             ToriiCanonicalRequestAuth("wallet@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
 
@@ -2836,7 +2877,7 @@ class HttpClientTransportTest {
             config = signedClientConfig("https://torii.example"),
         )
 
-        exactTransport.quoteFees(unsignedPayload, auth).join()
+        exactTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1e), auth).join()
         assertEquals(64L * 1024L, exactExecutor.lastRequest.maximumResponseBytes)
 
         val oversizedTransport = HttpClientTransport(
@@ -2848,7 +2889,7 @@ class HttpClientTransportTest {
             config = signedClientConfig("https://torii.example"),
         )
         val error = assertFailsWith<CompletionException> {
-            oversizedTransport.quoteFees(unsignedPayload, auth).join()
+            oversizedTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1e), auth).join()
         }
         assertIs<IllegalArgumentException>(error.cause)
 
@@ -2861,7 +2902,7 @@ class HttpClientTransportTest {
             config = signedClientConfig("https://torii.example"),
         )
         val errorResponse = assertFailsWith<CompletionException> {
-            oversizedErrorTransport.quoteFees(unsignedPayload, auth).join()
+            oversizedErrorTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1e), auth).join()
         }
         assertIs<IllegalArgumentException>(errorResponse.cause)
 
@@ -2874,7 +2915,7 @@ class HttpClientTransportTest {
             config = signedClientConfig("https://torii.example"),
         )
         val wrongMedia = assertFailsWith<CompletionException> {
-            wrongMediaTransport.quoteFees(unsignedPayload, auth).join()
+            wrongMediaTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1e), auth).join()
         }
         assertContains(
             wrongMedia.cause?.message.orEmpty(),
@@ -2942,7 +2983,7 @@ class HttpClientTransportTest {
 
         invalid.forEach { payload ->
             assertFailsWith<IllegalArgumentException> {
-                transport.quoteFees(payload, auth)
+                transport.quoteFees(payload, TestEd25519Keys.witness(0x1a), auth)
             }
         }
         assertEquals(0, executor.requestCount)
@@ -2999,6 +3040,7 @@ class HttpClientTransportTest {
                         "authority" to authority,
                         "fee_payment" to requested.toJsonMap(),
                     ),
+                    TestEd25519Keys.witness(0x1b),
                     auth,
                 ).join()
             }
@@ -4957,7 +4999,7 @@ class HttpClientTransportTest {
               "tunnel_addresses": ["10.208.0.2/32"],
               "mtu_bytes": 1280,
               "display_billing_label": "standard XOR",
-              "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "lease_fee": "1000000.25",
               "settlement_grace_secs": 120,
               "flow_label_bits": 24,
@@ -4985,8 +5027,8 @@ class HttpClientTransportTest {
               "lease_secs": 600,
               "quote_expires_at_ms": 1700000600000,
               "fee_asset_id": "xor#universal.universal",
-              "escrow_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-              "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "escrow_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+              "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "lease_fee": "1000000.25",
               "route_pushes": ["0.0.0.0/0"],
               "excluded_routes": [],
@@ -5028,8 +5070,8 @@ class HttpClientTransportTest {
               "payment_reference": "$quoteId",
               "payment_tx_hash": "$paymentTxHash",
               "fee_asset_id": "xor#universal.universal",
-              "escrow_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-              "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "escrow_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+              "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "lease_fee": "1000000.25",
               "flow_label_bits": 24,
               "padding_budget_ms": 15,
@@ -5090,8 +5132,8 @@ class HttpClientTransportTest {
               "quote_id": "$quoteId",
               "payment_tx_hash": "$paymentTxHash",
               "fee_asset_id": "xor#universal.universal",
-              "escrow_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-              "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "escrow_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+              "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "lease_fee": "1000000.25",
               "earned_fee": "$earned",
               "refunded_fee": "$refunded",
@@ -5447,7 +5489,7 @@ class HttpClientTransportTest {
             opaqueId = "opaque:" + "11".repeat(32),
             receiptHash = "22".repeat(31) + "23",
             uaid = "uaid:" + "33".repeat(31) + "35",
-            accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         )
 
     private fun sampleIdentifierVerifierPolicy(
@@ -6269,7 +6311,7 @@ class HttpClientTransportTest {
                 .build()
     }
     private fun retailFeeAssessmentFixture(): JsonValue = JsonValue.parse(
-        """{"account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","retail_enrolled":true,"billing_month_start_ms":1788181200000,"policy_revision":1,"payments_used_before":49,"qualifying_payments":0,"fee_minor":0,"state_commitment":"0101010101010101010101010101010101010101010101010101010101010101","intent_hash":"410701273FD5B99A11D37224A556E1446890C74794CF495857F88F3CFFBB193F","expires_at_ms":1788934500000}""",
+        """{"account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","retail_enrolled":true,"billing_month_start_ms":1788181200000,"policy_revision":1,"payments_used_before":49,"qualifying_payments":0,"fee_minor":0,"state_commitment":"0101010101010101010101010101010101010101010101010101010101010101","intent_hash":"410701273FD5B99A11D37224A556E1446890C74794CF495857F88F3CFFBB193F","expires_at_ms":1788934500000}""",
     )
 
 }

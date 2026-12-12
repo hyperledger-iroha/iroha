@@ -134,7 +134,7 @@ pub use iroha_data_model::governance::types::MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_
 use iroha_data_model::query::error::QueryExecutionFail;
 use iroha_data_model::{
     DATA_MODEL_VERSION, ValidationFail,
-    account::AccountAddress,
+    account::{AccountAddress, MultisigPolicy},
     alias::AliasIndex,
     alias_setup::{
         AccountAliasName, AliasAssetTotalV1, AliasAutoRenewPlanRequestV1, AliasFramedInstructionV1,
@@ -14389,6 +14389,8 @@ pub struct Client {
     pub(crate) torii_request_timeout: Duration,
     /// Current account
     pub(crate) account: AccountId,
+    /// The policy of a multisig `account`, bound to it when the context was built.
+    pub(crate) account_multisig_policy: Option<MultisigPolicy>,
     /// HTTP headers which will be appended to each request.
     ///
     /// Canonical account-authenticated requests replace any configured authentication headers
@@ -14465,6 +14467,10 @@ pub enum AuthorityContextError {
     /// A multisignature account context must be bound by one of its members.
     #[error("configured signing key is not a member of the account multisignature policy")]
     AccountSigningKeyNotMultisigMember,
+    /// The configured multisig policy is missing for a multisig account, present for a
+    /// single-key account, or does not bind the account.
+    #[error("configured multisignature policy does not bind the account authority")]
+    AccountMultisigPolicyMismatch,
 }
 
 /// Local signing capability of an immutable account context.
@@ -14843,6 +14849,7 @@ impl fmt::Debug for Client {
             )
             .field("torii_request_timeout", &self.torii_request_timeout)
             .field("account", &self.account)
+            .field("account_multisig_policy", &self.account_multisig_policy)
             .field("headers", &"<redacted>")
             .field("has_configured_api_token", &self.has_configured_api_token)
             .field(
@@ -14939,7 +14946,11 @@ impl Client {
     fn validate_account_authority(
         &self,
     ) -> core::result::Result<AccountSigningCapability, AuthorityContextError> {
-        context::validate_authority(&self.account, &self.key_pair)
+        context::validate_authority(
+            &self.account,
+            self.account_multisig_policy.as_ref(),
+            &self.key_pair,
+        )
     }
 
     /// Bind this public-read client to its configured account authority.
@@ -15544,14 +15555,10 @@ impl AccountClient {
             if let iroha_data_model::account::SignerKeyError::NotSingleKey(_) = error {
                 return Err(not_direct().into());
             }
-            // TODO(account-id cutover): an ID no longer yields a key, so
-            // `KeyMismatch` then names the expected authority instead of its
-            // key.
-            let Some(expected) = payload.authority.try_signatory() else {
-                return Err(not_direct().into());
-            };
+            // An ID does not yield its key: name the authority the key does
+            // not commit to.
             return Err(TransactionSigningError::KeyMismatch {
-                expected: expected.clone(),
+                expected: payload.authority.clone(),
                 actual: client.key_pair.public_key().clone(),
             }
             .into());
@@ -15725,12 +15732,23 @@ impl AccountClient {
             &client.torii_url,
             torii_routes::fees::QUOTE_PATH.trim_start_matches('/'),
         );
+        // The HTTP signature covers the body, including the transaction
+        // controller that determines the per-byte fee (section 5.8).
+        let authority_witness = match authorization {
+            Some(witness) => iroha_data_model::account::AuthorityWitness::try_from_controller(
+                &iroha_data_model::account::AccountController::multisig(witness.policy.clone()),
+            )?,
+            None => {
+                self.ensure_direct_signing_capability()?;
+                iroha_data_model::account::AuthorityWitness::try_from_key(
+                    client.key_pair.public_key(),
+                )?
+            }
+        };
         let body = norito::json::to_vec(&FeeQuoteWireRequest {
             payload: payload.clone(),
+            authority_witness,
         })?;
-        if authorization.is_none() {
-            self.ensure_direct_signing_capability()?;
-        }
         loop {
             let ensure_before_deadline = || {
                 if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
@@ -24646,20 +24664,54 @@ mod tests {
             ],
         )
         .expect("valid multisig policy");
-        client.account = AccountId::new_multisig(policy);
-        {
-            let actual_error = client
-                .clone()
-                .build()
-                .expect_err("nonmember account key must not bind");
+        client.account = AccountId::new_multisig(policy.clone());
+        for (case, carried, expected) in [
+            (
+                "no policy",
+                None,
+                AuthorityContextError::AccountMultisigPolicyMismatch,
+            ),
+            (
+                "foreign policy",
+                Some(
+                    MultisigPolicy::new(
+                        1,
+                        vec![
+                            MultisigMember::new(client.key_pair.public_key().clone(), 1)
+                                .expect("valid multisig member"),
+                        ],
+                    )
+                    .expect("valid multisig policy"),
+                ),
+                AuthorityContextError::AccountMultisigPolicyMismatch,
+            ),
+            (
+                "nonmember key",
+                Some(policy.clone()),
+                AuthorityContextError::AccountSigningKeyNotMultisigMember,
+            ),
+        ] {
+            let mut builder = client.clone();
+            builder.account_multisig_policy = carried;
+            let actual_error = builder.build().expect_err(case);
             let SdkError::Context(actual_source) = &actual_error else {
                 panic!("unexpected SDK error: {actual_error:?}");
             };
-            assert_eq!(
-                actual_source,
-                &(AuthorityContextError::AccountSigningKeyNotMultisigMember)
-            );
+            assert_eq!(actual_source, &expected, "{case}");
+        }
+        let mut single = client.clone();
+        single.account = AccountId::new(single.key_pair.public_key().clone());
+        single.account_multisig_policy = Some(policy);
+        let actual_error = single
+            .build()
+            .expect_err("a single-key account carries no policy");
+        let SdkError::Context(actual_source) = &actual_error else {
+            panic!("unexpected SDK error: {actual_error:?}");
         };
+        assert_eq!(
+            actual_source,
+            &(AuthorityContextError::AccountMultisigPolicyMismatch)
+        );
     }
 
     #[test]
@@ -28986,6 +29038,11 @@ mod tests {
         let decoded: FeeQuoteWireRequest =
             norito::json::from_slice(&snapshot.body).expect("decode fee quote body");
         assert_eq!(decoded.payload, payload);
+        assert!(decoded.authority_witness.binds(payload.authority()));
+        assert_eq!(
+            norito::codec::encode_adaptive(&decoded.authority_witness),
+            signed.carried_authority_witness().encode()
+        );
         assert_canonical_account_signed_json_request(&client, snapshot);
     }
     fn authority_fee_quote_for_draft(payload: &TransactionPayload) -> FeeQuoteResponse {
@@ -29611,9 +29668,9 @@ mod tests {
         config.torii_api_url = "http://127.0.0.1:8080/"
             .parse()
             .expect("loopback fee-quote URL");
-        let client = Client::builder(config)
-            .build()
-            .expect("valid client configuration");
+        let mut builder = Client::builder(config);
+        builder.account_multisig_policy = Some(policy.clone());
+        let client = builder.build().expect("valid client configuration");
         let payload = account_context(&client)
             .prepare_transaction(AccountTransactionDraft::new(
                 Vec::<InstructionBox>::new(),
@@ -29627,6 +29684,10 @@ mod tests {
         );
         let body = norito::json::to_vec(&FeeQuoteWireRequest {
             payload: payload.clone(),
+            authority_witness: iroha_data_model::account::AuthorityWitness::try_from_controller(
+                &iroha_data_model::account::AccountController::multisig(policy.clone()),
+            )
+            .expect("transaction policy witness"),
         })
         .expect("encode exact multisig fee-quote body");
         let mut witness = CanonicalRequestWitnessV1 {
@@ -33110,7 +33171,9 @@ mod tests {
                 .expect("valid multisig member");
             let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
             config.account = AccountId::new_multisig(policy.clone());
-            let client = Client::builder(config)
+            let mut builder = Client::builder(config);
+            builder.account_multisig_policy = Some(policy.clone());
+            let client = builder
                 .build()
                 .expect("valid client configuration")
                 .with_test_http_transport(mock_transport.clone());
@@ -33159,12 +33222,11 @@ mod tests {
         let mut config = config_factory();
         let member = MultisigMember::new(config.key_pair.public_key().clone(), 1)
             .expect("valid multisig member");
-        config.account = AccountId::new_multisig(
-            MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
-        );
-        let client = Client::builder(config)
-            .build()
-            .expect("valid client configuration");
+        let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
+        config.account = AccountId::new_multisig(policy.clone());
+        let mut builder = Client::builder(config);
+        builder.account_multisig_policy = Some(policy);
+        let client = builder.build().expect("valid client configuration");
         let account = client
             .account_client()
             .expect("configured multisig member binds an account context");

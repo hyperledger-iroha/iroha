@@ -16,9 +16,12 @@ pub(super) use reset_context::{
 #[cfg(any(target_os = "linux", test))]
 pub(super) use reset_context::{ResetArtifactIntentV1, validate_topology_intent};
 
-pub(super) fn topology_canary_request(bytes: &[u8]) -> Result<AccountOnboardingPlanRequestV1> {
+/// The intent's canary onboarding request and the canary public key text that binds it.
+pub(super) fn topology_canary_request(
+    bytes: &[u8],
+) -> Result<(AccountOnboardingPlanRequestV1, String)> {
     let (intent, _guard) = decode_reset_topology_intent(bytes)?;
-    Ok(intent.canary_onboarding_request)
+    Ok((intent.canary_onboarding_request, intent.canary_public_key))
 }
 
 /// Actual local inputs whose derived identities are written into the inventory.
@@ -124,7 +127,9 @@ pub(super) fn prepare_beacon_inputs(args: &PrepareBeaconInputs) -> Result<()> {
             "public raw genesis manifest changed after bundle validation"
         ));
     }
-    if public.canary_onboarding_request != intent.canary_onboarding_request {
+    if public.canary_onboarding_request != intent.canary_onboarding_request
+        || public.canary_public_key.to_string() != intent.canary_public_key
+    {
         return Err(eyre!("topology canary differs from native public bundle"));
     }
     let slots = intent

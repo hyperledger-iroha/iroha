@@ -18,7 +18,6 @@ public sealed class NoritoDenseTransactionFixtureTests
 {
     private const int CanonicalFixtureCount = 27;
     private const string FixtureSeedHex = "616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032";
-    private const byte Ed25519AlgorithmTag = 0;
 
     private static readonly IReadOnlySet<string> DenseManifestFields =
         new HashSet<string>(StringComparer.Ordinal) { "fixtures", "layout" };
@@ -73,9 +72,9 @@ public sealed class NoritoDenseTransactionFixtureTests
             Assert.Equal(fixture.DenseSigningHash, Convert.ToHexStringLower(IrohaHash.Hash(fixture.DensePayload)));
 
             // The authority key verifies the signature over that hash and no other layout's hash.
-            var authority = Assert.IsType<WireSingleKeyController>(dense.Wire.Payload.Authority);
-            Assert.Equal(Ed25519AlgorithmTag, authority.TaggedPublicKey[0]);
-            Assert.Equal(publicKey, authority.TaggedPublicKey[1..]);
+            Assert.True(
+                AccountIdCodec.IsSingleKey(dense.Wire.Payload.Authority, CurveId.Ed25519, publicKey),
+                fixture.Name);
             Assert.Equal(Ed25519Signer.SignatureLength, dense.Signature.Length);
             Assert.True(Ed25519Signer.Verify(dense.SigningHash, dense.Signature, publicKey), fixture.Name);
 
@@ -416,17 +415,7 @@ public sealed class NoritoDenseTransactionFixtureTests
         return fixtures;
     }
 
-    private static string Describe(WireAccountController controller) => controller switch
-    {
-        WireSingleKeyController single => $"single:{Convert.ToHexStringLower(single.TaggedPublicKey)}",
-        WireMultisigController multisig =>
-            $"multisig:{multisig.Version}:{multisig.Threshold}:"
-            + string.Join(
-                ",",
-                multisig.Members.Select(
-                    static member => $"{Convert.ToHexStringLower(member.TaggedPublicKey)}*{member.Weight}")),
-        _ => throw new InvalidOperationException("unknown controller"),
-    };
+    private static string Describe(AccountAddress account) => account.CanonicalHex;
 
     private static string Describe(WireFeePayment feePayment)
     {

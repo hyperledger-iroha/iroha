@@ -908,27 +908,21 @@ class MusubiInstructionsV1FixtureTest {
             .objectValue("semantic")
         val decision = parseGovernanceDecision(recover.objectValue("decision"))
         val packageId = parsePackage(recover.objectValue("package"))
-        val sortedBytes = hex(
-            "0a010100020002" +
-                "01000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84" +
-                "0100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        val first = MultisigMemberPayload(
+            0x01,
+            1,
+            hex("5c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84"),
         )
-        val reversedBytes = hex(
-            "0a010100020002" +
-                "0100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737" +
-                "01000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84",
+        val second = MultisigMemberPayload(
+            0x01,
+            2,
+            hex("d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"),
         )
-        val sortedAddress = AccountAddress.fromCanonicalBytes(sortedBytes)
+        // Construction sorts member inputs, so both orders name one account.
+        val sortedAddress = AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, 2, listOf(first, second)))
+        val reversedAddress = AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, 2, listOf(second, first)))
+        assertContentEquals(sortedAddress.canonicalBytes, reversedAddress.canonicalBytes)
         val sortedOwner = sortedAddress.toI105(TairaTestnetProfile.I105_DISCRIMINANT)
-        // External encodings must already be canonical; construction sorts member inputs.
-        assertFailsWith<AccountAddressException> {
-            AccountAddress.fromCanonicalBytes(reversedBytes)
-        }
-        val policy = requireNotNull(sortedAddress.multisigPolicyPayload())
-        val reversedAddress = AccountAddress.fromMultisigPolicy(
-            MultisigPolicyPayload.of(policy.version, policy.threshold, policy.members.reversed()),
-        )
-        assertContentEquals(sortedBytes, reversedAddress.canonicalBytes)
         val reversedOwner = reversedAddress.toI105(TairaTestnetProfile.I105_DISCRIMINANT)
         assertEquals(sortedOwner, reversedOwner)
 

@@ -335,17 +335,20 @@ pub(super) fn prepare(args: &PreparePublicInputs, output: &mut impl Write) -> Re
                 &pin.snapshot,
                 MAX_JSON_BYTES,
             )?;
-            let request = inputs::topology_canary_request(&bytes)?;
+            let (request, canary_public_key) = inputs::topology_canary_request(&bytes)?;
             let account = AccountId::parse_encoded(&request.account_id)?;
             if account.to_string() != request.account_id {
                 return Err(eyre!("draft canary account is not canonical"));
             }
-            // TODO(account-id cutover): the canary public key is read from the
-            // account ID; the topology canary request must then carry it, bound
-            // with `bind_signer_key`.
+            // The intent carries the canary key: the account ID is a commitment and carries no
+            // key. Binding refuses any other key and any multisig account.
+            let key = <PublicKey as std::str::FromStr>::from_str(&canary_public_key)
+                .ok()
+                .filter(|key| key.to_string() == canary_public_key)
+                .ok_or_else(|| eyre!("draft canary public key is not canonical"))?;
             let key = account
-                .try_signatory()
-                .ok_or_else(|| eyre!("draft canary requires one native signatory"))?;
+                .bind_signer_key(&key)
+                .map_err(|_| eyre!("draft canary public key does not bind the canary account"))?;
             let key_bytes = format!("{key}\n").into_bytes();
             retained.push((pin, bytes));
             (key_bytes, Some(request))

@@ -3,6 +3,7 @@ import { kagemushaWalletReadSelection, requireKagemushaWalletReadEndpoint, valid
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { normalizeMultisigSpecPayload } from "./multisigSpecResponse.js";
 import { requireAccountRowController } from "./accountControllerRead.js";
+import { normalizeAuthorityWitnessJson } from "./authorityWitness.js";
 import { deriveMultisigProposalId } from "./multisigOccurrence.js";
 import { normalizeContractEmissionV1 } from "./contractEmissions.js";
 import { normalizeContractEventsV1 } from "./contractDeclarations.js";
@@ -60,11 +61,10 @@ import {
   normalizeRwaId,
   normalizeIdentifierInput,
 } from "./normalizers.js";
-import { accountCurveWireTag } from "./accountId.js";
+import { encodeAccountIdNorito } from "./accountId.js";
 import {
   AccountAddress,
   AccountAddressError,
-  ensureCurveIdEnabled,
   normalizeBytes,
   parseCanonicalI105AccountLiteral,
   validatePublicKeyForCurve,
@@ -2350,6 +2350,12 @@ export class ToriiClient {
    * The account in `canonicalAuth` must identify the payload authority. Exact
    * aliases are resolved and enforced by Torii; I105 literals are compared by
    * their domainless controller identity before the request is sent.
+   * `options.authorityWitness` names, in its JSON form
+   * (`{kind: "Single", payload: "<key multihash>"}` or
+   * `{kind: "Multisig", payload: {version, threshold, members: [{public_key, weight}]}}`),
+   * the witness the signed transaction will carry: the fee basis counts its
+   * bytes (`specs/account_id_commitment.md` section 5.8). Torii refuses a witness
+   * that does not bind the payload authority.
    */
   async quoteFees(payloadOrDraft, options = {}) {
     const candidate = payloadOrDraft?.payload ?? payloadOrDraft;
@@ -2357,6 +2363,11 @@ export class ToriiClient {
     const { signal, canonicalAuth } = normalizeVpnSessionOptions(
       options,
       "quoteFees",
+      FEE_QUOTE_OPTION_KEYS,
+    );
+    const authorityWitness = normalizeAuthorityWitnessJson(
+      options.authorityWitness,
+      "quoteFees options.authorityWitness",
     );
     const draft = normalizeFeeQuoteDraft(payload, "quoteFees payload");
     if (
@@ -2367,7 +2378,7 @@ export class ToriiClient {
     }
     const response = await this._request("POST", "/v1/fees/quote", {
       headers: JSON_REQUEST_HEADERS,
-      body: JSON.stringify({ payload }),
+      body: JSON.stringify({ payload, authority_witness: authorityWitness }),
       signal,
       canonicalAuth,
     });
@@ -13818,6 +13829,7 @@ function normalizeExplorerMetricsResponse(payload) {
 
 const EXPLORER_ACCOUNT_QR_OPTION_KEYS = new Set(["signal"]);
 const VPN_SESSION_OPTION_KEYS = new Set(["signal", CANONICAL_AUTH_FIELD]);
+const FEE_QUOTE_OPTION_KEYS = new Set([...VPN_SESSION_OPTION_KEYS, "authorityWitness"]);
 const {
   VPN_HELPER_TICKET_BYTES,
   VPN_HELPER_TICKET_HEX_LENGTH,
@@ -29003,117 +29015,11 @@ function identifierOpaqueHashPayload(raw, prefix, field) {
   return Buffer.concat([identifierCanonicalCompactLength(hash.length), hash]);
 }
 
-function identifierAlgorithmTagForCurveId(curve, context) {
-  ensureCurveIdEnabled(curve, context);
-  const tag = accountCurveWireTag(curve);
-  if (tag === undefined) {
-    rejectError(`${context} uses unsupported public-key curve ${curve}`);
-  }
-  return tag;
-}
-
-function identifierCanonicalConstVecU8(bytes) {
-  const payload = Buffer.from(bytes);
-  const parts = [identifierCanonicalU64(payload.length, "ConstVec<u8>.length")];
-  for (const byte of payload) {
-    parts.push(identifierCanonicalSizedField(Buffer.from([byte])));
-  }
-  return Buffer.concat(parts);
-}
-
-function identifierPublicKeyPayload(controller, context) {
-  ensureCurveIdEnabled(controller.curve, context);
-  const publicKey = Buffer.from(normalizeBytes(controller.publicKey));
-  validatePublicKeyForCurve(controller.curve, publicKey, context);
-  return identifierCanonicalConstVecU8(
-    Buffer.concat([
-      Buffer.from([identifierAlgorithmTagForCurveId(controller.curve, context)]),
-      publicKey,
-    ]),
-  );
-}
-
-function identifierMultisigMemberPayload(member, context) {
-  return Buffer.concat([
-    identifierCanonicalSizedField(
-      identifierPublicKeyPayload(member, `${context}.publicKey`),
-    ),
-    identifierCanonicalSizedField(identifierCanonicalU16(member.weight, `${context}.weight`)),
-  ]);
-}
-
-function identifierCanonicalU16(value, context) {
-  const integer = Number(identifierNormalizeUnsignedBigInt(value, context));
-  if (!numberIsInteger(integer) || integer < 0 || integer > 0xffff) {
-    throw createValidationError(
-      ValidationErrorCode.VALUE_OUT_OF_RANGE,
-      `${context} must fit in u16`,
-      context,
-    );
-  }
-  const buffer = Buffer.allocUnsafe(2);
-  buffer.writeUInt16LE(integer, 0);
-  return buffer;
-}
-
-function identifierNoritoVec(values, encode, context) {
-  const parts = [identifierCanonicalU64(values.length, `${context}.length`)];
-  values.forEach((value, index) => {
-    parts.push(identifierCanonicalSizedField(encode(value, index)));
-  });
-  return Buffer.concat(parts);
-}
-
-function identifierMultisigPolicyPayload(policy, context) {
-  if (!arrayIsArray(policy.members) || policy.members.length === 0) {
-    rejectError(`${context} multisig policy must contain at least one member`);
-  }
-  return Buffer.concat([
-    identifierCanonicalSizedField(identifierCanonicalU8(policy.version, `${context}.version`)),
-    identifierCanonicalSizedField(identifierCanonicalU16(policy.threshold, `${context}.threshold`)),
-    identifierCanonicalSizedField(
-      identifierNoritoVec(
-        policy.members,
-        (member, index) => identifierMultisigMemberPayload(member, `${context}.members[${index}]`),
-        `${context}.members`,
-      ),
-    ),
-  ]);
-}
-
-function identifierCanonicalU8(value, context) {
-  const integer = Number(identifierNormalizeUnsignedBigInt(value, context));
-  if (!numberIsInteger(integer) || integer < 0 || integer > 0xff) {
-    throw createValidationError(
-      ValidationErrorCode.VALUE_OUT_OF_RANGE,
-      `${context} must fit in u8`,
-      context,
-    );
-  }
-  return Buffer.from([integer]);
-}
-
+// The Norito `AccountId`: the `Vec<u8>` of the 50 ID bytes, an 8-byte count then
+// the bytes, for every account class (specs/account_id_commitment.md section 2.3).
 function identifierAccountIdPayload(accountId, context) {
   const literal = requireExactAccountId(accountId, context);
-  const address = AccountAddress.fromI105(literal);
-  const controller = address.controllerInfo();
-  if (!controller || typeof controller.tag !== JS_TYPE_NUMBER) {
-    rejectError(`${context} could not resolve account controller information`);
-  }
-  switch (controller.tag) {
-    case 0:
-      return Buffer.concat([
-        identifierCanonicalU32(0),
-        identifierCanonicalSizedField(identifierPublicKeyPayload(controller, context)),
-      ]);
-    case 1:
-      return Buffer.concat([
-        identifierCanonicalU32(1),
-        identifierCanonicalSizedField(identifierMultisigPolicyPayload(controller, context)),
-      ]);
-    default:
-      rejectError(`${context} uses unsupported account controller tag ${controller.tag}`);
-  }
+  return Buffer.from(encodeAccountIdNorito(AccountAddress.fromI105(literal).canonicalBytes()));
 }
 
 function identifierExecutionPayload(execution) {

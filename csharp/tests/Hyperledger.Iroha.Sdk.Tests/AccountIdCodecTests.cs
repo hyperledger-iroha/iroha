@@ -5,7 +5,7 @@ using Hyperledger.Iroha.Transactions;
 
 namespace Hyperledger.Iroha.Sdk.Tests;
 
-/// <summary><c>AccountIdCodec</c>, the owner of the account-id wire form and of reads out of an id.</summary>
+/// <summary><c>AccountIdCodec</c>, the owner of the account-id wire form: the 50 ID bytes as a byte string.</summary>
 public sealed class AccountIdCodecTests
 {
     [Fact]
@@ -58,12 +58,12 @@ public sealed class AccountIdCodecTests
         foreach (var (_, literal) in AccountIdWirePinTests.Accounts())
         {
             var account = AccountIdCodec.Parse(literal);
-            var encoded = AccountIdCodec.Encode(layout, AccountIdCodec.ToWireController(account));
-            Assert.Equal(new TransactionEncodingContext(literal, layout).EncodeAccountController(literal), encoded);
+            var encoded = AccountIdCodec.Encode(layout, account);
+            Assert.Equal(new TransactionEncodingContext(literal, layout).EncodeAccountId(literal), encoded);
 
             var decoded = AccountIdCodec.Decode(encoded, "AccountId", "account", layout);
+            Assert.Equal(account, decoded);
             Assert.Equal(encoded, AccountIdCodec.Encode(layout, decoded));
-            Assert.Equal(account.GetMultisigPolicy() is null, decoded is WireSingleKeyController);
 
             var trailing = Assert.Throws<ArgumentException>(
                 () => AccountIdCodec.Decode([.. encoded, 0], "AccountId", "account", layout));
@@ -71,40 +71,69 @@ public sealed class AccountIdCodecTests
         }
     }
 
-    [Fact]
-    public void UnknownControllerDiscriminantIsRefused()
+    [Theory]
+    [InlineData(NoritoWireLayout.Compact)]
+    [InlineData(NoritoWireLayout.Dense)]
+    public void AByteStringThatIsNotOneIdIsRefused(NoritoWireLayout layout)
     {
-        byte[] taggedKey = [0, .. Enumerable.Repeat((byte)0xA1, 32)];
-        var writer = new CanonicalNoritoWriter(NoritoWireLayout.Compact);
-        writer.WriteEnumTag(2);
-        writer.WriteField(TransactionWireCodec.EncodeConstVec(NoritoWireLayout.Compact, taggedKey));
-        var refused = Assert.Throws<ArgumentException>(
-            () => AccountIdCodec.Decode(writer.ToArray(), "AccountId", "account", NoritoWireLayout.Compact));
-        Assert.Contains("unknown discriminant 2", refused.Message, StringComparison.Ordinal);
+        var single = AccountIdWirePinTests.Accounts().First(static account => account.Name == "V1");
+        var id = AccountIdCodec.Parse(single.Literal).CanonicalBytes();
 
-        var single = new CanonicalNoritoWriter(NoritoWireLayout.Compact);
-        single.WriteEnumTag(0);
-        single.WriteField(TransactionWireCodec.EncodeConstVec(NoritoWireLayout.Compact, taggedKey));
-        Assert.Equal(
-            single.ToArray(),
-            AccountIdCodec.Encode(NoritoWireLayout.Compact, new WireSingleKeyController(taggedKey)));
+        // Retired embedded layout (header 0x02), a short and a long ID, a reserved curve byte.
+        byte[] retired = [0x02, .. id[1..]];
+        byte[] reservedCurve = [.. id];
+        reservedCurve[1] = 0;
+        foreach (var (bytes, code) in new (byte[] Bytes, AccountAddressErrorCode Code)[]
+        {
+            (retired, AccountAddressErrorCode.InvalidNormVersion),
+            (id[..^1], AccountAddressErrorCode.InvalidLength),
+            ([.. id, 0], AccountAddressErrorCode.InvalidLength),
+            (reservedCurve, AccountAddressErrorCode.InvalidCurveByte),
+        })
+        {
+            var refused = Assert.Throws<ArgumentException>(() => AccountIdCodec.Decode(
+                TransactionWireCodec.EncodeBytesVec(layout, bytes), "AccountId", "account", layout));
+            Assert.Equal("account", refused.ParamName);
+            Assert.Equal(code, Assert.IsType<AccountAddressException>(refused.InnerException).Code);
+        }
+
+        // The retired controller enum (tag 0, then the tagged key) is not a byte string of one ID.
+        var controller = new CanonicalNoritoWriter(layout);
+        controller.WriteEnumTag(0);
+        controller.WriteField(TransactionWireCodec.EncodeConstVec(layout, [0, .. Enumerable.Repeat((byte)0xA1, 32)]));
+        Assert.Throws<ArgumentException>(() => AccountIdCodec.Decode(controller.ToArray(), "AccountId", "account", layout));
     }
 
     [Fact]
-    public void ReadsOutOfAnIdComeFromTheOwner()
+    public void AnIdIsComparedWithTheKeyOrPolicyThatBuildsIt()
     {
-        var single = AccountIdWirePinTests.Accounts().First(static account => account.Name == "V1");
-        var account = AccountIdCodec.Parse(single.Literal);
-        var key = account.PublicKey;
+        using var vectors = CommitmentVectors.Load();
+        var v1 = CommitmentVectors.Positive(vectors.RootElement, "V1");
+        var account = AccountAddress.FromCanonicalHex(v1.GetProperty("canonical_hex").GetString()!);
+        var key = Convert.FromHexString(v1.GetProperty("controller").GetProperty("public_key_hex").GetString()!);
         Assert.True(AccountIdCodec.IsSingleKey(account, CurveId.Ed25519, key));
         Assert.False(AccountIdCodec.IsSingleKey(account, CurveId.Secp256k1, key));
+        Assert.False(AccountIdCodec.IsSingleKey(account, (CurveId)6, key));
         key[0] ^= 1;
         Assert.False(AccountIdCodec.IsSingleKey(account, CurveId.Ed25519, key));
 
-        var multisig = AccountIdWirePinTests.Accounts().First(static account => account.Name.StartsWith("addr-multisig", StringComparison.Ordinal));
-        var policyAccount = AccountIdCodec.Parse(multisig.Literal);
+        var v5 = CommitmentVectors.Positive(vectors.RootElement, "V5");
+        var policyAccount = AccountAddress.FromCanonicalHex(v5.GetProperty("canonical_hex").GetString()!);
+        Assert.Equal(AddressClass.MultiSig, policyAccount.AddressClass);
+        Assert.Null(policyAccount.CurveIdentifier);
         Assert.False(AccountIdCodec.IsSingleKey(policyAccount, CurveId.Ed25519, key));
-        Assert.IsType<WireMultisigController>(AccountIdCodec.ToWireController(policyAccount));
+        var members = CommitmentVectors.Members(v5.GetProperty("controller"));
+        var witness = new WireMultisigWitness(
+            1,
+            v5.GetProperty("controller").GetProperty("threshold").GetUInt16(),
+            members.Select(static member => new WireMultisigWitnessMember(member.Curve, member.PublicKey, member.Weight)).ToList());
+        Assert.Equal(policyAccount, AccountIdCodec.FromWitness(witness));
+
+        var reordered = witness with { Members = witness.Members.Reverse().ToList() };
+        var malformed = Assert.Throws<ArgumentException>(() => AccountIdCodec.FromWitness(reordered));
+        Assert.Equal(
+            AccountAddressErrorCode.InvalidMultisigPolicy,
+            Assert.IsType<AccountAddressException>(malformed.InnerException).Code);
     }
 
     [Fact]

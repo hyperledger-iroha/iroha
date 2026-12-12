@@ -79,24 +79,26 @@ impl AccountController {
             Self::Multisig(policy) => Some(policy),
         }
     }
-    /// The account this controller controls.
+    /// The account this controller controls: the ID of
+    /// [`Self::commitment_id_bytes`] (`specs/account_id_commitment.md`
+    /// section 4).
     ///
-    /// TODO(account-id cutover): returns the commitment ID of
-    /// [`Self::commitment_id_bytes`]. Until then the ID embeds a copy of the
-    /// controller, as `AccountId::new` and `AccountId::new_multisig` build it.
-    #[must_use]
-    pub fn account_id(&self) -> AccountId {
-        AccountId::from_embedded_controller(self.clone())
+    /// # Errors
+    ///
+    /// [`CommitmentInputError::MalformedKey`] for a controller holding a key
+    /// wiped by [`Self::zeroize_for_confidential_discard`]; every other
+    /// controller meets the commitment's shape rules, which
+    /// `MultisigPolicy`'s constructors enforce.
+    pub fn account_id(&self) -> Result<AccountId, CommitmentInputError> {
+        self.commitment_id_bytes().map(AccountId::from_id_bytes)
     }
     /// The 50-byte commitment ID of this controller
     /// (`specs/account_id_commitment.md` sections 2 and 3), computed over its
     /// key bytes without decoding them.
     ///
-    /// TODO(account-id cutover): merges into [`Self::account_id`]. Until then
-    /// nothing on the wire or in state uses these bytes, and no `AccountId`
-    /// equals them: check that a controller controls an account with
-    /// `AccountId::is_bound_to` (`authority.is_bound_to(&controller)`), never
-    /// by comparing these bytes.
+    /// Check that a controller controls an account with
+    /// `AccountId::is_bound_to` (`authority.is_bound_to(&controller)`) rather
+    /// than by comparing these bytes (section 4).
     ///
     /// # Errors
     ///
@@ -996,7 +998,7 @@ mod tests {
         let test2 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
         let test3 = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
         let single = AccountController::single(key(test1));
-        assert_eq!(single.account_id(), AccountId::new(key(test1)));
+        assert_eq!(single.account_id(), Ok(AccountId::new(key(test1))));
         assert_eq!(
             hex::encode(single.commitment_id_bytes().unwrap()),
             "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10"
@@ -1004,7 +1006,7 @@ mod tests {
         let members = [test1, test2, test3].map(|text| MultisigMember::new(key(text), 1).unwrap());
         let policy = MultisigPolicy::new(2, members.to_vec()).unwrap();
         let multisig = AccountController::multisig(policy.clone());
-        assert_eq!(multisig.account_id(), AccountId::new_multisig(policy));
+        assert_eq!(multisig.account_id(), Ok(AccountId::new_multisig(policy)));
         assert_eq!(
             hex::encode(multisig.commitment_id_bytes().unwrap()),
             "0c00b291ae61e5412a137f0f10381d4fb2e2c7c42357d7148425d204c390042ce0d4d67682b13a50d03649f1ff5a86b7cc92"
@@ -1015,6 +1017,9 @@ mod tests {
             wiped.commitment_id_bytes(),
             Err(CommitmentInputError::MalformedKey)
         );
+        // No account and no panic for the wiped key, and no ID binds it.
+        assert_eq!(wiped.account_id(), Err(CommitmentInputError::MalformedKey));
+        assert!(!AccountId::new(key(test1)).is_bound_to(&wiped));
     }
     #[test]
     fn multisig_member_confidential_discard_is_idempotent() {

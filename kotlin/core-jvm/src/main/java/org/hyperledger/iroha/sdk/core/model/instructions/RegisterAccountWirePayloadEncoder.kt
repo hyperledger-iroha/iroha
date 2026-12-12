@@ -90,7 +90,7 @@ object RegisterAccountWirePayloadEncoder {
 
         /**
          * NewAccount struct (5 fields):
-         * 1. id: AccountId (transparent → AccountController)
+         * 1. id: AccountId (the 50 ID bytes as a `Vec<u8>`, `AccountIdCodec`)
          * 2. metadata: Metadata — empty
          * 3. label: Option<AccountAlias> — None
          * 4. uaid: Option<UniversalAccountId> — None

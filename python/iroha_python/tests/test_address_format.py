@@ -22,13 +22,15 @@ from iroha_python import (
     ToriiClient,
 )
 from iroha_python.address import AccountAddress, AccountAddressError
+from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_python.crypto import (
     derive_ed25519_keypair_from_seed,
     ed25519_public_key_account_id,
 )
 
 CANONICAL_ED25519_PUBLIC_KEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-CANONICAL_ACCOUNT_ID = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+# Section 10 vector V1 (fixtures/account/id_commitment_vectors.json), chain sora.
+CANONICAL_ACCOUNT_ID = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 
 
 class StubResponse(requests.Response):
@@ -648,37 +650,39 @@ def test_account_address_rejects_confusable_signing_algorithm_aliases(algorithm:
         )
 
 
-def test_mldsa_account_address_uses_extended_protocol_key_encoding() -> None:
+def test_mldsa_account_id_is_the_key_commitment() -> None:
     public_key = bytes([0xA5]) * 1_952
     assert AccountAddress.from_account(public_key=public_key) == AccountAddress.from_account(public_key=public_key, algorithm="ml-dsa")
+    expected = AccountIdBytes.single_key("ml-dsa", public_key).bytes
     for algorithm in ("mldsa", "ML-DSA-65", "ML_DSA_65", "ML_DSA-65"):
         address = AccountAddress.from_account(
             public_key=public_key,
             algorithm=algorithm,
         )
         canonical = address.canonical_bytes()
-        assert canonical[1:5] == b"\x02\x02\x07\xA0"
-        assert canonical[5:] == public_key
+        assert canonical == expected
+        assert len(canonical) == 50 and canonical[:2] == b"\x04\x02"
         assert AccountAddress.from_canonical_bytes(canonical).canonical_bytes() == canonical
         literal = address.to_i105(0)
         assert AccountAddress.from_i105(literal, 0).canonical_bytes() == canonical
 
 
-def test_mldsa87_account_address_roundtrip_and_suite_separation() -> None:
+def test_mldsa87_account_id_roundtrip_and_suite_separation() -> None:
     key = bytes([0xA5]) * 2_592
     address = AccountAddress.from_account(public_key=key, algorithm="ml-dsa-87")
     canonical = address.canonical_bytes()
-    assert canonical == bytes.fromhex("0202100A20") + key
+    assert canonical == AccountIdBytes.single_key("ml-dsa-87", key).bytes
+    assert canonical[:2] == b"\x04\x10"
     assert AccountAddress.from_i105(address.to_i105(0), 0).canonical_bytes() == canonical
     for bad_key in (bytes(2_592), key[:1_952]):
         with pytest.raises(AccountAddressError, match="2592-byte ML-DSA-87"):
             AccountAddress.from_account(public_key=bad_key, algorithm="ml-dsa-87")
 
 
-def test_aigis_account_address_roundtrip_and_rounded_key_bounds() -> None:
+def test_aigis_account_id_roundtrip_and_rounded_key_bounds() -> None:
     key = bytes([0xFF]) * 32 + bytes([236]) * 1280
     address = AccountAddress.from_account(public_key=key, algorithm="aigis-sig2-sm3")
-    canonical = bytes.fromhex("0202110520") + key
+    canonical = AccountIdBytes.single_key("aigis-sig2-sm3", key).bytes
     assert address.canonical_bytes() == canonical
     assert AccountAddress.from_i105(address.to_i105(0), 0).canonical_bytes() == canonical
     for invalid in (key[:-1], key[:32] + bytes(1280), key[:-1] + bytes([237])):
@@ -686,47 +690,34 @@ def test_aigis_account_address_roundtrip_and_rounded_key_bounds() -> None:
             AccountAddress.from_account(public_key=invalid, algorithm="aigis-sig2-sm3")
 
 
-def test_account_address_rejects_reserved_headers_and_class_mismatches() -> None:
-    compact_single = AccountAddress.from_account(
+def test_account_id_rejects_reserved_headers_and_class_mismatches() -> None:
+    single = AccountAddress.from_account(
         algorithm="ed25519", public_key=bytes.fromhex(
             "0b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d"
         )
     ).canonical_bytes()
+
+    def code(data: bytes) -> str:
+        with pytest.raises(AccountAddressError) as failure:
+            AccountAddress.from_canonical_bytes(data)
+        return failure.value.__cause__.code
+
     for version in range(1, 8):
-        reserved = bytes([(version << 5) | 0x02]) + compact_single[1:]
-        with pytest.raises(AccountAddressError, match="unsupported address header version"):
-            AccountAddress.from_canonical_bytes(reserved)
-    for norm_version in (0, 2, 3):
-        reserved = bytes([norm_version << 1]) + compact_single[1:]
-        with pytest.raises(AccountAddressError, match="unsupported normalization version"):
-            AccountAddress.from_canonical_bytes(reserved)
-
-    wrong_compact_class = b"\x0a" + compact_single[1:]
-    with pytest.raises(AccountAddressError, match="class does not match controller tag"):
-        AccountAddress.from_canonical_bytes(wrong_compact_class)
-
-    mldsa = AccountAddress.from_account(
-        public_key=bytes([0xA5]) * 1_952,
-        algorithm="ML-DSA-65",
-    ).canonical_bytes()
-    with pytest.raises(AccountAddressError, match="class does not match controller tag"):
-        AccountAddress.from_canonical_bytes(b"\x0a" + mldsa[1:])
-
-    wrong_class_i105 = "sora3uｵﾔDﾗﾎmXヱ5uxbｻAｸiRB1vﾚｾｿvSHﾅﾕgﾚｼUFPPﾜinｳﾆﾓRSJS4M"
-    with pytest.raises(AccountAddressError, match="unsupported account address format"):
-        AccountAddress.from_i105(wrong_class_i105, 753)
-
-    with pytest.raises(AccountAddressError, match="unsupported account address header"):
-        AccountAddress(
-            header=address_module.AddressHeader(
-                version=1,
-                class_=address_module.AddressClass.SINGLE_KEY,
-                norm_version=1,
-            ),
-            controller=AccountAddress.from_account(
-                algorithm="ed25519", public_key=CANONICAL_ED25519_PUBLIC_KEY
-            ).controller,
-        )
+        assert code(bytes([(version << 5) | 0x04]) + single[1:]) == "ERR_INVALID_HEADER_VERSION"
+    for norm_version in (0, 1, 3):
+        assert code(bytes([norm_version << 1]) + single[1:]) == "ERR_INVALID_NORM_VERSION"
+    assert code(b"\x1c" + single[1:]) == "ERR_UNKNOWN_ADDRESS_CLASS"
+    assert code(b"\x05" + single[1:]) == "ERR_UNEXPECTED_EXTENSION_FLAG"
+    # A single-key ID has a curve byte, a multisig or protocol ID has none.
+    assert code(b"\x0c" + single[1:]) == "ERR_INVALID_CURVE_BYTE"
+    assert code(b"\x14" + single[1:]) == "ERR_INVALID_CURVE_BYTE"
+    assert code(b"\x04\x00" + single[2:]) == "ERR_INVALID_CURVE_BYTE"
+    # The retired embedded-key layout is refused, not decoded.
+    assert code(bytes((0x02, 0x00, 0x01, 0x20)) + CANONICAL_ED25519_PUBLIC_KEY) == "ERR_INVALID_NORM_VERSION"
+    assert code(single + b"\x00") == "ERR_INVALID_LENGTH"
+    assert code(b"") == "ERR_INVALID_LENGTH"
+    with pytest.raises(AccountAddressError):
+        AccountAddress(b"\x04\x01" + bytes(47))
 
 
 @pytest.mark.parametrize(
@@ -746,13 +737,6 @@ def test_mldsa_account_address_rejects_non_protocol_key_material(
 ) -> None:
     with pytest.raises(AccountAddressError, match="1952-byte ML-DSA-65"):
         AccountAddress.from_account(public_key=public_key, algorithm="ML-DSA-65")
-
-
-def test_account_address_rejects_noncanonical_short_extended_controller() -> None:
-    public_key = CANONICAL_ED25519_PUBLIC_KEY
-    canonical = b"\x02\x02\x01\x00\x20" + public_key
-    with pytest.raises(AccountAddressError, match="compact controller tag"):
-        AccountAddress.from_canonical_bytes(canonical)
 
 
 def test_account_identity_constructors_expose_only_the_domainless_api() -> None:
@@ -776,9 +760,8 @@ def test_account_identity_constructors_expose_only_the_domainless_api() -> None:
         ed25519_public_key_account_id(public_key, "wonderland")  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         AccountAddress(  # type: ignore[call-arg]
-            header=address.header,
+            address.canonical_bytes(),
             domain=object(),
-            controller=address.controller,
         )
 
 
@@ -853,58 +836,33 @@ def test_generic_multisig_proposal_is_not_inherited_by_first_release_sdk() -> No
     assert not hasattr(client, "multisig_instruction_b64")
 
 
-_ORDER_KEY = bytes.fromhex("68f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c935b5f96")
-_ORDER_SHORT = bytes([7]) * 31
-_ORDER_SINGLE = bytes((0x02, 0x00, 0x01, 0x20)) + _ORDER_KEY
+_ORDER_ID = AccountIdBytes.single_key("ed25519", CANONICAL_ED25519_PUBLIC_KEY).bytes
 
 
 @pytest.mark.parametrize(
-    ("canonical", "python_message", "rust_message"),
+    ("canonical", "code"),
     [
-        (bytes((0x02, 0x00, 0x63)), "unknown curve id: 99", "unknown curve identifier: 99"),
-        (bytes((0x02, 0x00, 0x63, 0x20)) + _ORDER_KEY + b"\x00", "unknown curve id: 99",
-         "unknown curve identifier: 99"),
-        (bytes((0x02, 0x00, 0x01, 0x1F)) + _ORDER_SHORT + b"\x00", "invalid public key payload",
-         "invalid public key payload"),
-        (bytes((0x02, 0x38, 0x01, 0x20)) + _ORDER_KEY, "unknown controller payload tag: 56",
-         "unknown controller payload tag: 56"),
-        (_ORDER_SINGLE + b"\x00", "unexpected trailing bytes", "unexpected trailing bytes"),
-        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 1, 0, 0x1F)) + _ORDER_SHORT + bytes((0x01, 0x00)),
-         "invalid multisig account width", "invalid length for address payload"),
-        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 0, 0, 0x20)) + _ORDER_KEY
-         + bytes((0x01, 0, 1, 0, 0x1F)) + _ORDER_SHORT,
-         "member weight must be a positive u16", "member weight must be at least 1"),
-        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 1, 0x01, 0, 0, 0, 0x1F)) + _ORDER_SHORT,
-         "invalid public key payload", "invalid public key payload"),
-        (bytes((0x0A, 0x01, 0x01, 0, 1, 0, 0, 0)), "must contain 1..65535 complete members",
-         "requires at least one member"),
-        (bytes((0x38,)) + _ORDER_SINGLE[1:], "unknown address class: 3", "unknown address class: 3"),
-        (bytes((0x19,)) + _ORDER_SINGLE[1:], "extension flag", "extension flag"),
+        (b"\x1d" + _ORDER_ID[1:-1], "ERR_UNEXPECTED_EXTENSION_FLAG"),
+        (b"\x3c" + _ORDER_ID[1:-1], "ERR_UNKNOWN_ADDRESS_CLASS"),
+        (b"\x24" + _ORDER_ID[1:-1], "ERR_INVALID_HEADER_VERSION"),
+        (b"\x06" + _ORDER_ID[1:-1], "ERR_INVALID_NORM_VERSION"),
+        (b"\x04\x00" + _ORDER_ID[2:-1], "ERR_INVALID_LENGTH"),
+        (b"\x0c" + _ORDER_ID[1:], "ERR_INVALID_CURVE_BYTE"),
     ],
-    ids=[
-        "curve-before-length", "curve-before-trailing", "key-before-trailing", "unknown-tag",
-        "trailing", "member-walk-before-keys", "key-then-weight-per-member", "key-before-weight",
-        "policy-before-trailing", "header-class-first", "header-extension-flag-first",
-    ],
+    ids=["extension-before-class", "class-before-version", "version-before-norm",
+         "norm-before-length", "length-before-curve", "curve"],
 )
-def test_canonical_decoder_reports_the_fault_rust_reports_first(canonical, python_message, rust_message):
-    """Each input carries two faults; Python reports the one Rust's decoder reports first.
-
-    Rust's ``AccountAddress::from_canonical_bytes`` checks the header's extension flag,
-    class, version and normalization in that order, then (``decode::controller``)
-    checks a curve as it reads it, walks every multisig member before any key, checks
-    each member's key and then its weight, then the policy, and reports trailing bytes
-    last.
-    """
-    with pytest.raises(ValueError, match=rust_message):
-        address_module.require_account_codec_v1()._validate_account_address_v1(canonical)
-    with pytest.raises(AccountAddressError, match=python_message):
+def test_canonical_decoder_reports_the_first_fault_of_section_2_3(canonical, code):
+    """Each input carries two faults; the parser reports the first in section 2.3 order:
+    extension bit, class, version, normalization version, length, curve byte."""
+    with pytest.raises(AccountAddressError) as failure:
         AccountAddress.from_canonical_bytes(canonical)
+    assert failure.value.__cause__.code == code
 
 
 def test_controller_keys_are_admitted_alone_by_the_native_key_check(monkeypatch):
-    """PY-30 (spec 6.7): a controller or member key is admitted through Rust
-    ``CurveId::admit_public_key`` and never wrapped in an account address."""
+    """PY-30 (spec 6.7): a key or member key is admitted through Rust
+    ``CurveId::admit_public_key``, never wrapped in an account address."""
 
     calls = []
 
@@ -919,14 +877,16 @@ def test_controller_keys_are_admitted_alone_by_the_native_key_check(monkeypatch)
 
     monkeypatch.setattr(address_module, "require_account_codec_v1", lambda: Codec())
     key = bytes(range(1, 33))
-    payload = address_module.ControllerPayload.single_key(key, "ed25519")
-    assert payload.public_key == key
+    address = AccountAddress.from_account(public_key=key, algorithm="ed25519")
+    assert address.canonical_bytes() == AccountIdBytes.single_key("ed25519", key).bytes
     address_module.MultisigMember(address_module.CurveId.ED25519, key, 1)
     assert calls == [(1, key), (1, key)]
     assert all(type(curve) is int and type(public_key) is bytes for curve, public_key in calls)
     with pytest.raises(AccountAddressError, match="invalid account public key"):
-        address_module.ControllerPayload.single_key(bytes(32), "ed25519")
-    # The tag and length rules still run before the key check.
-    with pytest.raises(AccountAddressError, match="controller tag 2"):
-        address_module.ControllerPayload(0, address_module.CurveId.ED25519, bytes(range(1, 255)) * 2)
+        AccountAddress.from_account(public_key=bytes(32), algorithm="ed25519")
+    # The length and shape rules still run before the key check.
+    with pytest.raises(AccountAddressError, match="positive u16"):
+        AccountAddress.from_account(public_key=bytes(65536), algorithm="ed25519")
+    with pytest.raises(AccountAddressError, match="1952-byte ML-DSA-65"):
+        AccountAddress.from_account(public_key=bytes(32), algorithm="ml-dsa")
     assert len(calls) == 3

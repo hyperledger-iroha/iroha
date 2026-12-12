@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using Hyperledger.Iroha.Address;
-using Hyperledger.Iroha.Crypto;
+using Hyperledger.Iroha.Norito;
 using Hyperledger.Iroha.Numeric;
 
 namespace Hyperledger.Iroha.Torii;
@@ -15,41 +15,13 @@ internal static class ToriiSubmitValidation
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     /// <summary>
-    /// Decodes one canonical <c>AccountId</c> authority payload and returns its
-    /// canonical controller bytes.
+    /// Decodes one canonical <c>AccountId</c> authority payload: the 50 ID bytes of
+    /// <c>specs/account_id_commitment.md</c> section 2.3 as a compact byte string. An id
+    /// carries no key or policy, so the key and multisig policy checks belong to the authority
+    /// witness (<see cref="AccountIdCodec.FromWitness"/>).
     /// </summary>
-    internal static byte[] RequireCanonicalAuthority(ReadOnlySpan<byte> payload)
-    {
-        var cursor = new CompactTransactionCursor(payload);
-        var controllerTag = cursor.TakeUInt32("authority.controller");
-        byte[] canonicalController;
-        switch (controllerTag)
-        {
-            case 0:
-            {
-                var publicKey = DecodeByteVector(
-                    cursor.TakeField("authority.public_key"),
-                    "authority.public_key",
-                    ushort.MaxValue + 1);
-                RequireCanonicalCompactPublicKey(publicKey, ushort.MaxValue, "authority.public_key");
-                canonicalController = CanonicalSingleController(publicKey);
-                break;
-            }
-            case 1:
-                canonicalController = RequireCanonicalMultisigPolicy(
-                    cursor.TakeField("authority.multisig"));
-                break;
-            default:
-                throw new ArgumentException("Transaction authority uses an unknown controller tag.");
-        }
-
-        if (!cursor.IsFinished)
-        {
-            throw new ArgumentException("Transaction authority contains trailing bytes.");
-        }
-
-        return canonicalController;
-    }
+    internal static AccountAddress RequireCanonicalAuthority(ReadOnlySpan<byte> payload) =>
+        AccountIdCodec.Decode(payload, "Transaction authority", "payload", NoritoWireLayout.Compact);
 
     /// <summary>Requires an empty canonical transaction metadata map.</summary>
     internal static void RequireEmptyTransactionMetadata(ReadOnlySpan<byte> payload)
@@ -125,182 +97,6 @@ internal static class ToriiSubmitValidation
         {
             throw new ArgumentException("Transaction fee_payment contains trailing bytes.");
         }
-    }
-
-    private static byte[] RequireCanonicalMultisigPolicy(ReadOnlySpan<byte> payload)
-    {
-        var cursor = new CompactTransactionCursor(payload);
-        var versionField = new CompactTransactionCursor(
-            cursor.TakeField("authority.multisig.version"));
-        var version = versionField.TakeByte("authority.multisig.version.value");
-        var thresholdField = new CompactTransactionCursor(
-            cursor.TakeField("authority.multisig.threshold"));
-        var threshold = thresholdField.TakeUInt16("authority.multisig.threshold.value");
-        var members = new CompactTransactionCursor(
-            cursor.TakeField("authority.multisig.members"));
-        var memberCount = members.TakeUInt64("authority.multisig.members.count");
-        if (version != 1 || threshold == 0 || memberCount is 0 or > ushort.MaxValue)
-        {
-            throw new ArgumentException("Transaction multisig authority has invalid version, threshold, or member count.");
-        }
-        if (!versionField.IsFinished || !thresholdField.IsFinished)
-        {
-            throw new ArgumentException("Transaction multisig authority fields are not canonical.");
-        }
-
-        ulong totalWeight = 0;
-        byte[]? previousMemberSortKey = null;
-        var canonicalMembers = new List<(byte[] PublicKey, ushort Weight)>();
-        for (var index = 0UL; index < memberCount; index++)
-        {
-            var member = new CompactTransactionCursor(members.TakeField("authority.multisig.member"));
-            var publicKey = DecodeByteVector(
-                member.TakeField("authority.multisig.member.public_key"),
-                "authority.multisig.member.public_key",
-                ushort.MaxValue + 1);
-            RequireCanonicalCompactPublicKey(
-                publicKey,
-                ushort.MaxValue,
-                "authority.multisig.member.public_key");
-            var memberSortKey = CompactPublicKeySortKey(publicKey);
-            var weightField = new CompactTransactionCursor(
-                member.TakeField("authority.multisig.member.weight"));
-            var weight = weightField.TakeUInt16("authority.multisig.member.weight.value");
-            if (weight == 0
-                || !weightField.IsFinished
-                || !member.IsFinished
-                || previousMemberSortKey is not null
-                    && previousMemberSortKey.AsSpan().SequenceCompareTo(memberSortKey) >= 0)
-            {
-                throw new ArgumentException(
-                    "Transaction multisig members must be nonzero, unique, and canonically sorted.");
-            }
-
-            totalWeight = checked(totalWeight + weight);
-            previousMemberSortKey = memberSortKey;
-            canonicalMembers.Add((publicKey, weight));
-        }
-
-        if (!members.IsFinished || !cursor.IsFinished || totalWeight < threshold)
-        {
-            throw new ArgumentException("Transaction multisig authority is not canonical.");
-        }
-
-        using var canonical = new MemoryStream();
-        canonical.WriteByte(1);
-        canonical.WriteByte(version);
-        WriteBigEndian(canonical, threshold);
-        WriteBigEndian(canonical, checked((ushort)canonicalMembers.Count));
-        foreach (var member in canonicalMembers)
-        {
-            canonical.WriteByte(AccountIdCodec.CurveIdForPublicKeyWireTag(member.PublicKey[0]));
-            WriteBigEndian(canonical, member.Weight);
-            WriteBigEndian(canonical, checked((ushort)(member.PublicKey.Length - 1)));
-            canonical.Write(member.PublicKey.AsSpan(1));
-        }
-
-        return canonical.ToArray();
-    }
-
-    private static byte[] CanonicalSingleController(byte[] publicKey)
-    {
-        var keyLength = checked((ushort)(publicKey.Length - 1));
-        var extended = keyLength > byte.MaxValue;
-        var keyOffset = extended ? 4 : 3;
-        var result = new byte[keyOffset + keyLength];
-        result[0] = extended ? (byte)2 : (byte)0;
-        result[1] = AccountIdCodec.CurveIdForPublicKeyWireTag(publicKey[0]);
-        if (extended) BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(2), keyLength);
-        else result[2] = (byte)keyLength;
-        publicKey.AsSpan(1).CopyTo(result.AsSpan(keyOffset));
-        return result;
-    }
-
-    private static void WriteBigEndian(Stream output, ushort value)
-    {
-        Span<byte> encoded = stackalloc byte[sizeof(ushort)];
-        BinaryPrimitives.WriteUInt16BigEndian(encoded, value);
-        output.Write(encoded);
-    }
-
-    private static byte[] DecodeByteVector(
-        ReadOnlySpan<byte> payload,
-        string field,
-        int maximumBytes)
-    {
-        var cursor = new CompactTransactionCursor(payload);
-        var result = DecodeByteVector(ref cursor, field, maximumBytes);
-        if (!cursor.IsFinished)
-        {
-            throw new ArgumentException($"{field} contains trailing bytes.");
-        }
-
-        return result;
-    }
-
-    private static byte[] DecodeByteVector(
-        ref CompactTransactionCursor cursor,
-        string field,
-        int maximumBytes)
-    {
-        var count = cursor.TakeUInt64(field);
-        if (count == 0 || count > (ulong)maximumBytes)
-        {
-            throw new ArgumentException($"{field} length is invalid.");
-        }
-
-        var result = new byte[checked((int)count)];
-        for (var index = 0; index < result.Length; index++)
-        {
-            if (cursor.TakeCompactLength(field) != 1)
-            {
-                throw new ArgumentException($"{field} byte element is not canonically framed.");
-            }
-
-            result[index] = cursor.TakeByte(field);
-        }
-
-        return result;
-    }
-
-    private static void RequireCanonicalCompactPublicKey(
-        byte[] payload,
-        int maximumKeyBytes,
-        string field)
-    {
-        if (payload.Length is < 2
-            || payload.Length - 1 > maximumKeyBytes
-            || payload[0] > 12
-            || payload[0] == 0 && payload.Length != 1 + Ed25519Signer.PublicKeyLength)
-        {
-            throw new ArgumentException($"{field} is not a closed compact public key.");
-        }
-    }
-
-    private static byte[] CompactPublicKeySortKey(byte[] payload)
-    {
-        var algorithm = payload[0] switch
-        {
-            0 => "ed25519",
-            1 => "secp256k1",
-            2 => "bls_normal",
-            3 => "bls_small",
-            4 => "ml-dsa",
-            5 => "gost3410-2012-256-paramset-a",
-            6 => "gost3410-2012-256-paramset-b",
-            7 => "gost3410-2012-256-paramset-c",
-            8 => "gost3410-2012-512-paramset-a",
-            9 => "gost3410-2012-512-paramset-b",
-            10 => "sm2",
-            11 => "ml-dsa-87",
-            12 => "aigis-sig2-sm3",
-            _ => throw new ArgumentException("Transaction public key algorithm is unknown."),
-        };
-        var prefix = StrictUtf8.GetBytes(algorithm);
-        var result = new byte[prefix.Length + payload.Length];
-        prefix.CopyTo(result, 0);
-        payload.AsSpan(1).CopyTo(result.AsSpan(prefix.Length + 1));
-        return result;
     }
 
     private static ulong DecodeFramedUInt64(ref CompactTransactionCursor cursor, string field)

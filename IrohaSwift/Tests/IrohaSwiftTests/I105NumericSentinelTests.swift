@@ -9,10 +9,13 @@ import XCTest
 /// the literal.
 final class I105NumericSentinelTests: XCTestCase {
     private static let discriminants: [UInt16] = [5, 42, 421, 4242]
-    /// Embedded-controller secp256k1 header: single key, tag 0, curve 0x04, key length 33.
-    private static let secp256k1Prefix = Data([0x02, 0x00, 0x04, 0x21])
+    /// Single-key secp256k1 AccountId: header `0x04`, curve byte `0x04`.
+    private static let secp256k1Prefix = Data([0x04, 0x04])
     /// Under `n4` this literal's payload decodes to `0x00` followed by the account below with a
     /// matching checksum; the header byte `0x00` does not parse, so Rust reads chain 41.
+    /// TODO(account-id cutover): both constants spell the retired embedded-controller ID
+    /// (`secp256k1Prefix` + key); recraft them for a 50-byte ID with the flip-plan G regeneration.
+    /// `testLiteralWithTwoChecksumReadingsIsReadUnderTheOneThatParses` fails until then.
     private static let twoReadingLiteral = "n412QHHｴﾐeUVGﾎQBXﾃ8cｼiﾉﾏｳｸﾊabvｷﾈJﾀ2ﾀxﾙﾆVNDﾂ6ｹtM28FD3Q"
     private static let twoReadingKeyHex = "02c540b8a4eeaa3c32a3240bf42617e5befbf2be970929823b65b72864062fde88"
 
@@ -23,7 +26,7 @@ final class I105NumericSentinelTests: XCTestCase {
         )
         let address = try AccountAddress.fromAccount(publicKey: try vectorPublicKey("V2"), algorithm: "secp256k1")
         let canonical = try address.canonicalBytes()
-        XCTAssertEqual(canonical.prefix(4), Self.secp256k1Prefix)
+        XCTAssertEqual(canonical.prefix(2), Self.secp256k1Prefix)
         for discriminant in Self.discriminants {
             let literal = try address.toI105(networkPrefix: discriminant)
             let sentinel = "n\(discriminant)"

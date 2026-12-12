@@ -53,6 +53,10 @@ fn fee_quote_admission_request(
     .expect("unsigned fee quote payload");
     let body = norito::json::to_vec(&FeeQuoteRequest {
         payload: payload.clone(),
+        authority_witness: iroha_data_model::account::AuthorityWitness::try_from_key(
+            key.public_key(),
+        )
+        .expect("signer witness"),
     })
     .expect("fee quote JSON");
     let headers = crate::tests_runtime_handlers::signed_network_app_headers(
@@ -454,6 +458,10 @@ async fn fee_quote_admission_grows_an_insufficient_owner_before_consuming_multis
             .collect(),
     )
     .unwrap();
+    let authority_witness = iroha_data_model::account::AuthorityWitness::try_from_controller(
+        &iroha_data_model::account::AccountController::Multisig(policy.clone()),
+    )
+    .unwrap();
     let account = AccountId::new_multisig(policy.clone());
     let app = mk_app_state_for_tests_with_world(world_with_account(&account));
     let payload = TransactionBuilder::new(
@@ -467,7 +475,11 @@ async fn fee_quote_admission_grows_an_insufficient_owner_before_consuming_multis
     )])
     .into_payload()
     .unwrap();
-    let body = norito::json::to_vec(&FeeQuoteRequest { payload }).unwrap();
+    let body = norito::json::to_vec(&FeeQuoteRequest {
+        payload,
+        authority_witness,
+    })
+    .unwrap();
     let method = Method::POST;
     let uri: axum::http::Uri = "/v1/fees/quote".parse().unwrap();
     let mut witness = CanonicalRequestWitnessV1 {

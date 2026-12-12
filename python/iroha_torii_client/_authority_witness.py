@@ -21,7 +21,7 @@ little-endian ``u16``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence, Tuple, Union
+from typing import Any, Dict, Mapping, Sequence, Tuple, Union
 
 from .account_id_commitment import (
     AccountIdCommitmentInputError,
@@ -35,6 +35,7 @@ from ._account_id import (
     account_curve_for_wire_tag,
     account_curve_wire_tag,
 )
+from ._public_key_multihash import _PUBLIC_KEY_SHAPES, decode_canonical_public_key_multihash
 
 # Largest structurally valid public-key payload (Rust ``MAX_PUBLIC_KEY_PAYLOAD_BYTES``).
 MAX_WITNESS_PUBLIC_KEY_BYTES = 2 + 0xFFFF // 8 + 65
@@ -394,3 +395,110 @@ def multisig_authority_witness(
     """A multisig witness, members in the order given."""
 
     return MultisigAuthorityWitness(version, threshold, tuple(members))
+
+
+# ``PublicKey`` multihash code of each ``Algorithm`` wire tag.
+_MULTICODEC_BY_WIRE_TAG = {
+    wire_tag: code for code, (wire_tag, _length) in _PUBLIC_KEY_SHAPES.items()
+}
+
+
+def _multihash_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _public_key_text(algorithm: str, public_key: bytes) -> str:
+    """A key in the canonical ``PublicKey`` multihash spelling: lowercase header, uppercase payload."""
+
+    code = _MULTICODEC_BY_WIRE_TAG[_wire_tag_of(algorithm, "algorithm")]
+    header = _multihash_varint(code) + _multihash_varint(len(public_key))
+    return header.hex() + public_key.hex().upper()
+
+
+def authority_witness_json(witness: AuthorityWitness) -> Dict[str, Any]:
+    """The JSON form of a witness that passes step W3 (section 11 item 10).
+
+    It is the ``AccountController`` JSON: ``{"kind": "Single", "payload": "<key>"}`` or
+    ``{"kind": "Multisig", "payload": {"version", "threshold", "members": [{"public_key",
+    "weight"}]}}``, members in the witness's order and each key in the canonical
+    ``PublicKey`` multihash spelling. A fee quote request names the witness this way.
+    """
+
+    check_authority_witness_structure(witness)
+    if isinstance(witness, SingleAuthorityWitness):
+        return {"kind": "Single", "payload": _public_key_text(witness.algorithm, witness.public_key)}
+    return {
+        "kind": "Multisig",
+        "payload": {
+            "version": witness.version,
+            "threshold": witness.threshold,
+            "members": [
+                {"public_key": _public_key_text(member.algorithm, member.public_key), "weight": member.weight}
+                for member in witness.members
+            ],
+        },
+    }
+
+
+def _closed_json_object(value: object, keys: Tuple[str, ...], context: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or set(value) != set(keys) or len(value) != len(keys):
+        raise TypeError(f"{context} must be an object with exactly {', '.join(keys)}")
+    return value
+
+
+def _parse_public_key_text(value: object, context: str) -> Tuple[str, bytes]:
+    _literal, (wire_tag, public_key) = decode_canonical_public_key_multihash(value, context)
+    algorithm = _algorithm_of_wire_tag(wire_tag)
+    if algorithm is None:
+        raise TypeError(f"{context} has an unsupported public-key algorithm")
+    return algorithm, public_key
+
+
+def normalize_authority_witness_json(
+    value: object, context: str = "authority witness"
+) -> Dict[str, Any]:
+    """Read a witness from its JSON form, or take a witness value, and require step W3.
+
+    A request never names a witness admission would refuse. Returns the canonical JSON
+    form; raises ``TypeError`` or :class:`AuthorityWitnessError` naming ``context``.
+    """
+
+    try:
+        if isinstance(value, (SingleAuthorityWitness, MultisigAuthorityWitness)):
+            return authority_witness_json(value)
+        record = _closed_json_object(value, ("kind", "payload"), context)
+        if record["kind"] == "Single":
+            witness: AuthorityWitness = SingleAuthorityWitness(
+                *_parse_public_key_text(record["payload"], f"{context}.payload")
+            )
+        elif record["kind"] == "Multisig":
+            policy = _closed_json_object(
+                record["payload"], ("version", "threshold", "members"), f"{context}.payload"
+            )
+            members = policy["members"]
+            if not isinstance(members, list):
+                raise TypeError(f"{context}.payload.members must be an array")
+            parsed = []
+            for index, entry in enumerate(members):
+                label = f"{context}.payload.members[{index}]"
+                member = _closed_json_object(entry, ("public_key", "weight"), label)
+                algorithm, public_key = _parse_public_key_text(member["public_key"], f"{label}.public_key")
+                parsed.append(AuthorityWitnessMember(algorithm, public_key, member["weight"]))
+            witness = MultisigAuthorityWitness(policy["version"], policy["threshold"], tuple(parsed))
+        else:
+            raise TypeError(f"{context}.kind must be Single or Multisig")
+        return authority_witness_json(witness)
+    except AuthorityWitnessError as error:
+        raise AuthorityWitnessError(error.code, f"{context}: {error}") from error
+    except TypeError as error:
+        if str(error).startswith(context):
+            raise
+        raise TypeError(f"{context}: {error}") from error

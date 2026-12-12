@@ -23,21 +23,15 @@
 //! an [`AuthorityWitnessRef::Single`] view, and the caller decodes it with
 //! [`AuthorityWitnessRef::single_public_key`] after its own algorithm checks.
 //!
-//! TODO(account-id cutover): the signed query and the sealed commitment carry
-//! their key (series step 2) and their accessors check it with
-//! `bind_signer_witness`. The other objects carry no key or policy yet: their
-//! accessors read the controller the ID embeds, and only the class can fail.
-//! Each gains its section 6.2 field, checked with `bind_signer_key`,
-//! `bind_signer_witness` or `bind_signer_policy`. Until the flip the three
-//! compare a carried value with the embedded controller; from the flip they
-//! compare the commitment of the carried value with the ID bytes, and a
-//! protocol ID is refused by its class.
+//! The three compare the commitment of the carried value with the ID bytes,
+//! and refuse a protocol ID by its class.
 
 use iroha_crypto::PublicKey;
 use thiserror::Error;
 
 use super::{
-    AccountController, AccountId, AuthorityWitnessRef, MultisigPolicy, commitment::AccountClass,
+    AccountId, AuthorityWitnessPolicyRef, AuthorityWitnessRef, MultisigPolicy,
+    commitment::AccountClass,
 };
 
 /// Why a carried key is not the key of the single-key account an object names
@@ -76,21 +70,31 @@ pub enum SignerPolicyError {
 
 impl AccountId {
     /// `key`, if this is a single-key ID and `AccountId::new(key)` is this ID
-    /// (section 6.2).
+    /// (section 6.2): the commitment of `key` is the ID bytes.
     ///
     /// A verifier that already holds a signer's key checks it with this before
     /// it verifies the signature.
     ///
-    /// TODO(account-id cutover): compares the commitment of `key` with the ID
-    /// bytes, and refuses a protocol ID by its class. Until then the embedded
-    /// key is compared.
-    ///
     /// # Errors
     ///
     /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol ID, and
-    /// [`SignerKeyError::KeyMismatch`] for any other key.
+    /// [`SignerKeyError::KeyMismatch`] for any other key, including a key
+    /// that cannot expose its parts.
     pub fn bind_signer_key<'k>(&self, key: &'k PublicKey) -> Result<&'k PublicKey, SignerKeyError> {
-        if self.embedded_signer_key()? == key {
+        let class = self.class();
+        if class != AccountClass::SingleKey {
+            return Err(SignerKeyError::NotSingleKey(class));
+        }
+        // Borrow the key's parts: binding a key allocates nothing, as the
+        // Musubi and other borrowed verifiers require.
+        let bound = key.borrowed_parts().is_ok_and(|(algorithm, key_bytes)| {
+            AuthorityWitnessRef::Single {
+                algorithm,
+                key: key_bytes,
+            }
+            .binds(self)
+        });
+        if bound {
             Ok(key)
         } else {
             Err(SignerKeyError::KeyMismatch)
@@ -99,15 +103,10 @@ impl AccountId {
 
     /// `witness`, a key carried as algorithm-tagged bytes, if this is a
     /// single-key ID and the key binds it, checked in the order of sections
-    /// 5.5 and 5.6: the class, the key's structure, then the binding. No key is
-    /// decoded: the caller decodes the returned view with
-    /// [`AuthorityWitnessRef::single_public_key`] after its own algorithm
-    /// checks.
-    ///
-    /// TODO(account-id cutover): the binding compares the commitment of the
-    /// bytes with the ID bytes ([`AuthorityWitnessRef::binds`]), and a protocol
-    /// ID is refused by its class. Until then the bytes are compared with the
-    /// embedded key's.
+    /// 5.5 and 5.6: the class, the key's structure, then the binding
+    /// ([`AuthorityWitnessRef::binds`]). No key is decoded: the caller decodes
+    /// the returned view with [`AuthorityWitnessRef::single_public_key`] after
+    /// its own algorithm checks.
     ///
     /// # Errors
     ///
@@ -142,10 +141,6 @@ impl AccountId {
     /// For a single-key ID the caller then binds each approval key with
     /// [`Self::bind_signer_key`].
     ///
-    /// TODO(account-id cutover): compares the commitment of the policy with
-    /// the ID bytes, and refuses a protocol ID by its class. Until then the
-    /// embedded policy is compared.
-    ///
     /// # Errors
     ///
     /// [`SignerPolicyError::ProtocolAccount`] for a protocol ID,
@@ -156,39 +151,22 @@ impl AccountId {
         &self,
         policy: Option<&'p MultisigPolicy>,
     ) -> Result<Option<&'p MultisigPolicy>, SignerPolicyError> {
-        match (self.embedded_signer_policy()?, policy) {
-            (None, None) => Ok(None),
-            (Some(embedded), Some(policy)) if embedded == policy => Ok(Some(policy)),
-            (Some(_), Some(_)) => Err(SignerPolicyError::PolicyMismatch),
-            (None, Some(_)) | (Some(_), None) => {
-                Err(SignerPolicyError::PolicyPresence(self.class()))
+        match (self.class(), policy) {
+            (AccountClass::Protocol, _) => Err(SignerPolicyError::ProtocolAccount),
+            (AccountClass::SingleKey, None) => Ok(None),
+            (AccountClass::Multisig, Some(policy)) => {
+                // A borrowed view of the policy: binding allocates nothing.
+                let bound = AuthorityWitnessPolicyRef::try_from_policy(policy)
+                    .is_ok_and(|view| AuthorityWitnessRef::Multisig(view).binds(self));
+                if bound {
+                    Ok(Some(policy))
+                } else {
+                    Err(SignerPolicyError::PolicyMismatch)
+                }
             }
-        }
-    }
-
-    /// The key embedded in a single-key ID, as the section 6.2 accessors read
-    /// it until the cutover.
-    ///
-    /// TODO(account-id cutover): deleted with the embedded controller; each
-    /// accessor then checks its carried key with [`Self::bind_signer_key`].
-    pub(crate) fn embedded_signer_key(&self) -> Result<&PublicKey, SignerKeyError> {
-        self.try_signatory()
-            .ok_or_else(|| SignerKeyError::NotSingleKey(self.class()))
-    }
-
-    /// The policy embedded in a multisig ID, and `None` for a single-key ID,
-    /// as the section 6.2 accessors read it until the cutover.
-    ///
-    /// TODO(account-id cutover): deleted with the embedded controller; each
-    /// accessor then checks its carried policy with
-    /// [`Self::bind_signer_policy`]. Until then no ID is of the protocol
-    /// class, so this never fails.
-    pub(crate) fn embedded_signer_policy(
-        &self,
-    ) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
-        match self.controller() {
-            AccountController::Single(_) => Ok(None),
-            AccountController::Multisig(policy) => Ok(Some(policy)),
+            (class @ (AccountClass::SingleKey | AccountClass::Multisig), _) => {
+                Err(SignerPolicyError::PolicyPresence(class))
+            }
         }
     }
 }
@@ -196,7 +174,7 @@ impl AccountId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::MultisigMember;
+    use crate::account::{AccountController, MultisigMember, protocol_domains};
     use iroha_crypto::{Algorithm, KeyPair};
 
     fn key(seed: u8) -> PublicKey {
@@ -294,21 +272,55 @@ mod tests {
     }
 
     #[test]
-    fn embedded_values_are_the_controller_of_the_id() {
-        let single = AccountId::new(key(4));
-        assert_eq!(single.embedded_signer_key(), Ok(&key(4)));
-        assert_eq!(single.embedded_signer_policy(), Ok(None));
+    fn a_protocol_id_binds_no_key_and_no_policy() {
+        let protocol = AccountId::protocol(protocol_domains::BOND_VAULT, &[b"vault"]);
+        assert_eq!(
+            protocol.bind_signer_key(&key(1)),
+            Err(SignerKeyError::NotSingleKey(AccountClass::Protocol))
+        );
+        let own = key(1).to_bytes().1.to_vec();
+        assert_eq!(
+            protocol.bind_signer_witness(AuthorityWitnessRef::Single {
+                algorithm: Algorithm::Ed25519,
+                key: &own,
+            }),
+            Err(SignerKeyError::NotSingleKey(AccountClass::Protocol))
+        );
+        let any_policy = policy(&[1, 2], 1);
+        for carried in [None, Some(&any_policy)] {
+            assert_eq!(
+                protocol.bind_signer_policy(carried),
+                Err(SignerPolicyError::ProtocolAccount)
+            );
+        }
+    }
 
-        let multisig_policy = policy(&[4, 5], 1);
-        let multisig = AccountId::new_multisig(multisig_policy.clone());
+    /// A forged binding input: a key or policy that is not the account's own
+    /// but agrees with it on everything an ID shows (class and curve byte).
+    #[test]
+    fn a_forged_key_or_policy_of_the_same_class_and_curve_is_refused() {
+        let account = AccountId::new(key(10));
+        let forged = key(11);
         assert_eq!(
-            multisig.embedded_signer_key(),
-            Err(SignerKeyError::NotSingleKey(AccountClass::Multisig))
+            AccountId::new(forged.clone()).curve_id(),
+            account.curve_id()
         );
         assert_eq!(
-            multisig.embedded_signer_policy(),
-            Ok(Some(&multisig_policy))
+            account.bind_signer_key(&forged),
+            Err(SignerKeyError::KeyMismatch)
         );
+        assert_eq!(account.bind_signer_key(&key(10)), Ok(&key(10)));
+
+        let own = policy(&[10, 11, 12], 2);
+        let multisig = AccountId::new_multisig(own.clone());
+        // Same members, another threshold; same threshold, another member.
+        for forged in [policy(&[10, 11, 12], 1), policy(&[10, 11, 13], 2)] {
+            assert_eq!(
+                multisig.bind_signer_policy(Some(&forged)),
+                Err(SignerPolicyError::PolicyMismatch)
+            );
+        }
+        assert_eq!(multisig.bind_signer_policy(Some(&own)), Ok(Some(&own)));
     }
 
     #[test]

@@ -194,8 +194,13 @@ pub(super) fn quote_and_sign(
         .network_id()
         .ok_or_else(|| "publication fee quote requires exact network".to_owned())?;
     let url = endpoint(base, "v1/fees/quote")?;
+    let public_key = iroha_crypto::PublicKey::from_private_key(private_key)
+        .map_err(|_| "publication fee quote key is malformed".to_owned())?;
+    let authority_witness = iroha_data_model::account::AuthorityWitness::try_from_key(&public_key)
+        .map_err(|_| "publication fee quote key is malformed".to_owned())?;
     let bytes = norito::json::to_vec(&iroha_torii_shared::FeeQuoteRequest {
         payload: payload.clone(),
+        authority_witness,
     })
     .map_err(|_| "publication fee quote encoding failed".to_owned())?;
     let timestamp = reputation_request_timestamp_ms_at(SystemTime::now())?;

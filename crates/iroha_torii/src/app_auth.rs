@@ -2768,7 +2768,7 @@ mod tests {
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_data_model::{
         Registrable,
-        account::{Account, AccountAddress, MultisigMember, MultisigPolicy},
+        account::{Account, AccountAddress, AccountController, MultisigMember, MultisigPolicy},
         block::BlockHeader,
         domain::Domain,
         isi::Register,
@@ -2844,16 +2844,23 @@ mod tests {
             network_id,
         ))
     }
-    fn fee_quote_body(authority: &AccountId, account_to_register: &AccountId) -> Vec<u8> {
+    fn fee_quote_body(controller: AccountController, account_to_register: &AccountId) -> Vec<u8> {
         let payload = TransactionBuilder::new(
             test_network_id(0x30),
-            authority.clone(),
+            controller.account_id().expect("fixture authority"),
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([Register::account(Account::new(account_to_register.clone()))])
         .into_payload()
         .expect("build self-registering fee quote payload");
-        norito::json::to_vec(&FeeQuoteRequest { payload }).expect("encode fee quote request")
+        let authority_witness =
+            iroha_data_model::account::AuthorityWitness::try_from_controller(&controller)
+                .expect("fixture witness");
+        norito::json::to_vec(&FeeQuoteRequest {
+            payload,
+            authority_witness,
+        })
+        .expect("encode fee quote request")
     }
     fn signed_headers_for_test(
         network_id: &NetworkId,
@@ -3881,7 +3888,10 @@ mod tests {
         let state = minimal_state_without_accounts();
         let method = Method::POST;
         let uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
-        let body = fee_quote_body(&authority, &authority);
+        let body = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
         let headers = signed_headers_for_test(
             state.network_id_ref(),
             &authority,
@@ -3932,7 +3942,10 @@ mod tests {
         let state = minimal_state_without_accounts();
         let method = Method::POST;
         let quote_uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
-        let registers_other = fee_quote_body(&authority, &other);
+        let registers_other = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &other,
+        );
         let headers = signed_headers_for_test(
             state.network_id_ref(),
             &authority,
@@ -3952,7 +3965,10 @@ mod tests {
         )
         .expect_err("registration of another account must not qualify");
         assert_missing_account_rejection(error);
-        let mismatched_authority = fee_quote_body(&other, &other);
+        let mismatched_authority = fee_quote_body(
+            AccountController::single(other_key_pair.public_key().clone()),
+            &other,
+        );
         let headers = signed_headers_for_test(
             state.network_id_ref(),
             &authority,
@@ -3977,8 +3993,9 @@ mod tests {
             vec![MultisigMember::new(key_pair.public_key().clone(), 1).expect("multisig member")],
         )
         .expect("multisig policy");
-        let multisig_authority = AccountId::new_multisig(multisig_policy);
-        let multisig_body = fee_quote_body(&multisig_authority, &multisig_authority);
+        let controller = AccountController::multisig(multisig_policy);
+        let multisig_authority = controller.account_id().expect("fixture authority");
+        let multisig_body = fee_quote_body(controller, &multisig_authority);
         let headers = signed_headers_for_test(
             state.network_id_ref(),
             &multisig_authority,
@@ -3998,7 +4015,10 @@ mod tests {
         )
         .expect_err("absent multisig authority must require a materialised WSV policy");
         assert_missing_account_rejection(error);
-        let correct_body = fee_quote_body(&authority, &authority);
+        let correct_body = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
         let canonical_i105 = authority.canonical_i105().expect("canonical I105 fixture");
         let mut non_header_wire = signed_headers_for_test(
             state.network_id_ref(),
@@ -4134,7 +4154,10 @@ mod tests {
         let state = minimal_state_with_account(&authority);
         let method = Method::POST;
         let uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
-        let body = fee_quote_body(&authority, &authority);
+        let body = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
         let mut headers = signed_headers_for_test(
             state.network_id_ref(),
             &authority,
@@ -6299,8 +6322,7 @@ mod tests {
             policy,
         };
         sign_witness(&mut at_bound, &[&signer]);
-        // The account literal of an ID that embeds such a policy exceeds the
-        // account header bound, so these requests name it only in the witness.
+        // These requests name the subject only in the witness.
         let headers_for = |encoded: String| {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -6361,98 +6383,53 @@ mod tests {
         ));
         assert_eq!(message, "invalid X-Iroha-Witness payload");
     }
-    /// Before the flip the subject ID embeds the policy, so a witness frame
-    /// carries the policy twice. An embedded-policy account of 50 ML-DSA-87
-    /// members, every one signing, fits the policy bound but frames to more
-    /// than the decoded cap, and Torii refuses the header at the cap, before
-    /// decoding or binding (the pre-flip finding of open item 45, ruled
-    /// transitional).
-    ///
-    /// TODO(account-id flip): this expectation ends at the flip, which removes
-    /// the embedded policy; the same witness then fits (P4, 723,934 bytes, in
-    /// `iroha_torii_shared` `witness_size_arithmetic_is_pinned`). The flip
-    /// deletes this test.
+    /// Fill both the policy byte limit and every signature slot. The mixed
+    /// policy uses the certified member increments in section 7.1.
+    #[cfg(feature = "gost")]
     #[test]
-    fn step6_witness_of_a_maximal_embedded_policy_is_refused_at_the_decoded_cap() {
-        let _guard = test_guard(CanonicalRequestAuthConfig::default());
-        let signers: Vec<KeyPair> = (0_u8..50)
-            .map(|index| {
-                let mut seed = vec![0x87; 32];
-                seed[0] = index;
-                KeyPair::from_seed(seed, Algorithm::MlDsa87)
-            })
-            .collect();
+    fn witness_at_both_policy_and_signature_bounds_fits_the_decoded_cap() {
+        let mut signers = Vec::new();
+        for (algorithm, count) in [
+            (Algorithm::MlDsa87, 50_u8),
+            (Algorithm::Ed25519, 8),
+            (Algorithm::Secp256k1, 1),
+            (Algorithm::Gost3410_2012_512ParamSetA, 5),
+        ] {
+            for seed in 1..=count {
+                signers.push(KeyPair::from_seed(vec![seed; 32], algorithm));
+            }
+        }
+        assert_eq!(signers.len(), CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1);
         let policy = MultisigPolicy::new(
-            50,
+            u16::try_from(signers.len()).expect("threshold"),
             signers
                 .iter()
                 .map(|pair| MultisigMember::new(pair.public_key().clone(), 1).expect("member"))
                 .collect(),
         )
-        .expect("policy");
-        assert!(
-            policy.canonical_encoded_len()
-                <= iroha_data_model::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1,
-            "the policy itself fits the bound"
+        .expect("policy at the bound");
+        assert_eq!(
+            policy.canonical_encoded_len(),
+            iroha_data_model::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1
         );
-        let account = AccountId::new_multisig(policy.clone());
-        let state = minimal_state_with_account(&account);
-        let method = Method::POST;
-        let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
-        let body = b"{}";
         let mut witness = CanonicalRequestWitnessV1 {
             schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
-            subject_account: account,
-            timestamp_ms: crate::utils::unix_now_ms(),
-            nonce: "embedded-policy-witness".to_owned(),
-            canonical_request_hash: canonical_network_request_hash(
-                state.network_id_ref(),
-                &method,
-                &uri,
-                body,
-            )
-            .expect("canonical request"),
+            subject_account: AccountId::new_multisig(policy.clone()),
+            timestamp_ms: 1_765_432_100_000,
+            nonce: "n".repeat(256),
+            canonical_request_hash: Hash::new(b"policy and signature limits"),
             signatures: Vec::new(),
             policy,
         };
         sign_witness(&mut witness, &signers.iter().collect::<Vec<_>>());
-        assert_eq!(witness.signatures.len(), 50);
-        assert!(
-            norito::to_bytes(&witness).expect("encode witness").len()
-                > CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1
-        );
-        // The embedded policy is what passes the cap: the same frame with a
-        // single-key subject fits.
-        let mut small_subject = witness.clone();
-        small_subject.subject_account = AccountId::new(signers[0].public_key().clone());
-        assert!(
-            norito::to_bytes(&small_subject)
-                .expect("encode witness")
-                .len()
-                <= CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1
-        );
-        assert!(
-            witness_header_value(&witness).is_err(),
-            "the witness encoder refuses the frame too"
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_WITNESS,
-            axum::http::HeaderValue::from_str(&unchecked_witness_header_fixture(&witness))
-                .expect("witness header"),
-        );
-        let message = refused(verify_canonical_request(
-            &state,
-            &headers,
-            &method,
-            &uri,
-            body,
-            None,
-            &standalone_auth_context(),
-        ));
+        assert_eq!(witness.signatures.len(), signers.len());
+        let encoded = witness_header_value(&witness).expect("bounded header");
+        let frame = BASE64_STANDARD.decode(encoded).expect("witness base64");
+        assert!(frame.len() <= CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1);
+        assert_eq!(frame.len(), 728_654);
         assert_eq!(
-            message,
-            "X-Iroha-Witness exceeds the V1 limit of 786432 decoded bytes"
+            norito::decode_from_bytes::<CanonicalRequestWitnessV1>(&frame).expect("decode witness"),
+            witness
         );
     }
     /// Install `signing_key` as `account`'s off-chain signing key in committed state.
@@ -7218,7 +7195,10 @@ mod tests {
         let state = minimal_state_without_accounts();
         let method = Method::POST;
         let uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
-        let body = fee_quote_body(&authority, &authority);
+        let body = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
         let verify = |headers: &HeaderMap| {
             verify_fee_quote_canonical_request(
                 &state,

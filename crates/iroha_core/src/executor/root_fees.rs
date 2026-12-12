@@ -576,6 +576,8 @@ mod tests {
             &Pipeline::default(),
             &crate::gas::DEFAULT_ZK_GAS,
             transaction.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(ALICE_KEYPAIR.public_key())
+                .expect("signer witness"),
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture time"),
@@ -1052,8 +1054,8 @@ mod tests {
     }
 
     /// The Nexus fee receipt accepts only the transaction's `fee_metered_bytes` as its byte
-    /// input (`specs/account_id_commitment.md` section 5.8): one byte more is refused before
-    /// any debit, even under a zero per-byte rate that leaves the fee unchanged.
+    /// input (`specs/account_id_commitment.md` section 5.8). Omitting the witness or adding
+    /// one byte is refused before any debit, even under a zero per-byte rate.
     #[test]
     fn nexus_fee_receipt_requires_the_fee_metered_bytes() {
         let (state, ds, asset) = fixture(true, true);
@@ -1075,10 +1077,9 @@ mod tests {
         )])
         .sign(ALICE_KEYPAIR.private_key());
         let metered = iroha_data_model::transaction::fee_metered_bytes(&transaction).unwrap();
-        assert_eq!(
-            metered,
-            norito::canonical_frame_len(transaction.payload()).unwrap()
-        );
+        let payload_bytes = norito::canonical_frame_len(transaction.payload()).unwrap();
+        let witness_bytes = transaction.carried_authority_witness().encode().len();
+        assert_eq!(metered, payload_bytes + witness_bytes);
         let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1000, 0));
         let mut tx = block.transaction();
         tx.current_dataspace_id = Some(ds);
@@ -1093,19 +1094,21 @@ mod tests {
             ALICE_ID.clone(),
             AssetBalanceScope::Dataspace(ds),
         );
-        let error =
-            Executor::charge_nexus_fees(&mut tx, &ALICE_ID, &transaction, None, metered + 1, 1, 1)
-                .unwrap_err();
-        assert_eq!(
-            error,
-            ValidationFail::InternalError(
-                "actual Nexus receipt has invalid amount, metering or bound".to_owned()
-            )
-        );
-        assert_eq!(
-            tx.world.assets().get(&scoped).unwrap().as_ref(),
-            &Quantity::from(1000_u32)
-        );
+        for invalid in [payload_bytes, metered + 1] {
+            let error =
+                Executor::charge_nexus_fees(&mut tx, &ALICE_ID, &transaction, None, invalid, 1, 1)
+                    .unwrap_err();
+            assert_eq!(
+                error,
+                ValidationFail::InternalError(
+                    "actual Nexus receipt has invalid amount, metering or bound".to_owned()
+                )
+            );
+            assert_eq!(
+                tx.world.assets().get(&scoped).unwrap().as_ref(),
+                &Quantity::from(1000_u32)
+            );
+        }
         Executor::charge_nexus_fees(&mut tx, &ALICE_ID, &transaction, None, metered, 1, 1).unwrap();
         assert_eq!(
             tx.world.assets().get(&scoped).unwrap().as_ref(),
@@ -1200,6 +1203,8 @@ mod tests {
             &Pipeline::default(),
             &crate::gas::DEFAULT_ZK_GAS,
             transaction.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(ALICE_KEYPAIR.public_key())
+                .expect("signer witness"),
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture time"),

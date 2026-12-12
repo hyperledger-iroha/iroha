@@ -440,7 +440,7 @@ struct ToriiCanonicalTransactionDraft {
       layout: layout
     ) else {
       throw ToriiClientError.invalidPayload(
-        "\(context) authority is not one canonical AccountId controller."
+        "\(context) authority is not one canonical AccountId."
       )
     }
     let networkId = try decodeNetworkDomain(domain, context: context, layout: layout)

@@ -557,9 +557,11 @@ mod tests {
         *last = MultisigMember::new(last.public_key().clone(), 2).unwrap();
         let weighted = AccountId::new_multisig(MultisigPolicy::new(2, changed_members).unwrap());
         let weighted_bytes = norito::encode_canonical(&weighted).unwrap();
-        // The header checksum changes too; the policy payload differs at the
-        // final member weight, well beyond any scalar-sized account prefix.
-        assert!(original_bytes.len() > 256);
+        // A frame is the 40-byte header and the 58-byte ID payload; the
+        // commitment digest at its end covers the whole policy, so the final
+        // member weight changes it.
+        assert_eq!(original_bytes.len(), 98);
+        assert_eq!(weighted_bytes.len(), 98);
         assert_ne!(
             &original_bytes[original_bytes.len() - 16..],
             &weighted_bytes[weighted_bytes.len() - 16..]

@@ -912,12 +912,12 @@ public final class HttpClientTransportTests {
             + "\"dataspace_id\":42,"
             + "\"dataspace_alias\":\"sandbox\","
             + "\"accounts\":[{"
-            + "\"account_id\":\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\","
+            + "\"account_id\":\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\","
             + "\"label\":\"Primary\","
             + "\"assets\":[{"
             + "\"asset_id\":\""
             + assetDefinitionId
-            + "#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+            + "#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
             + "\",\"asset_definition_id\":\""
             + assetDefinitionId
             + "\",\"quantity\":\"42\""
@@ -948,12 +948,12 @@ public final class HttpClientTransportTests {
     assert dataspace.accounts().size() == 1 : "Expected single account entry";
     final UaidPortfolioResponse.UaidPortfolioAccount account =
         dataspace.accounts().get(0);
-    assert "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".equals(account.accountId())
+    assert "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".equals(account.accountId())
         : "Account ID mismatch";
     assert "Primary".equals(account.label()) : "Account label mismatch";
     assert account.assets().size() == 1 : "Expected single asset entry";
     final UaidPortfolioResponse.UaidPortfolioAsset asset = account.assets().get(0);
-    assert (assetDefinitionId + "#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV").equals(asset.assetId())
+    assert (assetDefinitionId + "#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ").equals(asset.assetId())
         : "Asset ID mismatch";
     assert assetDefinitionId.equals(asset.assetDefinitionId()) : "Asset definition mismatch";
     assert "42".equals(asset.quantity()) : "Asset quantity mismatch";
@@ -1129,7 +1129,7 @@ public final class HttpClientTransportTests {
             + "\"dataspaces\":[{"
             + "\"dataspace_id\":7,"
             + "\"dataspace_alias\":null,"
-            + "\"accounts\":[\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\",\"sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D\"]"
+            + "\"accounts\":[\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\",\"soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8\"]"
             + "}]"
             + "}";
     final StubResponseExecutor executor =
@@ -1177,7 +1177,7 @@ public final class HttpClientTransportTests {
             + "\"expired_epoch\":null,"
             + "\"revocation\":{\"epoch\":15,\"reason\":\"policy\"}"
             + "},"
-            + "\"accounts\":[\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"],"
+            + "\"accounts\":[\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"],"
             + "\"manifest\":{"
             + "\"version\":1,"
             + "\"uaid\":\"uaid:"
@@ -1220,7 +1220,7 @@ public final class HttpClientTransportTests {
     assert record.lifecycle().revocation() != null : "Revocation should be present";
     assert record.lifecycle().revocation().epoch() == 15L : "Revocation epoch mismatch";
     assert "policy".equals(record.lifecycle().revocation().reason()) : "Revocation reason mismatch";
-    assert record.accounts().contains("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV") : "Accounts must surface";
+    assert record.accounts().contains("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ") : "Accounts must surface";
     assert record.manifestJson().contains("\"version\":1") : "Manifest JSON should be stored";
     final Map<String, Object> manifestMap = record.manifestAsMap();
     assert manifestMap.get("version") instanceof Number
@@ -1255,7 +1255,7 @@ public final class HttpClientTransportTests {
     assert response.items().size() == 1 : "Expected one identifier policy";
     final IdentifierPolicySummary item = response.items().get(0);
     assert "phone#retail".equals(item.policyId()) : "Policy id mismatch";
-    assert "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".equals(item.owner()) : "Owner mismatch";
+    assert "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".equals(item.owner()) : "Owner mismatch";
     assert item.active() : "Policy should be active";
     assert item.normalization() == IdentifierNormalization.PHONE_E164
         : "Normalization mismatch";
@@ -1289,8 +1289,8 @@ public final class HttpClientTransportTests {
       {
         "identifier policy list.items[0].owner",
         canonical.replace(
-            "\"owner\":\"sorauﾛ1Pﾉ",
-            "\"owner\":\" sorauﾛ1Pﾉ")
+            "\"owner\":\"soraQｺUS3",
+            "\"owner\":\" soraQｺUS3")
       },
       {
         "identifier policy list.items[0].normalization",
@@ -1396,7 +1396,7 @@ public final class HttpClientTransportTests {
         + "\"items\":[{"
         + "\"policy_id\":\"phone#retail\","
         + "\"program_id\":\"identifier_lookup_retail\","
-        + "\"owner\":\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\","
+        + "\"owner\":\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\","
         + "\"active\":true,"
         + "\"normalization\":\"phone_e164\","
         + "\"resolver_public_key\":\"ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29\","
@@ -1437,7 +1437,7 @@ public final class HttpClientTransportTests {
     assert response.items().size() == 1 : "Expected one RAM-LFE program policy";
     final RamLfeProgramPolicySummary item = response.items().get(0);
     assert "identifier_lookup_retail".equals(item.programId()) : "Program id mismatch";
-    assert "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".equals(item.owner()) : "Owner mismatch";
+    assert "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".equals(item.owner()) : "Owner mismatch";
     assert item.active() : "Program policy should be active";
     assert "signed".equals(item.verificationMode()) : "Verification mode mismatch";
     assert "bfv-v1".equals(item.inputEncryption()) : "Input encryption mismatch";
@@ -1470,8 +1470,8 @@ public final class HttpClientTransportTests {
       {
         "ram-lfe program policy list.items[0].owner",
         canonical.replace(
-            "\"owner\":\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"",
-            "\"owner\":\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV \"")
+            "\"owner\":\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"",
+            "\"owner\":\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ \"")
       },
       {
         "ram-lfe program policy list.items[0].resolver_public_key",
@@ -1545,7 +1545,7 @@ public final class HttpClientTransportTests {
         + "\"total\":1,"
         + "\"items\":[{"
         + "\"program_id\":\"identifier_lookup_retail\","
-        + "\"owner\":\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\","
+        + "\"owner\":\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\","
         + "\"active\":true,"
         + "\"resolver_public_key\":\"ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29\","
         + "\"output_opening_public_key\":\"ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29\","
@@ -1737,7 +1737,7 @@ public final class HttpClientTransportTests {
   }
 
   private static void identifierResolveRequestParsesResponse() {
-    final String accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    final String accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     final IdentifierResolutionPayload payload =
         new IdentifierResolutionPayload(
             "phone#retail",
@@ -1824,7 +1824,7 @@ public final class HttpClientTransportTests {
 
   private static void identifierResolveRequestParsesProgrammedReceiptResponse() {
     final String accountId =
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     final IdentifierResolutionPayload payload =
         new IdentifierResolutionPayload(
             "email#retail",
@@ -1965,7 +1965,7 @@ public final class HttpClientTransportTests {
   }
 
   private static void identifierClaimRecordParserRejectsNonExactClaimFields() {
-    final String accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    final String accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     final IdentifierResolutionPayload payload = sampleIdentifierResolutionPayload(accountId, "66");
 
     final String canonical = identifierClaimRecordJson(
@@ -2062,7 +2062,7 @@ public final class HttpClientTransportTests {
   }
 
   private static void identifierClaimReceiptUsesAccountPath() {
-    final String accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    final String accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     final IdentifierResolutionPayload payload =
         new IdentifierResolutionPayload(
             "phone#retail",
@@ -2434,6 +2434,10 @@ public final class HttpClientTransportTests {
 
   }
 
+  private static AuthorityWitness quoteWitness(final int seed) {
+    return AuthorityWitness.single(SigningAlgorithm.ED25519, TestEd25519Keys.publicKey(seed));
+  }
+
   private static void feeQuoteRequestSignsExactUnsignedPayloadAndPreservesPayer()
       throws Exception {
     final String authority = TestAccountIds.ed25519Authority(0x18);
@@ -2462,7 +2466,7 @@ public final class HttpClientTransportTests {
     unsignedPayload.put("authority", authority);
     unsignedPayload.put("fee_payment", feePayment(9_000L).toJsonMap());
 
-    final FeeQuoteResponse quote = transport.quoteFees(unsignedPayload, auth).join();
+    final FeeQuoteResponse quote = transport.quoteFees(unsignedPayload, quoteWitness(0x18), auth).join();
 
     assert quote.intent() instanceof FeePaymentIntent.Authority
         : "fee quote payer must remain authority";
@@ -2480,12 +2484,17 @@ public final class HttpClientTransportTests {
     final Map<String, Object> requestBody =
         (Map<String, Object>) JsonParser.parse(readBody(request));
     assert unsignedPayload.equals(requestBody.get("payload")) : "unsigned payload changed";
+    assert quoteWitness(0x18).boundJson(authority).equals(requestBody.get("authority_witness"))
+        : "transaction witness changed";
+    expectIllegalArgument(
+        () -> transport.quoteFees(unsignedPayload, quoteWitness(0x19), auth),
+        "fee quote must reject an unrelated transaction key");
     assertCanonicalSignature(request, keyPair.getPublic(), 1_700_000_000_020L, "fee-quote-1");
 
     expectIllegalArgument(
         () ->
             transport.quoteFees(
-                unsignedPayload,
+                unsignedPayload, quoteWitness(0x18),
                 canonicalAuth(TestAccountIds.ed25519Authority(0x19), keyPair, null, null)),
         "fee quote must reject an auth payer mismatch");
     assert executor.lastRequest() == request : "payer mismatch must fail before dispatch";
@@ -2515,7 +2524,7 @@ public final class HttpClientTransportTests {
       throws Exception {
     final String canonicalAuthority = TestAccountIds.ed25519Authority(0x1d);
     final String alternateAuthority =
-        AccountAddress.parseEncodedIgnoringCurveSupport(canonicalAuthority, null).toI105(42);
+        AccountAddress.parseEncoded(canonicalAuthority, null).toI105(42);
     final StubResponseExecutor executor =
         feeQuoteResponseExecutor(
             200, authorityFeeQuoteResponse(canonicalAuthority), "application/json");
@@ -2532,10 +2541,10 @@ public final class HttpClientTransportTests {
     unsignedPayload.put("fee_payment", feePayment(9_000L).toJsonMap());
 
     transport
-        .quoteFees(unsignedPayload, canonicalAuth(canonicalAuthority, keyPair, null, null))
+        .quoteFees(unsignedPayload, quoteWitness(0x1d), canonicalAuth(canonicalAuthority, keyPair, null, null))
         .join();
     transport
-        .quoteFees(unsignedPayload, canonicalAuth("wallet@universal", keyPair, null, null))
+        .quoteFees(unsignedPayload, quoteWitness(0x1d), canonicalAuth("wallet@universal", keyPair, null, null))
         .join();
 
     assert "wallet@universal".equals(
@@ -2568,7 +2577,7 @@ public final class HttpClientTransportTests {
             exactExecutor,
             signedClientConfig("https://torii.example"));
 
-    exactTransport.quoteFees(unsignedPayload, auth).join();
+    exactTransport.quoteFees(unsignedPayload, quoteWitness(0x1e), auth).join();
     assert Long.valueOf(64L * 1024L).equals(
         exactExecutor.lastRequest().maximumResponseBytes())
         : "fee quote request must carry the exact 64 KiB limit";
@@ -2578,7 +2587,7 @@ public final class HttpClientTransportTests {
             feeQuoteResponseExecutor(200, oversizedResponse, "application/json"),
             signedClientConfig("https://torii.example"));
     expectCompletionIllegalArgument(
-        oversizedTransport.quoteFees(unsignedPayload, auth),
+        oversizedTransport.quoteFees(unsignedPayload, quoteWitness(0x1e), auth),
         "fee quote must reject a 65,537-byte actual response");
 
     final HttpClientTransport oversizedErrorTransport =
@@ -2586,7 +2595,7 @@ public final class HttpClientTransportTests {
             feeQuoteResponseExecutor(400, oversizedResponse, "application/json"),
             signedClientConfig("https://torii.example"));
     expectCompletionIllegalArgument(
-        oversizedErrorTransport.quoteFees(unsignedPayload, auth),
+        oversizedErrorTransport.quoteFees(unsignedPayload, quoteWitness(0x1e), auth),
         "fee quote must reject a 65,537-byte error response");
 
     final HttpClientTransport wrongMediaTransport =
@@ -2595,7 +2604,7 @@ public final class HttpClientTransportTests {
             signedClientConfig("https://torii.example"));
     boolean wrongMediaRejected = false;
     try {
-      wrongMediaTransport.quoteFees(unsignedPayload, auth).join();
+      wrongMediaTransport.quoteFees(unsignedPayload, quoteWitness(0x1e), auth).join();
     } catch (final CompletionException error) {
       wrongMediaRejected =
           error.getCause() instanceof IllegalStateException
@@ -2642,7 +2651,7 @@ public final class HttpClientTransportTests {
       expectIllegalArgument(
           () ->
               transport.quoteFees(
-                  unsignedPayload, canonicalAuth("alice@universal", keyPair, null, null)),
+                  unsignedPayload, quoteWitness(0x18), canonicalAuth("alice@universal", keyPair, null, null)),
           "fee quote must reject legacy flat transaction identity key " + legacyField);
       assert executor.lastRequest == null : "legacy identity must fail before dispatch";
     }
@@ -2652,7 +2661,7 @@ public final class HttpClientTransportTests {
       throws Exception {
     final String sponsor = TestAccountIds.ed25519Authority(0x37);
     final String responseSponsor =
-        AccountAddress.parseEncodedIgnoringCurveSupport(sponsor, null).toI105(42);
+        AccountAddress.parseEncoded(sponsor, null).toI105(42);
     final String responseBody =
         "{\"id\":{\"sponsor\":\""
             + responseSponsor
@@ -3004,7 +3013,7 @@ public final class HttpClientTransportTests {
       unsignedPayload.put("fee_payment", requested.toJsonMap());
 
       expectCompletionIllegalArgument(
-          transport.quoteFees(unsignedPayload, auth),
+          transport.quoteFees(unsignedPayload, quoteWitness(0x1b), auth),
           "fee quote must reject a substituted payer, sponsor revision, or gas bound");
     }
   }
@@ -3028,7 +3037,7 @@ public final class HttpClientTransportTests {
                 intent, sponsor, asset, 7L, "3", 3L, true, "10", "8", "8", "8"))
         .validateForDraft(intent, authority);
     final String alternateSponsor =
-        AccountAddress.parseEncodedIgnoringCurveSupport(sponsor, null).toI105(42);
+        AccountAddress.parseEncoded(sponsor, null).toI105(42);
     final FeePaymentIntent alternateIntent =
         FeePaymentIntent.sponsor(
             new FeeSponsorProgramId(alternateSponsor, "wallet_fx"),
@@ -5071,7 +5080,7 @@ public final class HttpClientTransportTests {
         new IdentifierPolicySummary(
             "string#retail",
             "identifier_lookup_retail",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             true,
             IdentifierNormalization.EXACT,
             "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
@@ -5387,7 +5396,7 @@ public final class HttpClientTransportTests {
     return new IdentifierPolicySummary(
         "string#retail",
         "identifier_lookup_retail",
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         true,
         IdentifierNormalization.EXACT,
         "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
@@ -5404,7 +5413,7 @@ public final class HttpClientTransportTests {
     return new IdentifierPolicySummary(
         "string#retail",
         "identifier_lookup_retail",
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         true,
         IdentifierNormalization.EXACT,
         "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
@@ -6416,7 +6425,7 @@ public final class HttpClientTransportTests {
   }
 
   private static void identifierReceiptVerifierAcceptsEd25519Receipt() {
-    final String accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    final String accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     final IdentifierResolutionPayload payload =
         new IdentifierResolutionPayload(
             "phone#retail",
@@ -6463,7 +6472,7 @@ public final class HttpClientTransportTests {
   }
 
   private static void identifierReceiptVerifierRejectsAdversarialReceipts() {
-    final String accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    final String accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     final IdentifierResolutionPayload payload = sampleIdentifierResolutionPayload(accountId, "66");
     final IdentifierReceiptFixture signed = signedIdentifierReceiptFixture(payload);
     final IdentifierResolutionReceipt receipt =
@@ -6519,7 +6528,7 @@ public final class HttpClientTransportTests {
   }
 
   private static void identifierResolutionReceiptParserRejectsNonExactReceiptTags() {
-    final String accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    final String accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     final IdentifierResolutionPayload payload = sampleIdentifierResolutionPayload(accountId, "66");
     final IdentifierReceiptFixture signed = signedIdentifierReceiptFixture(payload);
 
@@ -6954,7 +6963,7 @@ public final class HttpClientTransportTests {
         + "\"tunnel_addresses\":[\"10.208.0.2/32\"],"
         + "\"mtu_bytes\":1280,"
         + "\"display_billing_label\":\"standard XOR\","
-        + "\"operator_account_id\":\"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\","
+        + "\"operator_account_id\":\"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\","
         + "\"lease_fee\":\"1000000.25\","
         + "\"settlement_grace_secs\":120,"
         + "\"flow_label_bits\":24,"
@@ -6997,8 +7006,8 @@ public final class HttpClientTransportTests {
         + "\"lease_secs\":600,"
         + "\"quote_expires_at_ms\":1700000600000,"
         + "\"fee_asset_id\":\"xor#universal.universal\","
-        + "\"escrow_account_id\":\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\","
-        + "\"operator_account_id\":\"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\","
+        + "\"escrow_account_id\":\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\","
+        + "\"operator_account_id\":\"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\","
         + "\"lease_fee\":\"1000000.25\","
         + "\"route_pushes\":[\"0.0.0.0/0\"],"
         + "\"excluded_routes\":[],"
@@ -7053,8 +7062,8 @@ public final class HttpClientTransportTests {
         + "\",\"payment_tx_hash\":\""
         + paymentTxHash
         + "\",\"fee_asset_id\":\"xor#universal.universal\","
-        + "\"escrow_account_id\":\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\","
-        + "\"operator_account_id\":\"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\","
+        + "\"escrow_account_id\":\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\","
+        + "\"operator_account_id\":\"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\","
         + "\"lease_fee\":\"1000000.25\","
         + "\"flow_label_bits\":24,"
         + "\"padding_budget_ms\":15,"
@@ -7127,8 +7136,8 @@ public final class HttpClientTransportTests {
         + "\",\"payment_tx_hash\":\""
         + paymentTxHash
         + "\",\"fee_asset_id\":\"xor#universal.universal\","
-        + "\"escrow_account_id\":\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\","
-        + "\"operator_account_id\":\"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\","
+        + "\"escrow_account_id\":\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\","
+        + "\"operator_account_id\":\"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\","
         + "\"lease_fee\":\"1000000.25\","
         + "\"earned_fee\":\""
         + earned

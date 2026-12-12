@@ -23,6 +23,33 @@ final class AuthorityWitnessTests: XCTestCase {
         })
     }
 
+    func testMultisigFeeQuoteWitnessMatchesControllerJSON() throws {
+        let witness = try v5Witness()
+        let account = AccountAddress(idBytes: try XCTUnwrap(AccountIdCodec.id(of: witness)))
+        let keys = [Self.rfc8032Test2, Self.rfc8032Test1, Self.rfc8032Test3].map { "ed0120" + $0.uppercased() }
+        let expected = ToriiJSONValue.object([
+            "kind": .string("Multisig"),
+            "payload": .object([
+                "version": .number(1),
+                "threshold": .number(2),
+                "members": .array(keys.map { .object(["public_key": .string($0), "weight": .number(1)]) })
+            ])
+        ])
+        let policy = try MusubiSignerPolicyV1(threshold: 2, members: keys.map {
+            try MusubiSignerPolicyMemberV1(publicKey: $0, weight: 1)
+        })
+        XCTAssertEqual(AuthorityWitness(policy: policy), witness)
+        XCTAssertEqual(try witness.feeQuoteJSON(binding: account), expected)
+        guard case let .multisig(_, _, members) = witness else { return XCTFail("expected a policy") }
+        for malformed in [
+            AuthorityWitness.multisig(version: 2, threshold: 2, members: members),
+            .multisig(version: 1, threshold: 1, members: members),
+            .multisig(version: 1, threshold: 2, members: Array(members.reversed()))
+        ] {
+            XCTAssertThrowsError(try malformed.feeQuoteJSON(binding: account))
+        }
+    }
+
     func testSingleKeyPayloadsArePinned() throws {
         // V1: tag 0, field(u32 Ed25519 = 0), field(u64 count 32 then the key): 50 bytes.
         let v1 = AuthorityWitness.single(algorithm: .ed25519, publicKey: try bytes(Self.rfc8032Test1))
@@ -100,7 +127,7 @@ final class AuthorityWitnessTests: XCTestCase {
         )
         let witness = try SingleInstructionSwiftNoritoEncoder.authorityWitness(of: key)
         XCTAssertTrue(AccountIdCodec.binds(witness, account: account))
-        XCTAssertTrue(AccountIdCodec.binds(witness, authorityPayload: try AccountIdCodec.encode(account)))
+        XCTAssertTrue(AccountIdCodec.binds(witness, authorityPayload: AccountIdCodec.encode(account)))
         XCTAssertFalse(AccountIdCodec.binds(try SingleInstructionSwiftNoritoEncoder.authorityWitness(of: other),
                                             account: account))
         // The same key under another algorithm tag builds another account.

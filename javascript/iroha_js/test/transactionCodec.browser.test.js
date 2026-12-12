@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { AccountAddress } from "../src/address.js";
 import { blake2b256 } from "../src/blake2b.js";
+import { MAX_ACCOUNT_PUBLIC_KEY_BYTES } from "../src/connectApproval.js";
 import { CRYPTO_ALGORITHMS } from "../src/cryptoAlgorithms.js";
 import { buildTransferAssetInstruction } from "../src/instructionBuilders.js";
 import { getNativeBinding } from "../src/native.js";
@@ -1256,7 +1257,7 @@ test("browser byte ingress copies ArrayBuffer and SAB views and bounds before co
     () => finalizeBrowserSignedTransaction(
       { networkPrefix: 753, networkId: NETWORK_ID, payloadBytes: payload, authority: AUTHORITY },
       signature,
-      new ArrayBuffer(33),
+      new ArrayBuffer(MAX_ACCOUNT_PUBLIC_KEY_BYTES + 1),
     ),
     "bounds_exceeded",
   );
@@ -1524,18 +1525,13 @@ test("browser hash rejects wrong versions, trailing data, and overlong field len
 });
 
 test("browser transfer accepts secp256k1 and rejects multisig authorities", () => {
-  const vectors = JSON.parse(
-    fs.readFileSync(new URL("../../../fixtures/account/address_vectors.json", import.meta.url), "utf8"),
-  );
-  const multisigVector = vectors.cases.positive.find(
-    (vector) => vector.case_id === "addr-multisig-council-threshold3",
-  );
+  // The committed commitment vectors (specs/account_id_commitment.md section 10).
+  const multisigVector = JSON.parse(
+    fs.readFileSync(new URL("../../../fixtures/account/id_commitment_vectors.json", import.meta.url), "utf8"),
+  ).positive.find((vector) => vector.class === "multisig");
   assert.ok(multisigVector);
-  const multisig = AccountAddress.fromI105(multisigVector.encodings.i105.string);
-  assert.deepEqual(
-    Buffer.from(multisig.canonicalBytes()),
-    Buffer.from(multisigVector.encodings.canonical_hex.replace(/^0x/u, ""), "hex"),
-  );
+  const multisig = AccountAddress.fromI105(multisigVector.i105.sora);
+  assert.deepEqual(Buffer.from(multisig.canonicalBytes()), Buffer.from(multisigVector.id_hex, "hex"));
   const secp256k1 = AccountAddress.fromAccount({
     algorithm: "secp256k1",
     publicKey: Buffer.from(

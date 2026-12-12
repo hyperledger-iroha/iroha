@@ -435,7 +435,7 @@ fn sm2_fixture_from_seed_uses_checked_public_key_formatters() {
     });
 }
 #[test]
-fn keypair_and_account_public_exports_use_checked_payloads() {
+fn keypair_public_exports_use_checked_payloads() {
     ensure_python();
     let key_pair = KeyPair::try_from_seed(b"python-keypair-export".to_vec(), Algorithm::Ed25519)
         .expect("derive Python keypair export fixture key");
@@ -443,19 +443,11 @@ fn keypair_and_account_public_exports_use_checked_payloads() {
         .expect("fixture public key is well-formed");
     let expected_public = expected_public.to_vec();
     let (_, expected_private) = key_pair.private_key().to_bytes();
-    let authority = AccountId::new(key_pair.public_key().clone())
-        .canonical_i105()
-        .expect("canonical authority");
     Python::attach(|py| {
         let (private_py, public_py) = keypair_to_py(py, key_pair.clone()).expect("keypair exports");
         assert_eq!(public_py.bind(py).as_bytes(), expected_public.as_slice());
         assert_eq!(private_py.bind(py).as_bytes(), expected_private.as_slice());
     });
-    let account = PyAccountId::new(&authority).expect("account id parses");
-    assert_eq!(
-        account.public_key_hex().expect("public key hex"),
-        hex::encode(expected_public)
-    );
 }
 #[test]
 fn sorafs_alias_proof_fixture_generates_servable_checked_signer() {

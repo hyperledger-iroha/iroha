@@ -178,7 +178,7 @@ class NoritoJavaCodecAdapterParityTest {
     @Test
     fun transactionCodecPreservesExactTairaSponsorAcrossControllerOnlyWireIdentity() {
         val selector =
-            "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A/cbsi_web"
+            "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/cbsi_web"
         val program = FeeSponsorProgramId.parse(selector)
         val expectedFeePayment = FeePaymentIntent.sponsor(
             programId = program,

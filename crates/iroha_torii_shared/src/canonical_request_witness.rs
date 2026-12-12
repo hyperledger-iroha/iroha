@@ -41,8 +41,8 @@ pub fn encode_signing_message(
     norito::core::to_bytes_bounded(&payload, max_frame_bytes)
 }
 
-// This field adapter delegates the owned AccountId payload without cloning its
-// controller. It is never an independently framed value.
+// This field adapter borrows the commitment payload without creating a
+// separately framed value.
 struct BorrowedCanonicalRequestAccountId<'a>(&'a AccountId);
 
 impl SerializePayload for BorrowedCanonicalRequestAccountId<'_> {

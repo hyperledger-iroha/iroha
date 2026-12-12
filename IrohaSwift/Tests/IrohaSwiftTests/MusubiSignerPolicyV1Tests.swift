@@ -98,15 +98,23 @@ final class MusubiSignerPolicyV1Tests: XCTestCase {
         XCTAssertEqual([UInt8](try musubiSignerPolicyBareV1(policy)), expected)
     }
 
-    /// A record writes the same `MultisigPolicy` bytes that the account-id owner embeds in a
-    /// multisig account id (enum tag 1, then the sized policy).
-    func testPolicyBytesAreTheMultisigPolicyLayoutOfTheAccountIdOwner() throws {
+    /// The multisig account id commits to the policy a record carries (`AccountId::new_multisig`,
+    /// `specs/account_id_commitment.md` section 3); the id holds none of the policy's bytes.
+    func testPolicyCommitsToTheMultisigAccountId() throws {
         let policy = try MusubiSignerPolicyV1(threshold: 2, members: canonicalMembers().map(\.1))
-        let accountPayload = try AccountIdCodec.encode(policy.accountAddress())
-        var expected = NoritoLayoutWriter(layout: .compact)
-        expected.writeEnumTag(1)
-        expected.writeField(try musubiSignerPolicyBareV1(policy))
-        XCTAssertEqual(accountPayload, expected.data)
+        let expected = try AccountIdBytes.multisig(
+            version: policy.version,
+            threshold: policy.threshold,
+            members: policy.members.map {
+                AccountIdCommitmentMember(
+                    algorithm: $0.algorithm.wireName,
+                    publicKey: Data($0.publicKeyPayload),
+                    weight: $0.weight
+                )
+            }
+        )
+        XCTAssertEqual(try policy.accountAddress().idBytes, expected)
+        XCTAssertEqual(AccountIdCodec.encode(try policy.accountAddress()), NoritoLayoutCodec.encodeBytesVec(expected.bytes, layout: .compact))
     }
 
     func testApprovalsBindTheCompletionSignerThroughTheCarriedPolicy() throws {

@@ -325,7 +325,7 @@ fn sealed_payload(seed: u8, authority: AccountId) -> SealedTransactionCommitment
 
 #[test]
 fn sealed_authority_key_errors_map_in_section_5_6_terms() {
-    // A protocol authority cannot reach the binding before the flip, so the
+    // A protocol authority is refused by its class before the binding, so the
     // mapping is pinned directly.
     assert_eq!(
         sealed_authority_key_error(SignerKeyError::NotSingleKey(AccountClass::Protocol)),

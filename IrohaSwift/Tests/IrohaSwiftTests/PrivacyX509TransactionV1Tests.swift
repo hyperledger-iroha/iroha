@@ -200,7 +200,7 @@ final class PrivacyX509TransactionV1Tests: XCTestCase {
         let witness = AuthorityWitness.single(algorithm: .ed25519, publicKey: try key.publicKey())
         var prefix = NoritoLayoutWriter(layout: .compact)
         prefix.writeField(Data())
-        prefix.writeField(AccountIdCodec.encode(witness: witness))
+        prefix.writeField(AccountIdCodec.encode(AccountAddress(idBytes: try XCTUnwrap(AccountIdCodec.id(of: witness)))))
         let minimum = prefix.data.count
         for count in [minimum, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152] {
             let envelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(

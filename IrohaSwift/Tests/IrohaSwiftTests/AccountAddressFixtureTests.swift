@@ -43,46 +43,54 @@ final class AccountAddressFixtureTests: XCTestCase {
             XCTAssertEqual(error as? AccountAddressError, .unsupportedAddressFormat, "\(vector.caseId): canonical hex parse should be rejected")
         }
 
-        if let info = try address.multisigPolicyInfo(), vector.category == "multisig" {
-            try assertMultisig(vector, info: info)
-        } else if vector.category == "multisig" {
-            XCTFail("\(vector.caseId): multisig controller unavailable in this environment")
+        // The ID holds no key or policy: the fixture's controller must commit to it.
+        if let controller = vector.controller {
+            try assertControllerCommits(controller, to: address, caseId: vector.caseId)
         }
     }
 
-    private func assertMultisig(_ vector: AccountAddressPositiveCase, info: AccountAddress.MultisigPolicyInfo) throws {
-        let controller = try XCTUnwrap(vector.controller, "\(vector.caseId): missing controller for multisig case")
-        let version = try XCTUnwrap(controller.version, "\(vector.caseId): missing controller version")
-        let threshold = try XCTUnwrap(controller.threshold, "\(vector.caseId): missing multisig threshold")
-        let ctap2 = try XCTUnwrap(controller.ctap2CborHex, "\(vector.caseId): missing CTAP2 payload")
-        let digest = try XCTUnwrap(controller.digestBlake2b256Hex, "\(vector.caseId): missing multisig digest")
-        XCTAssertEqual(info.version, version, "\(vector.caseId): multisig version mismatch")
-        XCTAssertEqual(info.threshold, threshold, "\(vector.caseId): multisig threshold mismatch")
-        XCTAssertEqual(info.members.count, controller.members.count, "\(vector.caseId): multisig member count mismatch")
-        XCTAssertEqual(
-            info.totalWeight,
-            controller.members.reduce(UInt32(0)) { $0 &+ UInt32($1.weight) },
-            "\(vector.caseId): multisig total weight mismatch"
-        )
-        XCTAssertEqual(
-            info.ctap2CborHex.lowercased(),
-            ctap2.lowercased(),
-            "\(vector.caseId): multisig CTAP2 mismatch"
-        )
-        XCTAssertEqual(
-            info.digestBlake2b256Hex.lowercased(),
-            digest.lowercased(),
-            "\(vector.caseId): multisig digest mismatch"
-        )
-
-        for (expected, rendered) in zip(controller.members, info.members) {
-            XCTAssertEqual(rendered.algorithm, expected.curve.lowercased(), "\(vector.caseId): algorithm mismatch")
-            XCTAssertEqual(rendered.weight, expected.weight, "\(vector.caseId): member weight mismatch")
+    private func assertControllerCommits(
+        _ controller: AccountAddressPositiveCase.Controller,
+        to address: AccountAddress,
+        caseId: String
+    ) throws {
+        func algorithm(_ name: String) throws -> SigningAlgorithm {
+            try XCTUnwrap(SigningAlgorithm.allCases.first { $0.wireName == name.lowercased() }, "\(caseId): \(name)")
+        }
+        switch controller.kind {
+        case "single":
+            let curve = try XCTUnwrap(controller.curve, "\(caseId): missing curve")
+            let key = try XCTUnwrap(Data(hexString: try XCTUnwrap(controller.publicKeyHex)), "\(caseId): key hex")
             XCTAssertEqual(
-                rendered.publicKeyHex.lowercased(),
-                "0x\(expected.publicKeyHex.lowercased())",
-                "\(vector.caseId): member key mismatch"
+                try AccountAddress.fromAdmittedKey(key, algorithm: try algorithm(curve).wireName),
+                address,
+                "\(caseId): single key does not commit to the ID"
             )
+            XCTAssertEqual(address.singleKeyAlgorithm, try algorithm(curve), "\(caseId): curve byte")
+        case "multisig":
+            let builder = MultisigPolicyBuilder()
+                .setVersion(try XCTUnwrap(controller.version, "\(caseId): missing version"))
+                .setThreshold(try XCTUnwrap(controller.threshold, "\(caseId): missing threshold"))
+            for member in controller.members {
+                builder.addMember(
+                    algorithm: try algorithm(member.curve),
+                    weight: member.weight,
+                    publicKey: try XCTUnwrap(Data(hexString: member.publicKeyHex), "\(caseId): member key hex")
+                )
+            }
+            let built = try builder.buildValidated { _, _ in }
+            XCTAssertEqual(built.address, address, "\(caseId): policy does not commit to the ID")
+            // TODO(account-id cutover, phase 4): the CTAP2 policy encoding goes (spec section 6.10).
+            if let ctap2 = controller.ctap2CborHex {
+                XCTAssertEqual(built.policy.ctap2Cbor.hexLowercased(), ctap2.lowercased().replacingOccurrences(of: "0x", with: ""),
+                               "\(caseId): multisig CTAP2 mismatch")
+            }
+            if let digest = controller.digestBlake2b256Hex {
+                XCTAssertEqual(built.policy.digestBlake2b256.hexLowercased(), digest.lowercased().replacingOccurrences(of: "0x", with: ""),
+                               "\(caseId): multisig digest mismatch")
+            }
+        default:
+            XCTFail("\(caseId): unknown controller kind \(controller.kind)")
         }
     }
 
@@ -140,8 +148,6 @@ private struct AccountAddressNegativeCase: Decodable {
                 return AccountAddressError.invalidI105Char("0").code
             case "UnexpectedNetworkPrefix":
                 return AccountAddressError.unexpectedNetworkPrefix(expected: expected ?? 0, found: found ?? 0).code
-            case "UnexpectedTrailingBytes":
-                return AccountAddressError.unexpectedTrailingBytes.code
             case "InvalidLength":
                 return AccountAddressError.invalidLength.code
             case "UnsupportedAddressFormat":

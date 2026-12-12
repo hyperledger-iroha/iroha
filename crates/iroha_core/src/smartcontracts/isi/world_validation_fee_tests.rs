@@ -1457,6 +1457,7 @@ fn prospective_fee_sponsor_enrollment_funds_only_exact_self_bootstrap() {
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&stx)
                 .expect("original committed fixture time"),
@@ -1476,6 +1477,7 @@ fn prospective_fee_sponsor_enrollment_funds_only_exact_self_bootstrap() {
                 &pipeline,
                 &crate::gas::DEFAULT_ZK_GAS,
                 &payload,
+                &iroha_test_samples::sample_account_witness(&payload.authority),
                 0,
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&stx)
                     .expect("original committed fixture time"),

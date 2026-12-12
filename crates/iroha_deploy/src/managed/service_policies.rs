@@ -172,15 +172,9 @@ impl GeneratedServicePolicies {
             }
             let inventory = intent.manifest().provider(plan.provider_id())?;
             let role = |role| -> Result<&AccountId> { Ok(&inventory.authority(role)?.account) };
-            // TODO(account-id cutover): the role account no longer carries its key;
-            // the generated policy takes it from the role's credential, bound to
-            // the account with `bind_signer_key`.
-            let key = |selected| {
-                role(selected)?
-                    .try_signatory()
-                    .cloned()
-                    .ok_or_else(|| invalid("generated service role is not a direct key"))
-            };
+            // A role account carries no key: it is read from the role's generated credential,
+            // which binds it to the account (`specs/account_id_commitment.md` section 6.2).
+            let key = |selected| intent.provider_role_key(plan.provider_id(), selected);
             // A gateway policy entry: the role's account with the controller of its direct key.
             // `StreamTokenGatewayPolicyV1::validate()` refuses the policy unless they bind.
             // Generated gateway roles are single-key accounts (`specs/account_id_commitment.md`

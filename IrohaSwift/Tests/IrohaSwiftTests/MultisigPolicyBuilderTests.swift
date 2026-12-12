@@ -21,10 +21,18 @@ final class MultisigPolicyBuilderTests: XCTestCase {
 
         let policy = try builder.build()
         let address = try builder.buildAccountAddress()
-        let derived = try XCTUnwrap(address.multisigPolicyInfo())
-        XCTAssertEqual(derived.threshold, policy.threshold)
-        XCTAssertEqual(derived.members.count, policy.members.count)
-        XCTAssertEqual(derived.digestBlake2b256Hex, "0x" + policy.digestBlake2b256.hexUppercased())
+        // The ID commits to the policy and holds none of it.
+        XCTAssertEqual(address.accountClass, .multisig)
+        XCTAssertEqual(
+            address.idBytes,
+            try AccountIdBytes.multisig(
+                version: policy.version,
+                threshold: policy.threshold,
+                members: policy.members.map {
+                    AccountIdCommitmentMember(algorithm: $0.algorithm.wireName, publicKey: $0.publicKey, weight: $0.weight)
+                }
+            )
+        )
 
         XCTAssertEqual(policy.members.count, 2)
         XCTAssertEqual(policy.threshold, 2)

@@ -13,14 +13,9 @@
 //! The I105 and canonical hex text forms of section 2.4 are here too. Section
 //! 10 and `fixtures/account/id_commitment_vectors.json` pin every value.
 //!
-//! TODO(account-id cutover): this module is additive. `AccountId` still embeds
-//! its controller (`specs/account_structure.md`), and nothing on the wire or in
-//! consensus uses these bytes. At the cutover `AccountIdBytes` becomes the
-//! representation of `AccountId`, these text forms replace `account::address`,
-//! and the fixtures are regenerated once. The I105 alphabet, its digit lookup,
-//! its checksum and the named chain discriminants are borrowed from
-//! `account::address` until then, and their ownership moves here at the
-//! cutover.
+//! `AccountIdBytes` is the representation of `AccountId`. The I105 alphabet,
+//! its digit lookup, its checksum and the named chain discriminants live in
+//! `account::address`, beside the chain discriminant setting they serve.
 
 use blake2::{
     Blake2bMac,
@@ -427,6 +422,12 @@ impl AccountIdBytes {
         Ok(Self(id))
     }
 
+    /// Overwrite the bytes with zeros before a confidential copy is dropped.
+    /// The result is no ID: the parser refuses its header byte.
+    pub(super) fn zeroize_for_confidential_discard(&mut self) {
+        iroha_crypto::zeroize_value_for_confidential_discard(&mut self.0);
+    }
+
     /// The ID bytes.
     pub const fn as_bytes(&self) -> &[u8; ACCOUNT_ID_LEN] {
         &self.0
@@ -527,16 +528,35 @@ impl AccountIdBytes {
     /// `snx`. Single-key and multisig literals have 59 digits, protocol
     /// literals 60.
     pub fn to_i105(self, chain_discriminant: u16) -> String {
+        let mut literal = String::with_capacity(6 + 3 * LONGEST_ID_PAYLOAD_SYMBOLS);
+        let Ok(()) = self.visit_i105(chain_discriminant, |piece| {
+            literal.push_str(piece);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        literal
+    }
+
+    /// Visit the I105 literal of [`Self::to_i105`] piece by piece: the
+    /// sentinel, then one symbol per digit and checksum digit. Nothing is
+    /// allocated, so bounded JSON writers stream an ID without staging it.
+    ///
+    /// # Errors
+    ///
+    /// The first error `visit` returns.
+    pub fn visit_i105<E>(
+        &self,
+        chain_discriminant: u16,
+        mut visit: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut numeric = [0; 6];
         let sentinel = write_i105_sentinel(chain_discriminant, &mut numeric);
+        visit(core::str::from_utf8(sentinel).expect("chain sentinels are ASCII"))?;
         let (digits, count) = base105_digits(&self.0);
         let checksum = i105_checksum_digits(&self.0);
-        let mut literal = String::with_capacity(sentinel.len() + 3 * (count + checksum.len()));
-        literal.extend(sentinel.iter().copied().map(char::from));
         for &digit in digits[..count].iter().chain(&checksum) {
-            literal.push_str(I105_SYMBOLS[usize::from(digit)]);
+            visit(I105_SYMBOLS[usize::from(digit)])?;
         }
-        literal
+        Ok(())
     }
 
     /// Parse an I105 literal under the chain sentinel it carries.
@@ -824,7 +844,9 @@ fn base105_digits(bytes: &[u8; ACCOUNT_ID_LEN]) -> ([u8; MAX_ID_DIGITS], usize) 
 /// zero digit.
 fn base105_to_bytes(digits: &[u8]) -> Result<Vec<u8>, AccountIdBytesError> {
     #[cfg(test)]
-    tests::CONVERSIONS.with_borrow_mut(|conversions| conversions.push(digits.len()));
+    if tests::record_conversion(digits.len()) {
+        return Err(AccountIdBytesError::DecodeResourceLimit);
+    }
     let zeros = digits.iter().take_while(|digit| **digit == 0).count();
     let significant = &digits[zeros..];
     // Little-endian 32-bit limbs; each digit adds at most 6.72 bits.
@@ -942,7 +964,9 @@ enum ReadingFault {
 /// The resource bound is checked on every reading before any conversion. Each
 /// payload no longer than [`LONGEST_ID_PAYLOAD_SYMBOLS`] is converted. Of the
 /// longer ones only one is: the reading under `expected` when there is one,
-/// otherwise the first that passes the alphabet and length checks.
+/// otherwise the first that passes the alphabet and length checks. A reading
+/// over the bound, or an allocator refusal while converting one, ends the
+/// parse with `DecodeResourceLimit` before any later conversion.
 fn decode_numeric_i105(
     rest: &str,
     expected: Option<u16>,
@@ -951,10 +975,13 @@ fn decode_numeric_i105(
         core::array::from_fn(|index| numeric_sentinel(rest, index + 1));
     let checks =
         candidates.map(|candidate| candidate.map(|(_, payload)| check_i105_payload(payload)));
-    if checks
-        .iter()
-        .flatten()
-        .any(|check| *check == Err(AccountIdBytesError::DecodeResourceLimit))
+    // SPEC: §13.4 DM57 converts the remaining readings after one meets the
+    // resource bound.
+    if !cfg!(all(test, sumeragi_model_mutation = "DM57"))
+        && checks
+            .iter()
+            .flatten()
+            .any(|check| *check == Err(AccountIdBytesError::DecodeResourceLimit))
     {
         return Err(AccountIdBytesError::DecodeResourceLimit);
     }
@@ -968,19 +995,32 @@ fn decode_numeric_i105(
     let converted_long = preferred
         .filter(|index| long(*index))
         .or_else(|| (0..MAX_NUMERIC_SENTINEL_DIGITS).find(|index| long(*index)));
-    let readings: [Option<(u16, NumericReading)>; MAX_NUMERIC_SENTINEL_DIGITS] =
-        core::array::from_fn(|index| {
-            let (discriminant, payload) = candidates[index]?;
-            let reading = match checks[index]? {
+    let mut readings: [Option<(u16, NumericReading)>; MAX_NUMERIC_SENTINEL_DIGITS] =
+        [None; MAX_NUMERIC_SENTINEL_DIGITS];
+    for (index, slot) in readings.iter_mut().enumerate() {
+        let (Some((discriminant, payload)), Some(check)) = (candidates[index], checks[index])
+        else {
+            continue;
+        };
+        let reading = match check {
+            Err(error) => Err(ReadingFault::Undecodable(error)),
+            Ok(_) if long(index) && Some(index) != converted_long => Err(ReadingFault::Unread),
+            Ok(_) => match decode_i105_payload(payload) {
+                // An allocator refusal is terminal, as the bound is: no later
+                // reading is converted, and no other reading's ID or error
+                // replaces it. SPEC: §13.4 DM58 records it as an undecodable
+                // reading instead.
+                Err(AccountIdBytesError::DecodeResourceLimit)
+                    if !cfg!(all(test, sumeragi_model_mutation = "DM58")) =>
+                {
+                    return Err(AccountIdBytesError::DecodeResourceLimit);
+                }
                 Err(error) => Err(ReadingFault::Undecodable(error)),
-                Ok(_) if long(index) && Some(index) != converted_long => Err(ReadingFault::Unread),
-                Ok(_) => match decode_i105_payload(payload) {
-                    Err(error) => Err(ReadingFault::Undecodable(error)),
-                    Ok(bytes) => AccountIdBytes::parse(&bytes).map_err(ReadingFault::Refused),
-                },
-            };
-            Some((discriminant, reading))
-        });
+                Ok(bytes) => AccountIdBytes::parse(&bytes).map_err(ReadingFault::Refused),
+            },
+        };
+        *slot = Some((discriminant, reading));
+    }
     resolve_numeric_readings(&readings, expected)
 }
 
@@ -1081,6 +1121,19 @@ mod tests {
     std::thread_local! {
         /// Digit counts of this thread's base conversions, in order.
         pub(super) static CONVERSIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        /// The index, among this thread's conversions, whose allocation is refused.
+        static REFUSED_CONVERSION: core::cell::Cell<Option<usize>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    /// Record a conversion of `digits` digits; true when its allocation is to
+    /// be refused.
+    pub(super) fn record_conversion(digits: usize) -> bool {
+        let index = CONVERSIONS.with_borrow_mut(|conversions| {
+            conversions.push(digits);
+            conversions.len() - 1
+        });
+        REFUSED_CONVERSION.get() == Some(index)
     }
 
     /// Run `decode` and return its result and the digit counts it converted.
@@ -1563,8 +1616,8 @@ mod tests {
             Err(AccountIdBytesError::I105TooShort)
         );
         // A numeric spelling with a leading zero is no sentinel here: this
-        // decoder reports the missing sentinel. `AccountId::parse_encoded`
-        // keeps today's result for it at the cutover (see the TODO there).
+        // decoder reports the missing sentinel, which `AccountId::parse_encoded`
+        // reports as `InvalidFormat`.
         assert_eq!(
             AccountIdBytes::from_i105(&sora.replacen("sora", "n0753", 1)),
             Err(AccountIdBytesError::MissingI105Sentinel)
@@ -1617,6 +1670,29 @@ mod tests {
             conversions,
             [MAX_I105_PAYLOAD_SYMBOLS - 1 - I105_CHECKSUM_LEN]
         );
+    }
+
+    #[test]
+    fn numeric_conversion_refusal_ends_the_parse_before_a_later_reading() {
+        let single = id(V1_ID);
+        // `n4` reads one symbol more than `n42` and converts first.
+        let literal = single.to_i105(42);
+        let (result, conversions) = converting(|| AccountIdBytes::from_i105(&literal));
+        assert_eq!(result, Ok((42, single)));
+        assert!(conversions.len() >= 2, "{conversions:?}");
+        for expected in [None, Some(4), Some(42)] {
+            REFUSED_CONVERSION.set(Some(0));
+            let (result, conversions) = converting(|| match expected {
+                Some(expected) => AccountIdBytes::from_i105_for_discriminant(&literal, expected)
+                    .map(|id| (expected, id)),
+                None => AccountIdBytes::from_i105(&literal),
+            });
+            REFUSED_CONVERSION.set(None);
+            // The allocator's refusal of one reading decides the parse: no
+            // later reading is converted, and its ID is not returned.
+            assert_eq!(result, Err(AccountIdBytesError::DecodeResourceLimit));
+            assert_eq!(conversions.len(), 1);
+        }
     }
 
     #[test]

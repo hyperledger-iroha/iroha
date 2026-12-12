@@ -53,27 +53,28 @@
 //! this module and of the Python tool: both give the answers pinned for every
 //! case.
 //!
-//! TODO(account-id cutover): the claim path lives outside the node (section
-//! 9.3.6). This module is its reference implementation over the data model's
-//! codecs, and no node, Torii route or SDK calls it. At the flip it leaves the
-//! data model with the retired-layout decoder; `remark_v1` is deleted at the
-//! version 1 issuance end (plan step 6).
+//! The claim path lives outside the node (section 9.3.6). This module is its
+//! reference implementation over the predecessor decoder and the data model's
+//! commitment codec, and no node, Torii route or SDK calls it; `remark_v1` is
+//! deleted at the version 1 issuance end (plan step 6).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
+use iroha_data_model::account::{
+    MultisigPolicy,
+    commitment::{AccountAlgorithmError, AccountClass, AccountIdBytes, AccountIdBytesError},
+    protocol_domains::ProtocolDomain,
+};
 use iroha_primitives::numeric::{Numeric, Quantity, XOR_QUANTITY_SCALE, XorQuantity};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
-use super::{AdoptionRekey, RekeyRefusal, RetiredRefusalCategory, domain_text};
-use crate::account::{
-    AccountAddressError, MultisigPolicy,
-    address::CHAIN_DISCRIMINANT_SORA,
-    commitment::{AccountAlgorithmError, AccountClass, AccountIdBytes, AccountIdBytesError},
-    protocol_domains::ProtocolDomain,
+use super::{
+    AdoptionRekey, RekeyRefusal, RetiredRefusalCategory, domain_text,
+    predecessor::PredecessorAddressError,
 };
 
 mod remark_v1;
@@ -85,7 +86,7 @@ pub const CLAIM_REMARK_TYPE: &str = "soraNexusXorClaim";
 
 /// The chain discriminant of claim recipients: Minamoto's `sora` sentinel
 /// (753), the only one the burn page writes.
-pub const CLAIM_CHAIN_DISCRIMINANT: u16 = CHAIN_DISCRIMINANT_SORA;
+pub const CLAIM_CHAIN_DISCRIMINANT: u16 = 0x02F1;
 
 /// The first SORA 2 block from which each burned XOR reserves one Minamoto XOR
 /// (section 9.3.5). A burn in an earlier block is never paid automatically: it
@@ -155,7 +156,9 @@ pub struct ResolvedRecipient {
 
 /// Why a remark recipient goes to manual review instead of being paid
 /// (section 9.3.5, plan steps 1 and 2).
-#[derive(Clone, Debug, Error)]
+// A derived account's review names the protocol ID it maps to.
+#[allow(variant_size_differences)]
+#[derive(Clone, Copy, Debug, Error)]
 pub enum RecipientReview {
     /// The literal has surrounding whitespace, which the burn page never
     /// writes: a character that Rust's `str::trim` or JavaScript's
@@ -170,7 +173,7 @@ pub enum RecipientReview {
         "version 1 recipient refused as {category}: {0}",
         category = RetiredRefusalCategory::of(.0).as_str()
     )]
-    RetiredLiteral(AccountAddressError),
+    RetiredLiteral(PredecessorAddressError),
     /// Version 1: a derived account of `D`, which maps to a protocol ID that
     /// nobody can spend from.
     #[error(
@@ -1077,7 +1080,7 @@ fn burn_resolution(
 }
 
 /// Why a recipient-table entry is not paid automatically.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Copy, Debug, Error)]
 pub enum TableReview {
     /// The SORA 2 transaction holds several burns, and a claim names only the
     /// transaction.

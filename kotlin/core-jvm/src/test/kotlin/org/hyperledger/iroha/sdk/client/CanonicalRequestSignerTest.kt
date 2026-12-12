@@ -307,9 +307,9 @@ class CanonicalRequestSignerTest {
 
     @Test
     fun canonicalHeadersUseAsciiHexForI105AndPreserveAlias() {
-        val i105 = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        val i105 = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         val canonicalHex =
-            "0x02000120ce7fa46c9dce7ea4b125e2e36bdb63ea33073e7590ac92816ae1e861b7048b03"
+            "0x0401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c3745"
         assertEquals(
             canonicalHex,
             AccountAddress.parseEncoded(i105, null).canonicalHex(),

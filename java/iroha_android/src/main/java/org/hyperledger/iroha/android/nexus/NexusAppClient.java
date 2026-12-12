@@ -13,7 +13,6 @@ import org.hyperledger.iroha.sdk.address.SingleKeyPayload;
 import org.hyperledger.iroha.android.client.ClientResponse;
 import org.hyperledger.iroha.android.client.IrohaClient;
 import org.hyperledger.iroha.android.client.TransactionFinality;
-import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission;
 import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.sdk.core.model.TransactionPayload;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
@@ -346,37 +345,12 @@ public final class NexusAppClient {
       throw new NexusAppError(
           "missing_signing_public_key", context + " must encode one signing-key controller", error);
     }
-    final SingleKeyPayload controller;
     try {
-      controller = address.singleKeyPayload();
-    } catch (final AccountAddressException error) {
-      throw new NexusAppError(
-          "missing_signing_public_key", context + " must encode one signing-key controller", error);
+      return org.hyperledger.iroha.sdk.nexus.NexusAppClientKt.requireNexusSigningKey(
+          address, context, sources);
+    } catch (final org.hyperledger.iroha.sdk.nexus.NexusAppError error) {
+      throw new NexusAppError(error.code, error.getMessage(), error);
     }
-    if (controller == null) {
-      throw new NexusAppError(
-          "missing_signing_public_key", context + " must encode one signing-key controller");
-    }
-    final byte[] controllerKey = controller.getPublicKey();
-    boolean supplied = false;
-    for (final byte[] source : sources) {
-      if (source == null) {
-        continue;
-      }
-      supplied = true;
-      if (controller.curveId == 0x01) {
-        validateEd25519PublicKey(source);
-      }
-      if (!Arrays.equals(source, controllerKey)) {
-        throw new NexusAppError(
-            "approval_account_mismatch", "signing public key does not control " + context);
-      }
-    }
-    if (!supplied) {
-      throw new NexusAppError(
-          "missing_signing_public_key", context + " did not provide a signing public key");
-    }
-    return controller;
   }
 
   private SigningAlgorithm requireTransactionSigner(
@@ -403,14 +377,6 @@ public final class NexusAppClient {
       throw new NexusAppError("approval_account_mismatch", "Transaction payload does not match the authorized account and network");
     }
     return SigningAlgorithm.fromAlgorithmName(label);
-  }
-
-  private static void validateEd25519PublicKey(final byte[] publicKey) {
-    if (!Ed25519PublicKeyAdmission.isValid(publicKey)) {
-      throw new NexusAppError(
-          "invalid_signing_public_key",
-          "Ed25519 signing public key must be a canonical point in the prime-order subgroup");
-    }
   }
 
   private static void verifyWalletSignature(

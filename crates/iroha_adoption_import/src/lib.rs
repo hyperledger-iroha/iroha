@@ -1,60 +1,81 @@
-//! The re-keying function `R` of a running network's foundation adoption
-//! import, and the parts of that import that read no State
-//! (`specs/account_id_commitment.md` sections 9.3.2 to 9.3.4).
+//! Minamoto's foundation adoption import: the re-keying function `R`, the
+//! parts of the import that read no State, and the SORA 2 claim mapping
+//! (`specs/account_id_commitment.md` sections 9.3.2 to 9.3.6).
 //!
-//! `R` maps a retired-layout account ID (`specs/account_structure.md` §2.3:
+//! `R` maps a predecessor account ID (`specs/account_structure.md` §2.3:
 //! header `0x02` or `0x0A`, then the embedded controller payload) to a 50-byte
 //! commitment ID:
 //!
 //! - an old ID of the derived table `D` maps to the protocol ID that the
 //!   adoption release's owner function computes from the imported row
 //!   ([`AdoptionRekey::insert_derived`]);
-//! - every other old ID must carry a controller that the retired decoder
+//! - every other old ID must carry a controller that the predecessor decoder
 //!   accepts (section 3.2's key and policy rules), in its canonical encoding,
 //!   and maps to `header · curve · BLAKE2b-384(header · old[1..])` with header
 //!   `0x04` and the old curve byte for a single key, or header `0x0C` and curve
 //!   `0x00` for a multisig policy ([`rekey_controller_id`]).
 //!
 //! The import enumerates State at the checkpoint `H` and passes its rows in.
-//! Every refusal is returned with the input that caused it, and nothing is
-//! dropped (section 9.3.1, step 4). The stores whose records cannot be carried
+//! It first builds the complete account table of every ID in State, nested
+//! ones included ([`AdoptionRekey::account_table`]): `R` must accept each, map
+//! no two to one new ID, and find each multisig policy within the stored
+//! bound. Every store is then rebuilt through that one table
+//! ([`AccountTable`]), so a collision anywhere in State refuses adoption before
+//! any store is rebuilt. Every refusal is returned with the input that caused
+//! it, in an order that does not depend on the input's, and nothing is dropped
+//! (section 9.3.1, step 4). The stores whose records cannot be carried
 //! by re-keying, with the rule section 9.3.4 gives for each, are in
-//! [`stores`]. The SORA 2 burn claim mapping of section 9.3.5 is in
-//! [`sora2_claim`].
+//! [`stores`]. Faucet claim markers, whose `smart_contract_state` paths hash
+//! the authority's encoding, are re-derived for the new ID in [`faucet`]. The
+//! SORA 2 burn claim mapping of section 9.3.5 is in [`sora2_claim`].
 //!
-//! TODO(account-id cutover): this module reads retired IDs with the data
-//! model's retired-layout decoder (`account::address`), which the cutover
-//! deletes. At the flip it moves, together with that decoder under
-//! `predecessor_…` names and with `tests/account_rekey_vectors.rs`, into the
-//! adoption import module (section 9.3.6), and it is deleted with the import
-//! after Minamoto's adoption.
+//! The predecessor decoder ([`predecessor`]) reads the retired layout from
+//! bytes. New IDs come only from the data model's commitment constructors
+//! ([`AccountIdBytes::single_key`], [`AccountIdBytes::multisig`],
+//! [`AccountIdBytes::protocol`]), which the cutover keeps, so this crate builds
+//! and gives the same results before and after it.
+//!
+//! This crate is the adoption import module of section 9.3.6. No node, Torii
+//! route, SDK or other workspace crate depends on it
+//! (`tests/no_dependents.rs`).
+//!
+//! TODO: delete this crate after Minamoto's adoption. `AGENTS.md` requires
+//! every bridge or import used up to and including adoption to be deleted
+//! afterwards. The version 1 remark parser goes at the version 1 issuance end
+//! (plan step 6) if that comes first; after adoption the claim path keeps it
+//! outside this repository (section 9.3.6).
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use iroha_crypto::Algorithm;
+use iroha_data_model::{
+    account::{
+        AccountController, MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigPolicyError,
+        commitment::{
+            ACCOUNT_ID_LEN, AccountClass, AccountIdBytes, CommitmentInputError, CommitmentMember,
+            commitment_digest,
+        },
+        curve::CurveId,
+        protocol_domains::{self, ProtocolDomain},
+    },
+    smart_contract::ContractAddress,
+};
 use thiserror::Error;
 
-use super::{
-    AccountAddress, AccountAddressError, AccountController,
-    commitment::{
-        ACCOUNT_ID_LEN, AccountClass, AccountIdBytes, CommitmentInputError, CommitmentMember,
-        commitment_digest,
-    },
-    curve::CurveId,
-    protocol_domains::{self, ProtocolDomain},
+use self::predecessor::{
+    PREDECESSOR_MULTISIG_HEADER, PREDECESSOR_SINGLE_KEY_HEADER, PredecessorAddressError,
+    predecessor_contract_subject_key, predecessor_controller, predecessor_decode_i105,
+    predecessor_i105, predecessor_id_bytes, predecessor_non_signing_key,
 };
-use crate::smart_contract::ContractAddress;
 
+pub mod faucet;
+pub mod predecessor;
 pub mod sora2_claim;
 pub mod stores;
 
 #[cfg(test)]
 mod tests;
 
-/// Header of a retired single-key ID: version 0, class 0, normalization 1.
-const RETIRED_SINGLE_KEY_HEADER: u8 = 0x02;
-/// Header of a retired multisig ID: version 0, class 1, normalization 1.
-const RETIRED_MULTISIG_HEADER: u8 = 0x0A;
 /// Controller tag of a retired single-key payload whose key fits a `u8` length.
 const RETIRED_SINGLE_KEY_TAG: u8 = 0x00;
 /// Length of an Ed25519 key payload.
@@ -93,24 +114,26 @@ pub enum RetiredRefusalCategory {
 }
 
 impl RetiredRefusalCategory {
-    /// The category of a retired decoder refusal.
+    /// The category of a predecessor decoder refusal.
     #[must_use]
-    pub fn of(error: &AccountAddressError) -> Self {
-        if error.is_decode_resource_limit() {
+    pub fn of(error: &PredecessorAddressError) -> Self {
+        if error.is_resource_limit() {
             return Self::ResourceLimit;
         }
         match error {
-            AccountAddressError::InvalidNormVersion(2)
-            | AccountAddressError::UnknownAddressClass(2) => Self::CommitmentFormLiteral,
-            AccountAddressError::InvalidPublicKey => Self::InvalidKey,
-            AccountAddressError::UnknownCurve(_) => Self::UnassignedCurve,
-            AccountAddressError::InvalidMultisigPolicy(_) => Self::InvalidMultisigPolicy,
-            AccountAddressError::ChecksumMismatch => Self::BadChecksum,
-            AccountAddressError::UnexpectedNetworkPrefix { .. } => Self::WrongNetwork,
-            AccountAddressError::InvalidI105Char(_)
-            | AccountAddressError::I105TooShort
-            | AccountAddressError::MissingI105Sentinel => Self::MalformedLiteral,
-            AccountAddressError::UnsupportedImplementation(_) => Self::UnsupportedImplementation,
+            PredecessorAddressError::InvalidNormVersion(2)
+            | PredecessorAddressError::UnknownAddressClass(2) => Self::CommitmentFormLiteral,
+            PredecessorAddressError::InvalidPublicKey => Self::InvalidKey,
+            PredecessorAddressError::UnknownCurve(_) => Self::UnassignedCurve,
+            PredecessorAddressError::InvalidMultisigPolicy(_) => Self::InvalidMultisigPolicy,
+            PredecessorAddressError::ChecksumMismatch => Self::BadChecksum,
+            PredecessorAddressError::UnexpectedNetworkPrefix { .. } => Self::WrongNetwork,
+            PredecessorAddressError::InvalidI105Char(_)
+            | PredecessorAddressError::I105TooShort
+            | PredecessorAddressError::MissingI105Sentinel => Self::MalformedLiteral,
+            PredecessorAddressError::UnsupportedImplementation(_) => {
+                Self::UnsupportedImplementation
+            }
             _ => Self::NonCanonicalEncoding,
         }
     }
@@ -135,7 +158,7 @@ impl RetiredRefusalCategory {
 
 /// `R`'s single-key and multisig step (section 9.3.2) on retired ID bytes.
 ///
-/// The retired decoder validates the controller the bytes carry, as the
+/// The predecessor decoder validates the controller the bytes carry, as the
 /// predecessor did; the bytes must be its canonical encoding. The result is
 /// `header · curve · BLAKE2b-384(header · retired[1..])`, which is the
 /// commitment of the decoded controller, because section 3.2's preimages are
@@ -145,19 +168,19 @@ impl RetiredRefusalCategory {
 ///
 /// # Errors
 ///
-/// The retired decoder's refusal, in its check order. A decodable encoding that
-/// is not canonical gives [`AccountAddressError::UnsupportedAddressFormat`], the
-/// refusal the claim path gives a non-canonical literal.
-pub fn rekey_controller_id(retired: &[u8]) -> Result<AccountIdBytes, AccountAddressError> {
-    let address = AccountAddress::from_canonical_bytes(retired)?;
-    let controller = address.to_account_controller()?;
-    if address.canonical_bytes()? != retired {
-        return Err(AccountAddressError::UnsupportedAddressFormat);
+/// The predecessor decoder's refusal, in its check order. A decodable encoding
+/// that is not canonical gives
+/// [`PredecessorAddressError::UnsupportedAddressFormat`], the refusal the
+/// claim path gives a non-canonical literal.
+pub fn rekey_controller_id(retired: &[u8]) -> Result<AccountIdBytes, PredecessorAddressError> {
+    let controller = predecessor_controller(retired)?;
+    if predecessor_id_bytes(&controller)? != retired {
+        return Err(PredecessorAddressError::UnsupportedAddressFormat);
     }
     let (header, curve) = match retired {
-        [RETIRED_SINGLE_KEY_HEADER, _, curve, ..] => (AccountClass::SingleKey.header(), *curve),
-        [RETIRED_MULTISIG_HEADER, ..] => (AccountClass::Multisig.header(), 0),
-        _ => return Err(AccountAddressError::UnsupportedAddressFormat),
+        [PREDECESSOR_SINGLE_KEY_HEADER, _, curve, ..] => (AccountClass::SingleKey.header(), *curve),
+        [PREDECESSOR_MULTISIG_HEADER, ..] => (AccountClass::Multisig.header(), 0),
+        _ => return Err(PredecessorAddressError::UnsupportedAddressFormat),
     };
     let mut preimage = Vec::with_capacity(retired.len());
     preimage.push(header);
@@ -166,13 +189,13 @@ pub fn rekey_controller_id(retired: &[u8]) -> Result<AccountIdBytes, AccountAddr
     id[0] = header;
     id[1] = curve;
     id[2..].copy_from_slice(&commitment_digest(&preimage));
-    let new_id =
-        AccountIdBytes::parse(&id).map_err(|_| AccountAddressError::UnsupportedAddressFormat)?;
+    let new_id = AccountIdBytes::parse(&id)
+        .map_err(|_| PredecessorAddressError::UnsupportedAddressFormat)?;
     // The canonical encoding above makes the two equal; a difference would mean
     // the retired payload is not the section 3.2 preimage of its controller.
     match commitment_of_controller(&controller) {
         Ok(committed) if committed == new_id => Ok(new_id),
-        _ => Err(AccountAddressError::UnsupportedAddressFormat),
+        _ => Err(PredecessorAddressError::UnsupportedAddressFormat),
     }
 }
 
@@ -190,7 +213,7 @@ pub fn rekey_controller_id(retired: &[u8]) -> Result<AccountIdBytes, AccountAddr
 ///
 /// [`CommitmentInputError`] when the controller breaks a shape rule of section
 /// 3.2 (a key longer than 65,535 bytes, a policy without members or out of
-/// canonical order). A controller the retired decoder accepted never does.
+/// canonical order). A controller the predecessor decoder accepted never does.
 pub fn commitment_of_controller(
     controller: &AccountController,
 ) -> Result<AccountIdBytes, CommitmentInputError> {
@@ -214,25 +237,26 @@ pub fn commitment_of_controller(
 }
 
 /// Read a retired I105 literal as the claim path reads
-/// `sora_nexus_claim_recipient` today (`iroha_core` `block.rs`
+/// `sora_nexus_claim_recipient` before the cutover (`iroha_core` `block.rs`
 /// `parse_account_literal_with_world`, a literal without `@`): decode it for
-/// `chain_discriminant`, require its canonical spelling, then validate its
-/// controller. Returns the retired ID bytes.
+/// `chain_discriminant`, validate its controller, then require its canonical
+/// spelling. Returns the retired ID bytes.
 ///
 /// # Errors
 ///
-/// The retired decoder's refusal, in the claim path's order; a non-canonical
-/// spelling gives [`AccountAddressError::UnsupportedAddressFormat`].
+/// The predecessor decoder's refusal, in the claim path's order; a
+/// non-canonical spelling gives
+/// [`PredecessorAddressError::UnsupportedAddressFormat`].
 pub fn decode_retired_literal(
     literal: &str,
     chain_discriminant: u16,
-) -> Result<Vec<u8>, AccountAddressError> {
-    let address = AccountAddress::from_i105_for_discriminant(literal, Some(chain_discriminant))?;
-    if address.to_i105_for_discriminant(chain_discriminant)? != literal {
-        return Err(AccountAddressError::UnsupportedAddressFormat);
+) -> Result<Vec<u8>, PredecessorAddressError> {
+    let (_, bytes) = predecessor_decode_i105(literal, Some(chain_discriminant))?;
+    let retired = predecessor_id_bytes(&predecessor_controller(&bytes)?)?;
+    if predecessor_i105(&retired, chain_discriminant) != literal {
+        return Err(PredecessorAddressError::UnsupportedAddressFormat);
     }
-    address.to_account_controller()?;
-    address.canonical_bytes()
+    Ok(retired)
 }
 
 /// The controller a retired ID carries, which its controller record holds
@@ -240,30 +264,31 @@ pub fn decode_retired_literal(
 ///
 /// # Errors
 ///
-/// The retired decoder's refusal.
-pub fn retired_controller(retired: &[u8]) -> Result<AccountController, AccountAddressError> {
-    AccountAddress::from_canonical_bytes(retired)?.to_account_controller()
+/// The predecessor decoder's refusal.
+pub fn retired_controller(retired: &[u8]) -> Result<AccountController, PredecessorAddressError> {
+    predecessor_controller(retired)
 }
 
 /// The retired I105 literal of retired ID bytes, for the table `T`.
 ///
 /// # Errors
 ///
-/// The retired decoder's refusal.
+/// The predecessor decoder's refusal.
 pub fn retired_literal(
     retired: &[u8],
     chain_discriminant: u16,
-) -> Result<String, AccountAddressError> {
-    AccountAddress::from_canonical_bytes(retired)?.to_i105_for_discriminant(chain_discriminant)
+) -> Result<String, PredecessorAddressError> {
+    let canonical = predecessor_id_bytes(&predecessor_controller(retired)?)?;
+    Ok(predecessor_i105(&canonical, chain_discriminant))
 }
 
 /// The retired ID of a single Ed25519 key: `0x02 · 0x00 · curve 0x01 · 32 ·
-/// key`, which `AccountId::new(key)` encodes to before the cutover.
+/// key`, which `AccountId::new(key)` encoded to before the cutover.
 #[must_use]
 pub fn retired_ed25519_id(key: &[u8; 32]) -> Vec<u8> {
     let mut retired = Vec::with_capacity(4 + key.len());
     retired.extend_from_slice(&[
-        RETIRED_SINGLE_KEY_HEADER,
+        PREDECESSOR_SINGLE_KEY_HEADER,
         RETIRED_SINGLE_KEY_TAG,
         CurveId::from_algorithm(Algorithm::Ed25519).as_u8(),
         ED25519_KEY_LEN,
@@ -276,11 +301,13 @@ pub fn retired_ed25519_id(key: &[u8; 32]) -> Vec<u8> {
 /// 9.3.2, the "old ID").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PredecessorDerivation {
-    /// `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`,
-    /// with the fields as the predecessor encoded them.
+    /// `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`
+    /// before the cutover ([`predecessor_non_signing_key`]), with the fields as
+    /// the predecessor encoded them.
     NonSigningKey(Vec<Vec<u8>>),
     /// The contract subject: the hash-to-point key of the contract address
-    /// (`ContractAddress::subject_id`). Only for
+    /// (`ContractAddress::subject_id` before the cutover,
+    /// [`predecessor_contract_subject_key`]). Only for
     /// [`protocol_domains::CONTRACT_SUBJECT`].
     ContractSubject(ContractAddress),
 }
@@ -289,19 +316,12 @@ impl PredecessorDerivation {
     /// The retired ID the predecessor derived under `domain`.
     #[must_use]
     pub fn retired_id(&self, domain: ProtocolDomain) -> Vec<u8> {
-        let key: [u8; 32] = match self {
+        let key = match self {
             Self::NonSigningKey(fields) => {
                 let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-                let key =
-                    iroha_crypto::derive_non_signing_ed25519_public_key(domain.as_bytes(), &fields);
-                let (_, payload) = key.to_bytes();
-                payload
-                    .try_into()
-                    .expect("an Ed25519 key payload has 32 bytes")
+                predecessor_non_signing_key(domain.as_bytes(), &fields)
             }
-            Self::ContractSubject(address) => address
-                .try_subject_key_bytes(|_| Ok::<(), core::convert::Infallible>(()))
-                .unwrap_or_else(|never| match never {}),
+            Self::ContractSubject(address) => predecessor_contract_subject_key(address),
         };
         retired_ed25519_id(&key)
     }
@@ -341,12 +361,12 @@ pub struct DerivedEntry {
 #[derive(Clone, Debug, Error)]
 pub enum RekeyRefusal {
     /// An old ID's controller fails the validation of section 3.2.
-    #[error("account {} is refused by the retired decoder: {error}", hex::encode(.retired))]
+    #[error("account {} is refused by the predecessor decoder: {error}", hex::encode(.retired))]
     Controller {
         /// The retired ID bytes.
         retired: Vec<u8>,
-        /// The retired decoder's refusal.
-        error: AccountAddressError,
+        /// The predecessor decoder's refusal.
+        error: PredecessorAddressError,
     },
     /// An owner cannot recover from State the derivation fields of an account
     /// it derived (open item 14). Reported by the import, which knows the
@@ -415,6 +435,51 @@ pub enum RekeyRefusal {
         /// The old ID.
         retired: Vec<u8>,
     },
+    /// A multisig account's policy encodes above
+    /// [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`]: it is not imported (section
+    /// 9.3.3, I6; open item 45).
+    #[error(
+        "multisig account {} has a policy of {encoded_len} encoded bytes, above {bound}",
+        hex::encode(.retired),
+        bound = MULTISIG_POLICY_MAX_ENCODED_BYTES_V1
+    )]
+    OversizePolicy {
+        /// The old ID.
+        retired: Vec<u8>,
+        /// The policy's canonical Norito length.
+        encoded_len: usize,
+    },
+    /// A store names an account that the account table does not hold: the
+    /// table was not built from every ID in State.
+    #[error("account {} is not in the account table", hex::encode(.retired))]
+    NotInAccountTable {
+        /// The old ID.
+        retired: Vec<u8>,
+    },
+}
+
+impl RekeyRefusal {
+    /// The old ID a refusal names first; empty for a refusal about a domain.
+    fn subject(&self) -> &[u8] {
+        match self {
+            Self::Controller { retired, .. }
+            | Self::DerivedConflict { retired }
+            | Self::DuplicateKey { retired }
+            | Self::OversizePolicy { retired, .. }
+            | Self::NotInAccountTable { retired } => retired,
+            Self::StoredAccountMismatch { stored, .. } => stored,
+            Self::Collision { first, .. } => first,
+            Self::UnrecoverableFields { .. }
+            | Self::UnregisteredDomain { .. }
+            | Self::DerivationDomainMismatch { .. } => &[],
+        }
+    }
+}
+
+/// Put refusals in the order the import lists them, which does not depend on
+/// the order of its input: by the old ID each names, then by its text.
+fn sort_refusals(refusals: &mut [RekeyRefusal]) {
+    refusals.sort_by_cached_key(|refusal| (refusal.subject().to_vec(), refusal.to_string()));
 }
 
 fn domain_text(domain: &ProtocolDomain) -> std::borrow::Cow<'static, str> {
@@ -537,27 +602,140 @@ impl AdoptionRekey {
     /// # Errors
     ///
     /// As [`rekey_controller_id`].
-    pub fn rekey(&self, retired: &[u8]) -> Result<AccountIdBytes, AccountAddressError> {
+    pub fn rekey(&self, retired: &[u8]) -> Result<AccountIdBytes, PredecessorAddressError> {
         match self.derived.get(retired) {
             Some(entry) => Ok(entry.new_id),
             None => rekey_controller_id(retired),
         }
     }
 
-    /// Map a table keyed by account through `R` and rebuild it in the new key
-    /// order (section 9.3.3, I1; section 7.2).
+    /// The account table of the checkpoint: every account ID in the
+    /// predecessor State at `H`, nested ones included (repeats allowed), with
+    /// the new ID `R` gives it, as the rows of the table `T` in new ID order
+    /// with the literals of `chain_discriminant`. This is the injectivity check
+    /// of section 9.3.2 and the policy bound of section 9.3.3, I6; every store
+    /// is rebuilt through the table it returns, never through `R` alone.
+    ///
+    /// A multisig policy is measured before its literal is rendered, so an
+    /// oversize policy costs no quadratic conversion.
     ///
     /// # Errors
     ///
-    /// Every refusal: an old key that `R` refuses, a key that repeats, and two
-    /// old keys that map to one new key.
-    pub fn rekey_account_keyed<V>(
+    /// Every refusal, in the order of [`RekeyRefusal`]'s old IDs: a policy
+    /// above [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`] (listed with its length), an
+    /// ID that `R` refuses, and two IDs that map to one.
+    pub fn account_table(
+        &self,
+        ids_in_state: impl IntoIterator<Item = Vec<u8>>,
+        chain_discriminant: u16,
+    ) -> Result<AccountTable, Vec<RekeyRefusal>> {
+        let ids: BTreeSet<Vec<u8>> = ids_in_state.into_iter().collect();
+        let mut by_new: BTreeMap<AccountIdBytes, Vec<u8>> = BTreeMap::new();
+        let mut refusals = Vec::new();
+        for retired in ids {
+            match self.rekey(&retired) {
+                // The canonical policy constructor reports its exact payload
+                // length before constructing an oversized controller.
+                Err(PredecessorAddressError::InvalidMultisigPolicy(
+                    MultisigPolicyError::PolicyTooLarge { encoded_bytes, .. },
+                )) => refusals.push(RekeyRefusal::OversizePolicy {
+                    retired,
+                    encoded_len: encoded_bytes,
+                }),
+                Err(error) => refusals.push(RekeyRefusal::Controller { retired, error }),
+                Ok(new_id) => match by_new.entry(new_id) {
+                    Entry::Occupied(occupied) => refusals.push(RekeyRefusal::Collision {
+                        new_id,
+                        first: occupied.get().clone(),
+                        second: retired,
+                    }),
+                    Entry::Vacant(vacant) => {
+                        vacant.insert(retired);
+                    }
+                },
+            }
+        }
+        if !refusals.is_empty() {
+            sort_refusals(&mut refusals);
+            return Err(refusals);
+        }
+        let mut table = AccountTable::default();
+        for (new_id, retired) in by_new {
+            match retired_literal(&retired, chain_discriminant) {
+                Ok(retired_i105) => {
+                    table.by_retired.insert(retired.clone(), new_id);
+                    table.rows.push(RekeyTableRow {
+                        retired_i105,
+                        new_id,
+                        new_i105: new_id.to_i105(chain_discriminant),
+                        class: new_id.class(),
+                        derived: self.derived.get(&retired).cloned(),
+                        retired,
+                    });
+                }
+                Err(error) => refusals.push(RekeyRefusal::Controller { retired, error }),
+            }
+        }
+        if refusals.is_empty() {
+            Ok(table)
+        } else {
+            sort_refusals(&mut refusals);
+            Err(refusals)
+        }
+    }
+}
+
+/// The complete validated account table of the checkpoint
+/// ([`AdoptionRekey::account_table`]): `R` restricted to the IDs in State,
+/// injective, every policy within the stored bound. The import rebuilds every
+/// store through it, so an ID that two stores name maps once, and a store that
+/// names an ID the table lacks refuses adoption.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountTable {
+    by_retired: BTreeMap<Vec<u8>, AccountIdBytes>,
+    rows: Vec<RekeyTableRow>,
+}
+
+impl AccountTable {
+    /// The rows of the table `T`, in new ID order.
+    #[must_use]
+    pub fn rows(&self) -> &[RekeyTableRow] {
+        &self.rows
+    }
+
+    /// The new ID of an old ID in the table. The checkpoint reader maps every
+    /// account field nested in a stored value with this.
+    ///
+    /// # Errors
+    ///
+    /// [`RekeyRefusal::NotInAccountTable`] for an ID the table lacks.
+    pub fn new_id(&self, retired: &[u8]) -> Result<AccountIdBytes, RekeyRefusal> {
+        self.by_retired
+            .get(retired)
+            .copied()
+            .ok_or_else(|| RekeyRefusal::NotInAccountTable {
+                retired: retired.to_vec(),
+            })
+    }
+
+    /// Map a table keyed by account and rebuild it in the new key order
+    /// (section 9.3.3, I1; section 7.2). `map_value` maps each value: the
+    /// checkpoint reader enumerates the account fields nested in it and maps
+    /// each with [`Self::new_id`]; a value with none returns it unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal, in a fixed order: a key the table lacks, a key that
+    /// repeats, and every refusal of `map_value`.
+    pub fn rekey_account_keyed<V, W>(
         &self,
         rows: impl IntoIterator<Item = (Vec<u8>, V)>,
-    ) -> Result<BTreeMap<AccountIdBytes, V>, Vec<RekeyRefusal>> {
+        map_value: impl FnMut(V) -> Result<W, Vec<RekeyRefusal>>,
+    ) -> Result<BTreeMap<AccountIdBytes, W>, Vec<RekeyRefusal>> {
         self.rekey_account_part_keyed(
             rows.into_iter()
                 .map(|(retired, value)| ((retired, ()), value)),
+            map_value,
         )
         .map(|rows| {
             rows.into_iter()
@@ -568,22 +746,31 @@ impl AdoptionRekey {
 
     /// Map a table keyed by an account and another part, for example an asset
     /// ID's definition and scope (section 9.3.3, I2), and rebuild it in the
-    /// new key order. The other part keeps its value.
+    /// new key order. The other part keeps its value; the value goes through
+    /// `map_value` as in [`Self::rekey_account_keyed`].
     ///
     /// # Errors
     ///
     /// As [`Self::rekey_account_keyed`].
-    pub fn rekey_account_part_keyed<P: Ord, V>(
+    pub fn rekey_account_part_keyed<P: Ord, V, W>(
         &self,
         rows: impl IntoIterator<Item = ((Vec<u8>, P), V)>,
-    ) -> Result<BTreeMap<(AccountIdBytes, P), V>, Vec<RekeyRefusal>> {
-        let mut rebuilt: BTreeMap<(AccountIdBytes, P), (Vec<u8>, V)> = BTreeMap::new();
+        mut map_value: impl FnMut(V) -> Result<W, Vec<RekeyRefusal>>,
+    ) -> Result<BTreeMap<(AccountIdBytes, P), W>, Vec<RekeyRefusal>> {
+        let mut rebuilt: BTreeMap<(AccountIdBytes, P), (Vec<u8>, W)> = BTreeMap::new();
         let mut refusals = Vec::new();
         for ((retired, part), value) in rows {
-            let new_id = match self.rekey(&retired) {
+            let new_id = match self.new_id(&retired) {
                 Ok(new_id) => new_id,
-                Err(error) => {
-                    refusals.push(RekeyRefusal::Controller { retired, error });
+                Err(refusal) => {
+                    refusals.push(refusal);
+                    continue;
+                }
+            };
+            let value = match map_value(value) {
+                Ok(value) => value,
+                Err(mut more) => {
+                    refusals.append(&mut more);
                     continue;
                 }
             };
@@ -591,6 +778,7 @@ impl AdoptionRekey {
                 Entry::Occupied(occupied) if occupied.get().0 == retired => {
                     refusals.push(RekeyRefusal::DuplicateKey { retired });
                 }
+                // The table is injective, so two old keys never meet here.
                 Entry::Occupied(occupied) => refusals.push(RekeyRefusal::Collision {
                     new_id,
                     first: occupied.get().0.clone(),
@@ -607,46 +795,7 @@ impl AdoptionRekey {
                 .map(|(key, (_, value))| (key, value))
                 .collect())
         } else {
-            Err(refusals)
-        }
-    }
-
-    /// The account rows of the table `T` for every ID in the predecessor State
-    /// (repeats allowed), in new ID order, with the literals of
-    /// `chain_discriminant`. This is also the injectivity check of section
-    /// 9.3.2.
-    ///
-    /// # Errors
-    ///
-    /// Every refusal: an ID that `R` refuses and two IDs that map to one.
-    pub fn account_table(
-        &self,
-        ids_in_state: impl IntoIterator<Item = Vec<u8>>,
-        chain_discriminant: u16,
-    ) -> Result<Vec<RekeyTableRow>, Vec<RekeyRefusal>> {
-        let ids: BTreeSet<Vec<u8>> = ids_in_state.into_iter().collect();
-        let rows = self.rekey_account_keyed(ids.into_iter().map(|retired| {
-            let value = retired.clone();
-            (retired, value)
-        }))?;
-        let mut table = Vec::with_capacity(rows.len());
-        let mut refusals = Vec::new();
-        for (new_id, retired) in rows {
-            match retired_literal(&retired, chain_discriminant) {
-                Ok(retired_i105) => table.push(RekeyTableRow {
-                    retired_i105,
-                    new_id,
-                    new_i105: new_id.to_i105(chain_discriminant),
-                    class: new_id.class(),
-                    derived: self.derived.get(&retired).cloned(),
-                    retired,
-                }),
-                Err(error) => refusals.push(RekeyRefusal::Controller { retired, error }),
-            }
-        }
-        if refusals.is_empty() {
-            Ok(table)
-        } else {
+            sort_refusals(&mut refusals);
             Err(refusals)
         }
     }

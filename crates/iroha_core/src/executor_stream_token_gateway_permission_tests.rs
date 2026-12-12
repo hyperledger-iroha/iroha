@@ -41,7 +41,12 @@ mod stream_token_gateway_permission_tests {
     /// A gateway policy map entry: the account of `key` with its single-key controller.
     fn member(key: &iroha_crypto::PublicKey) -> (AccountId, AccountController) {
         let controller = AccountController::single(key.clone());
-        (controller.account_id(), controller)
+        (
+            controller
+                .account_id()
+                .expect("a single key has its commitment"),
+            controller,
+        )
     }
 
     fn initial_world() -> World {

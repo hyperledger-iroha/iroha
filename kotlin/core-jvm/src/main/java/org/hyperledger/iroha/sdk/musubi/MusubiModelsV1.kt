@@ -3216,35 +3216,9 @@ internal object MusubiValidationV1 {
         return compareUtf8(left.name.value, right.name.value)
     }
 
-    private fun compareAccountIds(left: String, right: String): Int {
-        val leftAddress = canonicalAccountAddress(left)
-        val rightAddress = canonicalAccountAddress(right)
-        val leftSingle = leftAddress.singleKeyPayload()
-        val rightSingle = rightAddress.singleKeyPayload()
-        if (leftSingle != null || rightSingle != null) {
-            if (leftSingle == null) return 1
-            if (rightSingle == null) return -1
-            return compareUnsignedBytes(
-                compactPublicKeyPayload(leftSingle.curveId, leftSingle.publicKey),
-                compactPublicKeyPayload(rightSingle.curveId, rightSingle.publicKey),
-            )
-        }
-
-        val leftPolicy = requireNotNull(leftAddress.multisigPolicyPayload())
-        val rightPolicy = requireNotNull(rightAddress.multisigPolicyPayload())
-        leftPolicy.version.compareTo(rightPolicy.version).let { if (it != 0) return it }
-        leftPolicy.threshold.compareTo(rightPolicy.threshold).let { if (it != 0) return it }
-        for (index in 0 until minOf(leftPolicy.members.size, rightPolicy.members.size)) {
-            val leftMember = leftPolicy.members[index]
-            val rightMember = rightPolicy.members[index]
-            compareUnsignedBytes(
-                compactPublicKeyPayload(leftMember.curveId, leftMember.publicKey),
-                compactPublicKeyPayload(rightMember.curveId, rightMember.publicKey),
-            ).let { if (it != 0) return it }
-            leftMember.weight.compareTo(rightMember.weight).let { if (it != 0) return it }
-        }
-        return leftPolicy.members.size.compareTo(rightPolicy.members.size)
-    }
+    /** `AccountId` order: the lexicographic order of the 50 ID bytes. */
+    private fun compareAccountIds(left: String, right: String): Int =
+        canonicalAccountAddress(left).idBytes.compareTo(canonicalAccountAddress(right).idBytes)
 
     private fun canonicalAccountAddress(value: String): AccountAddress {
         requireCanonicalI105Address(value, "maintainer account")

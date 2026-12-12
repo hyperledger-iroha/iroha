@@ -2042,9 +2042,15 @@ pub(super) mod tests {
             (&fixture.plaintext.sponsor, &fixture.accounts.sponsor),
         ] {
             assert_eq!(key.public_key().algorithm(), Algorithm::MlDsa);
-            assert_eq!(account.try_signatory(), Some(key.public_key()));
+            assert_eq!(
+                account.bind_signer_key(key.public_key()),
+                Ok(key.public_key())
+            );
         }
-        assert_eq!(fixture.sidecar.manifest.sponsor(), &fixture.plaintext.sponsor);
+        assert_eq!(
+            fixture.sidecar.manifest.sponsor(),
+            &fixture.plaintext.sponsor
+        );
         let FundedWalletCase {
             mut manifest,
             statement,

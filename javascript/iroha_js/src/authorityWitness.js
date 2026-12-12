@@ -24,7 +24,11 @@ import {
   AccountIdCommitmentInputError,
   multisigIdPreimage,
 } from "./accountIdCommitment.js";
-import { canonicalCurveAlgorithm, getCurveEntryByAlgorithm } from "./curveRegistry.js";
+import {
+  canonicalCurveAlgorithm,
+  getCurveEntryByAlgorithm,
+  getCurveEntryByPublicKeyMulticodec,
+} from "./curveRegistry.js";
 
 /** Largest structurally valid public-key payload (Rust `MAX_PUBLIC_KEY_PAYLOAD_BYTES`). */
 export const MAX_WITNESS_PUBLIC_KEY_BYTES = 2 + Math.floor(0xffff / 8) + 65;
@@ -435,4 +439,131 @@ export function checkAuthorityWitnessStructure(witness) {
       );
     }
   });
+}
+
+/** A key in the canonical `PublicKey` multihash spelling: lowercase header, uppercase payload. */
+function publicKeyText(algorithm, publicKey) {
+  const code = getCurveEntryByAlgorithm(algorithm)?.publicKeyMulticodec;
+  if (code === undefined) {
+    throw new TypeError(`${algorithm} is not a supported algorithm`);
+  }
+  return Buffer.concat([varint(code), varint(publicKey.length)]).toString("hex")
+    + Buffer.from(publicKey).toString("hex").toUpperCase();
+}
+
+/**
+ * The JSON form of a witness that passes step W3 (`specs/account_id_commitment.md`
+ * section 11 item 10): the `AccountController` JSON,
+ * `{kind: "Single", payload: "<key>"}` or
+ * `{kind: "Multisig", payload: {version, threshold, members: [{public_key, weight}]}}`,
+ * members in the witness's order and each key in the canonical `PublicKey`
+ * multihash spelling. A fee quote request names the witness this way.
+ * @param {{kind: "single", algorithm: string, publicKey: Uint8Array}
+ *   | {kind: "multisig", version: number, threshold: number,
+ *      members: {algorithm: string, publicKey: Uint8Array, weight: number}[]}} witness
+ * @returns {{kind: "Single", payload: string}
+ *   | {kind: "Multisig", payload: {version: number, threshold: number,
+ *      members: {public_key: string, weight: number}[]}}}
+ */
+export function authorityWitnessJson(witness) {
+  checkAuthorityWitnessStructure(witness);
+  if (witness.kind === "single") {
+    return { kind: "Single", payload: publicKeyText(witness.algorithm, witness.publicKey) };
+  }
+  return {
+    kind: "Multisig",
+    payload: {
+      version: witness.version,
+      threshold: witness.threshold,
+      members: witness.members.map((entry) => ({
+        public_key: publicKeyText(entry.algorithm, entry.publicKey),
+        weight: entry.weight,
+      })),
+    },
+  };
+}
+
+function readVarint(bytes, offset, context) {
+  let value = 0n;
+  for (let shift = 0n, index = offset; index < bytes.length && shift < 64n; shift += 7n, index += 1) {
+    const byte = bytes[index];
+    value |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      if (byte === 0 && index !== offset) break;
+      return [value, index + 1];
+    }
+  }
+  throw new TypeError(`${context} has an invalid multihash varint`);
+}
+
+/** Read a key from the canonical `PublicKey` multihash spelling. */
+function parsePublicKeyText(value, context) {
+  if (typeof value !== "string" || value.length === 0 || value.length % 2 !== 0
+      || !/^[0-9a-fA-F]+$/u.test(value)) {
+    throw new TypeError(`${context} must be a canonical public-key multihash`);
+  }
+  const bytes = Buffer.from(value, "hex");
+  const [code, codeEnd] = readVarint(bytes, 0, context);
+  const [length, payloadStart] = readVarint(bytes, codeEnd, context);
+  const entry = code <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? getCurveEntryByPublicKeyMulticodec(Number(code)) : null;
+  const publicKey = bytes.subarray(payloadStart);
+  if (!entry || length !== BigInt(publicKey.length)
+      || value !== publicKeyText(entry.algorithm, publicKey)) {
+    throw new TypeError(`${context} must be a canonical public-key multihash`);
+  }
+  return { algorithm: entry.algorithm, publicKey: Uint8Array.from(publicKey) };
+}
+
+function closedJsonRecord(value, keys, context) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || ![Object.prototype, null].includes(Object.getPrototypeOf(value))
+      || Object.keys(value).length !== keys.length || keys.some((key) => !Object.hasOwn(value, key))) {
+    throw new TypeError(`${context} must be an object with exactly ${keys.join(", ")}`);
+  }
+  return value;
+}
+
+/**
+ * Read a witness from its JSON form ({@link authorityWitnessJson}) and require
+ * it to pass step W3, so a request never names a witness admission would
+ * refuse. Returns the canonical JSON form.
+ * @param {unknown} value
+ * @param {string} [context]
+ */
+export function normalizeAuthorityWitnessJson(value, context = "authority witness") {
+  try {
+    return readAuthorityWitnessJson(value, context);
+  } catch (error) {
+    if (error instanceof TypeError && !error.message.startsWith(context)) {
+      throw new TypeError(`${context}: ${error.message}`, { cause: error });
+    }
+    throw error;
+  }
+}
+
+function readAuthorityWitnessJson(value, context) {
+  const record = closedJsonRecord(value, ["kind", "payload"], context);
+  let witness;
+  if (record.kind === "Single") {
+    const key = parsePublicKeyText(record.payload, `${context}.payload`);
+    witness = single(key.algorithm, key.publicKey);
+  } else if (record.kind === "Multisig") {
+    const policy = closedJsonRecord(record.payload, ["version", "threshold", "members"], `${context}.payload`);
+    if (!Array.isArray(policy.members)) {
+      throw new TypeError(`${context}.payload.members must be an array`);
+    }
+    witness = multisigAuthorityWitness({
+      version: policy.version,
+      threshold: policy.threshold,
+      members: policy.members.map((entry, index) => {
+        const label = `${context}.payload.members[${index}]`;
+        const memberRecord = closedJsonRecord(entry, ["public_key", "weight"], label);
+        return { ...parsePublicKeyText(memberRecord.public_key, `${label}.public_key`), weight: memberRecord.weight };
+      }),
+    });
+  } else {
+    throw new TypeError(`${context}.kind must be Single or Multisig`);
+  }
+  return authorityWitnessJson(witness);
 }

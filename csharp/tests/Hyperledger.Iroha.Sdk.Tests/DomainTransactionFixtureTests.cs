@@ -7,7 +7,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 
 public sealed class DomainTransactionFixtureTests
 {
-    private const string Authority = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+    private const string Authority = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
 
     public static IEnumerable<object[]> NativeCases()
     {

@@ -57,7 +57,7 @@ final class TransactionFeePaymentValidationTests: XCTestCase {
         var program = CompactNoritoWriter()
         program.writeField(
             try exactCanonicalToriiAccountAddress(sponsor).address
-                .compactNoritoAccountControllerPayload()
+                .noritoAccountIdPayload()
         )
         program.writeField(CompactNorito.encodeString(name))
         var sponsored = CompactNoritoWriter()
