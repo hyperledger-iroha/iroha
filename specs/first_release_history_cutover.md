@@ -232,7 +232,7 @@ golden, its engine (which fixes where the hash sits in the program header: bytes
 17..49 for the baseline, 16..48 for C10) and every carrier. C10's own ABI V1
 surface (`iroha.ivm.c10.v1`, the host profile of the release addition
 `iroha.runtime.ivm_c10.v1`) is declared with
-`bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd849`, its golden in
+`53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`, its golden in
 `crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs`; its carriers are the five
 Kotodama emission captures (`fixtures/kotodama/*/native_v1.tsv`, whose tests
 select the C10 target) and the `predecoder` rows of the artifact map. Every row

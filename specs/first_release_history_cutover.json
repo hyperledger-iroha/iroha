@@ -1296,7 +1296,7 @@
     {
       "profile": "iroha.ivm.c10.v1",
       "engine": "c10",
-      "abi_hash": "bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd849",
+      "abi_hash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
       "golden": {
         "path": "crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs",
         "prefix": "const C10_ABI_V1_HASH_GOLDEN: &str =\n    \""
