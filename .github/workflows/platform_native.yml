@@ -42,6 +42,17 @@ on:
       - "javascript/iroha_js/package-lock.json"
       - "javascript/iroha_js/scripts/build-dist.mjs"
       - "scripts/tests/native_bash_fixture.py"
+      - "scripts/package_iroha_cli_release.sh"
+      - "scripts/copy_release_file.py"
+      - "scripts/capture_release_command.py"
+      - "scripts/build_release_tar_gz.py"
+      - "scripts/write_release_checksum.py"
+      - "scripts/release_artifact_contract.py"
+      - "scripts/release_artifact_windows.py"
+      - "scripts/package_sorafs_cli_candidate.py"
+      - "scripts/tests/package_iroha_cli_windows_test.py"
+      - "scripts/tests/release_artifact_windows_test.py"
+      - "scripts/tests/package_sorafs_cli_candidate_test.py"
       - "scripts/release_entry_owner.py"
       - "scripts/release_bridge_admission.py"
       - "scripts/release_process_bridge.py"
@@ -237,9 +248,17 @@ jobs:
         # Intel Mac runners retain their AVX2/scalar scope; SHA-NI is not assumed.
         run: |
           set -euo pipefail
+          unset IVM_REQUIRED_NATIVE_SHA256 IROHA_GAS_POLICY_TEST_CHILD
           cargo test --locked -p ivm --lib vector::sha256_cpu::tests::required_x86_sha_ni_executes_production_path_and_matches_scalar -- --ignored --exact --nocapture 2>&1 | tee target/platform-native/sha-ni.log
           grep -Eq '^IVM_NATIVE_SHA256_RECEIPT architecture=x86_64 completed_blocks=[1-9][0-9]*$' target/platform-native/sha-ni.log
-          cargo test --locked -p ivm --test ivm_group_03 gas_bench_policy:: -- --test-threads=1 2>&1 | tee target/platform-native/gas-bench-policy.log
+          cargo test --locked -p ivm --test ivm_group_03 gas_bench_policy:: -- --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-native/gas-bench-policy.log
+          python - <<'PYTHON'
+          from pathlib import Path
+          from scripts.windows_native_consumers import GAS_BENCH_POLICY, verify_result
+
+          log = Path("target/platform-native/gas-bench-policy.log")
+          verify_result(GAS_BENCH_POLICY, log.read_text(encoding="utf-8", errors="replace"))
+          PYTHON
       - name: Require production DIF execution and feature-off refusal
         # All three native x86-64 AVX2 runners execute CPU controls, not GPU work.
         # Keep the warm test profile and dependency settings; optimize only this
@@ -364,6 +383,15 @@ jobs:
             pytests/scripts/workspace_source_keeper_test.py \
             pytests/scripts/test_windows_native_consumers.py \
             2>&1 | tee target/platform-native/source-delivery-python.log
+      - name: Exercise native CLI packaging, replay and NTFS custody
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          python -m pytest -q \
+            scripts/tests/release_artifact_windows_test.py \
+            scripts/tests/package_iroha_cli_windows_test.py \
+            scripts/tests/package_sorafs_cli_candidate_test.py \
+            2>&1 | tee target/platform-native/windows-cli-packaging.log
       - name: Verify Windows SDK exports and JavaScript package inputs
         if: runner.os == 'Windows'
         run: |
@@ -471,24 +499,17 @@ jobs:
         run: |
           set -euo pipefail
           for suite in storage engine_tests; do
-            cargo test --locked -p iroha --lib "workflow::$suite" -- --test-threads=1 \
+            cargo test --locked -p iroha --lib "workflow::${suite}::" -- --test-threads=1 --format=pretty --color=never \
               2>&1 | tee "target/platform-workflow/$suite.log"
           done
           python - <<'PYTHON'
           from pathlib import Path
-          import re
+          import sys
+          from scripts.windows_native_consumers import verify_result, workflow_suites
 
-          for suite in ("storage", "engine_tests"):
-              text = Path(f"target/platform-workflow/{suite}.log").read_text(errors="replace")
-              results = re.findall(
-                  r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;",
-                  text,
-              )
-              if not results:
-                  raise SystemExit(f"{suite}: missing terminal test result")
-              passed, failed, ignored = map(int, results[-1])
-              if passed == 0 or failed != 0 or ignored != 0:
-                  raise SystemExit(f"{suite}: require nonempty, passing, unignored actual tests")
+          for name, suite in workflow_suites(windows=sys.platform == "win32").items():
+              log = Path(f"target/platform-workflow/{name}.log")
+              verify_result(suite, log.read_text(encoding="utf-8", errors="replace"))
           PYTHON
       - name: Retain actual SDK runtime results
         if: always()
@@ -548,7 +569,7 @@ jobs:
         # remain separate. The cold-settlement feature keeps its consumer compiled.
         run: |
           set -euo pipefail
-          cargo check --locked --tests -p iroha_test_network -p integration_tests -p iroha_cli --features integration_tests/atomic-private-settlement-smoke \
+          cargo check --locked --tests -p iroha_test_network -p integration_tests -p iroha_cli -p iroha_cli_lib --features integration_tests/atomic-private-settlement-smoke \
             2>&1 | tee target/platform-consumers/check.log
       - name: Retain native consumer compilation results
         if: always()

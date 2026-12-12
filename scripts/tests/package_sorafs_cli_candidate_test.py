@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from functools import cache
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
+import subprocess
 import tarfile
+import tempfile
 
 import pytest
 
@@ -20,14 +23,42 @@ WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 MACOS_TARGET = "aarch64-apple-darwin"
 
 
-def _write_executable(path: Path, *, succeeds: bool = True) -> None:
+@cache
+def _windows_executable(*, succeeds: bool, oversized: bool) -> bytes:
+    """Build a self-contained PE test program once for each smoke outcome."""
+    size = candidate.MAX_SMOKE_OUTPUT_BYTES + 1 if oversized else 14
+    source = f"""
+        //! Native command fixture for verifying the extracted release archive.
+        fn main() {{
+            assert_eq!(std::env::args().nth(1).as_deref(), Some("--help"));
+            print!("{{}}", "x".repeat({size}));
+            std::process::exit({0 if succeeds else 7});
+        }}
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        binary = Path(temporary) / "candidate.exe"
+        subprocess.run(
+            ["rustc", "--crate-name", "candidate", "-C", "strip=debuginfo", "-o", str(binary), "-"],
+            input=source,
+            text=True,
+            cwd=temporary,
+            check=True,
+        )
+        payload = binary.read_bytes()
+        assert payload.startswith(b"MZ")
+        return payload
+
+
+def _write_executable(path: Path, *, succeeds: bool = True, oversized: bool = False) -> None:
+    if os.name == "nt":
+        path.write_bytes(_windows_executable(succeeds=succeeds, oversized=oversized))
+        return
     exit_code = "0" if succeeds else "7"
-    path.write_text(
-        "#!/bin/sh\n"
-        'if [ "${1:-}" = "--help" ]; then printf "candidate help\\n"; fi\n'
-        f"exit {exit_code}\n",
-        encoding="utf-8",
+    output = (
+        f"python3 -c 'print(\"x\" * {candidate.MAX_SMOKE_OUTPUT_BYTES + 1})'\n"
+        if oversized else 'if [ "${1:-}" = "--help" ]; then printf "candidate help\\n"; fi\n'
     )
+    path.write_text(f"#!/bin/sh\n{output}exit {exit_code}\n", encoding="utf-8")
     path.chmod(0o755)
 
 
@@ -163,7 +194,18 @@ def test_candidate_archive_is_reproducible_and_clean_smoked(tmp_path: Path) -> N
 def test_candidate_archive_uses_windows_binary_names(tmp_path: Path) -> None:
     input_dir = tmp_path / "candidate"
     _write_candidate(input_dir, target=WINDOWS_TARGET)
+    payload = b"preserve\r\n\x1a\x00\xff\nbytes"
+    (input_dir / "LICENSE").write_bytes(payload)
     summary = _package(input_dir, tmp_path / "out", target=WINDOWS_TARGET)
+    repeated = _package(input_dir, tmp_path / "repeat", target=WINDOWS_TARGET)
+    assert repeated == summary
+    for name in ("archive", "manifest"):
+        output = tmp_path / "out" / str(summary[name])
+        expected = hashlib.sha256(output.read_bytes()).hexdigest()
+        assert expected == summary[f"{name}_sha256"]
+        assert output.with_name(output.name + ".sha256").read_bytes() == (
+            f"{expected}  {output.name}\n".encode("ascii")
+        )
     archive = tmp_path / "out" / str(summary["archive"])
     with tarfile.open(archive, mode="r:gz") as package:
         names = {member.name for member in package.getmembers()}
@@ -172,6 +214,8 @@ def test_candidate_archive_uses_windows_binary_names(tmp_path: Path) -> None:
         )
         assert manifest_member is not None
         manifest = json.load(manifest_member)
+        license_member = package.extractfile(f"sorafs-cli-{VERSION}-{WINDOWS_TARGET}/LICENSE")
+        assert license_member is not None and license_member.read() == payload
     prefix = f"sorafs-cli-{VERSION}-{WINDOWS_TARGET}"
     assert f"{prefix}/sorafs_cli.exe" in names
     assert f"{prefix}/sorafs_fetch.exe" in names
@@ -272,11 +316,97 @@ def test_candidate_packager_rejects_hardlinked_payload(tmp_path: Path) -> None:
         _package(input_dir, tmp_path / "out")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires native NTFS junctions")
+@pytest.mark.parametrize("location", ["input", "child", "output"])
+def test_candidate_packager_refuses_windows_junctions(tmp_path: Path, location: str) -> None:
+    source = tmp_path / "candidate"
+    _write_candidate(source, target=WINDOWS_TARGET)
+    output = tmp_path / "out"
+    link = (source if location == "child" else tmp_path) / "junction"
+    subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(tmp_path)],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    try:
+        if location == "input":
+            source = link / source.name
+        if location == "output":
+            output = link / output.name
+        with pytest.raises(candidate.CandidateError, match="reparse points"):
+            _package(source, output, target=WINDOWS_TARGET)
+        assert not output.exists()
+    finally:
+        link.rmdir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows handle sharing")
+def test_windows_archive_keeps_original_directory_names_and_file_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "候補"
+    output = tmp_path / "exports" / "package"
+    _write_candidate(source, target=WINDOWS_TARGET)
+    binary = source / "iroha.exe"
+    original_writer = candidate._write_archive
+
+    def check_originals(*args: object, **kwargs: object) -> None:
+        for directory in (source, source / "iroha-cli", output):
+            with pytest.raises(PermissionError):
+                directory.rename(tmp_path / "moved")
+        descriptor = candidate._open_read_no_follow(binary)
+        try:
+            assert not os.get_inheritable(descriptor)
+            with pytest.raises(PermissionError):
+                binary.rename(tmp_path / "moved.exe")
+            with pytest.raises(PermissionError), binary.open("ab"):
+                pytest.fail("a competing writer opened the original")
+        finally:
+            os.close(descriptor)
+        original_writer(*args, **kwargs)
+
+    monkeypatch.setattr(candidate, "_write_archive", check_originals)
+    assert _package(source, output, target=WINDOWS_TARGET)["status"] == "verified"
+    source.rename(tmp_path / "moved-source")
+    output.rename(tmp_path / "moved-output")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows no-replace rename")
+def test_windows_archive_refuses_concurrently_published_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "candidate"
+    output = tmp_path / "out"
+    output.mkdir()
+    _write_candidate(source, target=WINDOWS_TARGET)
+    archive = output / f"sorafs-cli-{VERSION}-{WINDOWS_TARGET}.tar.gz"
+    original_hash = candidate._sha256
+
+    def publish_during_hash(path: Path) -> str:
+        archive.write_bytes(b"concurrent output")
+        return original_hash(path)
+
+    monkeypatch.setattr(candidate, "_sha256", publish_during_hash)
+    with pytest.raises(FileExistsError):
+        _package(source, output, target=WINDOWS_TARGET)
+    assert archive.read_bytes() == b"concurrent output"
+    assert list(output.iterdir()) == [archive]
+
+
 def test_candidate_packager_rejects_overlapping_output(tmp_path: Path) -> None:
     input_dir = tmp_path / "candidate"
     _write_candidate(input_dir)
     with pytest.raises(candidate.CandidateError, match="must not overlap"):
         _package(input_dir, input_dir / "dist")
+
+
+def test_candidate_output_separation_respects_windows_drives_and_case() -> None:
+    source = PureWindowsPath("D:/workspace/candidate")
+    candidate._check_separation(source, PureWindowsPath("C:/runner/temp"))
+    for destination in ("d:/WORKSPACE", "D:/Workspace/Candidate", "D:/workspace/candidate/out"):
+        with pytest.raises(candidate.CandidateError, match="must not overlap"):
+            candidate._check_separation(source, PureWindowsPath(destination))
 
 
 def test_candidate_packager_rejects_payload_mutation_between_scan_and_archive(
@@ -413,13 +543,7 @@ def test_candidate_packager_rejects_unbounded_clean_smoke_output(
 ) -> None:
     input_dir = tmp_path / "candidate"
     _write_candidate(input_dir)
-    binary = input_dir / "sorafs_cli"
-    binary.write_text(
-        "#!/bin/sh\n"
-        f"python3 -c 'print(\"x\" * {candidate.MAX_SMOKE_OUTPUT_BYTES + 1})'\n",
-        encoding="utf-8",
-    )
-    binary.chmod(0o755)
+    _write_executable(input_dir / "sorafs_cli", oversized=True)
     output_dir = tmp_path / "out"
     with pytest.raises(candidate.CandidateError, match="invalid bounded output"):
         _package(input_dir, output_dir)

@@ -3395,7 +3395,7 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                     "source evidence, platform SBOM, scan, checksum, and upload "
                     "steps are out of order"
                 )
-        if source.count("python3 scripts/package_sorafs_cli_candidate.py") != 2:
+        if source.count("python scripts/package_sorafs_cli_candidate.py") != 2:
             errors.append(
                 f"{relative}: deterministic platform candidate must be built "
                 "exactly twice for byte-identical replay"
