@@ -36,8 +36,7 @@
 //!
 //! TODO: an inventory kind for certified priced custody; per-sponsor quota
 //! charging with independent retention pins; prune of terminal and
-//! unreferenced priced objects; the priced Commit vote, Prepare-QC handoff and
-//! peer repair reading these records.
+//! unreferenced priced objects; peer repair for missing local records.
 
 use std::collections::BTreeMap;
 
@@ -403,14 +402,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
 
     /// The staged result of leg `leg_ordinal` of `bundle_id`, if any.
     ///
-    /// TODO: the priced Commit vote and Prepare-QC repair read staged legs and
-    /// shared evidence through this and [`Self::priced_shared_evidence_v1`];
-    /// until they exist only tests read them.
+    /// Recheck the durable bytes against the open store's index before Commit.
     ///
     /// # Errors
     ///
-    /// Returns a storage error when the store is poisoned.
-    #[cfg(test)]
+    /// Returns a storage error when poisoned or if the staged record changed.
     pub(crate) fn staged_priced_prepare_v1(
         &self,
         bundle_id: Hash,
@@ -418,11 +414,21 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ) -> Result<Option<PricedVerifiedLegV1>, Error> {
         let state = self.state.lock().map_err(|_| Error::Backend)?;
         ensure_healthy_v1(&state)?;
-        Ok(state
-            .priced
-            .staged
-            .get(&priced_staged_leg_key_v1(bundle_id, leg_ordinal))
-            .cloned())
+        let key = priced_staged_leg_key_v1(bundle_id, leg_ordinal);
+        let Some(verified) = state.priced.staged.get(&key) else {
+            return Ok(None);
+        };
+        let directory = state.priced.directory.as_ref().ok_or(Error::Corrupt)?;
+        validate_sidecar_writer_v1(&self.staging, &self.writer_lock)?;
+        let bytes = read_private_journal_bytes_v1(
+            directory,
+            &priced_file_name_v1(key, PRICED_STAGED_PREPARE_EXTENSION_V1),
+            PRICED_STAGED_PREPARE_MAX_BYTES_V1,
+        )?;
+        if bytes.as_slice() != encode_priced_staged_record_v1(verified)?.as_slice() {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(verified.clone()))
     }
 
     /// The shared evidence object at `address`, if this store holds it.
@@ -431,7 +437,6 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ///
     /// Returns [`Error::Corrupt`] for a record that no longer matches its
     /// address, and a storage error otherwise.
-    #[cfg(test)]
     pub(crate) fn priced_shared_evidence_v1(
         &self,
         address: Hash,
@@ -450,7 +455,10 @@ impl PrivateSettlementFileSidecarStoreV1 {
         )?;
         let record = norito::decode_canonical::<DurablePricedSharedEvidenceV1>(&bytes)
             .map_err(|_| Error::Corrupt)?;
-        if record.evidence.digest().map_err(|_| Error::Corrupt)? != address {
+        if record.magic != PRICED_SHARED_EVIDENCE_MAGIC_V1
+            || record.version != PRICED_RECORD_VERSION_V1
+            || record.evidence.digest().map_err(|_| Error::Corrupt)? != address
+        {
             return Err(Error::Corrupt);
         }
         Ok(Some(record.evidence))

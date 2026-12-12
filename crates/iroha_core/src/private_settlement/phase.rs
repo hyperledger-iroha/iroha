@@ -7,8 +7,10 @@
 //!
 //! The same key signs a priced Prepare body only after the priced committee
 //! check (`crate::private_swap::committee`) passed and the store staged its
-//! result with the shared evidence.
-//! TODO: the priced Commit vote, Prepare-QC handoff and custody repair.
+//! result with the shared evidence. For priced Commit the committed
+//! registration supplies both Prepare certificates. A member without
+//! matching local custody refuses to vote.
+//! TODO: peer repair for missing priced custody.
 
 use super::{
     committee::{PrivateSettlementCommitteeErrorV1, prepare_private_settlement_leg_v1},
@@ -27,20 +29,27 @@ use crate::{
     private_swap::{
         committee::{
             Apz1PricedLegProofSystemV1, PricedCommitteeRefusalV1, PricedLegProofSystemV1,
-            PricedPrepareRequestV1, verify_priced_prepare_leg_v1,
+            PricedPrepareRequestV1, PricedVerifiedLegKeysV1, verify_priced_prepare_leg_v1,
         },
-        planner::{PricedAdmissionV1, PricedExecutionContextV1, PrivateSwapLedgerReadV1},
+        planner::{
+            PricedAdmissionV1, PricedExecutionContextV1, PrivateSwapLedgerReadV1,
+            exact_priced_lock_keys_v1,
+        },
         protocol::{
             Apx1PrivateSwapProofSystemV1, PrivateSwapProofSystemV1, sign_priced_phase_vote_v1,
+            verify_priced_prepare_barrier_v1,
         },
     },
-    state::{StateView, private_swap_execution::PricedCommitteeViewV1},
+    state::{
+        StateView,
+        private_swap_execution::{PricedCommitteeViewV1, ViewPrivateSwapLedgerV1},
+    },
 };
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::nexus::{
-    AtomicPrivateSettlementV1, PricedPhaseVoteV1, PrivateSettlementPhaseBodyV1,
-    PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1, PrivateSettlementPhaseVoteV1,
-    PrivateSettlementPrepareBarrierV1,
+    AtomicPrivateSettlementV1, PricedBundleIdV1, PricedBundleStateV1, PricedPhaseVoteV1,
+    PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1,
+    PrivateSettlementPhaseVoteV1, PrivateSettlementPrepareBarrierV1,
 };
 use iroha_model_base::peer::PeerId;
 use std::fmt;
@@ -240,6 +249,73 @@ impl PrivateSettlementPhaseSignerV1 {
             .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
         sign_priced_phase_vote_v1(*verified.prepare_body(), &self.key_pair)
             .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
+    }
+
+    /// Sign the outstanding Commit for a locally prepared leg of a live registration.
+    ///
+    /// The committed registration supplies the barrier and pinned authorities.
+    /// No caller-supplied certificate or fresh admission policy can replace them.
+    /// Both Prepare certificates and all locks must still match. This only reads
+    /// State and the restricted journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a uniform refusal for a wrong height, absent or expired registration,
+    /// invalid authority or barrier, recorded leg, or missing or changed custody.
+    pub fn priced_commit_vote(
+        &self,
+        state: &StateView<'_>,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        bundle_id: PricedBundleIdV1,
+        leg_ordinal: u8,
+        authoritative_height: u64,
+    ) -> Result<PricedPhaseVoteV1, PrivateSettlementPhaseErrorV1> {
+        let refused = PrivateSettlementPhaseErrorV1;
+        if u64::try_from(state.height()).ok() != Some(authoritative_height) {
+            return Err(refused);
+        }
+        let ledger = ViewPrivateSwapLedgerV1(state);
+        let Some(PricedBundleStateV1::Registered(registration)) = ledger.priced_bundle(&bundle_id)
+        else {
+            return Err(refused);
+        };
+        let barrier = &registration.barrier;
+        let intent = &barrier.manifest.intent;
+        let slot = usize::from(leg_ordinal);
+        if intent.bundle_id != bundle_id
+            || intent.material.network_id != state.network_id
+            || authoritative_height < registration.registered_at.height
+            || authoritative_height > intent.material.expiry_height
+            || !matches!(registration.recorded.get(slot), Some(None))
+        {
+            return Err(refused);
+        }
+        let authority = barrier.authority_for_leg(slot).map_err(|_| refused)?;
+        if !authority.validators.contains(&self.peer_id) {
+            return Err(refused);
+        }
+        verify_priced_prepare_barrier_v1(barrier).map_err(|_| refused)?;
+        exact_priced_lock_keys_v1(&ledger, barrier).map_err(|_| refused)?;
+        let staged = store
+            .staged_priced_prepare_v1(bundle_id.0, leg_ordinal)
+            .map_err(|_| refused)?
+            .ok_or(refused)?;
+        let address = barrier.manifest.shared_evidence_digest;
+        if staged.verified_at_height() > registration.registered_at.height
+            || staged.prepare_body() != &barrier.prepares[slot].body
+            || staged.keys() != &PricedVerifiedLegKeysV1::from(&barrier.deltas[slot])
+            || staged.shared_evidence_digest() != address
+            || store
+                .priced_shared_evidence_v1(address)
+                .map_err(|_| refused)?
+                .is_none()
+        {
+            return Err(refused);
+        }
+        let body = barrier
+            .expected_phase_body(slot, PrivateSettlementPhaseV1::Commit)
+            .map_err(|_| refused)?;
+        sign_priced_phase_vote_v1(body, &self.key_pair).map_err(|_| refused)
     }
 
     /// Verify the all-Prepare certified-body identity and local durable Prepare QC before Commit.

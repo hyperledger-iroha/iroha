@@ -165,5 +165,8 @@ status) for the two `_liveness_bug` configurations.
   configurations are not named in its output; the traces end in the states
   `NoSponsorVeto` describes.
 - Larger constants (more heights, more LP updates, more than two bundles).
-- Any correspondence between this model and Rust code: the completion rule of
-  `specs/private_swap.md` section 8 is not implemented.
+- Formal correspondence between this model and Rust. The ledger implements
+  section 8 of `specs/private_swap.md` in `plan_priced_commit_record_v1` and
+  `plan_priced_release_v1`. The State test `priced_relayer_atomic_end_to_end`
+  exercises the completion rule on one execution. No refinement proof relates
+  those handlers to the complete state graph.

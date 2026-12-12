@@ -8,10 +8,9 @@
 //! After every transaction the thirteen tables of the State are compared with
 //! the planners' plain-map ledger advanced by the same operation.
 //!
-//! The swap statement digest is the PROBE digest
-//! (`crate::private_swap::protocol::probe`), not the APX1 relation, in every
-//! test but `a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head`,
-//! which registers a genuine APX1 proof through the linked adapter. A carrier runs through the boxed
+//! The tests `a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head`
+//! and `priced_relayer_atomic_end_to_end` use the linked APX1 adapter. The other
+//! tests use `crate::private_swap::protocol::probe`. A carrier runs through the boxed
 //! native dispatch (definition selection, root scope, registered handler) of
 //! a State whose root activated the addition; the executor above it, which
 //! charges fees and admits accounts, is not exercised here.
@@ -58,7 +57,8 @@ use super::*;
 use crate::{
     kura::Kura,
     private_settlement::{
-        PrivateSettlementCommitteeErrorV1, PrivateSettlementPhaseSignerV1,
+        PrivateSettlementCommitteeErrorV1, PrivateSettlementPhaseErrorV1,
+        PrivateSettlementPhaseSignerV1,
         carrier::signed_private_settlement_carrier_binding_v1,
         global_state::{
             PrivateSettlementFinalizationReferenceV1, PrivateSettlementGlobalStateOutcomeV1,
@@ -2345,7 +2345,8 @@ fn a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head() {
 ///
 /// The linked proof systems verify the common APX1 wire and the APZ1
 /// proof of each payment. The two routes share a four-key committee.
-/// Commit certificates use fixture keys. Audit approval collection,
+/// Both phases use the signer with a separate store per member and route.
+/// Audit approval collection,
 /// availability certification and fee charging are outside this harness.
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -2429,6 +2430,17 @@ fn priced_relayer_atomic_end_to_end() {
                     store.priced_shared_evidence_v1(manifest.shared_evidence_digest),
                     Ok(Some(evidence.shared()))
                 );
+                assert_eq!(
+                    signer.priced_commit_vote(
+                        &view,
+                        &store,
+                        bundle_id,
+                        request.leg_ordinal,
+                        PREPARE_HEIGHT
+                    ),
+                    Err(PrivateSettlementPhaseErrorV1),
+                    "a staged Prepare alone cannot authorize Commit"
+                );
                 vote
             });
             aggregate_priced_phase_votes_v1(votes[0].body, &authority, &votes).expect("Prepare QC")
@@ -2479,11 +2491,78 @@ fn priced_relayer_atomic_end_to_end() {
     assert_eq!(registered.notes.pools, before_registration.notes.pools);
     assert_eq!(registered.swap_pools, before_registration.swap_pools);
 
-    let certificates = [0, 1].map(|leg| fixture.commit(&barrier, leg, [0, 1, 2]));
+    // Reopen each member's journal. The committed registration supplies
+    // the two Prepare QCs, including the one for the other route.
+    harness
+        .state
+        .append_committed_block_header_for_tests(header(20));
+    let certificates = {
+        let view = harness.state.view();
+        [0_u8, 1].map(|leg| {
+            let slot = usize::from(leg);
+            let authority = barrier.authority_for_leg(slot).unwrap();
+            let votes = [0_usize, 1, 2].map(|member| {
+                let root = stores[slot * 3 + member].path();
+                let store = open_store(root);
+                let signer =
+                    PrivateSettlementPhaseSignerV1::new(fixture.keys[member].clone()).unwrap();
+                for (ordinal, height) in [(leg, 19), (1 - leg, 20), (u8::MAX, 20)] {
+                    assert_eq!(
+                        signer.priced_commit_vote(&view, &store, bundle_id, ordinal, height),
+                        Err(PrivateSettlementPhaseErrorV1)
+                    );
+                }
+                if member == 0 {
+                    // An intact index cannot substitute for either durable object.
+                    let directory = root.join("sidecar/.priced");
+                    for extension in ["apq1", "apw1"] {
+                        let file = std::fs::read_dir(&directory)
+                            .unwrap()
+                            .map(|entry| entry.unwrap().path())
+                            .find(|path| path.extension().is_some_and(|ext| ext == extension))
+                            .unwrap();
+                        let removed = root.join("missing");
+                        std::fs::rename(&file, &removed).unwrap();
+                        assert_eq!(
+                            signer.priced_commit_vote(&view, &store, bundle_id, leg, 20),
+                            Err(PrivateSettlementPhaseErrorV1)
+                        );
+                        std::fs::rename(&removed, &file).unwrap();
+                    }
+                }
+                signer
+                    .priced_commit_vote(&view, &store, bundle_id, leg, 20)
+                    .expect("a member's priced Commit vote")
+            });
+            aggregate_priced_phase_votes_v1(votes[0].body, &authority, &votes).expect("Commit QC")
+        })
+    };
 
     // Block 30: a third account relays the first Commit QC. Note heads, book
     // and receipts stay as registered; only the certificate slot changes.
     assert!(!record_commit(&mut harness, 30, 3, &certificates[0]));
+    for height in 21..=30 {
+        harness
+            .state
+            .append_committed_block_header_for_tests(header(height));
+    }
+    {
+        let view = harness.state.view();
+        let signer = PrivateSettlementPhaseSignerV1::new(fixture.keys[0].clone()).unwrap();
+        assert_eq!(
+            signer.priced_commit_vote(&view, &open_store(stores[0].path()), bundle_id, 0, 30),
+            Err(PrivateSettlementPhaseErrorV1),
+            "a recorded leg no longer needs a Commit vote"
+        );
+        assert_eq!(
+            signer
+                .priced_commit_vote(&view, &open_store(stores[3].path()), bundle_id, 1, 30)
+                .unwrap()
+                .body,
+            certificates[1].body,
+            "the remaining leg still binds the same barrier"
+        );
+    }
     let first_record = PricedCommitRecordV1 {
         certificate: certificates[0].clone(),
         recorded_at: LedgerPositionV1 {

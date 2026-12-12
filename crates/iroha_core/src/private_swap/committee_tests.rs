@@ -424,6 +424,95 @@ fn the_new_record_envelope_holds_the_shared_evidence_of_any_admitted_swap_wire()
 }
 
 #[test]
+fn priced_prepare_checks_both_routes_at_the_committed_closing_anchor() {
+    use std::num::NonZeroU64;
+
+    use iroha_data_model::block::BlockHeader;
+    use iroha_model_base::chain::ChainId;
+
+    use super::{
+        protocol::probe::{
+            PROBE_PROOF_V1, PrivateSwapProofProbeForTestV1, probe_statement_digest_v1,
+        },
+        tests::world_with_predecessor,
+    };
+    use crate::{
+        kura::Kura,
+        private_settlement::global_state::tests::install_private_settlement_authority_fixture,
+        query::store::LiveQueryStore,
+        state::{State, private_swap_execution::PricedCommitteeViewV1},
+    };
+
+    let fixture = priced_fixture_with_market(true, shape_apx1_market_v1);
+    let ledger = &fixture.ledger;
+    let evidence = PricedEvidenceV1::build(&fixture, ledger, |_, _| PROBE_PROOF_V1.to_vec());
+    let mut request = evidence.request(0);
+    request.manifest.swap_statement_digest =
+        probe_statement_digest_v1(&request.manifest.swap_statement, &fixture.market.config);
+    let state = State::new_with_chain_and_network_id_for_testing(
+        crate::pipeline::overlay::test_support::with_global_root(world_with_predecessor(
+            ledger, ledger,
+        )),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+        ChainId::from("priced-prepare-closing"),
+        fixture.network_id,
+    );
+    install_private_settlement_authority_fixture(
+        &state,
+        &fixture.ordinary_receipt.manifest,
+        &fixture.ordinary_receipt.authority_catalog,
+        &fixture.keys,
+    );
+    // The other leg closes at anchor 19. The committee at context 10 remains valid.
+    let mut world = state.world.block();
+    world
+        .sumeragi_lanes
+        .get_mut()
+        .lane_mut(request.manifest.legs[1].route.lane_id)
+        .expect("second route")
+        .closing = Some(19);
+    world.commit();
+
+    let swap = PrivateSwapProofProbeForTestV1::default();
+    let leg = ProbeLegProofsV1::default();
+    for height in 1..=19 {
+        state.append_committed_block_header_for_tests(BlockHeader::new(
+            NonZeroU64::new(height).unwrap(),
+            None,
+            None,
+            0,
+            0,
+        ));
+        if height < 18 {
+            continue;
+        }
+        let view = state.view();
+        let committee = PricedCommitteeViewV1::read(&view, height).expect("committed policy");
+        let result = verify_priced_prepare_leg_v1(
+            &committee.ledger,
+            &committee.context,
+            &committee.admission(),
+            &swap,
+            &leg,
+            &member(&fixture, 0),
+            &request,
+        );
+        if height == 18 {
+            assert_eq!(result.expect("last open anchor").verified_at_height(), 18);
+        } else {
+            assert_eq!(
+                result,
+                Err(PricedCommitteeRefusalV1::Ledger(
+                    PrivateSwapLedgerErrorV1::NotePool
+                ))
+            );
+        }
+        assert_eq!((swap.verified.get(), leg.calls()), (1, 1));
+    }
+}
+
+#[test]
 fn priced_prepare_rejects_account_funding_on_either_shared_leg() {
     use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
 

@@ -200,7 +200,7 @@
   "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1": "22ebcf9b5922b98a2903cfca9e9d856f0cdb917c85812cc231baef060630467e",
   "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1": "42acf79285e100ba53ac33334750965c388c6011df0fcd51a8673d7fb9f528fb",
   "crates/iroha_core/src/private_swap/carrier.rs::pub(crate) fn consume(": "c5063306586319a0902cdef699a9296629f9b19925858d2a7d9bff2a407a78f6",
-  "crates/iroha_core/src/private_swap/planner.rs::fn exact_priced_lock_keys_v1(": "e82dd2668d4f1e02173616363bc54eb0fde9eca9740d508b079bd7e69134be8a",
+  "crates/iroha_core/src/private_swap/planner.rs::fn exact_priced_lock_keys_v1(": "4a3dee796d54e060b10b431e2d033dd84d876f99873910149f08006ef4c55666",
   "crates/iroha_core/src/private_swap/planner.rs::fn expected_head_lock_v1(": "c22ec399c0c88e7a81cfc0a4be848223237171c5155c02ea65bb3099b23a49c1",
   "crates/iroha_core/src/private_swap/planner.rs::fn note_binding_is_governed_v1(": "b053ef3273fce19acf1cac900f7e912eb986e3858ceabc2043df0c834bc2de87",
   "crates/iroha_core/src/private_swap/planner.rs::fn plan_note_legs_v1(": "c81c7c5a433be4043c0ffddbf573d5b0ef0d97c8ddb679fe1ecc166ffd3d8bdb",

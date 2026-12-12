@@ -256,6 +256,21 @@ pub struct PricedVerifiedLegKeysV1 {
     pub successor_root: PrivacyRootV1,
 }
 
+impl From<&PrivateSettlementDeltaV1> for PricedVerifiedLegKeysV1 {
+    fn from(delta: &PrivateSettlementDeltaV1) -> Self {
+        Self {
+            route: delta.route,
+            pool_id: delta.pool_id,
+            parent_epoch: delta.old_epoch,
+            parent_root: delta.old_root,
+            nullifiers: delta.nullifiers.clone(),
+            output_commitments: delta.output_commitments.clone(),
+            successor_epoch: delta.new_epoch,
+            successor_root: delta.new_root,
+        }
+    }
+}
+
 /// One priced leg that passed every committee check.
 ///
 /// Only [`verify_priced_prepare_leg_v1`] builds one, and only the store's
@@ -555,11 +570,16 @@ where
     check_priced_head_gates_v1(ledger, manifest, pool)?;
     validate_priced_authority_catalog_v1(&request.authorities)
         .map_err(|_| PricedCommitteeRefusalV1::Ledger(PrivateSwapLedgerErrorV1::Authority))?;
+    // The route reader takes an execution height and checks its predecessor.
+    // The earliest registration consumes this committed view as its anchor.
+    let registration_height = height
+        .checked_add(1)
+        .ok_or(PrivateSwapLedgerErrorV1::Height)?;
     let routes = manifest.routes();
     for (index, leg) in manifest.legs.iter().enumerate() {
         let authority = priced_authority_for_leg_v1(&request.authorities, &routes, index)
             .map_err(|_| PricedCommitteeRefusalV1::Ledger(PrivateSwapLedgerErrorV1::Authority))?;
-        if !ledger.route_is_native(leg.route, height) {
+        if !ledger.route_is_native(leg.route, registration_height) {
             return Err(PrivateSwapLedgerErrorV1::NotePool.into());
         }
         if !ledger.committee_is_authoritative(&authority, material.authority_context_height) {
@@ -660,16 +680,7 @@ where
         prepare_body,
         shared_evidence_digest: manifest.shared_evidence_digest,
         local_leg_digest: local.digest().map_err(|_| PricedCommitteeRefusalV1::Body)?,
-        keys: PricedVerifiedLegKeysV1 {
-            route: delta.route,
-            pool_id: delta.pool_id,
-            parent_epoch: delta.old_epoch,
-            parent_root: delta.old_root,
-            nullifiers: delta.nullifiers.clone(),
-            output_commitments: delta.output_commitments.clone(),
-            successor_epoch: delta.new_epoch,
-            successor_root: delta.new_root,
-        },
+        keys: PricedVerifiedLegKeysV1::from(delta),
         verified_at_height: height,
     };
     if !verified.is_well_formed() {

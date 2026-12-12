@@ -14,6 +14,12 @@ receives `y` of currency Y inside data space B; a liquidity provider (LP) holds 
 quotes from a discretized liquidity book. Observers and both committees learn that a swap against
 a named pool happened and which bins it crossed. The public statement omits `x`, `y` and the reserves.
 
+The two currencies keep their own governed note pools. Global World state records the
+opaque note transitions and the book head in one overlay. This protocol does not commit
+changes to two independently signed data space roots. The book's scales are quote
+parameters selected by its owner. The public asset bindings alone do not authenticate
+them against a restricted currency definition.
+
 Both legs use the private-note relation. One additional proof, the **swap relation**, ties the
 two hidden amounts to the pool's committed state. Priced registration carries no public payout
 plan and pins no account funding locks. Each committee therefore rejects `account_funding` on
@@ -26,7 +32,7 @@ either shared statement, and the public barrier rejects any delta with `account_
 | Payer (data space A) | Builds leg A: slot 0 pays `x` to the LP's X authority; commits the order | its own amounts, the order |
 | LP | Builds leg B: slot 0 pays `y` to the payee; builds the swap proof | `x`, `y`, both slot-0 openings, its reserves |
 | Payee (data space B) | Receives the slot-0 note of leg B | `y` |
-| Committees A and B | Verify their leg's proof and the swap proof at Prepare | public statement only |
+| Committees A and B | Verify their leg's proof and the swap proof at Prepare | Both payment statements, the price proof and their local payment proof |
 | Sponsor | Registers the bundle | public statement only |
 
 1. The payer fixes the order `(pool, direction, amount_in = x, min_out, payee authority, expiry)`
@@ -219,6 +225,8 @@ The native `Apz1PricedLegProofSystemV1` receives the canonical genesis hash from
 It invokes `verify_priced_private_settlement_intent_v1` on the typed priced intent. Both the
 internal action and the APZ1 transcript bind the priced intent digest. The ordinary verifier
 continues to derive its own identifier and digest from the ordinary intent.
+On a committed view at height `h`, Prepare checks both routes at anchor `h`, the anchor
+that registration in block `h + 1` will consume. Registration repeats its own checks.
 
 To produce the proofs, fix the payee authority and order commitment before deriving the
 priced bundle identifier. For each leg, derive the input nullifiers, authorize the payer
@@ -251,7 +259,7 @@ three-proof test exercises the proof and ledger boundary separately from those s
 | Observer | Learns beyond the existing settlement |
 | --- | --- |
 | Public | pool, configuration, direction, that the two slot-0 outputs are the two sides of one swap, old and new active rank (so the price interval and the number of bins crossed), that the head changed |
-| Committees A, B | the same, plus the swap proof bytes |
+| Committees A, B | the same, plus the swap proof and the other leg's full statement, including its encrypted outputs, audit commitments, policy digest and audit key epoch |
 | Auditor of one leg | its leg in clear as today; with the public price interval it can bound the other amount |
 | LP | `x`, `y`, the order |
 
@@ -261,6 +269,14 @@ about liquidity. Each nonterminal bin was exhausted or empty. Hiding the remaini
 values is conditional on the proof system's zero-knowledge argument (§9).
 
 ## 8. Completion without a sponsor option
+
+For `PrivateSettlementPhaseSignerV1::priced_commit_vote`, the caller names a bundle and
+leg. The signer reads the complete barrier from the committed registration, verifies both
+Prepare certificates, checks membership in the pinned committee and checks the exact
+resource and book locks. It rereads the staged result and shared evidence from disk.
+The staged body, note keys and shared address must agree with the certified leg. A wrong
+view height, missing local custody, recorded leg, terminal bundle or expired window
+prevents signing. Missing priced records still require a peer repair protocol.
 
 After registration no single party may hold a free option on a locked quote:
 
