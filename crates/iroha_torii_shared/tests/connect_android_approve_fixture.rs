@@ -4,7 +4,7 @@ use iroha_data_model::account::AccountId;
 use iroha_torii_shared::connect::{
     ConnectControlV1, FrameKind, decode_connect_frame_bare, encode_connect_frame_bare,
 };
-const ANDROID_ACCOUNT_ID: &str = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+const ANDROID_ACCOUNT_ID: &str = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
 #[test]
 fn decodes_android_approve_frame_fixture() {
     let hex = include_str!("fixtures/android_approve_frame.hex")
