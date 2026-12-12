@@ -68,7 +68,7 @@ public final class TransactionSubmissionCompatibilityTests {
   private static void assertIngress(
       final Consumer<HttpClientTransport> submission, final String postPath) {
     final CompatibilityExecutor executor =
-        new CompatibilityExecutor(Collections.singletonList(capabilities(4, expectedSchemaHash())));
+        new CompatibilityExecutor(Collections.singletonList(capabilities(5, expectedSchemaHash())));
 
     submission.accept(transport(executor, null));
 
@@ -82,7 +82,7 @@ public final class TransactionSubmissionCompatibilityTests {
 
   private static void dataModelDriftFailsBeforeTransactionPost() {
     final CompatibilityExecutor executor =
-        new CompatibilityExecutor(Collections.singletonList(capabilities(5, expectedSchemaHash())));
+        new CompatibilityExecutor(Collections.singletonList(capabilities(6, expectedSchemaHash())));
 
     final CompletionException failure =
         expectCompletionFailure(
@@ -96,8 +96,8 @@ public final class TransactionSubmissionCompatibilityTests {
         : "expected typed data-model mismatch";
     final ToriiDataModelMismatchException mismatch =
         (ToriiDataModelMismatchException) failure.getCause();
-    assert mismatch.expected() == 4 : "expected client data-model version 4";
-    assert mismatch.actual() == 5 : "expected advertised data-model version 5";
+    assert mismatch.expected() == 5 : "expected client data-model version 5";
+    assert mismatch.actual() == 6 : "expected advertised data-model version 6";
     assert executor.requests().equals(
             Collections.singletonList("GET /v1/node/capabilities"))
         : "data-model drift must block POST";
@@ -106,7 +106,7 @@ public final class TransactionSubmissionCompatibilityTests {
   private static void schemaDriftFailsBeforeEntrypointPost() {
     final String driftedHash = repeat('0', 32);
     final CompatibilityExecutor executor =
-        new CompatibilityExecutor(Collections.singletonList(capabilities(4, driftedHash)));
+        new CompatibilityExecutor(Collections.singletonList(capabilities(5, driftedHash)));
 
     final CompletionException failure =
         expectCompletionFailure(
@@ -131,7 +131,7 @@ public final class TransactionSubmissionCompatibilityTests {
     final CompatibilityExecutor executor =
         new CompatibilityExecutor(
             Arrays.asList(
-                capabilities(4, expectedSchemaHash()),
+                capabilities(5, expectedSchemaHash()),
                 capabilities(3, expectedSchemaHash())));
     final HttpClientTransport client = transport(executor, null);
 
@@ -162,7 +162,7 @@ public final class TransactionSubmissionCompatibilityTests {
       final SignedTransaction transaction = sampleTransaction(status);
       final CompatibilityExecutor executor =
           new CompatibilityExecutor(
-              Collections.singletonList(capabilities(4, expectedSchemaHash())),
+              Collections.singletonList(capabilities(5, expectedSchemaHash())),
               Arrays.asList(status, 202));
       final HttpClientTransport client =
           transport(
@@ -223,7 +223,7 @@ public final class TransactionSubmissionCompatibilityTests {
     final MemoryPendingQueue queue = new MemoryPendingQueue();
     queue.enqueue(sampleTransaction(10));
     final CompatibilityExecutor executor =
-        new CompatibilityExecutor(Collections.singletonList(capabilities(4, expectedSchemaHash())));
+        new CompatibilityExecutor(Collections.singletonList(capabilities(5, expectedSchemaHash())));
 
     transport(executor, queue).submitTransaction(sampleTransaction(11)).join();
 
@@ -405,7 +405,7 @@ public final class TransactionSubmissionCompatibilityTests {
         return CompletableFuture.completedFuture(
             new TransportResponse(
                 200,
-                capabilities(4, expectedSchemaHash()).getBytes(StandardCharsets.UTF_8),
+                capabilities(5, expectedSchemaHash()).getBytes(StandardCharsets.UTF_8),
                 "",
                 Collections.emptyMap(),
                 null,

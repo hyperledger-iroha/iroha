@@ -110,7 +110,7 @@ public final class HttpClientTransportSubmissionContractTests {
   static TransportResponse compatibleCapabilitiesResponse() {
     return new TransportResponse(
         200,
-        ("{\"data_model_version\":4,"
+        ("{\"data_model_version\":5,"
                 + "\"signed_transaction_schema_hash_hex\":"
                 + "\"7ab5ff9c572efb316deac478f19209c5\"}")
             .getBytes(StandardCharsets.UTF_8),

@@ -343,7 +343,7 @@ def _json_safe_value(value: Any) -> Any:
 
 DEFAULT_I105_DISCRIMINANT = 0x02F1
 # Must match `iroha_data_model::DATA_MODEL_VERSION` on the node.
-DATA_MODEL_VERSION = 4
+DATA_MODEL_VERSION = 5
 ACCOUNT_FAUCET_POW_ALGORITHM = "scrypt-leading-zero-bits-v1"
 ACCOUNT_FAUCET_POW_DOMAIN_SEPARATOR = b"iroha:accounts:faucet:pow:v1"
 ACCOUNT_FAUCET_MAX_SCRYPT_ROMIX_BYTES = 64 * 1024 * 1024

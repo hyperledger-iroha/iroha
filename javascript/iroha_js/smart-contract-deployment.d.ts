@@ -96,14 +96,14 @@ export interface BrowserDeploymentSubmission {
 
 export interface BrowserDeploymentNodeCapabilities {
   abi_version: 1;
-  data_model_version: 4;
+  data_model_version: 5;
   signed_transaction_schema_hash_hex: string;
   readonly [key: string]: unknown;
 }
 
 export interface ValidatedBrowserDeploymentNodeCapabilities {
   readonly abiVersion: 1;
-  readonly dataModelVersion: 4;
+  readonly dataModelVersion: 5;
   readonly signedTransactionSchemaHashHex: string;
 }
 

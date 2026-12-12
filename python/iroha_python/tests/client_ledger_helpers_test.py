@@ -90,7 +90,7 @@ def iroha_hash_bytes(payload: bytes) -> bytes:
 
 
 def test_data_model_version_matches_current_wire_contract() -> None:
-    assert DATA_MODEL_VERSION == 4
+    assert DATA_MODEL_VERSION == 5
 
 
 def test_signed_pipeline_details_is_exact_network_bound_and_one_shot(

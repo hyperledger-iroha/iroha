@@ -225,7 +225,7 @@ def _capabilities() -> dict[str, Any]:
         "current_height": "20",
         "network_prefix": "753",
         "abi_version": "1",
-        "data_model_version": "4",
+        "data_model_version": "5",
         "proposal_backed_referendum_ballots_supported": False,
         "standalone_plain_ballots_supported": False,
         "standalone_zk_ballots_supported": False,
@@ -1441,7 +1441,7 @@ def test_json_media_parameters_and_integer_tokens_are_strict() -> None:
 
 def test_capabilities_reject_unsupported_data_model_version() -> None:
     payload = _capabilities()
-    payload["data_model_version"] = "5"
+    payload["data_model_version"] = "4"
     session = RecordingSession()
     session.queue(_json_response(payload))
     with pytest.raises(TypeError, match="unsupported data-model version"):

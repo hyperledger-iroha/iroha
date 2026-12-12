@@ -4623,7 +4623,7 @@ def test_mock_server_advertises_current_data_model_version() -> None:
         )
         response.raise_for_status()
 
-        assert response.json()["data_model_version"] == 4
+        assert response.json()["data_model_version"] == 5
     finally:
         server.stop()
 

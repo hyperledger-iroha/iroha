@@ -219,7 +219,7 @@ class HttpClientTransportGovernanceTest {
                         .setStatusCode(200)
                         .setBody(
                             (
-                                "{\"data_model_version\":4,\"signed_transaction_schema_hash_hex\":" +
+                                "{\"data_model_version\":5,\"signed_transaction_schema_hash_hex\":" +
                                     "\"7ab5ff9c572efb316deac478f19209c5\"}"
                                 ).toByteArray(StandardCharsets.UTF_8),
                         )

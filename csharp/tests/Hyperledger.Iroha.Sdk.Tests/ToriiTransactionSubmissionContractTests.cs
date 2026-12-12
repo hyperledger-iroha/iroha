@@ -20,7 +20,7 @@ public sealed class ToriiTransactionSubmissionContractTests
     [Fact]
     public void SubmitTransactionContractConstantsMatchCanonicalV1()
     {
-        Assert.Equal(4, ToriiNodeCapabilities.ExpectedDataModelVersion);
+        Assert.Equal(5, ToriiNodeCapabilities.ExpectedDataModelVersion);
         Assert.Equal(
             "7ab5ff9c572efb316deac478f19209c5",
             ToriiNodeCapabilities.ExpectedSignedTransactionSchemaHashHex);
