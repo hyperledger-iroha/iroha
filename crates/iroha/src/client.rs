@@ -7288,6 +7288,9 @@ impl TransactionDispatchOutcomeUnknownIdentity {
         let transaction = SignedTransaction::decode_all_versioned(payload.as_bytes())
             .wrap_err("prepared transaction payload is not a versioned SignedTransaction")?;
         // decode_all_versioned already validates the exact fallible canonical wire.
+        transaction.try_hash_as_entrypoint().map_err(|error| {
+            iroha_data_model::transaction::signed::EncodeRefusal::classify(&error)
+        })?;
         if transaction.hash() != payload.hash() {
             return Err(eyre!(
                 "prepared transaction payload bytes and hash are not canonical"
@@ -7351,13 +7354,6 @@ pub(crate) enum PreflightFailure {
 pub(crate) enum PreparedDispatch {
     /// Torii acknowledged admission (HTTP 200 or 202).
     Accepted,
-    /// Nothing was sent.
-    NotDispatched {
-        /// Actual cause of the local failure.
-        cause: PreflightFailure,
-        /// Original failure report.
-        report: eyre::Report,
-    },
     /// Torii proved the exact transaction is already queued or committed.
     AlreadyKnown(eyre::Report),
     /// A validated definite refusal: this dispatch did not admit the transaction.
@@ -16103,27 +16099,34 @@ impl AccountClient {
         &self,
         payload: &PreparedTransactionPayload,
     ) -> Result<HashOf<SignedTransaction>> {
-        match self.dispatch_prepared_transaction_payload(payload).await {
+        let send = self
+            .dispatch_prepared_transaction_payload(payload)
+            .await
+            .map_err(|(_, report)| report)?;
+        match send.await {
             PreparedDispatch::Accepted => Ok(payload.hash()),
-            PreparedDispatch::NotDispatched { report, .. }
-            | PreparedDispatch::AlreadyKnown(report)
+            PreparedDispatch::AlreadyKnown(report)
             | PreparedDispatch::Refused(report)
             | PreparedDispatch::Deferred(report)
             | PreparedDispatch::Ambiguous(report) => Err(report),
         }
     }
 
-    /// Dispatch one prepared payload at most once and classify the result.
+    /// Prepare one transaction request and defer the actual submission.
     ///
     /// This is the single submission owner behind
     /// [`Self::submit_prepared_transaction_payload`] and durable workflows. The
     /// classification is typed: it is established from the dispatch stage, the
     /// outcome-unknown evidence and the closed non-admission table, never from
     /// report text.
+    /// Complete preflight first. Poll the returned future to send once.
     pub(crate) async fn dispatch_prepared_transaction_payload(
         &self,
         payload: &PreparedTransactionPayload,
-    ) -> PreparedDispatch {
+    ) -> Result<
+        impl std::future::Future<Output = PreparedDispatch> + Send + use<>,
+        (PreflightFailure, eyre::Report),
+    > {
         let client = self.client();
         if let Err(report) = client
             .ensure_compatibility(CompatibilityRequirement::Submission, false)
@@ -16137,83 +16140,82 @@ impl AccountClient {
                         .downcast_ref::<TransactionSchemaCompatibilityError>()
                         .is_some()
             });
-            return PreparedDispatch::NotDispatched {
-                cause: if incompatible {
+            return Err((
+                if incompatible {
                     PreflightFailure::IncompatibleNode
                 } else {
                     PreflightFailure::CompatibilityProbe
                 },
                 report,
-            };
+            ));
         }
-        let expected =
-            match TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(payload) {
-                Ok(expected) => expected,
-                Err(report) => {
-                    return PreparedDispatch::NotDispatched {
-                        cause: if report.chain().any(|cause| {
-                            cause
-                                .downcast_ref::<iroha_version::error::Error>()
-                                .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
-                        }) {
-                            PreflightFailure::LocalResourceRefusal
-                        } else {
-                            PreflightFailure::NonCanonicalPayload
-                        },
-                        report,
-                    };
-                }
-            };
+        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(payload)
+            .map_err(|report| {
+                let local =
+                    report.chain().any(|cause| {
+                        cause.downcast_ref::<iroha_version::error::Error>()
+                        .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
+                    || cause.downcast_ref::<iroha_data_model::transaction::signed::EncodeRefusal>()
+                        .is_some_and(|refusal| refusal.is_local())
+                    });
+                let cause = if local {
+                    PreflightFailure::LocalResourceRefusal
+                } else {
+                    PreflightFailure::NonCanonicalPayload
+                };
+                (cause, report)
+            })?;
         let hash = payload.hash();
-        tracing::trace!(%hash, "Submitting prepared transaction payload");
         let request = match client.prepare_transaction_payload_request(payload).build() {
             Ok(request) => request,
             Err(report) => {
-                return PreparedDispatch::NotDispatched {
-                    cause: PreflightFailure::RequestBuild,
-                    report,
-                };
+                return Err((PreflightFailure::RequestBuild, report));
             }
         };
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                // The request left the client: a transport failure never proves non-admission.
-                let report = transaction_post_dispatch_disposition(
-                    Some(&expected),
-                    error.wrap_err(format!("Failed to send transaction with hash {hash:?}")),
-                )
-                .and_then(|disposition| {
-                    finish_nonblocking_transaction_submission(disposition, hash)
-                })
-                .err()
-                .unwrap_or_else(|| eyre!("transaction transport failed without a disposition"));
-                return PreparedDispatch::Ambiguous(report);
+        Ok(async move {
+            tracing::trace!(%hash, "Submitting prepared transaction payload");
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    // The request left the client: a transport failure never proves non-admission.
+                    let report = transaction_post_dispatch_disposition(
+                        Some(&expected),
+                        error.wrap_err(format!("Failed to send transaction with hash {hash:?}")),
+                    )
+                    .and_then(|disposition| {
+                        finish_nonblocking_transaction_submission(disposition, hash)
+                    })
+                    .err()
+                    .unwrap_or_else(|| eyre!("transaction transport failed without a disposition"));
+                    return PreparedDispatch::Ambiguous(report);
+                }
+            };
+            match TransactionResponseHandler::handle_with_transaction_identity(
+                &response,
+                Some(&expected),
+            ) {
+                Ok(disposition) => {
+                    match finish_nonblocking_transaction_submission(disposition, hash) {
+                        Ok(_) => PreparedDispatch::Accepted,
+                        Err(report) => PreparedDispatch::Ambiguous(report),
+                    }
+                }
+                Err(report) => match transaction_dispatch_error::classify_definite(&response) {
+                    Some(transaction_dispatch_error::DefiniteDispatchResult::AlreadyKnown) => {
+                        PreparedDispatch::AlreadyKnown(report)
+                    }
+                    Some(transaction_dispatch_error::DefiniteDispatchResult::Refused) => {
+                        PreparedDispatch::Refused(report)
+                    }
+                    Some(transaction_dispatch_error::DefiniteDispatchResult::Deferred) => {
+                        PreparedDispatch::Deferred(report)
+                    }
+                    // Any other non-acknowledgement (5xx, an oversized or undecodable body,
+                    // an unlisted code) proves nothing about admission.
+                    None => PreparedDispatch::Ambiguous(report),
+                },
             }
-        };
-        match TransactionResponseHandler::handle_with_transaction_identity(
-            &response,
-            Some(&expected),
-        ) {
-            Ok(disposition) => match finish_nonblocking_transaction_submission(disposition, hash) {
-                Ok(_) => PreparedDispatch::Accepted,
-                Err(report) => PreparedDispatch::Ambiguous(report),
-            },
-            Err(report) => match transaction_dispatch_error::classify_definite(&response) {
-                Some(transaction_dispatch_error::DefiniteDispatchResult::AlreadyKnown) => {
-                    PreparedDispatch::AlreadyKnown(report)
-                }
-                Some(transaction_dispatch_error::DefiniteDispatchResult::Refused) => {
-                    PreparedDispatch::Refused(report)
-                }
-                Some(transaction_dispatch_error::DefiniteDispatchResult::Deferred) => {
-                    PreparedDispatch::Deferred(report)
-                }
-                // Any other non-acknowledgement (5xx, an oversized or undecodable body,
-                // an unlisted code) proves nothing about admission.
-                None => PreparedDispatch::Ambiguous(report),
-            },
-        }
+        })
     }
     /// Submit already encoded transaction payloads with the asynchronous batched transport.
     ///

@@ -808,7 +808,7 @@ impl RelayLedger {
         &self,
         bytes: &[u8],
         identity: &TransactionIdentityV1,
-    ) -> Result<(), StepFailure> {
+    ) -> Result<SignedTransaction, StepFailure> {
         let transaction = SignedTransaction::decode_all_versioned(bytes).map_err(|error| {
             let code = if error.is_local_resource_refusal() {
                 WorkflowErrorCode::LocalResourceUnavailable
@@ -821,8 +821,18 @@ impl RelayLedger {
             .map_err(|error| {
                 StepFailure::new(WorkflowErrorCode::BindingMismatch, error.to_string())
             })?;
+        use iroha_data_model::transaction::signed::{EncodeRefusal, TransactionSignatureError};
         transaction.verify_signature().map_err(|error| {
-            StepFailure::new(WorkflowErrorCode::BindingMismatch, error.to_string())
+            let code = match &error {
+                TransactionSignatureError::UnsupportedImplementation(_) => {
+                    WorkflowErrorCode::LocalResourceUnavailable
+                }
+                TransactionSignatureError::MessageUnencoded(refusal) if refusal.is_local() => {
+                    WorkflowErrorCode::LocalResourceUnavailable
+                }
+                _ => WorkflowErrorCode::BindingMismatch,
+            };
+            StepFailure::new(code, error.to_string())
         })?;
         let hash = norito::core::classify_decode_attempt(|| transaction.try_hash_as_entrypoint())
             .map(Hash::from)
@@ -830,6 +840,13 @@ impl RelayLedger {
                 let code = match error.kind() {
                     norito::core::DecodeAttemptErrorKind::Allocator
                     | norito::core::DecodeAttemptErrorKind::EnclosingLimit => {
+                        WorkflowErrorCode::LocalResourceUnavailable
+                    }
+                    // A caller's encode-work allowance ends inside the same writer; the
+                    // classifier reads it while that scope is still live.
+                    norito::core::DecodeAttemptErrorKind::Invalid
+                        if EncodeRefusal::classify(error.error()).is_local() =>
+                    {
                         WorkflowErrorCode::LocalResourceUnavailable
                     }
                     norito::core::DecodeAttemptErrorKind::Invalid => {
@@ -846,7 +863,7 @@ impl RelayLedger {
                 "AMX signed bytes differ from journal transaction identity",
             ));
         }
-        Ok(())
+        Ok(transaction)
     }
     async fn proof(&self, height: u64) -> Result<ProofInput> {
         self.reads.try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| remaining.checked_sub(1))
@@ -1196,41 +1213,41 @@ impl WorkflowLedger for RelayLedger {
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, DispatchOutcome> {
         Box::pin(async move {
-            if let Err(error) = self.check_signed(bytes, identity) {
-                return DispatchOutcome::NotAdmitted {
-                    code: error.code,
-                    detail: error.detail,
-                };
+            match self.prepare_dispatch(bytes, identity).await {
+                Ok(send) => send.await,
+                Err(StepFailure { code, detail }) => DispatchOutcome::NotAdmitted { code, detail },
             }
-            if let Err(error) = self.select_carrier_identity(identity).await {
-                let failure = approval_evidence_failure(error);
-                return DispatchOutcome::NotAdmitted {
-                    code: failure.code,
-                    detail: failure.detail,
-                };
-            }
-            let transaction = match SignedTransaction::decode_all_versioned(bytes) {
-                Ok(transaction) => transaction,
-                Err(error) => {
-                    return DispatchOutcome::NotAdmitted {
-                        code: if error.is_local_resource_refusal() {
-                            WorkflowErrorCode::LocalResourceUnavailable
-                        } else {
-                            WorkflowErrorCode::NonCanonicalEncoding
-                        },
-                        detail: error.to_string(),
-                    };
-                }
-            };
-            if let Err(error) = self.authorize_debit(transaction.payload()).await {
-                return DispatchOutcome::NotAdmitted {
-                    code: error.code,
-                    detail: error.detail,
-                };
-            }
-            conservative_dispatch(self.dispatch.dispatch(bytes, identity).await)
         })
     }
+
+    fn prepare_dispatch<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        identity: &'a TransactionIdentityV1,
+    ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
+        Box::pin(async move {
+            let transaction = self.check_signed(bytes, identity)?;
+            self.select_carrier_identity(identity)
+                .await
+                .map_err(approval_evidence_failure)?;
+            self.authorize_debit(transaction.payload()).await?;
+            let send: WorkflowFuture<'a, DispatchOutcome> =
+                match self.dispatch.prepare_dispatch(bytes, identity).await {
+                    Ok(request) => Box::pin(async move { conservative_dispatch(request.await) }),
+                    Err(failure) if failure.code == WorkflowErrorCode::LocalResourceUnavailable => {
+                        return Err(failure);
+                    }
+                    // A completed transport refusal still cannot close the carrier.
+                    Err(failure) => Box::pin(async move {
+                        DispatchOutcome::Ambiguous {
+                            detail: failure.detail,
+                        }
+                    }),
+                };
+            Ok(send)
+        })
+    }
+
     fn committed_outcome<'a>(
         &'a self,
         identity: &'a TransactionIdentityV1,
