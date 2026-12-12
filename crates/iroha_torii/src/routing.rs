@@ -9801,8 +9801,8 @@ mod multisig_guard_tests {
 /// comparisons) to the admitted transaction. So a refusal keeps the precedence ordinary
 /// admission gives it: a foreign network is `TransactionDomainMismatch`, a witness that does
 /// not bind is `AuthorityWitnessMismatch` and a denied algorithm is `AlgorithmNotPermitted`,
-/// whatever the route would refuse. Exact authenticated replay and artifact-only inspection
-/// do not call this, so they stay independent of live policy.
+/// whatever the route would refuse. A detached transfer reuses this check's captured inputs
+/// when asking Core whether an expired transaction qualifies for an exact lookup.
 ///
 /// # Errors
 ///
@@ -9812,15 +9812,22 @@ pub(crate) fn submission_pre_signature_checks(
     state: &CoreState,
     tx: &SignedTransaction,
 ) -> Result<()> {
-    let admission = crate::TransactionAdmissionContext::committed(
-        state,
-        iroha_core::tx::AdmissionTime::capture(),
-    )
-    .ok_or_else(|| {
-        Error::TransactionAdmissionDeferred(
-            ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
-        )
-    })?;
+    submission_pre_signature_checks_at(&submission_admission_context(state)?, tx)
+}
+/// Capture one instant and one snapshot for all pre-signature decisions on this input.
+fn submission_admission_context(state: &CoreState) -> Result<crate::TransactionAdmissionContext> {
+    crate::TransactionAdmissionContext::committed(state, iroha_core::tx::AdmissionTime::capture())
+        .ok_or_else(|| {
+            Error::TransactionAdmissionDeferred(
+                ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+            )
+        })
+}
+/// Keep the captured snapshot available if an expired transfer needs reconciliation.
+fn submission_pre_signature_checks_at(
+    admission: &crate::TransactionAdmissionContext,
+    tx: &SignedTransaction,
+) -> Result<()> {
     iroha_core::tx::AcceptedTransaction::check_before_signature(
         tx,
         &admission.network_id,
@@ -14640,6 +14647,97 @@ fn asset_transfer_pipeline_status_response(
         }
     }
 }
+/// Preserve a local encoder refusal even when an expired lookup would otherwise miss.
+fn transfer_encoding_deferral(
+    refusal: iroha_data_model::transaction::signed::EncodeRefusal,
+) -> Option<Error> {
+    use iroha_data_model::transaction::signed::EncodeRefusal;
+    use ivm::error::ExecutionDeferral;
+    let reason = match refusal {
+        EncodeRefusal::Allocation => ExecutionDeferral::AllocationUnavailable,
+        EncodeRefusal::EncodeWork => ExecutionDeferral::ActiveMemoryCapacity,
+        EncodeRefusal::NoCanonicalEncoding => return None,
+    };
+    Some(Error::TransactionAdmissionDeferred(reason.into()))
+}
+
+/// Classify a transfer identity or receipt encoding failure while the caller's scope is live.
+fn transfer_encoding_error(error: norito::Error) -> Error {
+    use iroha_data_model::transaction::signed::EncodeRefusal;
+    transfer_encoding_deferral(EncodeRefusal::classify(&error))
+        .unwrap_or_else(|| conversion_error("asset transfer has no canonical encoding".to_owned()))
+}
+/// A local failure is retryable even on a hit. A completed signature failure
+/// on an expired transfer gives the caller the same response as a miss.
+fn transfer_signature_error(
+    error: iroha_data_model::transaction::signed::TransactionSignatureError,
+    expiry: Option<Error>,
+) -> Error {
+    use iroha_data_model::transaction::signed::TransactionSignatureError;
+    let local = match &error {
+        TransactionSignatureError::UnsupportedImplementation(original) => Some(
+            Error::TransactionAdmissionDeferred(
+                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(*original).into(),
+            ),
+        ),
+        TransactionSignatureError::MessageUnencoded(refusal) => transfer_encoding_deferral(*refusal),
+        _ => None,
+    };
+    local.or(expiry).unwrap_or_else(|| {
+        conversion_error(format!(
+            "asset transfer detached signature verification failed: {error}"
+        ))
+    })
+}
+/// Gate the detached transfer before deriving its identity (section 5.3).
+///
+/// Only an expired envelope can ask Core for a lookup proof. No lookup result is
+/// exposed until S succeeds. A miss or bad signature keeps the very same expiry,
+/// including its captured time. A local refusal leaves the attempt unfinished.
+fn authenticate_asset_transfer(
+    admission: &crate::TransactionAdmissionContext,
+    transaction: &SignedTransaction,
+    lookup: impl FnOnce(HashOf<SignedTransaction>) -> Option<AssetTransferSubmissionDisposition>,
+) -> Result<(HashOf<SignedTransaction>, Option<AssetTransferSubmissionDisposition>)> {
+    let verify = |expiry| {
+        transaction
+            .verify_signature()
+            .map_err(|error| transfer_signature_error(error, expiry))
+    };
+    match submission_pre_signature_checks_at(admission, transaction) {
+        Ok(()) => {
+            verify(None)?;
+            // The external entrypoint preserves the signed transaction digest.
+            let entry = transaction.try_hash_as_entrypoint().map_err(transfer_encoding_error)?;
+            let hash = HashOf::from_untyped_unchecked(Hash::from(entry));
+            Ok((hash, lookup(hash)))
+        }
+        Err(expiry @ Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. })) => {
+            let proof = iroha_core::tx::AcceptedTransaction::expired_replay_lookup(
+                transaction,
+                &admission.network_id,
+                admission.max_clock_drift,
+                admission.limits,
+                &admission.policy,
+                &admission.at,
+            );
+            let hash = match proof {
+                Ok(Some(proof)) => proof.intent_hash(),
+                Ok(None) => return Err(expiry),
+                Err(failure) => return Err(match failure.into_execution_deferred() {
+                    Ok(original) => Error::TransactionAdmissionDeferred(original),
+                    Err(_) => expiry,
+                }),
+            };
+            let Some(disposition) = lookup(hash) else {
+                return Err(expiry);
+            };
+            verify(Some(expiry))?;
+            Ok((hash, Some(disposition)))
+        }
+        Err(error) => Err(error),
+    }
+}
 #[iroha_futures::telemetry_future]
 async fn submit_asset_transfer_request(
     chain_id: Arc<ChainId>,
@@ -14703,51 +14801,28 @@ async fn submit_asset_transfer_request(
                 .map_err(|_| {
                     conversion_error("public_key_hex does not control authority".to_owned())
                 })?;
-            let verify_signature = |transaction: &SignedTransaction| {
-                transaction.verify_signature().map_err(|error| {
-                    conversion_error(format!(
-                        "asset transfer detached signature verification failed: {error}"
-                    ))
-                })
-            };
-            // The transaction hash names the payload, not the signature, so nothing is
-            // reported for it until the signature verifies.
-            let transaction_hash = transaction.hash();
-            let payload_signing_hash_hex = hex::encode(HashOf::new(transaction.payload()).as_ref());
+            let admission = submission_admission_context(state.as_ref())?;
+            let (transaction_hash, known) =
+                authenticate_asset_transfer(&admission, &transaction, |hash| {
+                    known_asset_transfer_submission(queue.as_ref(), state.as_ref(), hash)
+                })?;
+            let payload_signing_hash_hex = hex::encode(
+                HashOf::try_new(transaction.payload()).map_err(transfer_encoding_error)?.as_ref(),
+            );
             let transaction_hash_hex = hex::encode(transaction_hash.as_ref());
-            let entrypoint_hash_hex = hex::encode(transaction.hash_as_entrypoint().as_ref());
-            let disposition = if let Some(disposition) =
+            let entrypoint_hash_hex = hex::encode(
+                iroha_core::tx::external_entrypoint_hash_from_signed_hash(transaction_hash).as_ref(),
+            );
+            let disposition = if let Some(disposition) = known {
+                disposition
+            } else if let Err(error) = validate_asset_transfer_time(
+                transfer.creation_time_ms,
+                transfer.transaction_ttl_ms,
+                now_ms,
+            ) {
+                // The signature already verified. A racing submission may now be known.
                 known_asset_transfer_submission(queue.as_ref(), state.as_ref(), transaction_hash)
-            {
-                // An exact replay is reconciled without live policy, which may have
-                // expired it; only its signature is checked (artifact inspection).
-                verify_signature(&transaction)?;
-                disposition
-            } else if let Err(error) =
-                // A live submission is admitted first (`specs/account_id_commitment.md`
-                // section 5.3): ordinary admission's checks before step S, then the
-                // signature, and only then the route's own time window on the admitted
-                // transaction, so the route never masks an earlier refusal (review F5).
-                submission_pre_signature_checks(state.as_ref(), &transaction)
-                    .and_then(|()| verify_signature(&transaction))
-                    .and_then(|()| {
-                        validate_asset_transfer_time(
-                            transfer.creation_time_ms,
-                            transfer.transaction_ttl_ms,
-                            now_ms,
-                        )
-                    })
-            {
-                // The payload may have become known meanwhile (a concurrent submission):
-                // reconcile it as an exact replay.
-                let disposition = known_asset_transfer_submission(
-                    queue.as_ref(),
-                    state.as_ref(),
-                    transaction_hash,
-                )
-                .ok_or(error)?;
-                verify_signature(&transaction)?;
-                disposition
+                    .ok_or(error)?
             } else {
                 match handle_transaction_with_metrics(
                     Arc::clone(&queue),
@@ -14979,6 +15054,7 @@ mod asset_transfer_request_tests {
         };
         message
     }
+    /// Return both hashes for the existing transfer route fixtures.
     fn signed_fixture_request(
         authority_keypair: &KeyPair,
         state: &CoreState,
@@ -14990,6 +15066,19 @@ mod asset_transfer_request_tests {
         HashOf<SignedTransaction>,
         HashOf<TransactionEntrypoint>,
     ) {
+        let (request, transaction) = signed_transfer_fixture(
+            authority_keypair, state, queue, creation_time_ms, transaction_ttl_ms,
+        );
+        (request, transaction.hash(), transaction.hash_as_entrypoint())
+    }
+    /// Retain the exact signed bytes for measurement outside the admission watches.
+    fn signed_transfer_fixture(
+        authority_keypair: &KeyPair,
+        state: &CoreState,
+        queue: &Queue,
+        creation_time_ms: u64,
+        transaction_ttl_ms: u64,
+    ) -> (AssetTransferRequestDto, SignedTransaction) {
         use base64::Engine as _;
         let chain_id = ChainId::from("asset-transfer-test");
         let mut request = fixture_request(authority_keypair);
@@ -15022,11 +15111,7 @@ mod asset_transfer_request_tests {
         request.public_key_hex = Some(hex::encode(authority_keypair.public_key().to_bytes().1));
         request.signature_base64 =
             Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        (
-            request,
-            transaction.hash(),
-            transaction.hash_as_entrypoint(),
-        )
+        (request, transaction)
     }
     fn mark_asset_transfer_committed(
         state: &CoreState,
@@ -15593,6 +15678,156 @@ mod asset_transfer_request_tests {
             1,
             "concurrent exact submissions must enqueue only once"
         );
+    }
+    routing_test! { async detached_transfer_gates_known_live_and_expired_inputs_before_hashing
+        use iroha_core::tx::admission_work::Watch;
+        use iroha_data_model::{
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+            parameter::{Parameter, TransactionParameter},
+            transaction::signed::identity_probe,
+        };
+
+        let key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let (state, queue, chain, telemetry) = submission_components(&[&key]);
+        let original = submission_admission_context(&state).unwrap();
+        let set = |parameter: Parameter| {
+            let pool = state.view().execution_budget();
+            let mut cell = iroha_core::state::parameter_cell_block_for_testing(&state.world).unwrap();
+            iroha_core::state::set_parameter_cell_for_testing(&mut cell, parameter, &pool).unwrap();
+            cell.commit();
+        };
+        let denied = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1]).unwrap();
+        let max_bytes = |n| Parameter::Transaction(TransactionParameter::MaxTxBytes(n));
+        let submit = |request| submit_asset_transfer_request(
+            Arc::clone(&chain), Arc::clone(&queue), Arc::clone(&state),
+            telemetry.clone(), request, "/v1/assets/transfer",
+        );
+        let now = current_time_millis();
+        for expired in [false, true] {
+            let created = if expired { now - ASSET_TRANSFER_MAX_TTL_MS - 10_000 } else { now };
+            let (request, transaction) = signed_transfer_fixture(
+                &key, &state, &queue, created, ASSET_TRANSFER_MAX_TTL_MS,
+            );
+            let length = u64::try_from(transaction.canonical_frame_len().unwrap()).unwrap();
+            let limit = std::num::NonZeroU64::new(length - 1).unwrap();
+            let height = if expired { 2 } else { 1 };
+            mark_asset_transfer_committed(&state, transaction.hash_as_entrypoint(), height);
+            for over_limit in [true, false] {
+                if over_limit {
+                    set(max_bytes(limit));
+                    assert_eq!(state.transaction_admission_parameters().transaction().max_tx_bytes(), limit);
+                } else {
+                    set(denied.clone().into_parameter().unwrap());
+                    assert_eq!(state.transaction_admission_parameters().require_crypto_policy().unwrap(), &denied);
+                }
+                let work = Watch::new(transaction.authority());
+                let raw = identity_probe::Watch::new(transaction.authority());
+                let error = submit(request.clone()).await.expect_err("a known intent cannot bypass L or A");
+                assert!(matches!(
+                    (expired, over_limit, &error),
+                    (true, _, Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. }))
+                    | (false, true, Error::AcceptTransaction(AcceptTransactionFail::TransactionLimit(_)))
+                    | (false, false, Error::AcceptTransaction(AcceptTransactionFail::SignatureVerification(_)))
+                ), "expired={expired}, over_limit={over_limit}, {error:?}");
+                let counts = work.work();
+                assert_eq!((counts.identity_hashes, counts.json_traversals, counts.evidence_lookups), (0, 0, 0));
+                assert_eq!((raw.hashes(), raw.computations()), (0, 0));
+                assert_eq!(queue.active_len(), 0);
+                if over_limit {
+                    set(max_bytes(original.limits.max_tx_bytes()));
+                } else {
+                    set(original.policy.clone().into_parameter().unwrap());
+                }
+            }
+            let work = Watch::new(transaction.authority());
+            let raw = identity_probe::Watch::new(transaction.authority());
+            let replay = submit(request).await.expect("the exact transfer verifies after relief");
+            let status = replay.pipeline_status.unwrap().status;
+            assert_eq!(status.kind, "Applied");
+            assert_eq!(status.block_height, Some(height));
+            assert_eq!(raw.computations(), 1);
+            assert_eq!(work.work().evidence_lookups, 0);
+            assert_eq!(queue.active_len(), 0);
+        }
+    }
+    routing_test! { sync expired_transfer_skips_an_unbound_witness_before_lookup
+        use iroha_core::tx::admission_work::Watch;
+        use iroha_data_model::transaction::signed::identity_probe;
+
+        let key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let other = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let (state, queue, _, _) = submission_components(&[&key]);
+        let (_, transaction) = signed_transfer_fixture(
+            &key, &state, &queue, current_time_millis() - ASSET_TRANSFER_MAX_TTL_MS - 10_000,
+            ASSET_TRANSFER_MAX_TTL_MS,
+        );
+        let unbound = crate::forged_witness_transaction_for_test(&transaction, &other);
+        let admission = submission_admission_context(&state).unwrap();
+        let expiry = submission_pre_signature_checks_at(&admission, &transaction).unwrap_err();
+        assert!(matches!(&expiry, Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. })));
+        let work = Watch::new(transaction.authority());
+        {
+            let raw = identity_probe::Watch::new(transaction.authority());
+            let error = authenticate_asset_transfer(&admission, &unbound, |_| {
+                panic!("an unbound witness cannot look up a transfer")
+            }).unwrap_err();
+            assert_eq!(error.to_string(), expiry.to_string());
+            assert_eq!((raw.hashes(), raw.computations()), (0, 0));
+        }
+        assert_eq!(work.work().evidence_lookups, 0);
+        assert_eq!(queue.active_len(), 0);
+    }
+    routing_test! { async expired_transfer_bad_signature_hit_matches_a_miss
+        use iroha_core::tx::admission_work::Watch;
+
+        let key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let other = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let (state, queue, _, _) = submission_components(&[&key]);
+        let (_, transaction) = signed_transfer_fixture(
+            &key, &state, &queue, current_time_millis() - ASSET_TRANSFER_MAX_TTL_MS - 10_000,
+            ASSET_TRANSFER_MAX_TTL_MS,
+        );
+        let mut bad = transaction.clone();
+        bad.set_signature(iroha_data_model::transaction::TransactionSignature(
+            iroha_crypto::SignatureOf::new(other.private_key(), transaction.payload()),
+        ));
+        let admission = submission_admission_context(&state).unwrap();
+        let expiry = submission_pre_signature_checks_at(&admission, &transaction).unwrap_err();
+        assert!(matches!(&expiry, Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. })));
+        let identity = transaction.hash();
+        let work = Watch::new(transaction.authority());
+        let mut rejection = None;
+        for (input, outcome) in [(&transaction, None), (&bad, Some(AssetTransferSubmissionDisposition::Queued))] {
+            let mut looked_up = None;
+            let error = authenticate_asset_transfer(&admission, input, |hash| {
+                looked_up = Some(hash);
+                outcome
+            }).unwrap_err();
+            assert_eq!(looked_up, Some(identity));
+            assert_eq!(error.to_string(), expiry.to_string());
+            let response = axum::response::IntoResponse::into_response(error);
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            if let Some(expected) = &rejection {
+                assert_eq!(&(status, bytes), expected);
+            } else {
+                rejection = Some((status, bytes));
+            }
+        }
+        assert_eq!(work.work().evidence_lookups, 0);
+        assert_eq!(queue.active_len(), 0);
+    }
+    routing_test! { sync transfer_encoding_preserves_local_refusals
+        use iroha_data_model::transaction::signed::EncodeRefusal;
+        for cause in [EncodeRefusal::Allocation, EncodeRefusal::EncodeWork] {
+            let refusal = iroha_data_model::transaction::signed::TransactionSignatureError::MessageUnencoded(cause);
+            assert!(matches!(transfer_signature_error(refusal, None), Error::TransactionAdmissionDeferred(_)));
+        }
+        assert!(transfer_encoding_deferral(EncodeRefusal::NoCanonicalEncoding).is_none());
+        let error = transfer_encoding_error(norito::Error::NonCanonicalEncoding);
+        assert!(matches!(error, Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::Conversion(_)
+        ))));
     }
     routing_test! { async exact_applied_replay_survives_expiry_but_unknown_expired_transaction_fails
         let authority_keypair = fixture_keypair(0x44);
@@ -22765,6 +23000,180 @@ None,
             Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
         request.transaction_payload_b64 = Some(encoded);
         (request, builder)
+    }
+    /// The detached handler must clear L and A before requesting a signed identity
+    /// or handing the invocation to ordinary admission (specification section 9.4).
+    #[cfg(feature = "connect")]
+    #[tokio::test]
+    async fn contract_call_detached_handler_gates_before_derivation() {
+        use crate::tests_runtime_handlers::current_http_admission_work::bounded_app;
+        use iroha_core::tx::{AcceptTransactionFail, SignatureRejectionCode, admission_work::Watch};
+        use iroha_data_model::{
+            crypto_admission_policy::CryptoAdmissionPolicyV1, transaction::signed::identity_probe,
+        };
+
+        // Both counters follow the authority across workers. Use fresh keys so other
+        // tests that use the public contract fixture cannot affect either counter.
+        let control = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let oversized = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let app = bounded_app(&control, &oversized);
+        let owner = dm::AccountId::new(control.public_key().clone());
+        let caller = dm::AccountId::new(oversized.public_key().clone());
+        let address = iroha_data_model::smart_contract::ContractAddress::derive(
+            app.state.network_id_ref(),
+            &owner,
+            2,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract on the signed fixture network");
+        install_contract_instance_with_code(
+            &app.state,
+            &owner,
+            &control,
+            &address,
+            minimal_ivm_program(),
+            None,
+            &[owner.clone(), caller],
+        );
+        let (limit, original) = {
+            let parameters = app.state.transaction_admission_parameters();
+            (
+                usize::try_from(parameters.transaction().max_tx_bytes().get()).unwrap(),
+                parameters.require_crypto_policy().unwrap().clone(),
+            )
+        };
+        assert!(original.allows(Algorithm::Ed25519));
+
+        // Keep preparation, detached signing and measurement outside both watches.
+        let detached = |key: &KeyPair, padding: usize| {
+            let mut metadata = Metadata::default();
+            metadata.insert(
+                "padding".parse().unwrap(),
+                IrohaJson::try_new("x".repeat(padding)).unwrap(),
+            );
+            let request = ContractCallDto {
+                authority: dm::AccountId::new(key.public_key().clone()),
+                public_key_hex: None,
+                signature_b64: None,
+                transaction_payload_b64: None,
+                contract_address: Some(address.clone()),
+                contract_alias: None,
+                entrypoint: "main".to_owned(),
+                payload: None,
+                metadata,
+                creation_time_ms: Some(network_time_ms().expect("admission clock")),
+                transaction_ttl_ms: Some(60_000),
+                fee_payment: dm::FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(10_000)),
+            };
+            let (dto, builder) = detached_public_contract_call(&app.state, &app.queue, key, &request);
+            let signed = builder
+                .try_sign(key.private_key())
+                .expect("exact signed call");
+            (
+                dto,
+                signed.canonical_frame_len().expect("signed frame length"),
+            )
+        };
+        // Stay below the JSON value cap even while measuring the envelope overhead.
+        let probe = limit / 2;
+        let overhead = detached(&oversized, probe).1 - probe;
+        let target = limit + 1;
+        let (large, length) = detached(&oversized, target - overhead);
+        assert_eq!(length, target);
+        let (small, length) = detached(&control, 16);
+        assert!(length <= limit);
+
+        // The detached DTO accepts only Ed25519. A different algorithm would fail
+        // DTO decoding before A. Publish the test policy after signed genesis and
+        // restore it before submitting the identical small request as a control.
+        let deny = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1]).unwrap();
+        for (request, policy) in [
+            (large, None),
+            (small.clone(), Some(&deny)),
+            (small, Some(&original)),
+        ] {
+            if let Some(policy) = policy {
+                let pool = app.state.view().execution_budget();
+                let mut cell = iroha_core::state::parameter_cell_block_for_testing(&app.state.world).unwrap();
+                iroha_core::state::set_parameter_cell_for_testing(
+                    &mut cell, policy.clone().into_parameter().unwrap(), &pool
+                ).unwrap();
+                cell.commit();
+            }
+            {
+                let parameters = app.state.transaction_admission_parameters();
+                assert_eq!(
+                    parameters.require_crypto_policy().unwrap(),
+                    policy.unwrap_or(&original)
+                );
+                assert_eq!(
+                    usize::try_from(parameters.transaction().max_tx_bytes().get()).unwrap(),
+                    limit
+                );
+            }
+            let watch = Watch::new(&request.authority);
+            let raw = identity_probe::Watch::new(&request.authority);
+            let result = crate::handler_post_contract_call(
+                axum::extract::State(Arc::clone(&app)),
+                axum::http::HeaderMap::new(),
+                axum::extract::ConnectInfo("127.0.0.1:3030".parse().unwrap()),
+                NoritoJson(request),
+            )
+            .await;
+            let work = watch.work();
+            assert_eq!(work.evidence_lookups, 0);
+            if policy == Some(&original) {
+                let response = result.expect("admit the same detached invocation");
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(
+                    work.identity_hashes > 0 && work.json_traversals > 0,
+                    "{work:?}"
+                );
+                assert!(raw.hashes() > 0 && raw.computations() > 0);
+                assert_eq!(app.queue.active_len(), 1);
+                assert_eq!(
+                    decode_json_response(response).await["submitted"].as_bool(),
+                    Some(true)
+                );
+                continue;
+            }
+            let error = result.expect_err("detached submission must fail before step S");
+            match (&error, policy) {
+                (Error::AcceptTransaction(AcceptTransactionFail::TransactionLimit(reason)), None) => {
+                    assert_eq!(
+                        reason.reason,
+                        format!("Transaction size {target} bytes exceeds limit {limit} bytes")
+                    );
+                    assert_eq!(work.witness_walks, 0);
+                }
+                (
+                    Error::AcceptTransaction(AcceptTransactionFail::SignatureVerification(failure)),
+                    Some(_),
+                ) => {
+                    assert_eq!(
+                        failure.code(),
+                        SignatureRejectionCode::AlgorithmNotPermitted
+                    );
+                    assert_eq!(work.witness_walks, 1);
+                }
+                _ => panic!("unexpected detached refusal: {error:?}"),
+            }
+            assert_eq!(
+                axum::response::IntoResponse::into_response(error).status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                (
+                    work.identity_hashes,
+                    work.json_traversals,
+                    work.signature_checks
+                ),
+                (0, 0, 0),
+                "{work:?}"
+            );
+            assert_eq!((raw.hashes(), raw.computations()), (0, 0));
+            assert_eq!(app.queue.active_len(), 0);
+        }
     }
     routing_test! { sync contract_call_detached_submission_retains_exact_current_payload
         let (state, queue, key, request) = public_contract_call_fixture();
