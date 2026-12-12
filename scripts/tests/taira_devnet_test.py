@@ -227,6 +227,7 @@ def fake_onboarding_receipt() -> dict[str, object]:
         },
         "plan_hash": "hash:" + "E" * 63 + "F#5678",
         "signature": "AA" * 64,
+        "authority_public_key": FAKE_CLIENT_PUBLIC_KEY,
     }
 
 
@@ -1806,6 +1807,7 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertTrue(
             {
                 "--faucet-authority",
+                "--faucet-authority-public-key",
                 "--faucet-asset-id",
                 "--faucet-amount",
             }.issubset(write_canary_options)
@@ -2792,6 +2794,10 @@ class TairaDevnetTests(unittest.TestCase):
             self.assertEqual(
                 command[command.index("--faucet-authority") + 1],
                 FAKE_FAUCET_AUTHORITY,
+            )
+            self.assertEqual(
+                command[command.index("--faucet-authority-public-key") + 1],
+                FAKE_CLIENT_PUBLIC_KEY,
             )
             self.assertEqual(
                 command[command.index("--faucet-asset-id") + 1],
@@ -6423,6 +6429,24 @@ class TairaDevnetTests(unittest.TestCase):
             names(REPO_ROOT / "crates" / "iroha_test_network" / "src" / "bin"),
             {"taira_beacon_bootstrap.rs"},
         )
+
+
+class OnboardingReceiptShapeTests(unittest.TestCase):
+    """The onboarding receipt carries its authority's key (account-ID section 6.2)."""
+
+    def test_receipt_requires_the_carried_authority_key(self) -> None:
+        module._validate_onboarding_receipt_v1(fake_onboarding_receipt(), "receipt")
+        missing = fake_onboarding_receipt()
+        del missing["authority_public_key"]
+        with self.assertRaisesRegex(module.DevnetError, "exactly the V1 fields"):
+            module._validate_onboarding_receipt_v1(missing, "receipt")
+        for malformed in (None, "", " ed0120", 7):
+            receipt = fake_onboarding_receipt()
+            receipt["authority_public_key"] = malformed
+            with self.assertRaisesRegex(
+                module.DevnetError, r"receipt\.authority_public_key"
+            ):
+                module._validate_onboarding_receipt_v1(receipt, "receipt")
 
 
 if __name__ == "__main__":

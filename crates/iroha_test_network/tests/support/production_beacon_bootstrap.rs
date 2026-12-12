@@ -709,7 +709,8 @@ struct Canary<'a> {
     nonce: String,
     authorization: String,
     expires_ms: u64,
-    faucet: [String; 3],
+    /// Faucet authority, its public key, asset definition and amount.
+    faucet: [String; 4],
 }
 impl Canary<'_> {
     async fn operation(
@@ -764,19 +765,23 @@ impl Canary<'_> {
                 child.args([
                     "--faucet-authority",
                     &self.faucet[0],
-                    "--faucet-asset-id",
+                    "--faucet-authority-public-key",
                     &self.faucet[1],
-                    "--faucet-amount",
+                    "--faucet-asset-id",
                     &self.faucet[2],
+                    "--faucet-amount",
+                    &self.faucet[3],
                 ]);
             } else if operation == "final-canary" && prepare {
                 child.args([
                     "--predecessor-faucet-authority",
                     &self.faucet[0],
-                    "--predecessor-faucet-asset-id",
+                    "--predecessor-faucet-authority-public-key",
                     &self.faucet[1],
-                    "--predecessor-faucet-amount",
+                    "--predecessor-faucet-asset-id",
                     &self.faucet[2],
+                    "--predecessor-faucet-amount",
+                    &self.faucet[3],
                 ]);
             }
             let file = if prepare {
@@ -860,6 +865,7 @@ impl Canary<'_> {
                     AccountId::parse_encoded(&self.faucet[0])?,
                     self.faucet[1].parse()?,
                     self.faucet[2].parse()?,
+                    self.faucet[3].parse()?,
                 )?;
                 let response = client.post_prepared_account_faucet(
                     &prepared,
@@ -2016,7 +2022,7 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
     // an HTTP discovery response does not select faucet identity.
     let table: toml::Table = toml::from_str(&fs::read_to_string(directory.join("peer0.toml"))?)?;
     let faucet = &table["torii"]["faucet"];
-    let faucet = ["authority", "asset_definition_id", "amount"]
+    let mut faucet = ["authority", "asset_definition_id", "amount"]
         .map(|key| {
             faucet
                 .get(key)
@@ -2026,9 +2032,22 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         })
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    let faucet: [String; 3] = faucet
+    // The generated faucet authority is the fixture operator, whose public key
+    // the generated client config carries; the write-canary child and the
+    // replay policy bind it to the authority before use.
+    let client_table: toml::Table =
+        toml::from_str(&fs::read_to_string(directory.join("client.toml"))?)?;
+    let faucet_key = client_table
+        .get("account")
+        .and_then(|account| account.get("public_key"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| eyre!("native fixture operator public key absent"))?;
+    faucet.insert(1, faucet_key);
+    let faucet: [String; 4] = faucet
         .try_into()
         .map_err(|_| eyre!("faucet policy length"))?;
+    drop(client_table);
     drop(table);
     drop(reservations);
     // Native genesis generation is a separate bounded phase. Listener availability

@@ -29,10 +29,12 @@ const ACCOUNT = AccountAddress.fromAccount({
   publicKey: ed25519.getPublicKey(new Uint8Array(32).fill(0x41)),
   algorithm: "ed25519",
 }).toI105(PREFIX);
+const FAUCET_KEY = ed25519.getPublicKey(new Uint8Array(32).fill(0x42));
 const FAUCET = AccountAddress.fromAccount({
-  publicKey: ed25519.getPublicKey(new Uint8Array(32).fill(0x42)),
+  publicKey: FAUCET_KEY,
   algorithm: "ed25519",
 }).toI105(PREFIX);
+const FAUCET_PUBLIC_KEY = `ed0120${Buffer.from(FAUCET_KEY).toString("hex").toUpperCase()}`;
 const XOR = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 const ANCHOR_HASH = "a1".repeat(31) + "a3";
 
@@ -165,6 +167,7 @@ test("claimFaucet refetches stale puzzles and never submits an unauthenticated e
           network_id: NETWORK_ID.toString(),
           network_prefix: PREFIX,
           authority: FAUCET,
+          authority_public_key: FAUCET_PUBLIC_KEY,
           asset_definition_id: XOR,
           amount: "25000",
         });
@@ -232,6 +235,7 @@ test("claimFaucet rejects a policy for another network and a non-canonical accou
           network_id: NetworkId.fromBytes(Buffer.alloc(32, 0x55)).toString(),
           network_prefix: PREFIX,
           authority: FAUCET,
+          authority_public_key: FAUCET_PUBLIC_KEY,
           asset_definition_id: XOR,
           amount: "1",
         }),
@@ -246,4 +250,37 @@ test("claimFaucet rejects a policy for another network and a non-canonical accou
     claimFaucet(torii, { accountId: ` ${ACCOUNT}`, networkId: NETWORK_ID }),
     /canonical I105/u,
   );
+});
+
+baseTest("claimFaucet requires the faucet authority key before any puzzle", async () => {
+  const calls = [];
+  const torii = new ToriiClient("https://taira.example", {
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      return new Response(
+        JSON.stringify({
+          schema_version: 1,
+          network_id: NETWORK_ID.toString(),
+          network_prefix: PREFIX,
+          authority: FAUCET,
+          asset_definition_id: XOR,
+          amount: "1",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  await assert.rejects(
+    claimFaucet(torii, { accountId: ACCOUNT, networkId: NETWORK_ID }),
+    /faucet policy authority public key is required/u,
+  );
+  await assert.rejects(
+    claimFaucet(
+      torii,
+      { accountId: ACCOUNT, networkId: NETWORK_ID },
+      { policy: { authority: FAUCET, assetDefinitionId: XOR, amount: "1" } },
+    ),
+    /faucet policy authority public key is required/u,
+  );
+  assert.deepEqual(calls, ["/v1/accounts/faucet/policy", "/v1/accounts/faucet/policy"]);
 });

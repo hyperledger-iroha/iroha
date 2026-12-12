@@ -85,6 +85,52 @@ export function isSingleKeyAccountId(canonical) {
   return accountIdClass(canonical) === AccountIdClass.SINGLE_KEY;
 }
 
+/**
+ * The curve of a single-key account, read from admitted canonical ID bytes.
+ * Throws `AccountIdLayoutError` for any other account.
+ *
+ * TODO(account-id flip): the curve is the ID's clear curve byte (byte 1).
+ * @param {ArrayLike<number>} canonical
+ * @returns {number}
+ */
+export function singleKeyAccountCurve(canonical) {
+  if (!isSingleKeyAccountId(canonical)) {
+    throw new AccountIdLayoutError("account id is not single-key");
+  }
+  return readAccountController(canonical).curve;
+}
+
+/**
+ * Whether one key of `curve` controls the account: Rust
+ * `AccountId::new(key) == account`, the binding step W4 and every carried key
+ * check use (specs/account_id_commitment.md sections 5.3 and 6.2). Any input
+ * that is not a single-key account bound to exactly these key bytes is
+ * `false`; key admission is the caller's.
+ *
+ * TODO(account-id flip): compare with the commitment
+ * `AccountIdBytes.singleKey(curve, key)`.
+ * @param {ArrayLike<number>} canonical
+ * @param {number} curve
+ * @param {ArrayLike<number>} publicKey
+ * @returns {boolean}
+ */
+export function accountIdBindsSingleKey(canonical, curve, publicKey) {
+  let controller;
+  try {
+    if (!isSingleKeyAccountId(canonical)) return false;
+    controller = readAccountController(canonical);
+  } catch (error) {
+    if (error instanceof AccountIdLayoutError) return false;
+    throw error;
+  }
+  const key = Uint8Array.from(publicKey);
+  return (
+    controller.curve === Number(curve) &&
+    controller.publicKey.length === key.length &&
+    controller.publicKey.every((byte, index) => byte === key[index])
+  );
+}
+
 function u16(bytes, offset) {
   return (bytes[offset] << 8) | bytes[offset + 1];
 }

@@ -152,6 +152,15 @@ public sealed record class ToriiAccountOnboardingPlanReceipt
 
     [JsonRequired, JsonPropertyName("signature")]
     public string Signature { get; init; } = string.Empty;
+
+    /// <summary>
+    /// The onboarding authority's public key as its canonical multihash. It is outside the signed
+    /// bytes: <see cref="ToriiAccountOnboardingReceiptVerifier.RequirePinned"/> requires the
+    /// single-key account it builds to be <c>body.authority</c> before it checks
+    /// <see cref="Signature"/> under it (<c>specs/account_id_commitment.md</c> section 6.2).
+    /// </summary>
+    [JsonRequired, JsonPropertyName("authority_public_key")]
+    public string AuthorityPublicKey { get; init; } = string.Empty;
 }
 
 /// <summary>Exact public operation identity committed by a prepared transaction.</summary>
@@ -476,16 +485,26 @@ public sealed record class ToriiAccountFaucetClaimV1
 /// <summary>
 /// Independently trusted first-release faucet authority and exact issuance policy.
 /// </summary>
+/// <remarks>
+/// Every value is local trust input: the faucet authority, its key (from the same trusted input
+/// that pins the authority), the asset definition and the amount. Construction binds the key to
+/// the authority after the authority checks and before the asset and amount checks, so a policy
+/// never holds a key that is not the authority's (<c>specs/account_id_commitment.md</c>
+/// sections 5.1 and 6.2).
+/// </remarks>
 public sealed record class ToriiAccountFaucetPolicyV1
 {
     public ToriiAccountFaucetPolicyV1(
         string faucetAuthority,
+        string faucetAuthorityPublicKey,
         string assetDefinitionId,
         NumericV1.QuantityValue amount)
     {
         FaucetAuthority = ToriiAccountFaucetMetadata.RequireCanonicalAccountId(
             faucetAuthority,
             nameof(faucetAuthority));
+        // TODO(account-id cutover, flip): an account id no longer carries a key; the Ed25519
+        // requirement moves to the bound key and this read of the account id is deleted.
         var authority = AccountAddress.Parse(FaucetAuthority);
         if (authority.AddressClass != AddressClass.SingleKey
             || authority.CurveIdentifier != CurveId.Ed25519)
@@ -494,6 +513,11 @@ public sealed record class ToriiAccountFaucetPolicyV1
                 "Faucet authority must be one canonical Ed25519 account.",
                 nameof(faucetAuthority));
         }
+        _ = ToriiAccountOnboardingReceiptVerifier.RequireBoundEd25519AuthorityKey(
+            faucetAuthorityPublicKey,
+            FaucetAuthority,
+            nameof(faucetAuthorityPublicKey));
+        FaucetAuthorityPublicKey = faucetAuthorityPublicKey;
 
         AssetDefinitionId = ToriiAccountFaucetMetadata.RequireExactTokenText(
             assetDefinitionId,
@@ -522,6 +546,12 @@ public sealed record class ToriiAccountFaucetPolicyV1
     }
 
     public string FaucetAuthority { get; }
+
+    /// <summary>
+    /// The faucet authority's Ed25519 key as its canonical multihash, bound to
+    /// <see cref="FaucetAuthority"/> at construction and again before the server signature is read.
+    /// </summary>
+    public string FaucetAuthorityPublicKey { get; }
 
     public string AssetDefinitionId { get; }
 

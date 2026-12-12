@@ -41,6 +41,7 @@ fn fixture() -> (Arc<CoreState>, PreKeyDispatchV1, KeyPair) {
         policy,
         enrollment_certificate: selected.certificate,
         account: account.clone(),
+        account_public_key: key.public_key().clone(),
         asset,
         previous_permit: None,
     };

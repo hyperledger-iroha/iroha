@@ -34,6 +34,7 @@ fn dispatch(f: &Fixture, owner: &mut Owner) -> PreKeyDispatchV1 {
             .begin(
                 &[11; 32],
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap(),
             )
             .unwrap(),
@@ -51,7 +52,9 @@ fn enrolled(f: &Fixture, d: &DeviceV1) -> Owner {
     let mut owner = owner(f, d);
     let message = begin(f, &mut owner);
     assert!(matches!(
-        owner.authorize(&sign(f, &message)).unwrap(),
+        owner
+            .authorize(&f.account_public_key(), &sign(f, &message))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     owner
@@ -62,7 +65,9 @@ fn request(f: &Fixture, owner: &mut Owner) -> Vec<u8> {
     else {
         panic!("fresh challenge")
     };
-    owner.retain_request(&sign(f, &message)).unwrap()
+    owner
+        .retain_request(&f.account_public_key(), &sign(f, &message))
+        .unwrap()
 }
 #[test]
 fn enrollment_owner_requires_exact_account_before_hardware_and_consumes_failed_challenge() {
@@ -70,13 +75,19 @@ fn enrollment_owner_requires_exact_account_before_hardware_and_consumes_failed_c
     let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 53);
     let mut owner = owner(&f, &d);
     let first = begin(&f, &mut owner);
-    assert!(owner.authorize(&[0; 64]).is_err());
-    assert!(owner.authorize(&sign(&f, &first)).is_err());
+    assert!(owner.authorize(&f.account_public_key(), &[0; 64]).is_err());
+    assert!(
+        owner
+            .authorize(&f.account_public_key(), &sign(&f, &first))
+            .is_err()
+    );
     d.platform.with(|s| assert_eq!(s.generate_calls, 0));
     let second = begin(&f, &mut owner);
     assert_ne!(first, second);
     assert!(matches!(
-        owner.authorize(&sign(&f, &second)).unwrap(),
+        owner
+            .authorize(&f.account_public_key(), &sign(&f, &second))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     d.platform.with(|s| {
@@ -87,7 +98,9 @@ fn enrollment_owner_requires_exact_account_before_hardware_and_consumes_failed_c
         );
     });
     let third = begin(&f, &mut owner);
-    owner.authorize(&sign(&f, &third)).unwrap();
+    owner
+        .authorize(&f.account_public_key(), &sign(&f, &third))
+        .unwrap();
     d.platform.with(|s| assert_eq!(s.generate_calls, 1));
 }
 #[test]
@@ -102,8 +115,14 @@ fn enrollment_owner_retains_exact_e5_across_restart_and_refuses_changed_signatur
     else {
         panic!("challenge")
     };
-    assert!(owner.retain_request(&[0; 64]).is_err());
-    let original = owner.retain_request(&sign(&f, &message)).unwrap();
+    assert!(
+        owner
+            .retain_request(&f.account_public_key(), &[0; 64])
+            .is_err()
+    );
+    let original = owner
+        .retain_request(&f.account_public_key(), &sign(&f, &message))
+        .unwrap();
     assert_eq!(owner.retained_request().unwrap(), Some(original.clone()));
     assert!(owner.retained_result().unwrap().is_none());
     let decoded = RequestV1::decode(&original).unwrap();
@@ -123,7 +142,12 @@ fn enrollment_owner_retains_exact_e5_across_restart_and_refuses_changed_signatur
     assert!(
         matches!(recovered.prepare_request(b"changed").unwrap(),RequestPreparationV1::Retained(bytes) if bytes==original)
     );
-    assert_eq!(recovered.retain_request(&[]).unwrap(), original);
+    assert_eq!(
+        recovered
+            .retain_request(&f.account_public_key(), &[])
+            .unwrap(),
+        original
+    );
     d.platform.with(|s| assert_eq!(s.generate_calls, 1));
 }
 #[test]
@@ -135,11 +159,15 @@ fn enrollment_unavailable_never_becomes_absence_or_a_second_key_attempt() {
     let mut owner = owner(&f, &d);
     let message = begin(&f, &mut owner);
     d.platform.with(|s| s.generate_unavailable = Some(false));
-    assert!(owner.authorize(&sign(&f, &message)).is_err());
+    assert!(
+        owner
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .is_err()
+    );
     d.platform.with(|s| s.generate_unavailable = None);
     let message = begin(&f, &mut owner);
     assert!(matches!(
-        owner.authorize(&sign(&f, &message)),
+        owner.authorize(&f.account_public_key(), &sign(&f, &message)),
         Err(Error::Provider(
             KagemushaWalletProviderErrorV1::Unavailable(KagemushaWalletUnavailableV1::Platform(10))
         ))
@@ -385,7 +413,10 @@ fn enrollment_failed_native_handoff_preserves_exact_private_selection_and_e5() {
             Err(parts) => parts,
         };
     assert_eq!(error, "loader unavailable");
-    assert_eq!(owner.retain_request(&[]).unwrap(), bytes);
+    assert_eq!(
+        owner.retain_request(&f.account_public_key(), &[]).unwrap(),
+        bytes
+    );
     d.platform.with(|state| assert_eq!(state.generate_calls, 1));
 }
 
@@ -416,7 +447,11 @@ fn prekey_cancellation_survives_restart_and_refuses_late_permit_without_key_effe
     );
     assert_eq!(current.abandonment_ledger_instruction().unwrap(), None);
     assert!(current.accept_permit(&late).is_err());
-    assert!(current.authorize(&[1; 64]).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &[1; 64])
+            .is_err()
+    );
     drop(current);
     let mut current = owner(&f, &d);
     let resumed = dispatch(&f, &mut current);
@@ -439,6 +474,7 @@ fn prekey_cancellation_survives_restart_and_refuses_late_permit_without_key_effe
         .begin(
             &[12; 32],
             &norito::encode_canonical(&f.account).unwrap(),
+            &f.account_public_key(),
             &norito::encode_canonical(&f.asset).unwrap(),
         )
         .unwrap();
@@ -650,7 +686,9 @@ fn boi_previous_enrollment_release_only_resumes_the_retained_client_and_attempt(
     let message = current
         .accept_permit(&permit(&f, &resume).encode_canonical().unwrap())
         .unwrap();
-    current.authorize(&sign(&f, &message)).unwrap();
+    current
+        .authorize(&f.account_public_key(), &sign(&f, &message))
+        .unwrap();
     assert_eq!(
         current
             .test_provider()
@@ -704,6 +742,7 @@ fn boi_previous_enrollment_release_rejects_other_scopes_and_changed_originals() 
             current.begin(
                 &first.request_id,
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap()
             ),
             Err(Error::Original("pre-key request changed originals"))
@@ -772,7 +811,9 @@ fn prekey_live_exchange_does_not_require_a_readable_custody_boot_identity() {
     let original = permit(&f, &selected).encode_canonical().unwrap();
     let message = current.accept_permit(&original).unwrap();
     assert!(matches!(
-        current.authorize(&sign(&f, &message)).unwrap(),
+        current
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     let provider = current.into_provider();
@@ -812,7 +853,11 @@ fn prekey_clock_deadline_is_checked_again_after_account_authorization() {
         let mut owner = owner(&f, &d);
         let message = begin(&f, &mut owner);
         d.platform.with(|state| state.monotonic = time);
-        assert!(owner.authorize(&sign(&f, &message)).is_err());
+        assert!(
+            owner
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .is_err()
+        );
         d.platform.with(|state| assert_eq!(state.generate_calls, 0));
     }
     let f = fixture();
@@ -821,7 +866,11 @@ fn prekey_clock_deadline_is_checked_again_after_account_authorization() {
     let message = begin(&f, &mut owner);
     d.platform
         .with(|state| state.live_enrollment_clock_domain = [99; 32]);
-    assert!(owner.authorize(&sign(&f, &message)).is_err());
+    assert!(
+        owner
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .is_err()
+    );
     d.platform.with(|state| assert_eq!(state.generate_calls, 0));
 }
 #[test]
@@ -837,7 +886,11 @@ fn prekey_elapsed_expiry_after_durable_intent_cannot_reach_hardware_generation()
     d.platform.with(|state| {
         state.monotonic_script = [Ok(1000), Ok(1000), Ok(1000), Ok(1000), Ok(120_000)].into()
     });
-    assert!(owner.authorize(&sign(&f, &message)).is_err());
+    assert!(
+        owner
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .is_err()
+    );
     d.platform.with(|state| assert_eq!(state.generate_calls, 0));
     assert_eq!(
         owner.into_provider().slots().unwrap().len(),
@@ -861,7 +914,9 @@ fn prekey_restart_preserves_client_and_attempt_and_never_recreates_lost_selectio
     let message = current
         .accept_permit(&permit(&f, &resume).encode_canonical().unwrap())
         .unwrap();
-    current.authorize(&sign(&f, &message)).unwrap();
+    current
+        .authorize(&f.account_public_key(), &sign(&f, &message))
+        .unwrap();
     let root = KagemushaWalletCustodyDirV1::root();
     let selected =
         d.fs.visible_names(&root)
@@ -874,6 +929,7 @@ fn prekey_restart_preserves_client_and_attempt_and_never_recreates_lost_selectio
             .begin(
                 &[11; 32],
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap()
             )
             .is_err()
@@ -898,6 +954,7 @@ fn prekey_corrupt_client_and_unavailable_storage_never_generate_replacement_iden
             .begin(
                 &[11; 32],
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap()
             )
             .is_err()
@@ -923,7 +980,11 @@ fn prekey_uncertain_client_publication_adopts_exact_identity_before_new_dispatch
     d.fs.inject(d.fs.steps() + boundary, KagemushaWalletSimFaultV1::Error);
     let account = norito::encode_canonical(&f.account).unwrap();
     let asset = norito::encode_canonical(&f.asset).unwrap();
-    assert!(current.begin(&[11; 32], &account, &asset).is_err());
+    assert!(
+        current
+            .begin(&[11; 32], &account, &f.account_public_key(), &asset)
+            .is_err()
+    );
     let root = KagemushaWalletCustodyDirV1::root();
     let name =
         d.fs.visible_names(&root)
@@ -953,14 +1014,21 @@ fn failed_new_dispatch_cannot_silently_use_previous_enrollment_selection() {
     let mut current = enrolled(&f, &d);
     assert!(
         current
-            .begin(&[0; 32], b"bad account", b"bad asset")
+            .begin(
+                &[0; 32],
+                b"bad account",
+                &f.account_public_key(),
+                b"bad asset"
+            )
             .is_err()
     );
     assert!(current.progress().is_err());
     assert!(current.prepare_request(&f.evidence).is_err());
     let message = begin(&f, &mut current);
     assert!(matches!(
-        current.authorize(&sign(&f, &message)).unwrap(),
+        current
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     d.platform.with(|state| assert_eq!(state.generate_calls, 1));
@@ -1071,7 +1139,9 @@ fn enrollment_signed_abandonment_is_explicit_terminal_and_exact_across_restart()
         Some(instruction)
     );
     assert!(
-        current.authorize(&[0; 64]).is_err(),
+        current
+            .authorize(&f.account_public_key(), &[0; 64])
+            .is_err(),
         "abandon consumes pending dispatch"
     );
     d.platform.with(|state| assert_eq!(state.sign_calls, calls));
@@ -1082,6 +1152,7 @@ fn begin_with_id(f: &Fixture, owner: &mut Owner, id: [u8; 32]) -> [u8; 32] {
             .begin(
                 &id,
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap(),
             )
             .unwrap(),
@@ -1175,7 +1246,9 @@ fn local_abandonment_from_pending_returns_no_ledger_bytes_and_never_probes_an_un
                     .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
                     .unwrap();
                 assert!(matches!(
-                    reopened.authorize(&sign(&f, &message)).unwrap(),
+                    reopened
+                        .authorize(&f.account_public_key(), &sign(&f, &message))
+                        .unwrap(),
                     EnrollmentProgressV1::Abandoned
                 ));
                 d.platform.with(|s| {
@@ -1188,7 +1261,9 @@ fn local_abandonment_from_pending_returns_no_ledger_bytes_and_never_probes_an_un
                 f.challenge.issuer_nonce = [48; 32];
                 let message = begin_with_id(&f, &mut reopened, [12; 32]);
                 assert!(matches!(
-                    reopened.authorize(&sign(&f, &message)).unwrap(),
+                    reopened
+                        .authorize(&f.account_public_key(), &sign(&f, &message))
+                        .unwrap(),
                     EnrollmentProgressV1::Evidence { .. }
                 ));
                 d.platform.with(|s| assert_eq!(s.generate_calls, 1));
@@ -1211,7 +1286,7 @@ fn local_abandonment_after_a_spent_fresh_grant_drops_the_retained_reply_without_
         s.probe_unavailable = true;
     });
     assert!(matches!(
-        current.authorize(&sign(&f, &message)),
+        current.authorize(&f.account_public_key(), &sign(&f, &message)),
         Err(Error::Provider(_))
     ));
     d.platform.with(|s| {
@@ -1307,7 +1382,11 @@ fn a_lost_selected_intent_is_restored_from_the_phase_and_never_regenerates_a_key
             let mut current = owner(&f, &d);
             let message = begin(&f, &mut current);
             d.platform.with(|s| s.generate_unavailable = Some(false));
-            assert!(current.authorize(&sign(&f, &message)).is_err());
+            assert!(
+                current
+                    .authorize(&f.account_public_key(), &sign(&f, &message))
+                    .is_err()
+            );
             d.platform.with(|s| {
                 s.generate_unavailable = None;
                 s.probe_unavailable = true;
@@ -1376,7 +1455,11 @@ fn a_selected_slot_without_its_durable_phase_is_lost_custody_never_pre_intent() 
         let message = reopened
             .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
             .unwrap();
-        assert!(reopened.authorize(&sign(&f, &message)).is_err());
+        assert!(
+            reopened
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .is_err()
+        );
         d.platform.with(|s| assert_eq!(s.generate_calls, 0));
     }
 }
@@ -1455,7 +1538,9 @@ fn enrolled_again(f: &Fixture, d: &DeviceV1) -> Owner {
         .accept_permit(&permit(f, &resumed).encode_canonical().unwrap())
         .unwrap();
     assert!(matches!(
-        current.authorize(&sign(f, &message)).unwrap(),
+        current
+            .authorize(&f.account_public_key(), &sign(f, &message))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     current
@@ -1481,6 +1566,7 @@ fn a_tombstone_only_pre_e2_slot_does_not_break_a_later_attempts_recovery() {
             .begin(
                 &[13; 32],
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap(),
             )
             .unwrap(),
@@ -1662,7 +1748,9 @@ fn prekey_phase_crash_matrix_keeps_every_selected_original_and_the_abandonment_f
             let message = begin(&f, &mut current);
             let from = d.fs.steps();
             assert!(matches!(
-                current.authorize(&sign(&f, &message)).unwrap(),
+                current
+                    .authorize(&f.account_public_key(), &sign(&f, &message))
+                    .unwrap(),
                 EnrollmentProgressV1::Evidence { .. }
             ));
             d.fs.trace_since(from)
@@ -1689,14 +1777,14 @@ fn prekey_phase_crash_matrix_keeps_every_selected_original_and_the_abandonment_f
                     let mut current = owner(&f, &d);
                     let message = begin(&f, &mut current);
                     d.fs.inject(d.fs.steps() + u64::try_from(at).unwrap(), fault);
-                    let _ = current.authorize(&sign(&f, &message));
+                    let _ = current.authorize(&f.account_public_key(), &sign(&f, &message));
                     d.fs.clear_faults();
                     if retry && !d.fs.crashed() {
                         let resumed = dispatch(&f, &mut current);
                         if let Ok(message) =
                             current.accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
                         {
-                            let _ = current.authorize(&sign(&f, &message));
+                            let _ = current.authorize(&f.account_public_key(), &sign(&f, &message));
                         }
                     }
                     drop(current.into_provider());
@@ -1716,7 +1804,7 @@ fn prekey_phase_crash_matrix_keeps_every_selected_original_and_the_abandonment_f
                     let message = current
                         .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
                         .unwrap_or_else(|error| panic!("{label}: accept {error}"));
-                    match current.authorize(&sign(&f, &message)) {
+                    match current.authorize(&f.account_public_key(), &sign(&f, &message)) {
                         Ok(_)
                         | Err(Error::Provider(KagemushaWalletProviderErrorV1::Unavailable(_))) => {}
                         Err(error) => panic!("{label}: authorize {error:?}"),
@@ -1774,7 +1862,9 @@ fn marker_selected_without_marker(
         let mut current = owner(f, &d);
         let message = begin(f, &mut current);
         let from = d.fs.steps();
-        current.authorize(&sign(f, &message)).unwrap();
+        current
+            .authorize(&f.account_public_key(), &sign(f, &message))
+            .unwrap();
         d.fs.trace_since(from)
     };
     for (at, step) in trace.iter().enumerate() {
@@ -1788,7 +1878,7 @@ fn marker_selected_without_marker(
             d.fs.steps() + u64::try_from(at).unwrap(),
             Fault::CrashBefore,
         );
-        let _ = current.authorize(&sign(f, &message));
+        let _ = current.authorize(&f.account_public_key(), &sign(f, &message));
         d.fs.clear_faults();
         drop(current.into_provider());
         d.fs.restart();
@@ -2069,7 +2159,11 @@ fn a_retained_reply_never_republishes_a_committed_marker() {
     // Anchor writes: the unnamed anchor at E2, then the raise after the committed E4.
     d.platform
         .with(|s| s.anchor_fault_at = Some((s.anchor_writes + 1, AnchorWriteV1::Refused)));
-    assert!(current.authorize(&sign(&f, &message)).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .is_err()
+    );
     let mut provider = current.into_provider();
     let slot = provider.slots().unwrap()[0];
     assert!(provider.has_retained_generation(&slot));
@@ -2168,6 +2262,7 @@ fn a_missing_accepted_permit_stops_selected_marker_restoration_before_any_write(
             .begin(
                 &[11; 32],
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap(),
             )
             .is_err()
@@ -2251,7 +2346,9 @@ fn a_replaced_client_before_the_first_authorization_has_no_effect() {
         d.fs.unlink(&root, &name).unwrap();
         d.fs.place_unsynced(&root, &name, &replacement);
         assert!(
-            current.authorize(&sign(&f, &message)).is_err(),
+            current
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .is_err(),
             "foreign {foreign}"
         );
         let names = d.fs.visible_names(&root);
@@ -2292,7 +2389,7 @@ fn a_lost_slot_selection_of_an_enrolled_attempt_is_never_rebuilt() {
             .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
             .unwrap();
         assert!(matches!(
-            current.authorize(&sign(&f, &message)),
+            current.authorize(&f.account_public_key(), &sign(&f, &message)),
             Err(Error::Provider(
                 KagemushaWalletProviderErrorV1::UnavailableCustodyData {
                     object: "selected pre-key slot"
@@ -2328,7 +2425,11 @@ fn retained_generation_recovery_authenticates_originals_before_asking_the_platfo
             // Only the dispatch is retained: the vendor created the key, its reply was lost.
             d.platform.with(|s| s.generate_unavailable = Some(true));
         }
-        assert!(current.authorize(&sign(&f, &message)).is_err());
+        assert!(
+            current
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .is_err()
+        );
         d.platform.with(|s| {
             s.lock_after_generation = false;
             s.generate_unavailable = None;
@@ -2446,27 +2547,101 @@ fn persisted_complete_sources_open_real_bootstrap_and_reopen_exact_output() {
         MemoryBudget::DEFAULT,
     );
     let pending = runtime
-        .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+        .begin(
+            &frames[0],
+            &frames[1],
+            &frames[2],
+            &f.account_public_key(),
+            &frames[3],
+        )
         .unwrap();
     let first_challenge = pending.challenge().to_vec();
-    let failure = match pending.finish(&[0; 64]) {
+    let failure = match pending.finish(&f.account_public_key(), &[0; 64]) {
         Ok(_) => panic!("invalid account signature admitted"),
         Err(failure) => failure,
     };
     let (runtime, _) = failure.into_parts();
+    // A forged key (valid Ed25519, another account's) and a key that is not canonical
+    // Ed25519 are refused on the pending challenge with the existing error, by begin and by
+    // finish, before any signature is read; the same pending challenge is retained.
+    let forged = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    let forged_key: [u8; 32] = forged.public_key().to_bytes().1.try_into().unwrap();
+    let mut small_order = [0; 32];
+    small_order[0] = 1;
+    let unbound = |error: &crate::kagemusha_wallet_state_v1::NativeOpenErrorV1| {
+        matches!(
+            error,
+            crate::kagemusha_wallet_state_v1::NativeOpenErrorV1::Intake(
+                crate::kagemusha_wallet_intake_v1::Error::Authority(
+                    "existing single Ed25519 account"
+                )
+            )
+        )
+    };
+    let mut runtime = runtime;
+    for key in [forged_key, small_order] {
+        let failure = match runtime.begin(&frames[0], &frames[1], &frames[2], &key, &frames[3]) {
+            Ok(_) => panic!("unbound account key admitted at begin"),
+            Err(failure) => failure,
+        };
+        let (returned, error) = failure.into_parts();
+        assert!(unbound(&error));
+        let pending = returned
+            .begin(
+                &frames[0],
+                &frames[1],
+                &frames[2],
+                &f.account_public_key(),
+                &frames[3],
+            )
+            .unwrap();
+        assert_eq!(pending.challenge(), first_challenge);
+        // The native pending owner checks a re-presented key itself: the retained key passes,
+        // an unbound key is refused with the existing error.
+        pending
+            .require_account_key(&f.account_public_key())
+            .unwrap();
+        assert!(matches!(
+            pending.require_account_key(&key),
+            Err(crate::kagemusha_wallet_intake_v1::Error::Authority(
+                "existing single Ed25519 account"
+            ))
+        ));
+        let forged_signature =
+            iroha_crypto::Signature::try_new(forged.private_key(), pending.challenge()).unwrap();
+        let failure = match pending.finish(&key, forged_signature.payload()) {
+            Ok(_) => panic!("unbound account key admitted at finish"),
+            Err(failure) => failure,
+        };
+        let (returned, error) = failure.into_parts();
+        assert!(unbound(&error));
+        runtime = returned;
+    }
     let mut changed_account = frames[2].clone();
     changed_account.push(0);
-    let failure = match runtime.begin(&frames[0], &frames[1], &changed_account, &frames[3]) {
+    let failure = match runtime.begin(
+        &frames[0],
+        &frames[1],
+        &changed_account,
+        &f.account_public_key(),
+        &frames[3],
+    ) {
         Ok(_) => panic!("pending account originals changed"),
         Err(failure) => failure,
     };
     let (runtime, _) = failure.into_parts();
     let pending = runtime
-        .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+        .begin(
+            &frames[0],
+            &frames[1],
+            &frames[2],
+            &f.account_public_key(),
+            &frames[3],
+        )
         .unwrap();
     assert_eq!(pending.challenge(), first_challenge);
     let signature = sign(&f, pending.challenge());
-    let mut wallet = pending.finish(&signature).unwrap();
+    let mut wallet = pending.finish(&f.account_public_key(), &signature).unwrap();
     let before = device.platform.with(|state| state.sign_calls);
     let completed = wallet.bootstrap().unwrap();
     let Completion::Complete(bytes) = &completed else {
@@ -2505,11 +2680,17 @@ fn persisted_complete_sources_open_real_bootstrap_and_reopen_exact_output() {
         MemoryBudget::DEFAULT,
     );
     let pending = runtime
-        .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+        .begin(
+            &frames[0],
+            &frames[1],
+            &frames[2],
+            &f.account_public_key(),
+            &frames[3],
+        )
         .unwrap();
     assert_ne!(pending.challenge(), first_challenge);
     let signature = sign(&f, pending.challenge());
-    let mut recovered = pending.finish(&signature).unwrap();
+    let mut recovered = pending.finish(&f.account_public_key(), &signature).unwrap();
     assert_eq!(recovered.bootstrap().unwrap(), completed);
     assert_eq!(recovered.snapshot().unwrap(), snapshot);
     assert_eq!(device.platform.with(|state| state.sign_calls), signed);
@@ -2527,7 +2708,9 @@ fn enrollment_owner_preserves_signed_policy_dates_above_ten_minutes_across_resta
     let message = current
         .accept_permit(&signed.encode_canonical().unwrap())
         .unwrap();
-    current.authorize(&sign(&f, &message)).unwrap();
+    current
+        .authorize(&f.account_public_key(), &sign(&f, &message))
+        .unwrap();
     let provider = current.into_provider();
     let slots = provider.slots().unwrap();
     let dates = KagemushaWalletEnrollmentDatesV1 {
@@ -2619,7 +2802,7 @@ fn transient_prekey_clock_failure_retains_exact_dispatch_and_account_challenge()
         .with(|state| state.monotonic = Err(KagemushaWalletUnavailableV1::Busy));
     let signature = sign(&f, &challenge);
     assert!(matches!(
-        owner.authorize(&signature),
+        owner.authorize(&f.account_public_key(), &signature),
         Err(crate::kagemusha_wallet_enrollment_v1::Error::Provider(_))
     ));
     d.platform.with(|state| {
@@ -2627,7 +2810,9 @@ fn transient_prekey_clock_failure_retains_exact_dispatch_and_account_challenge()
         state.monotonic = Ok(1000);
     });
     assert!(matches!(
-        owner.authorize(&signature).unwrap(),
+        owner
+            .authorize(&f.account_public_key(), &signature)
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     d.platform.with(|state| assert_eq!(state.generate_calls, 1));
@@ -2642,7 +2827,11 @@ fn authenticated_session_expiry_reaches_final_key_generation_check() {
     d.platform.with(|state| {
         state.monotonic_script = [Ok(1000), Ok(1000), Ok(1000), Ok(1000), Ok(1004)].into()
     });
-    assert!(owner.authorize(&sign(&f, &challenge)).is_err());
+    assert!(
+        owner
+            .authorize(&f.account_public_key(), &sign(&f, &challenge))
+            .is_err()
+    );
     d.platform.with(|state| assert_eq!(state.generate_calls, 0));
 }
 
@@ -2677,7 +2866,12 @@ fn shortened_signed_permit_still_requires_live_session_and_immediate_key_effect(
         d.platform.with(|s| {
             s.monotonic_script = [Ok(1000), Ok(1000), Ok(1000), Ok(1000), Ok(effect_time)].into()
         });
-        assert_eq!(current.authorize(&sign(&f, &message)).is_ok(), succeeds);
+        assert_eq!(
+            current
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .is_ok(),
+            succeeds
+        );
         d.platform
             .with(|s| assert_eq!(s.generate_calls, usize::from(succeeds)));
         assert_eq!(current.into_provider().slots().unwrap().len(), 1);
@@ -2710,7 +2904,7 @@ fn expired_authorize_archives_its_actual_generated_reply_but_still_refuses_live_
     let signature = sign(&f, &challenge);
     d.platform.with(|state| state.lock_after_generation = true);
     assert!(matches!(
-        owner.authorize(&signature),
+        owner.authorize(&f.account_public_key(), &signature),
         Err(Error::Provider(
             KagemushaWalletProviderErrorV1::Unavailable(KagemushaWalletUnavailableV1::Locked)
         ))
@@ -2724,7 +2918,7 @@ fn expired_authorize_archives_its_actual_generated_reply_but_still_refuses_live_
     d.platform.with(|state| state.monotonic = Ok(700_000));
     // This retry must first archive the already returned key, then retain the expiry refusal.
     assert!(matches!(
-        owner.authorize(&signature),
+        owner.authorize(&f.account_public_key(), &signature),
         Err(Error::Original("pre-key permit elapsed deadline"))
     ));
     let provider = owner.into_provider();
@@ -2804,7 +2998,9 @@ fn accepted_permit_before_slot_can_report_request_absence_without_a_generation_g
         .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
         .unwrap();
     assert!(matches!(
-        restored.authorize(&sign(&f, &message)).unwrap(),
+        restored
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     d.platform.with(|s| assert_eq!(s.generate_calls, 1));
@@ -2957,7 +3153,7 @@ fn expired_authorize_recovers_actual_platform_return_before_refusing_live_author
     d.platform
         .with(|state| state.generation_readback_unavailable = true);
     assert!(matches!(
-        owner.authorize(&signature),
+        owner.authorize(&f.account_public_key(), &signature),
         Err(Error::Provider(
             KagemushaWalletProviderErrorV1::Unavailable(KagemushaWalletUnavailableV1::Busy)
         ))
@@ -2969,7 +3165,7 @@ fn expired_authorize_recovers_actual_platform_return_before_refusing_live_author
     });
     d.platform.with(|state| state.monotonic = Ok(700_000));
     assert!(matches!(
-        owner.authorize(&signature),
+        owner.authorize(&f.account_public_key(), &signature),
         Err(Error::Provider(
             KagemushaWalletProviderErrorV1::Unavailable(KagemushaWalletUnavailableV1::Busy)
         ))
@@ -2977,7 +3173,7 @@ fn expired_authorize_recovers_actual_platform_return_before_refusing_live_author
     d.platform
         .with(|state| state.generation_readback_unavailable = false);
     assert!(matches!(
-        owner.authorize(&signature),
+        owner.authorize(&f.account_public_key(), &signature),
         Err(Error::Original("pre-key permit elapsed deadline"))
     ));
     let mut provider = owner.into_provider();
@@ -3005,7 +3201,7 @@ fn interrupted_prekey_before_marker(f: &Fixture, d: &DeviceV1, intent_only: bool
             .collect();
     });
     assert!(matches!(
-        current.authorize(&sign(f, &message)),
+        current.authorize(&f.account_public_key(), &sign(f, &message)),
         Err(Error::Provider(_))
     ));
     d.platform.with(|state| {
@@ -3040,7 +3236,9 @@ fn selected_pre_e5_absence_allows_same_id_authorized_retry_without_generating_on
                 .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
                 .unwrap();
             assert!(matches!(
-                current.authorize(&sign(&f, &message)).unwrap(),
+                current
+                    .authorize(&f.account_public_key(), &sign(&f, &message))
+                    .unwrap(),
                 EnrollmentProgressV1::Evidence { .. }
             ));
             let original = request(&f, &mut current);
@@ -3136,12 +3334,16 @@ fn session_renewal_reauthenticates_same_attempt_without_extending_its_permit_dat
     let first = permit(&f, &selected).encode_canonical().unwrap();
     let message = current.accept_permit(&first).unwrap();
     d.platform.with(|s| s.monotonic = Ok(1001));
-    assert!(current.authorize(&sign(&f, &message)).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .is_err()
+    );
     let mut renewed = f.config.clone();
     renewed.session_expires_at_ms = 600_000;
     current.renew_session(&renewed).unwrap();
     assert!(matches!(
-        current.authorize(&sign(&f, &message)),
+        current.authorize(&f.account_public_key(), &sign(&f, &message)),
         Err(Error::Phase)
     ));
     let resumed = dispatch(&f, &mut current);
@@ -3164,7 +3366,9 @@ fn session_renewal_reauthenticates_same_attempt_without_extending_its_permit_dat
         .accept_permit(&signed.encode_canonical().unwrap())
         .unwrap();
     assert!(matches!(
-        current.authorize(&sign(&f, &message)).unwrap(),
+        current
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     // A new session never extends the immutable permit's final effect deadline.
@@ -3173,7 +3377,11 @@ fn session_renewal_reauthenticates_same_attempt_without_extending_its_permit_dat
         .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
         .unwrap();
     d.platform.with(|s| s.monotonic = Ok(500_000));
-    assert!(current.authorize(&sign(&f, &message)).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .is_err()
+    );
     d.platform.with(|s| assert_eq!(s.generate_calls, 1));
 }
 
@@ -3202,7 +3410,9 @@ fn session_renewal_rejects_every_changed_immutable_selection_without_consuming_c
         change(&mut candidate);
         assert!(current.renew_session(&candidate).is_err());
         assert!(matches!(
-            current.authorize(&sign(&f, &message)).unwrap(),
+            current
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .unwrap(),
             EnrollmentProgressV1::Evidence { .. }
         ));
         d.platform.with(|s| assert_eq!(s.generate_calls, 1));
@@ -3221,7 +3431,7 @@ fn session_renewal_keeps_actual_generated_custody_across_storage_and_readback_fa
             s.generation_readback_unavailable = readback;
         });
         assert!(matches!(
-            current.authorize(&sign(&f, &message)),
+            current.authorize(&f.account_public_key(), &sign(&f, &message)),
             Err(Error::Provider(_))
         ));
         let original = d.platform.with(|s| {
@@ -3243,7 +3453,9 @@ fn session_renewal_keeps_actual_generated_custody_across_storage_and_readback_fa
             .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
             .unwrap();
         assert!(matches!(
-            current.authorize(&sign(&f, &message)).unwrap(),
+            current
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .unwrap(),
             EnrollmentProgressV1::Evidence { .. }
         ));
         let mut provider = current.into_provider();
@@ -3286,7 +3498,9 @@ fn session_renewal_flushes_apple_returns_and_requires_new_live_authorization() {
     let message = current
         .accept_permit(&permit(&f, &resumed).encode_canonical().unwrap())
         .unwrap();
-    current.authorize(&sign(&f, &message)).unwrap();
+    current
+        .authorize(&f.account_public_key(), &sign(&f, &message))
+        .unwrap();
     assert!(current.begin_apple_effect(1).is_err());
     current.begin_apple_effect(2).unwrap();
     assert_eq!(
@@ -3332,7 +3546,7 @@ fn prekey_definitive_absence_rechecks_deadline_after_intent_phase_selection() {
             .chain([Ok(120_000)])
             .collect();
     });
-    let result = owner.authorize(&sign(&f, &message));
+    let result = owner.authorize(&f.account_public_key(), &sign(&f, &message));
     d.platform.with(|state| {
         assert_eq!(
             state.generate_calls, 0,
@@ -3375,7 +3589,7 @@ fn enrollment_owner_fresh_apple_incarnation_preserves_old_orphan_custody() {
     assert_eq!(current.test_provider().status(&orphan), lost);
     let message = begin(&f, &mut current);
     let EnrollmentProgressV1::Evidence { slot, marker, .. } = current
-        .authorize(&sign(&f, &message))
+        .authorize(&f.account_public_key(), &sign(&f, &message))
         .expect("distinct fresh incarnation")
     else {
         panic!("fresh hardware-key enrollment")
@@ -3401,8 +3615,10 @@ fn enrollment_owner_fresh_apple_incarnation_preserves_old_orphan_custody() {
     d.fs.restart();
     let mut resumed = owner(&f, &d);
     let message = begin(&f, &mut resumed);
-    assert!(matches!(resumed.authorize(&sign(&f, &message)).unwrap(),
-        EnrollmentProgressV1::Evidence { slot: same, .. } if same == slot));
+    assert!(
+        matches!(resumed.authorize(&f.account_public_key(), &sign(&f, &message)).unwrap(),
+        EnrollmentProgressV1::Evidence { slot: same, .. } if same == slot)
+    );
     assert_eq!(resumed.test_provider().status(&orphan), lost);
     assert_eq!(d.platform.key_of(&orphan), Some(old_key));
     assert_eq!(d.platform.key_of(&selected), Some(selected_key));
@@ -3438,7 +3654,7 @@ fn enrollment_owner_fresh_apple_incarnation_preserves_unknown_inventory_and_key_
             }
         });
         assert!(matches!(
-            current.authorize(&sign(&f, &message)),
+            current.authorize(&f.account_public_key(), &sign(&f, &message)),
             Err(Error::Provider(
                 KagemushaWalletProviderErrorV1::Unavailable(_)
             ))
@@ -3501,7 +3717,11 @@ fn enrollment_owner_lost_selected_apple_incarnation_never_becomes_fresh() {
     let message = resumed
         .accept_permit(&permit(&f, &dispatch).encode_canonical().unwrap())
         .unwrap();
-    assert!(resumed.authorize(&sign(&f, &message)).is_err());
+    assert!(
+        resumed
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .is_err()
+    );
     assert_eq!(d.platform.key_of(&slot), Some(key));
     d.platform.with(|s| {
         assert_eq!(s.generate_calls, 1);
@@ -3532,7 +3752,11 @@ fn enrollment_owner_fresh_apple_incarnation_refuses_orphan_with_any_slot_directo
         }
         let before = slot_names(&d);
         let message = begin(&f, &mut current);
-        assert!(current.authorize(&sign(&f, &message)).is_err());
+        assert!(
+            current
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .is_err()
+        );
         assert_eq!(slot_names(&d), before);
         d.platform.with(|s| {
             assert_eq!(s.generate_calls, 0);
@@ -3590,7 +3814,7 @@ fn enrollment_owner_fresh_apple_incarnation_refuses_selected_alias_collision() {
         ))
         .unwrap();
     assert!(matches!(
-        current.authorize(&sign(&f, &message)),
+        current.authorize(&f.account_public_key(), &sign(&f, &message)),
         Err(Error::Provider(
             KagemushaWalletProviderErrorV1::UnavailableCustodyData {
                 object: "selected pre-key slot"
@@ -3626,7 +3850,11 @@ fn enrollment_owner_accepted_before_slot_with_orphan_remains_ambiguous() {
     let message = resumed
         .accept_permit(&permit(&f, &dispatch).encode_canonical().unwrap())
         .unwrap();
-    assert!(resumed.authorize(&sign(&f, &message)).is_err());
+    assert!(
+        resumed
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .is_err()
+    );
     assert!(
         resumed
             .test_provider()
@@ -3657,7 +3885,11 @@ fn enrollment_owner_same_owner_erased_selection_never_rebinds_after_generation()
     let signature = sign(&f, &message);
     d.platform
         .with(|s| s.generation_readback_unavailable = true);
-    assert!(current.authorize(&signature).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &signature)
+            .is_err()
+    );
     let slot =
         KagemushaWalletSlotIdV1(fixture_phase(current.test_provider()).unwrap().binding.slot);
     let old_key = d.platform.key_of(&slot).unwrap();
@@ -3682,7 +3914,11 @@ fn enrollment_owner_same_owner_erased_selection_never_rebinds_after_generation()
     d.platform
         .with(|s| s.generation_readback_unavailable = false);
     let before = d.fs.visible_names(&root);
-    assert!(current.authorize(&signature).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &signature)
+            .is_err()
+    );
     assert_eq!(
         d.fs.visible_names(&root),
         before,
@@ -3866,7 +4102,11 @@ fn enrollment_owner_same_owner_prekey_erasure_cannot_select_a_second_slot() {
     let message = begin(&f, &mut current);
     let signature = sign(&f, &message);
     d.platform.with(|s| s.probe_unavailable = true);
-    assert!(current.authorize(&signature).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &signature)
+            .is_err()
+    );
     let selected =
         KagemushaWalletSlotIdV1(fixture_phase(current.test_provider()).unwrap().binding.slot);
     assert_ne!(selected, orphan);
@@ -3886,7 +4126,11 @@ fn enrollment_owner_same_owner_prekey_erasure_cannot_select_a_second_slot() {
     }
     d.platform.with(|s| s.probe_unavailable = false);
     let before = d.fs.visible_names(&root);
-    assert!(current.authorize(&signature).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &signature)
+            .is_err()
+    );
     assert_eq!(
         d.fs.visible_names(&root),
         before,
@@ -3898,4 +4142,153 @@ fn enrollment_owner_same_owner_prekey_erasure_cannot_select_a_second_slot() {
         assert_eq!(s.sign_calls, 0);
         assert_eq!(s.keys.len(), 1);
     });
+}
+
+/// The pre-key dispatch and the E5 body carry the account key after the account
+/// (`specs/account_id_commitment.md` section 6.5). Each refuses a forged key (valid Ed25519,
+/// another account's) and a key of another curve: validation, encoding, the originals digest
+/// and the stable selection all refuse it, so no permit is selected for a key that does not
+/// bind the account.
+#[test]
+fn prekey_dispatch_and_e5_refuse_an_account_key_that_does_not_bind() {
+    let f = fixture();
+    let forged_keys = [
+        KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+        KeyPair::from_seed(vec![41; 32], Algorithm::Secp256k1)
+            .public_key()
+            .clone(),
+    ];
+    let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 211);
+    let mut current = owner(&f, &d);
+    let selected = dispatch(&f, &mut current);
+    assert_eq!(selected.account_public_key, *f.account_key.public_key());
+    selected.validate().unwrap();
+    let digest = selected.originals_digest(&f.challenge).unwrap();
+    for key in &forged_keys {
+        let mut forged = selected.clone();
+        forged.account_public_key = key.clone();
+        assert_eq!(forged.validate(), Err("pre-key original selection"));
+        assert!(forged.encode().is_err());
+        // Neither the originals digest nor the stable selection encodes a key that does not
+        // bind the account.
+        assert_eq!(
+            forged.originals_digest(&f.challenge),
+            Err("pre-key original selection")
+        );
+        assert_eq!(forged.stable_selection(), Err("pre-key original selection"));
+    }
+    assert_eq!(selected.originals_digest(&f.challenge), Ok(digest));
+    selected.stable_selection().unwrap();
+    let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 212);
+    let mut current = enrolled(&f, &d);
+    let original = request(&f, &mut current);
+    let decoded = RequestV1::decode(&original).unwrap();
+    assert_eq!(decoded.body.account_public_key, *f.account_key.public_key());
+    for key in &forged_keys {
+        let mut forged = decoded.clone();
+        forged.body.account_public_key = key.clone();
+        assert_eq!(forged.body.validate(), Err("existing account"));
+        assert!(forged.body.account_challenge().is_err());
+        assert_eq!(forged.validate(), Err("existing account"));
+        assert!(forged.encode().is_err());
+    }
+}
+
+/// Enrollment begin, account authorization and E5 retention each run the section 6.5 checks
+/// on the key their caller supplies, before any record is read or a signature verified, and
+/// refuse a valid key other than the dispatch's with the existing
+/// `Error::Original("existing account")`.
+#[test]
+fn enrollment_owner_refuses_unbound_account_keys_before_records_and_signatures() {
+    let f = fixture();
+    let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 213);
+    let mut current = owner(&f, &d);
+    let forged = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    let forged_key: [u8; 32] = forged.public_key().to_bytes().1.try_into().unwrap();
+    let mut small_order = [0; 32];
+    small_order[0] = 1;
+    let account = norito::encode_canonical(&f.account).unwrap();
+    let asset = norito::encode_canonical(&f.asset).unwrap();
+    for key in [forged_key, small_order] {
+        assert!(matches!(
+            current.begin(&[11; 32], &account, &key, &asset),
+            Err(Error::Original("existing account"))
+        ));
+    }
+    // No pre-key Client was retained for the refused request identity.
+    assert_eq!(
+        current
+            .test_provider()
+            .prekey_read(&[11; 32], PreKeyRecordV1::Client)
+            .unwrap(),
+        None
+    );
+    // A forged key is refused before its own valid signature is read; the refusal consumes
+    // the challenge as every invalid authenticated input does, and generates no key.
+    let message = begin(&f, &mut current);
+    let forged_signature = iroha_crypto::Signature::try_new(forged.private_key(), &message)
+        .unwrap()
+        .payload()
+        .to_vec();
+    assert!(matches!(
+        current.authorize(&forged_key, &forged_signature),
+        Err(Error::Original("existing account"))
+    ));
+    // The refusal consumed that challenge: the account's own key with a valid signature over
+    // the same message now finds no pending challenge.
+    assert!(matches!(
+        current.authorize(&f.account_public_key(), &sign(&f, &message)),
+        Err(Error::Phase)
+    ));
+    // The key check comes before the signature bound: a bad key wins over a bad signature.
+    let message = begin(&f, &mut current);
+    assert!(matches!(
+        current.authorize(&forged_key, &[]),
+        Err(Error::Original("existing account"))
+    ));
+    let message_after_bound_key = begin(&f, &mut current);
+    assert_ne!(message, message_after_bound_key);
+    assert!(matches!(
+        current.authorize(&f.account_public_key(), &[]),
+        Err(Error::Original("account signature bound"))
+    ));
+    d.platform.with(|state| assert_eq!(state.generate_calls, 0));
+    let message = begin(&f, &mut current);
+    assert!(matches!(
+        current
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .unwrap(),
+        EnrollmentProgressV1::Evidence { .. }
+    ));
+    let RequestPreparationV1::AccountChallenge(challenge) =
+        current.prepare_request(&f.evidence).unwrap()
+    else {
+        panic!("fresh E5 challenge")
+    };
+    let forged_signature = iroha_crypto::Signature::try_new(forged.private_key(), &challenge)
+        .unwrap()
+        .payload()
+        .to_vec();
+    assert!(matches!(
+        current.retain_request(&forged_key, &forged_signature),
+        Err(Error::Original("existing account"))
+    ));
+    let original = current
+        .retain_request(&f.account_public_key(), &sign(&f, &challenge))
+        .unwrap();
+    // A retained E5 is never returned for an unbound key.
+    for key in [forged_key, small_order] {
+        assert!(matches!(
+            current.retain_request(&key, &[]),
+            Err(Error::Original("existing account"))
+        ));
+    }
+    assert_eq!(
+        current
+            .retain_request(&f.account_public_key(), &[])
+            .unwrap(),
+        original
+    );
 }

@@ -13658,6 +13658,10 @@ struct PythonAccountOnboardingPlanReceiptV1 {
     body: PythonAccountOnboardingPlanBodyV1,
     plan_hash: Hash,
     signature: Signature,
+    /// Onboarding authority's key, outside the signed bytes; bound to the
+    /// pinned authority before the signature (`specs/account_id_commitment.md`
+    /// section 6.2).
+    authority_public_key: PublicKey,
 }
 
 fn verify_python_account_onboarding_receipt_v1(
@@ -13822,13 +13826,13 @@ fn verify_python_account_onboarding_receipt_v1(
         }
     }
     let canonical_hash = body.canonical_hash();
-    // TODO(account-id cutover): the receipt carries no key, so the issuer key
-    // is read from the ID. The receipt then gains `authority_public_key`,
-    // bound with `expected_authority.bind_signer_key` before verification
-    // (`specs/account_id_commitment.md` section 6.2).
-    let signatory = expected_authority.try_signatory().ok_or_else(|| {
-        PyValueError::new_err("account onboarding authority must have one signatory")
-    })?;
+    // Section 6.2 order: `body.authority` equals the pin (checked above), the
+    // carried key binds the pinned authority, then the signature.
+    let Ok(signatory) = expected_authority.bind_signer_key(&receipt.authority_public_key) else {
+        return Err(PyValueError::new_err(
+            "account onboarding receipt authority key does not bind its authority",
+        ));
+    };
     if receipt.plan_hash != canonical_hash
         || receipt
             .signature

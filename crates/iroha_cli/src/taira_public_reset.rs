@@ -905,6 +905,9 @@ impl<Beacon> InventoryRecordV1<Beacon> {
 #[norito(deny_unknown_fields)]
 struct FaucetPolicyV1 {
     authority: String,
+    /// The authority's canonical public key; admission binds it to `authority`
+    /// (`specs/account_id_commitment.md` section 6.2).
+    authority_public_key: String,
     asset_definition_id: String,
     amount: Quantity,
 }
@@ -2869,6 +2872,16 @@ fn validate_faucet_policy(policy: &FaucetPolicyV1) -> Result<()> {
             "public-reset faucet authority must be one canonical single-signatory AccountId"
         ));
     }
+    let authority_public_key = iroha_crypto::PublicKey::from_str(&policy.authority_public_key)
+        .wrap_err("public-reset faucet authority key is invalid")?;
+    if authority_public_key.to_string() != policy.authority_public_key {
+        return Err(eyre!(
+            "public-reset faucet authority key must use its exact canonical representation"
+        ));
+    }
+    authority
+        .bind_signer_key(&authority_public_key)
+        .map_err(|error| eyre!("public-reset faucet authority key is invalid: {error}"))?;
     let asset_definition_id = AssetDefinitionId::from_str(&policy.asset_definition_id)
         .wrap_err("public-reset faucet asset definition is invalid")?;
     if asset_definition_id.to_string() != policy.asset_definition_id
@@ -7504,6 +7517,21 @@ mod executor_model {
                 "public-reset faucet authority must be one canonical single-signatory AccountId"
             );
 
+            // A key that does not bind the authority is refused.
+            let mut forged_key = inventory.faucet_policy.clone();
+            forged_key.authority_public_key =
+                iroha_crypto::KeyPair::from_seed(vec![0x6c; 32], iroha_crypto::Algorithm::Ed25519)
+                    .public_key()
+                    .to_string();
+            let error = validate_faucet_policy(&forged_key)
+                .expect_err("a forged faucet authority key must fail closed");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("public-reset faucet authority key is invalid: "),
+                "{error:#}"
+            );
+
             let mut invalid_asset = inventory.faucet_policy.clone();
             invalid_asset.asset_definition_id = "xor#universal".to_owned();
             let _error = validate_faucet_policy(&invalid_asset)
@@ -10096,6 +10124,7 @@ mod executor_model {
                 canary_onboarding_request,
                 faucet_policy: FaucetPolicyV1 {
                     authority: AccountId::new(faucet_key_pair.public_key().clone()).to_string(),
+                    authority_public_key: faucet_key_pair.public_key().to_string(),
                     asset_definition_id: crate::taira::DEFAULT_GAS_ASSET_ID.to_owned(),
                     amount: Quantity::from(25_000_u32),
                 },

@@ -563,6 +563,7 @@ public struct RegisterMusubiArchiveV1: MusubiInstructionV1 {
         }
         try musubiValidateControllerApprovalsV1(
             approvals,
+            signerPolicy: stagingReceipt.signerPolicy,
             account: binding.ingressBroker,
             field: "seed-ingress broker"
         )
@@ -828,6 +829,7 @@ public struct RegisterMusubiProviderBundleAttestationV1: MusubiInstructionV1 {
         }
         try musubiValidateControllerApprovalsV1(
             attestation.approvals,
+            signerPolicy: attestation.signerPolicy,
             account: attestation.payload.binding.completionAuthority.completionSigner,
             field: "completion signer"
         )
@@ -960,6 +962,7 @@ public struct PublishMusubiReleaseV1: MusubiInstructionV1 {
         if let namespaceDelegation {
             try musubiValidateControllerApprovalsV1(
                 namespaceDelegation.approvals,
+                signerPolicy: namespaceDelegation.signerPolicy,
                 account: namespaceDelegation.payload.owner,
                 field: "namespace owner"
             )
@@ -1264,6 +1267,7 @@ private enum MusubiInstructionNoritoV1 {
                 )
             }
         )
+        writer.writeField(try optional(value.signerPolicy, encode: signerPolicy))
         return writer.data
     }
 
@@ -1296,6 +1300,7 @@ private enum MusubiInstructionNoritoV1 {
         var writer = CompactNoritoWriter()
         writer.writeField(try providerPayload(value.payload))
         writer.writeField(try CompactNorito.encodeVec(value.approvals, encode: controllerApproval))
+        writer.writeField(try optional(value.signerPolicy, encode: signerPolicy))
         return writer.data
     }
 
@@ -1354,6 +1359,23 @@ private enum MusubiInstructionNoritoV1 {
         var writer = CompactNoritoWriter()
         writer.writeField(CompactNorito.encodeUInt64(value.height))
         writer.writeField(Data(value.blockHash))
+        return writer.data
+    }
+
+    /// Rust `MultisigPolicy`: version, threshold, then each member's `PublicKey` (algorithm tag
+    /// and key bytes) and weight, in canonical order. The same bytes a multisig account id embeds.
+    static func signerPolicy(_ value: MusubiSignerPolicyV1) throws -> Data {
+        var writer = CompactNoritoWriter()
+        writer.writeField(CompactNorito.encodeUInt8(value.version))
+        writer.writeField(CompactNorito.encodeUInt16(value.threshold))
+        writer.writeField(try CompactNorito.encodeVec(value.members) { member in
+            var publicKey = Data([member.algorithm.noritoDiscriminant])
+            publicKey.append(contentsOf: member.publicKeyPayload)
+            var element = CompactNoritoWriter()
+            element.writeField(CompactNorito.encodeConstVec(publicKey))
+            element.writeField(CompactNorito.encodeUInt16(member.weight))
+            return element.data
+        })
         return writer.data
     }
 
@@ -1502,6 +1524,7 @@ private enum MusubiInstructionNoritoV1 {
         var writer = CompactNoritoWriter()
         writer.writeField(try namespaceDelegationPayload(value.payload))
         writer.writeField(try CompactNorito.encodeVec(value.approvals, encode: controllerApproval))
+        writer.writeField(try optional(value.signerPolicy, encode: signerPolicy))
         return writer.data
     }
 
@@ -1582,14 +1605,14 @@ private enum MusubiInstructionNoritoV1 {
         return writer.data
     }
 
-    static func optional<T>(_ value: T?, encode: (T) -> Data) -> Data {
+    static func optional<T>(_ value: T?, encode: (T) throws -> Data) rethrows -> Data {
         var writer = CompactNoritoWriter()
         guard let value else {
             writer.writeUInt8(0)
             return writer.data
         }
         writer.writeUInt8(1)
-        writer.writeField(encode(value))
+        writer.writeField(try encode(value))
         return writer.data
     }
 
@@ -1630,10 +1653,23 @@ private enum MusubiInstructionNoritoV1 {
 
 }
 
+/// The bare Norito bytes of a record's `signer_policy` value (Rust `MultisigPolicy`).
+func musubiSignerPolicyBareV1(_ policy: MusubiSignerPolicyV1) throws -> Data {
+    try MusubiInstructionNoritoV1.signerPolicy(policy)
+}
+
+/// The canonical Norito bytes of a provider-bundle attestation: payload, approvals, then the
+/// optional `signer_policy`. The attestation digest hashes these bytes.
+func musubiProviderAttestationBareV1(
+    _ attestation: MusubiProviderBundleVerificationAttestationV1
+) throws -> Data {
+    try MusubiInstructionNoritoV1.providerAttestation(attestation)
+}
+
 func musubiProviderBundleAttestationDigestV1(
     _ attestation: MusubiProviderBundleVerificationAttestationV1
 ) throws -> MusubiProviderBundleAttestationDigestV1 {
-    let canonical = try MusubiInstructionNoritoV1.providerAttestation(attestation)
+    let canonical = try musubiProviderAttestationBareV1(attestation)
     let digest = try MusubiInstructionNoritoV1.domainHash(
         domain: "iroha.musubi.provider-bundle-attestation.digest.v1",
         payload: canonical
@@ -1652,8 +1688,15 @@ func musubiReleaseManifestDigestV1(
     return try MusubiDigest32V1(bytes: Array(digest))
 }
 
+/// Checks a Musubi record's approvals against its approving `account` and the `signer_policy` the
+/// record carries (`specs/account_id_commitment.md` section 6.2). A single-key account carries no
+/// policy and exactly one approval whose key builds the account (`AccountId::new`); a multisig
+/// account carries the policy that builds it (`AccountId::new_multisig`), every approval key is a
+/// member and the approving weight meets the threshold. No key or policy is read out of the
+/// account id.
 private func musubiValidateControllerApprovalsV1(
     _ approvals: [MusubiControllerApprovalV1],
+    signerPolicy: MusubiSignerPolicyV1?,
     account: String,
     field: String
 ) throws {
@@ -1664,43 +1707,69 @@ private func musubiValidateControllerApprovalsV1(
         )
     }
     let prefix = try AccountAddress.inspectI105NetworkPrefix(account).chainDiscriminant
-    let address = try AccountAddress.fromI105(account, expectedPrefix: prefix)
-    if let single = AccountIdCodec.singleKey(of: address) {
-        guard approvals.count == 1,
-              approvals[0].algorithm == single.algorithm,
-              approvals[0].publicKeyPayload == [UInt8](single.publicKey) else {
+    let named = try AccountAddress.fromI105(account, expectedPrefix: prefix).canonicalBytes()
+    let unbound = MusubiV1Error.invalidValue("Musubi approval policy does not bind the account.")
+    guard let signerPolicy else {
+        guard approvals.count == 1 else {
             throw MusubiV1Error.invalidValue(
-                "Musubi \(field) approval is not the account controller key."
+                "Musubi \(field) of a single-key account needs exactly one approval."
             )
         }
+        let built: Data
+        do {
+            built = try musubiSingleKeyAccountV1(approvals[0]).canonicalBytes()
+        } catch {
+            throw unbound
+        }
+        guard built == named else { throw unbound }
         return
     }
-    guard let policy = try address.multisigPolicyInfo(), policy.version == 1,
-          policy.threshold > 0 else {
-        throw MusubiV1Error.invalidValue("Musubi \(field) has no valid controller policy.")
+    let built: Data
+    do {
+        built = try signerPolicy.accountAddress().canonicalBytes()
+    } catch {
+        throw unbound
     }
-    var approvedWeight: UInt32 = 0
+    guard built == named else { throw unbound }
+    var approvedWeight: UInt64 = 0
     for approval in approvals {
-        guard let member = try policy.members.first(where: { member in
-            let body = member.publicKeyHex.hasPrefix("0x")
-                ? String(member.publicKeyHex.dropFirst(2))
-                : member.publicKeyHex
-            guard let key = Data(hexString: body) else { return false }
-            return try musubiAlgorithmOrderV1(member.algorithm)
-                == approval.algorithm.noritoDiscriminant
-                && [UInt8](key) == approval.publicKeyPayload
+        guard let member = signerPolicy.members.first(where: {
+            $0.algorithm == approval.algorithm && $0.publicKeyPayload == approval.publicKeyPayload
         }) else {
             throw MusubiV1Error.invalidValue(
-                "Musubi \(field) approval is not a multisig controller key."
+                "Musubi \(field) approval is not a member of its signer policy."
             )
         }
-        approvedWeight = approvedWeight.addingReportingOverflow(UInt32(member.weight)).partialValue
+        approvedWeight += UInt64(member.weight)
     }
-    guard approvedWeight >= UInt32(policy.threshold) else {
+    guard approvedWeight >= UInt64(signerPolicy.threshold) else {
         throw MusubiV1Error.invalidValue(
-            "Musubi \(field) approvals do not meet the controller threshold."
+            "Musubi \(field) approvals do not meet the signer-policy threshold."
         )
     }
+}
+
+/// The single-key account an approval's key builds (`AccountId::new`). An SM2 `PublicKey`
+/// payload is its big-endian distinguishing-identifier length, the identifier, then the key.
+private func musubiSingleKeyAccountV1(_ approval: MusubiControllerApprovalV1) throws -> AccountAddress {
+    let payload = approval.publicKeyPayload
+    guard approval.algorithm == .sm2 else {
+        return try AccountAddress.fromAccount(
+            publicKey: Data(payload),
+            algorithm: approval.algorithm.wireName
+        )
+    }
+    guard payload.count >= 2 else { throw AccountAddressError.invalidPublicKey }
+    let keyStart = 2 + ((Int(payload[0]) << 8) | Int(payload[1]))
+    guard keyStart < payload.count,
+          let distid = String(bytes: payload[2..<keyStart], encoding: .utf8) else {
+        throw AccountAddressError.invalidPublicKey
+    }
+    return try AccountAddress.fromAccount(
+        publicKey: Data(payload[keyStart...]),
+        algorithm: approval.algorithm.wireName,
+        distid: distid
+    )
 }
 
 

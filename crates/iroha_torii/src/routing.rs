@@ -49736,14 +49736,28 @@ pub struct AccountOnboardingPlanReceiptDto {
     pub plan_hash: Hash,
     /// Onboarding-authority signature over `plan_hash`.
     pub signature: Signature,
+    /// Onboarding authority's key, outside the signed bytes; verifiers bind it
+    /// to `body.authority` before the signature
+    /// (`specs/account_id_commitment.md` section 6.2).
+    pub authority_public_key: PublicKey,
 }
 }
 impl AccountOnboardingPlanReceiptDto {
     /// Create and sign a receipt without retaining any server-side plan state.
+    ///
+    /// Refuses an `authority_public_key` that does not bind `body.authority`
+    /// (`specs/account_id_commitment.md` section 5.1).
     fn try_new(
         body: AccountOnboardingPlanBodyDto,
+        authority_public_key: &PublicKey,
         private_key: &iroha_crypto::PrivateKey,
     ) -> Result<Self> {
+        body.authority
+            .bind_signer_key(authority_public_key)
+            .map_err(|error| Error::SerializationFailure {
+                context: "account onboarding plan receipt authority key",
+                source: Box::new(error),
+            })?;
         let plan_hash = body.canonical_hash();
         let signature = Signature::try_new(private_key, plan_hash.as_ref()).map_err(|error| {
             Error::SerializationFailure {
@@ -49755,31 +49769,21 @@ impl AccountOnboardingPlanReceiptDto {
             body,
             plan_hash,
             signature,
+            authority_public_key: authority_public_key.clone(),
         })
     }
-    /// The onboarding authority's key this receipt is verified under, or
-    /// `None` when the authority is not a single-key account
-    /// (`specs/account_id_commitment.md` section 6.2).
-    ///
-    /// TODO(account-id cutover): the receipt carries `authority_public_key`
-    /// after `signature`, and this returns that field; the verifier binds it
-    /// to `body.authority` before checking the signature. Until then the
-    /// authority ID embeds its key.
-    fn authority_public_key(&self) -> Option<&PublicKey> {
-        self.body.authority.try_signatory()
-    }
-    /// Verify the canonical body hash and onboarding-authority signature.
+    /// Verify the canonical body hash, then the binding of
+    /// `authority_public_key` to `body.authority`, then the onboarding-authority
+    /// signature under that key. Callers pin `body.authority` first.
     #[must_use]
     pub fn verify(&self) -> bool {
         self.plan_hash == self.body.canonical_hash()
-            && self.authority_public_key().is_some_and(|authority_key| {
-                account_onboarding_receipt_signature_is_valid(
-                    &self.body.authority,
-                    authority_key,
-                    &self.signature,
-                    &self.plan_hash,
-                )
-            })
+            && account_onboarding_receipt_signature_is_valid(
+                &self.body.authority,
+                &self.authority_public_key,
+                &self.signature,
+                &self.plan_hash,
+            )
     }
 }
 /// Whether `signature` over `plan_hash` is the onboarding authority's: the key
@@ -50025,6 +50029,7 @@ mod sponsored_onboarding_dto_tests {
             receipt_json
         );
         for path in [
+            &["authority_public_key"][..],
             &["body", "request", "permissions"][..],
             &["body", "owner_auto_renew_instruction"][..],
             &["body", "acquisition", "pricing_class_hint"][..],
@@ -51134,7 +51139,24 @@ mod prepared_transaction_signature_fixture_tests {
         ).into();
         body.instructions[0] = onboarding_frame(&ensure).expect("reframe guarded fixture instruction");
         let signer = checked_routing_fixture_keypair(0x51, Algorithm::Ed25519, "prepared receipt fixture signer");
-        AccountOnboardingPlanReceiptDto::try_new(body, signer.private_key()).expect("sign bounded prepared fixture receipt")
+        AccountOnboardingPlanReceiptDto::try_new(body, signer.public_key(), signer.private_key()).expect("sign bounded prepared fixture receipt")
+    }
+
+    routing_test! { sync onboarding_receipt_refuses_a_forged_authority_key_by_its_binding
+        let receipt = onboarding_receipt_fixture();
+        assert!(receipt.verify());
+        let forged = checked_routing_fixture_keypair(0xac, Algorithm::Ed25519, "forged onboarding receipt key");
+        assert!(
+            AccountOnboardingPlanReceiptDto::try_new(receipt.body.clone(), forged.public_key(), forged.private_key()).is_err(),
+            "the producer refuses a key that does not bind the authority"
+        );
+        let mut forged_receipt = receipt.clone();
+        forged_receipt.authority_public_key = forged.public_key().clone();
+        forged_receipt.signature = iroha_crypto::Signature::try_new(forged.private_key(), forged_receipt.plan_hash.as_ref())
+            .expect("forged receipt signature");
+        // The forged signature verifies under the carried key: only the binding refuses it.
+        assert!(forged_receipt.signature.verify(forged.public_key(), forged_receipt.plan_hash.as_ref()).is_ok());
+        assert!(!forged_receipt.verify());
     }
 
     routing_test! { sync onboarding_receipt_lifetime_expires_without_new_committed_blocks
@@ -52551,7 +52573,7 @@ fn build_account_onboarding_plan(
         owner_auto_renew_instruction,
         valid_until_ms,
     };
-    AccountOnboardingPlanReceiptDto::try_new(body, &signer.private_key.0)
+    AccountOnboardingPlanReceiptDto::try_new(body, &signer.public_key, &signer.private_key.0)
 }
 /// Plan sponsored account onboarding without mutating world state.
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
@@ -52580,12 +52602,8 @@ fn validate_onboarding_prepared_receipt_context(
     authenticated_scope: &crate::AuthenticatedOnboardingScope,
     receipt: &AccountOnboardingPlanReceiptDto,
 ) -> Result<()> {
-    if !receipt.verify() {
-        return Err(Error::AppConflict {
-            code: "alias.onboarding.receipt_invalid",
-            message: "onboarding receipt hash or signature is invalid".to_owned(),
-        });
-    }
+    // Section 6.2 order: the pinned signer authority, then the binding of the
+    // carried key, then the signature (`verify`).
     let Some(signer) = app.account_onboarding.as_ref() else {
         return Err(onboarding_invalid_request("account onboarding is disabled"));
     };
@@ -52598,6 +52616,12 @@ fn validate_onboarding_prepared_receipt_context(
             code: "alias.onboarding.receipt_context_mismatch",
             message: "onboarding receipt does not match the active network, signer, or layout"
                 .to_owned(),
+        });
+    }
+    if !receipt.verify() {
+        return Err(Error::AppConflict {
+            code: "alias.onboarding.receipt_invalid",
+            message: "onboarding receipt hash or signature is invalid".to_owned(),
         });
     }
     let iroha_data_model::alias_setup::AliasIntentV1::AccountAlias(intent) =
@@ -53215,11 +53239,22 @@ pub async fn handle_v1_accounts_faucet_policy(
         code: "account_faucet_disabled",
         message: "This network does not provide a testnet faucet.".to_owned(),
     })?;
+    // Producers refuse an unbound witness (`specs/account_id_commitment.md`
+    // section 5.1); the configuration already binds the signer to `authority`.
+    let authority_public_key = faucet
+        .authority
+        .bind_signer_key(faucet.signer.public_key())
+        .map_err(|_| Error::AppServiceUnavailable {
+            code: "account_faucet_policy_invalid",
+            message: "Configured faucet signer does not bind the faucet authority.".to_owned(),
+        })?
+        .clone();
     let policy = AccountFaucetAdvertisement {
         schema_version: 1,
         network_id: *app.state.network_id_ref(),
         network_prefix: iroha_data_model::account::address::chain_discriminant(),
         authority: faucet.authority.clone(),
+        authority_public_key,
         asset_definition_id: resolve_faucet_asset_definition_id(&app, faucet)?,
         amount: faucet.amount.clone(),
     };

@@ -1668,7 +1668,7 @@ mod tests {
         };
         let signature = SignatureOf::new(key(seed).private_key(), &body);
         ValidationFeeReferenceObservation {
-            observation: Observation { body, signature },
+            observation: Observation::new(body, signature, key(seed).public_key().clone()),
             admitted_height: height,
             admitted_at_ms: admitted,
         }

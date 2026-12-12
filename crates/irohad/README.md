@@ -173,10 +173,15 @@ The stock broker does not implement these roles.
 
 `ExternalSoftwareSignerMusubiProviderAttestationAdapterV1` supplies the concrete
 approval-only software custody leaf for the existing injected signer role. Each
-isolated service pins the network, provider, complete canonical owner account,
-and governed policy ID/revision/predecessor/digest. Provisioning imports a
-runtime-only key through the existing encrypted-envelope owner after checking
-controller membership. The adapter commits its fixed ordered endpoint/controller
+isolated service pins the network, provider, the canonical provider-owner and
+completion-signer accounts each followed by its canonical controller, and the
+governed policy ID/revision/predecessor/digest. Before any key operation, the
+service decodes each controller within the Musubi account bound and requires it
+to control the account beside it; member keys, weights and the threshold come
+only from the bound completion-signer controller, and a mismatch is the
+existing invalid-binding refusal. Provisioning imports a runtime-only key
+through the existing encrypted-envelope owner after checking controller
+membership. The adapter commits its fixed ordered endpoint/controller
 set in the configured policy digest and requires every configured member on each
 replay-stable operation. The service validates the complete typed payload and
 persists its approval before returning; revocation and an exact retry survive

@@ -377,8 +377,11 @@ fn daemon_identity(
         .faucet
         .as_ref()
         .ok_or_else(|| eyre!("candidate validator faucet is absent"))?;
+    // Typed admission already bound the configured faucet signer to its
+    // authority; the policy carries that key and binds it again.
     let policy = FaucetPolicyV1 {
         authority: faucet.authority.to_string(),
+        authority_public_key: faucet.signer.public_key().to_string(),
         asset_definition_id: faucet.asset_definition_id.clone(),
         amount: faucet.amount.clone(),
     };

@@ -44119,10 +44119,10 @@ impl StateTransaction<'_, '_> {
                 admission_deadline,
             )
             .map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
-        iroha_data_model::privacy::validate_private_settlement_sponsor_v1(
-            &barrier.manifest.sponsor,
-        )
-        .map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
+        barrier
+            .manifest
+            .validate_sponsor()
+            .map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
         for (index, leg) in barrier.manifest.legs.iter().enumerate() {
             self.ensure_private_settlement_route_active_v1(leg.route)?;
             let authority = barrier

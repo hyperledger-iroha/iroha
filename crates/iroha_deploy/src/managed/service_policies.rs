@@ -9,6 +9,7 @@ use crate::localnet::service_authorities::{
 };
 use iroha_crypto::Hash;
 use iroha_data_model::{
+    account::{AccountController, AccountId},
     asset::AssetDefinitionId,
     sorafs::{
         capacity::ProviderId,
@@ -33,7 +34,7 @@ use sorafs_manifest::signer::{
     custody_control::SignerCustodyPolicyV1,
     protocol::{SignerKeyAlgorithmV1, SignerPurposeBindingV1, SignerRoleV1},
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 const MAX_BYTES: usize = 384 * 1024;
 const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -170,9 +171,7 @@ impl GeneratedServicePolicies {
                 ));
             }
             let inventory = intent.manifest().provider(plan.provider_id())?;
-            let role = |role| -> Result<&iroha_data_model::account::AccountId> {
-                Ok(&inventory.authority(role)?.account)
-            };
+            let role = |role| -> Result<&AccountId> { Ok(&inventory.authority(role)?.account) };
             // TODO(account-id cutover): the role account no longer carries its key;
             // the generated policy takes it from the role's credential, bound to
             // the account with `bind_signer_key`.
@@ -181,6 +180,20 @@ impl GeneratedServicePolicies {
                     .try_signatory()
                     .cloned()
                     .ok_or_else(|| invalid("generated service role is not a direct key"))
+            };
+            // A gateway policy entry: the role's account with the controller of its direct key.
+            // `StreamTokenGatewayPolicyV1::validate()` refuses the policy unless they bind.
+            // Generated gateway roles are single-key accounts (`specs/account_id_commitment.md`
+            // section 6.2). That restricts no deployment that works today: irohad's native
+            // gateway runtime already refuses roles that are not distinct single-key Ed25519
+            // accounts whose credentials hold the key that binds them, because it signs for them
+            // with those keys. The gateway Check rule does not require it, and a policy written by
+            // hand or by the wallet may name a multisig role.
+            let member = |selected| -> Result<(AccountId, AccountController)> {
+                Ok((
+                    role(selected)?.clone(),
+                    AccountController::single(key(selected)?),
+                ))
             };
             let material = plan.admission_material();
             let start = material
@@ -235,8 +248,8 @@ impl GeneratedServicePolicies {
                     max_tracked_tokens: 128,
                     lease_ttl_ms: 30_000,
                 },
-                operators: BTreeSet::from([role(Role::GatewayOperator)?.clone()]),
-                observers: BTreeSet::from([role(Role::GatewayObserver)?.clone()]),
+                operators: BTreeMap::from([member(Role::GatewayOperator)?]),
+                observers: BTreeMap::from([member(Role::GatewayObserver)?]),
                 valid_from_unix_ms: start,
                 valid_until_unix_ms: end,
                 max_observation_age_ms: 30_000,

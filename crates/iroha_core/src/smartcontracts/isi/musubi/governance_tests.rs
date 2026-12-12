@@ -1304,16 +1304,16 @@ fn namespace_claim_uses_live_owner_generation_after_immutable_binding_registrati
             delegate: delegate.clone(),
             expires_at_height: 100,
         };
-        MusubiNamespaceDelegationV1 {
-            approvals: vec![MusubiNamespaceDelegationApprovalV1 {
+        {
+            let approvals = vec![MusubiNamespaceDelegationApprovalV1 {
                 public_key: owner_keypair.public_key().clone(),
                 signature: SignatureOf::try_from_hash(
                     owner_keypair.private_key(),
                     payload.signing_hash(),
                 )
                 .expect("sign namespace delegation"),
-            }],
-            payload,
+            }];
+            MusubiNamespaceDelegationV1::new(payload, approvals, None)
         }
     };
     validate_namespace_claim_authority(&binding, None, &owner, &owner, 2, 50)

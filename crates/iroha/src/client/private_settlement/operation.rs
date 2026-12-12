@@ -617,7 +617,7 @@ impl AccountClient {
         clock: Arc<dyn WorkflowClock>,
     ) -> std::result::Result<PrivateSettlementOperation, PrivateSettlementError> {
         if storage.durability() != WorkflowStorageDurability::Durable
-            || self.authority() != &request.manifest().sponsor
+            || self.authority() != request.manifest().sponsor()
             || self.network_id() != &request.manifest().network_id
             || verifier.initial_epoch().network_id != request.manifest().network_id
             || verifier.root_scope() != SumeragiRootScope::Global

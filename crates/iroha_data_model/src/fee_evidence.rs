@@ -632,19 +632,25 @@ pub struct FeeEvidenceWindowProofV1 {
     /// Every block in ascending order, including the opening balance checkpoint.
     pub blocks: Vec<FeeEvidenceFinalizedBlockV1>,
 }
-/// Authenticate one retained reference report under its provider's bound key
-/// (`specs/account_id_commitment.md` section 6.2).
-///
-/// TODO(account-id cutover): the key is the report's carried `provider_key`,
-/// and a key that does not bind the provider reports "reference provider key
-/// does not match the provider".
+/// Authenticate one retained reference report under its carried provider key
+/// (`specs/account_id_commitment.md` section 6.2): the provider's class, then
+/// the key's binding to the provider, then the signature. A binding failure is
+/// reported before the signature is verified.
 fn verify_reference_observation(
     observation: &crate::validation_fee_rewards::ValidationFeeReferenceObservation,
 ) -> Result<(), String> {
     let key = observation
         .observation
         .provider_key()
-        .map_err(|_| "reference provider has no single signing controller")?;
+        .map_err(|error| match error {
+            crate::account::SignerKeyError::NotSingleKey(_) => {
+                "reference provider has no single signing controller"
+            }
+            crate::account::SignerKeyError::MalformedKey
+            | crate::account::SignerKeyError::KeyMismatch => {
+                "reference provider key does not match the provider"
+            }
+        })?;
     observation
         .observation
         .signature
@@ -1379,32 +1385,66 @@ mod tests {
     fn reference_observation_verifies_under_the_bound_provider_key_only() {
         let keypair =
             iroha_crypto::KeyPair::from_seed(vec![0x5A; 32], iroha_crypto::Algorithm::Ed25519);
-        let mut observation = crate::oracle::kits::price_xor_usd()
+        let other =
+            iroha_crypto::KeyPair::from_seed(vec![0x5B; 32], iroha_crypto::Algorithm::Ed25519);
+        let mut body = crate::oracle::kits::price_xor_usd()
             .observations
             .first()
             .expect("reference kit observation")
+            .body
             .clone();
-        observation.body.provider_id = crate::account::AccountId::new(keypair.public_key().clone());
-        observation.signature =
-            iroha_crypto::SignatureOf::new(keypair.private_key(), &observation.body);
-        let mut reference = crate::validation_fee_rewards::ValidationFeeReferenceObservation {
-            observation,
-            admitted_height: 1,
-            admitted_at_ms: 1,
+        body.provider_id = crate::account::AccountId::new(keypair.public_key().clone());
+        let reference = |observation: crate::oracle::Observation| {
+            crate::validation_fee_rewards::ValidationFeeReferenceObservation {
+                observation,
+                admitted_height: 1,
+                admitted_at_ms: 1,
+            }
         };
-        assert_eq!(verify_reference_observation(&reference), Ok(()));
+        let signed = crate::oracle::Observation::try_sign(body.clone(), keypair.private_key())
+            .expect("the provider's own key signs");
+        assert_eq!(verify_reference_observation(&reference(signed)), Ok(()));
 
-        let other =
-            iroha_crypto::KeyPair::from_seed(vec![0x5B; 32], iroha_crypto::Algorithm::Ed25519);
-        reference.observation.signature =
-            iroha_crypto::SignatureOf::new(other.private_key(), &reference.observation.body);
+        // Another key's signature under the provider's carried key.
+        let resigned = crate::oracle::Observation::new(
+            body.clone(),
+            iroha_crypto::SignatureOf::new(other.private_key(), &body),
+            keypair.public_key().clone(),
+        );
         assert!(
-            verify_reference_observation(&reference)
+            verify_reference_observation(&reference(resigned))
                 .expect_err("another key's signature")
                 .starts_with("original reference report signature: ")
         );
 
-        reference.observation.body.provider_id = crate::account::AccountId::new_multisig(
+        // The forgery: the report names the provider but carries and is signed
+        // by another key, so its signature verifies under the carried key.
+        let forged = crate::oracle::Observation::new(
+            body.clone(),
+            iroha_crypto::SignatureOf::new(other.private_key(), &body),
+            other.public_key().clone(),
+        );
+        assert_eq!(
+            verify_reference_observation(&reference(forged)),
+            Err("reference provider key does not match the provider".to_owned())
+        );
+        // The binding is checked before the signature: a mismatched key with a
+        // signature that verifies under no key reports the binding.
+        let unsigned = crate::oracle::Observation::new(
+            body.clone(),
+            iroha_crypto::SignatureOf::new(
+                other.private_key(),
+                &crate::oracle::kits::price_xor_usd().observations[0].body,
+            ),
+            other.public_key().clone(),
+        );
+        assert_eq!(
+            verify_reference_observation(&reference(unsigned)),
+            Err("reference provider key does not match the provider".to_owned())
+        );
+
+        let mut multisig_body = body.clone();
+        multisig_body.provider_id = crate::account::AccountId::new_multisig(
             crate::account::MultisigPolicy::new(
                 1,
                 vec![
@@ -1414,8 +1454,13 @@ mod tests {
             )
             .expect("policy"),
         );
+        let multisig = crate::oracle::Observation::new(
+            multisig_body.clone(),
+            iroha_crypto::SignatureOf::new(keypair.private_key(), &multisig_body),
+            keypair.public_key().clone(),
+        );
         assert_eq!(
-            verify_reference_observation(&reference),
+            verify_reference_observation(&reference(multisig)),
             Err("reference provider has no single signing controller".to_owned())
         );
     }

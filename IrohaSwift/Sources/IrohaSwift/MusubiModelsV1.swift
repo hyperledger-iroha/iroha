@@ -3276,11 +3276,15 @@ public struct MusubiSeedIngressReceiptPayloadV1: Codable, Hashable, Sendable {
 public struct MusubiSeedIngressReceiptV1: Codable, Hashable, Sendable {
     public let payload: MusubiSeedIngressReceiptPayloadV1
     public let approvals: [MusubiSeedIngressReceiptApprovalV1]
+    /// The ingress broker's policy: `nil` for a single-key broker, present for a multisig one
+    /// (`specs/account_id_commitment.md` section 6.2).
+    public let signerPolicy: MusubiSignerPolicyV1?
     public let raw: [String: MusubiJSONValueV1]
 
     public init(
         payload: MusubiSeedIngressReceiptPayloadV1,
-        approvals: [MusubiSeedIngressReceiptApprovalV1]
+        approvals: [MusubiSeedIngressReceiptApprovalV1],
+        signerPolicy: MusubiSignerPolicyV1?
     ) throws {
         guard !approvals.isEmpty, approvals.count <= 64 else {
             throw MusubiV1Error.invalidValue(
@@ -3297,14 +3301,16 @@ public struct MusubiSeedIngressReceiptV1: Codable, Hashable, Sendable {
         }
         self.payload = payload
         self.approvals = approvals
+        self.signerPolicy = signerPolicy
         self.raw = [
             "payload": .object(payload.raw),
             "approvals": .array(approvals.map { .object($0.raw) }),
+            "signer_policy": signerPolicy?.rawJSON ?? .null,
         ]
     }
 
     public init(from decoder: Decoder) throws {
-        let keys: Set<String> = ["payload", "approvals"]
+        let keys: Set<String> = ["payload", "approvals", "signer_policy"]
         try musubiRequireExactKeys(decoder, keys)
         let value = try decoder.singleValueContainer().decode(MusubiJSONValueV1.self)
         raw = try musubiRawObject(value, field: "seed-ingress receipt", exactKeys: keys)
@@ -3314,6 +3320,14 @@ public struct MusubiSeedIngressReceiptV1: Codable, Hashable, Sendable {
         payload = try musubiDecodeRaw(payloadValue, as: MusubiSeedIngressReceiptPayloadV1.self)
         approvals = try musubiRawArray(raw["approvals"], field: "receipt.approvals").map {
             try musubiDecodeRaw($0, as: MusubiSeedIngressReceiptApprovalV1.self)
+        }
+        switch raw["signer_policy"] {
+        case .null?:
+            signerPolicy = nil
+        case let policy?:
+            signerPolicy = try musubiDecodeRaw(policy, as: MusubiSignerPolicyV1.self)
+        case nil:
+            throw MusubiV1Error.invalidValue("Seed-ingress receipt signer_policy is missing.")
         }
         guard !approvals.isEmpty, approvals.count <= 64 else {
             throw MusubiV1Error.invalidValue(

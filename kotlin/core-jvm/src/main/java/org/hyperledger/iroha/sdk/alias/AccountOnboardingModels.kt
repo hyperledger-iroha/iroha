@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
+import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
+import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 import org.hyperledger.iroha.sdk.client.FeePaymentJson
 import org.hyperledger.iroha.sdk.client.JsonParser
@@ -110,6 +112,7 @@ class AccountOnboardingPlanReceiptV1(
     /** Canonical signed body. */ @JvmField val body: AccountOnboardingPlanBodyV1,
     planHash: String,
     signature: String,
+    authorityPublicKey: String,
 ) : AliasJsonValue() {
     /** Domain-separated hash of the canonical body. */
     @JvmField
@@ -125,11 +128,39 @@ class AccountOnboardingPlanReceiptV1(
         }
     }
 
+    /**
+     * The onboarding authority's key as its canonical multihash. It is outside the signed bytes:
+     * [AccountOnboardingReceiptVerifier.verify] requires the single-key account it builds to be
+     * `body.authority` before it checks [signature] under it (`specs/account_id_commitment.md`
+     * section 6.2). Construction checks only its spelling.
+     */
+    @JvmField
+    val authorityPublicKey: String = authorityPublicKey.also { requireCanonicalPublicKeyText(it, "authorityPublicKey") }
+
     override fun toJsonMap(): Map<String, Any?> = linkedMapOf(
         "body" to body.toJsonMap(),
         "plan_hash" to planHash,
         "signature" to signature,
+        "authority_public_key" to authorityPublicKey,
     )
+}
+
+/** Requires [value] to be a supported public key in its one canonical multihash spelling. */
+fun requireCanonicalPublicKeyText(value: String, field: String): String {
+    val key = requireNotNull(decodePublicKeyLiteral(value)) { "$field must be a supported public-key multihash" }
+    require(encodePublicKeyMultihash(key.curveId, key.keyBytes) == value) {
+        "$field must use the canonical public-key multihash spelling"
+    }
+    return value
+}
+
+/** Validates the pinned faucet key before any prepared result is read. */
+fun requireFaucetAuthorityKey(authority: String, key: String): String {
+    requireCanonicalPublicKeyText(key, "faucetAuthorityPublicKey")
+    require(AccountOnboardingReceiptVerifier.boundAuthorityKey(authority, key) != null) {
+        "faucet policy authority key is invalid: the signer key does not match the account"
+    }
+    return key
 }
 
 /** Receipt-bound public operation identity authenticated by every prepared result. */
@@ -346,9 +377,18 @@ class AccountFaucetPrepareRequestV1(
     }
 }
 
-/** Independently trusted first-release faucet identity and exact issuance policy. */
+/**
+ * Independently trusted first-release faucet identity and exact issuance policy.
+ *
+ * Every value is local trust input: the faucet authority, its key (from the retained faucet
+ * advertisement or the same trusted input that pins the authority), the asset definition and the
+ * amount. Construction binds the key to the authority after the authority checks and before the
+ * asset and amount checks, so a policy never holds a key that is not the authority's
+ * (`specs/account_id_commitment.md` sections 5.1 and 6.2).
+ */
 class AccountFaucetPolicyV1(
     faucetAuthority: String,
+    faucetAuthorityPublicKey: String,
     assetDefinitionId: String,
     /** Exact positive quantity one accepted claim may receive. */ @JvmField val amount: KotodamaQuantity,
 ) {
@@ -364,6 +404,13 @@ class AccountFaucetPolicyV1(
             "faucetAuthority must be a single-signatory account"
         }
     }
+
+    /**
+     * The faucet authority's key as its canonical multihash, bound to [faucetAuthority] here;
+     * [AccountFaucetPreparedVerifier] binds it again before it checks the server signature.
+     */
+    @JvmField
+    val faucetAuthorityPublicKey: String = requireFaucetAuthorityKey(this.faucetAuthority, faucetAuthorityPublicKey)
 
     /** Exact canonical asset definition the faucet may issue. */
     @JvmField
@@ -801,11 +848,16 @@ object AccountOnboardingJsonParser {
     @JvmStatic
     fun parseReceipt(payload: ByteArray): AccountOnboardingPlanReceiptV1 {
         val root = root(payload, "account onboarding receipt")
-        parser.exactKeys(root, setOf("body", "plan_hash", "signature"), "account onboarding receipt")
+        parser.exactKeys(
+            root,
+            setOf("body", "plan_hash", "signature", "authority_public_key"),
+            "account onboarding receipt",
+        )
         return AccountOnboardingPlanReceiptV1(
             parseBody(parser.objectField(root, "body", "account onboarding receipt.body")),
             parser.stringField(root, "plan_hash", "account onboarding receipt.plan_hash"),
             parser.stringField(root, "signature", "account onboarding receipt.signature"),
+            parser.stringField(root, "authority_public_key", "account onboarding receipt.authority_public_key"),
         )
     }
 
@@ -1051,11 +1103,16 @@ object AccountOnboardingJsonParser {
     }
 
     private fun parseReceiptValue(root: Map<String, Any?>): AccountOnboardingPlanReceiptV1 {
-        parser.exactKeys(root, setOf("body", "plan_hash", "signature"), "account onboarding receipt")
+        parser.exactKeys(
+            root,
+            setOf("body", "plan_hash", "signature", "authority_public_key"),
+            "account onboarding receipt",
+        )
         return AccountOnboardingPlanReceiptV1(
             parseBody(parser.objectField(root, "body", "account onboarding receipt.body")),
             parser.stringField(root, "plan_hash", "account onboarding receipt.plan_hash"),
             parser.stringField(root, "signature", "account onboarding receipt.signature"),
+            parser.stringField(root, "authority_public_key", "account onboarding receipt.authority_public_key"),
         )
     }
 

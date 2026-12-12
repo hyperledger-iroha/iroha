@@ -61,6 +61,7 @@ public final class AccountOnboardingPreparedVerifier {
     }
     if (!AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
         receipt.body().authority(),
+        receipt.authorityPublicKey(),
         PreparedTransactionSignatureV1.digest(
             PreparedTransactionSignatureV1.onboardingPrepared(prepared)),
         prepared.serverSignature())) {
@@ -162,6 +163,7 @@ public final class AccountOnboardingPreparedVerifier {
     }
     if (!AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
         receipt.body().authority(),
+        receipt.authorityPublicKey(),
         PreparedTransactionSignatureV1.digest(
             PreparedTransactionSignatureV1.onboardingProofRequired(proofRequired)),
         proofRequired.serverSignature())) {

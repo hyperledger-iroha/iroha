@@ -138,7 +138,13 @@ impl Sources {
         );
         let limits = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, 64);
         let failure = norito::with_decode_limits_scope(limits, || {
-            runtime.begin(&frames[0], &frames[1], &frames[2], &frames[3])
+            runtime.begin(
+                &frames[0],
+                &frames[1],
+                &frames[2],
+                &f.account_public_key(),
+                &frames[3],
+            )
         })
         .err()
         .expect("genuine installed pre-challenge read refusal");
@@ -149,27 +155,47 @@ impl Sources {
         // The same Ready/BeginFailed owner and four originals retry; no challenge
         // was sampled on the refused preparation read and no provider is reopened.
         let pending = runtime
-            .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+            .begin(
+                &frames[0],
+                &frames[1],
+                &frames[2],
+                &f.account_public_key(),
+                &frames[3],
+            )
             .unwrap();
         let challenge = pending.challenge().to_vec();
         // An ordinary refusal retains the exact pending source/challenge and cannot admit.
         let refusal = pending
-            .finish(&[0; 64])
+            .finish(&f.account_public_key(), &[0; 64])
             .err()
             .expect("wrong account signature refused");
         let (runtime, _) = refusal.into_parts();
         let mut changed = frames[2].clone();
         changed.push(0);
         let refusal = runtime
-            .begin(&frames[0], &frames[1], &changed, &frames[3])
+            .begin(
+                &frames[0],
+                &frames[1],
+                &changed,
+                &f.account_public_key(),
+                &frames[3],
+            )
             .err()
             .expect("changed pending originals refused");
         let (runtime, _) = refusal.into_parts();
         let pending = runtime
-            .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+            .begin(
+                &frames[0],
+                &frames[1],
+                &frames[2],
+                &f.account_public_key(),
+                &frames[3],
+            )
             .unwrap();
         assert_eq!(pending.challenge(), challenge);
-        pending.finish(&sign(f, &challenge)).unwrap()
+        pending
+            .finish(&f.account_public_key(), &sign(f, &challenge))
+            .unwrap()
     }
 }
 
@@ -207,6 +233,7 @@ impl HostDevice {
                 .begin(
                     &[11; 32],
                     &norito::encode_canonical(&f.account).unwrap(),
+                    &f.account_public_key(),
                     &norito::encode_canonical(&f.asset).unwrap(),
                 )
                 .unwrap(),
@@ -216,7 +243,9 @@ impl HostDevice {
             .accept_permit(&permit(f, &dispatch).encode_canonical().unwrap())
             .unwrap();
         assert!(matches!(
-            owner.authorize(&sign(f, &challenge)).unwrap(),
+            owner
+                .authorize(&f.account_public_key(), &sign(f, &challenge))
+                .unwrap(),
             EnrollmentProgressV1::Evidence { .. }
         ));
         let RequestPreparationV1::AccountChallenge(challenge) =
@@ -224,8 +253,12 @@ impl HostDevice {
         else {
             panic!("fresh E5 challenge")
         };
-        let request =
-            RequestV1::decode(&owner.retain_request(&sign(f, &challenge)).unwrap()).unwrap();
+        let request = RequestV1::decode(
+            &owner
+                .retain_request(&f.account_public_key(), &sign(f, &challenge))
+                .unwrap(),
+        )
+        .unwrap();
         owner
             .accept_credential(&issuer_result(f, &request).encode().unwrap())
             .unwrap();

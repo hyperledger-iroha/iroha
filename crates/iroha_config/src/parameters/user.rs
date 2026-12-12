@@ -17412,23 +17412,30 @@ impl AccountOnboarding {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
-        // TODO(account-id cutover): derive the public key from `private_key`
-        // and check it with `authority.bind_signer_key`; a mismatch is then
-        // reported without the `KeyPair::new` error text, which needs the key
-        // embedded in the ID. Until then the message stays as it is.
-        let public_key = authority.try_signatory()?;
-        match KeyPair::new(public_key.clone(), private_key) {
-            Ok(signer) => Some(signer),
+        let signer = match KeyPair::from_private_key(private_key) {
+            Ok(signer) => signer,
             Err(err) => {
                 emit_torii_config_error(
                     emitter,
                     format!(
-                        "torii.account_onboarding.private_key_file signer does not match authority: {err}"
+                        "torii.account_onboarding.private_key_file is not a valid private key: {err}"
                     ),
                 );
-                None
+                return None;
             }
+        };
+        // The derived key signs for the authority (`specs/account_id_commitment.md`
+        // section 6.2): `AccountId::new(key) == authority`, never a key read out of
+        // the ID. The class is checked by `parse_authority`; a non-single-key
+        // authority that reaches here is a mismatch as well.
+        if authority.bind_signer_key(signer.public_key()).is_err() {
+            emit_torii_config_error(
+                emitter,
+                "torii.account_onboarding.private_key_file signer does not match authority",
+            );
+            return None;
         }
+        Some(signer)
     }
     fn parse_token_hash(
         raw: &str,
@@ -18071,21 +18078,28 @@ impl ToriiFaucet {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
-        // TODO(account-id cutover): derive the public key from `private_key`
-        // and check it with `authority.bind_signer_key`; a mismatch is then
-        // reported without the `KeyPair::new` error text, which needs the key
-        // embedded in the ID. Until then the message stays as it is.
-        let public_key = authority.try_signatory()?;
-        match KeyPair::new(public_key.clone(), private_key) {
-            Ok(signer) => Some(signer),
+        let signer = match KeyPair::from_private_key(private_key) {
+            Ok(signer) => signer,
             Err(err) => {
                 emit_torii_config_error(
                     emitter,
-                    format!("torii.faucet.private_key_file signer does not match authority: {err}"),
+                    format!("torii.faucet.private_key_file is not a valid private key: {err}"),
                 );
-                None
+                return None;
             }
+        };
+        // The derived key signs for the authority (`specs/account_id_commitment.md`
+        // section 6.2): `AccountId::new(key) == authority`, never a key read out of
+        // the ID. The class is checked by `parse_authority`; a non-single-key
+        // authority that reaches here is a mismatch as well.
+        if authority.bind_signer_key(signer.public_key()).is_err() {
+            emit_torii_config_error(
+                emitter,
+                "torii.faucet.private_key_file signer does not match authority",
+            );
+            return None;
         }
+        Some(signer)
     }
     #[cfg(test)]
     fn parse(self, emitter: &mut Emitter<ParseError>) -> Option<actual::ToriiFaucet> {

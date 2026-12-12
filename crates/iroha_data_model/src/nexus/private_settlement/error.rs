@@ -49,6 +49,11 @@ pub enum PrivateSettlementValidationError {
     /// Exact public fee intent is structurally invalid.
     #[error("private settlement public fee intent is invalid")]
     InvalidFeeIntent,
+    /// The carried sponsor policy does not bind the sponsor: present for a single-key sponsor,
+    /// absent for a multisig one, or another account's (`specs/account_id_commitment.md`
+    /// sections 5.1 and 6.2).
+    #[error("private settlement sponsor policy does not bind the sponsor")]
+    SponsorWitness,
     /// Canonical encoding unexpectedly failed.
     #[error("private settlement canonical encoding failed")]
     CanonicalEncoding,

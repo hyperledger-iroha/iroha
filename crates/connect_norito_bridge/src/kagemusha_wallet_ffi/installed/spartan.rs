@@ -321,10 +321,14 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static> open::Admission for Progra
         // signed selection supplies both, replacing anything an inner caller attached.
         let action = match action {
             Action::BeginAccountResult {
-                result, account, ..
+                result,
+                account,
+                account_public_key,
+                ..
             } => Action::BeginAccountResult {
                 result,
                 account,
+                account_public_key,
                 selected: Some(SelectedEnrollment {
                     asset: self.binding.asset_original(),
                     issuer: self.binding.selected.enrollment_certificate(),
@@ -416,9 +420,9 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static> open::Admission for Progra
             Step::Load => self.finish_enrollment(),
             // Account admission belongs to the Spartan session alone. The retained graph's
             // account open would need its coordinator, which this owner never has.
-            Step::BeginOpen | Step::BeginResult(_) => Err(Failure::code(CONFLICT)),
+            Step::BeginOpen(_) | Step::BeginResult(..) => Err(Failure::code(CONFLICT)),
             step => {
-                if let Step::Begin([_, _, asset]) = &step
+                if let Step::Begin([_, _, asset], _) = &step
                     && self.binding.asset_original() != *asset
                 {
                     return Err(Failure::code(INVALID));
@@ -438,12 +442,12 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static> open::Admission for Progra
         Ok(())
     }
 
-    fn begin(&mut self, _: [&[u8]; 4]) -> Result<Vec<u8>> {
+    fn begin(&mut self, _: [&[u8]; 4], _: &[u8; 32]) -> Result<Vec<u8>> {
         // No retained-graph artifacts are installed on this owner.
         Err(Failure::code(ARTIFACTS_UNAVAILABLE))
     }
 
-    fn finish(&mut self, _: &[u8]) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
+    fn finish(&mut self, _: &[u8; 32], _: &[u8]) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
         Err(Failure::code(INVALID))
     }
 

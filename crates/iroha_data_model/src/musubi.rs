@@ -2712,6 +2712,14 @@ pub struct MusubiSeedIngressReceiptV1 {
     pub payload: MusubiSeedIngressReceiptPayloadV1,
     /// Canonically ordered approvals from the ingress broker controller.
     pub approvals: Vec<MusubiSeedIngressReceiptApprovalV1>,
+    /// The ingress broker's multisig policy, carried after the approvals and
+    /// outside the signed payload (`specs/account_id_commitment.md` section
+    /// 6.2): absent for a single-key broker, present for a multisig one.
+    /// Private: it is read only through [`Self::signer_policy`], which binds it
+    /// to `payload.binding.ingress_broker`. Required in every encoding (JSON
+    /// `null` when absent): no encoding omits it.
+    #[norito(required)]
+    signer_policy: Option<MultisigPolicy>,
 }
 /// Exact parsed-bundle and finalized-replication completion bound by one provider.
 #[derive(
@@ -2828,6 +2836,15 @@ pub struct MusubiProviderBundleVerificationAttestationV1 {
     pub payload: MusubiProviderBundleVerificationPayloadV1,
     /// Canonically ordered approvals from the completion-signer controller.
     pub approvals: Vec<MusubiProviderBundleVerificationApprovalV1>,
+    /// The completion signer's multisig policy, carried after the approvals
+    /// and outside the signed payload (`specs/account_id_commitment.md`
+    /// section 6.2): absent for a single-key completion signer, present for a
+    /// multisig one. Private: it is read only through [`Self::signer_policy`],
+    /// which binds it to `payload.binding.completion_authority.completion_signer`.
+    /// Required in every encoding (JSON `null` when absent): no encoding omits
+    /// it.
+    #[norito(required)]
+    signer_policy: Option<MultisigPolicy>,
 }
 /// Deterministic immutable identity of one provider's proof for an archive replication order.
 #[derive(
@@ -3057,8 +3074,32 @@ pub struct MusubiNamespaceDelegationV1 {
     pub payload: MusubiNamespaceDelegationPayloadV1,
     /// Canonically ordered owner-controller approvals.
     pub approvals: Vec<MusubiNamespaceDelegationApprovalV1>,
+    /// The owner's multisig policy, carried after the approvals and outside
+    /// the signed payload (`specs/account_id_commitment.md` section 6.2):
+    /// absent for a single-key owner, present for a multisig one. Private: it
+    /// is read only through [`Self::signer_policy`], which binds it to
+    /// `payload.owner`. Required in every encoding (JSON `null` when absent):
+    /// no encoding omits it.
+    #[norito(required)]
+    signer_policy: Option<MultisigPolicy>,
 }
 impl MusubiNamespaceDelegationV1 {
+    /// Assemble a delegation from its payload, approvals and the owner's
+    /// policy (`None` for a single-key owner). Nothing is checked here:
+    /// [`Self::verify`] checks the approvals, binds the policy and verifies the
+    /// signatures, as for a decoded delegation.
+    #[must_use]
+    pub fn new(
+        payload: MusubiNamespaceDelegationPayloadV1,
+        approvals: Vec<MusubiNamespaceDelegationApprovalV1>,
+        signer_policy: Option<MultisigPolicy>,
+    ) -> Self {
+        Self {
+            payload,
+            approvals,
+            signer_policy,
+        }
+    }
     /// Validate the payload and the bounded, strictly ordered approval set.
     ///
     /// # Errors
@@ -3085,8 +3126,11 @@ impl MusubiNamespaceDelegationV1 {
     /// Verify a delegation against current authoritative ownership and the claiming account.
     ///
     /// The authoritative owner and generation must come from the live SNS dataspace record or
-    /// domain record selected by the immutable namespace binding. Single-key and weighted
-    /// multisignature account controllers are both enforced exactly.
+    /// domain record selected by the immutable namespace binding. After the approval-set and
+    /// authority checks, the order is that of `specs/account_id_commitment.md` section 6.2: the
+    /// carried policy binds the owner, then a single-key owner's one approval key binds it or
+    /// every approval key of a multisig owner is a policy member, then the signatures, then the
+    /// threshold. No signature is verified before the binding holds.
     ///
     /// # Errors
     ///
@@ -3115,8 +3159,6 @@ impl MusubiNamespaceDelegationV1 {
             MUSUBI_NAMESPACE_DELEGATION_SIGNATURE_DOMAIN_V1,
             &self.payload,
         )?;
-        // TODO(account-id cutover): the policy is the record's carried
-        // `signer_policy`, and a binding failure is reachable.
         let signer_policy = self
             .signer_policy()
             .map_err(|_| ParseError::new("Musubi approval policy does not bind the account"))?;
@@ -3140,13 +3182,25 @@ impl MusubiNamespaceDelegationV1 {
                 .map_err(|_| ParseError::new("Musubi namespace delegation signature failed"))
             }
             Some(policy) => {
-                let mut approved_weight = 0_u32;
-                for approval in &self.approvals {
-                    let Some(member) = policy
+                let member_of = |approval: &MusubiNamespaceDelegationApprovalV1| {
+                    policy
                         .members()
                         .iter()
                         .find(|member| member.public_key() == &approval.public_key)
-                    else {
+                };
+                // Every approval key is a member before any signature is verified.
+                if !self
+                    .approvals
+                    .iter()
+                    .all(|approval| member_of(approval).is_some())
+                {
+                    return Err(ParseError::new(
+                        "Musubi namespace delegation approval is not an owner key",
+                    ));
+                }
+                let mut approved_weight = 0_u32;
+                for approval in &self.approvals {
+                    let Some(member) = member_of(approval) else {
                         return Err(ParseError::new(
                             "Musubi namespace delegation approval is not an owner key",
                         ));
@@ -3172,26 +3226,26 @@ impl MusubiNamespaceDelegationV1 {
             }
         }
     }
-    /// The owner's multisig policy, once it binds `payload.owner`
-    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
-    /// single-key owner, whose one approval key a verifier then binds with
-    /// [`AccountId::bind_signer_key`].
+    /// The carried owner policy, once it binds `payload.owner` with
+    /// [`AccountId::bind_signer_policy`] (`specs/account_id_commitment.md`
+    /// section 6.2): `None` for a single-key owner, whose one approval key a
+    /// verifier then binds with [`AccountId::bind_signer_key`], and the policy
+    /// with `AccountId::new_multisig(policy) == payload.owner` for a multisig
+    /// owner.
     ///
     /// After the approval-set checks a verifier maps the error to "Musubi
     /// approval policy does not bind the account" before it verifies any
     /// signature.
     ///
-    /// TODO(account-id cutover): checks the carried `signer_policy` field with
-    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
-    /// embedded in the owner ID, so this never fails.
-    ///
     /// # Errors
     ///
-    /// From the cutover, [`SignerPolicyError`] for a protocol owner, for a
-    /// policy whose presence does not match the owner's class, and for a
-    /// policy that is not the owner's.
+    /// [`SignerPolicyError`] for a protocol owner, for a policy whose presence
+    /// does not match the owner's class, and for a policy that is not the
+    /// owner's.
     pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
-        self.payload.owner.embedded_signer_policy()
+        self.payload
+            .owner
+            .bind_signer_policy(self.signer_policy.as_ref())
     }
 }
 /// Independent package governance revisions used for compare-and-set mutations.

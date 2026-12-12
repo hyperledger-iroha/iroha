@@ -17,6 +17,10 @@ public static class ToriiAccountOnboardingReceiptVerifier
     private static readonly byte[] HashDomain =
         "iroha:account-onboarding-plan-receipt:v1\0"u8.ToArray();
 
+    // Canonical multihash of an Ed25519 key: the varint function code 0xed and length 0x20 in
+    // lowercase hex, then the 32 key bytes in uppercase hex.
+    private const string Ed25519PublicKeyMultihashPrefix = "ed0120";
+
     /// <summary>Validate a receipt against the configured authority and exact network.</summary>
     public static ToriiAccountOnboardingPlanReceipt RequirePinned(
         ToriiAccountOnboardingPlanReceipt receipt,
@@ -82,16 +86,56 @@ public static class ToriiAccountOnboardingReceiptVerifier
         }
 
         var signature = DecodeHex(receipt.Signature, 64, $"{nameof(receipt)}.signature");
-        var account = AccountAddress.Parse(authority);
-        if (account.AddressClass != AddressClass.SingleKey
-            || !string.Equals(account.Algorithm, "ed25519", StringComparison.Ordinal)
-            || account.PublicKey.Length != Ed25519Signer.PublicKeyLength
-            || !Ed25519Signer.Verify(hash, signature, account.PublicKey))
+        var publicKey = RequireBoundEd25519AuthorityKey(
+            receipt.AuthorityPublicKey,
+            body.Authority!,
+            $"{nameof(receipt)}.authority_public_key");
+        if (!Ed25519Signer.Verify(hash, signature, publicKey))
         {
             throw new ArgumentException("Receipt signature is not valid for the pinned onboarding authority.", nameof(receipt));
         }
 
         return receipt;
+    }
+
+    /// <summary>
+    /// Returns the Ed25519 key that <paramref name="publicKeyMultihash"/> names, once the
+    /// single-key account it builds equals <paramref name="authority"/> byte for byte
+    /// (<c>specs/account_id_commitment.md</c> sections 5.1 and 6.2). A key in another spelling,
+    /// a key of another algorithm and a key of another account are refused.
+    /// </summary>
+    internal static byte[] RequireBoundEd25519AuthorityKey(
+        string? publicKeyMultihash,
+        string authority,
+        string parameterName)
+    {
+        var exact = RequireExactText(publicKeyMultihash, parameterName);
+        var prefixLength = Ed25519PublicKeyMultihashPrefix.Length;
+        if (exact.Length != prefixLength + 2 * Ed25519Signer.PublicKeyLength
+            || !exact.StartsWith(Ed25519PublicKeyMultihashPrefix, StringComparison.Ordinal)
+            || exact.Skip(prefixLength).Any(static value => !IsUpperHex(value)))
+        {
+            throw new ArgumentException(
+                "Value must be the canonical multihash of an Ed25519 public key.",
+                parameterName);
+        }
+        var publicKey = Convert.FromHexString(exact.AsSpan(prefixLength));
+        byte[] built;
+        byte[] named;
+        try
+        {
+            built = AccountAddress.FromPublicKey(publicKey, CurveId.Ed25519).CanonicalBytes();
+            named = AccountAddress.Parse(authority).CanonicalBytes();
+        }
+        catch (AccountAddressException error)
+        {
+            throw new ArgumentException("Value is not a valid Ed25519 account key.", parameterName, error);
+        }
+        if (!built.AsSpan().SequenceEqual(named))
+        {
+            throw new ArgumentException("Value is not the key of the authority account.", parameterName);
+        }
+        return publicKey;
     }
 
     internal static string RequireAlias(string? value, string parameterName)

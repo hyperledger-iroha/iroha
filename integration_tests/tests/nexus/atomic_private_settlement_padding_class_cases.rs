@@ -5909,6 +5909,7 @@ fn continuation_wallet_leg(
             data.payer.public_key().clone(),
             SignatureOf::try_new(data.payer.private_key(), &payer_body)?,
         )],
+        None,
     );
     ensure!(
         intent.reimbursement_leg_ordinal != ROTATED_ORDINAL,
@@ -5954,7 +5955,7 @@ fn continuation_wallet_leg(
             intent.expiry_height,
             &recipient,
             &payer,
-            &intent.sponsor,
+            intent.sponsor(),
             index,
             view,
             &opening,
@@ -5968,6 +5969,7 @@ fn continuation_wallet_leg(
                     signer.public_key().clone(),
                     SignatureOf::try_new(signer.private_key(), &body)?,
                 )],
+                None,
             ),
             encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                 ephemeral_secret: material(index, b"output-ephemeral-secret"),
@@ -5986,7 +5988,7 @@ fn continuation_wallet_leg(
         payer,
         payer_authorization,
         recipient,
-        sponsor: intent.sponsor.clone(),
+        sponsor: intent.sponsor().clone(),
         asset_definition_id: governance.body.asset_definition_id.clone(),
         asset_binding_salt: governance.body.asset_binding_salt,
         amount: RESERVE_VALUE,
@@ -6924,19 +6926,20 @@ fn fixture_settlement(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut manifest = AtomicPrivateSettlementV1 {
-        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
-        network_id: network.network_id,
-        bundle_id: reserved,
-        authority_context_height: heights.authority_context,
-        expiry_height: heights.expiry,
-        sponsor: ALICE_ID.clone(),
-        public_fee_intent: bounded_nexus_fee(),
-        fee_intent_digest: reserved,
-        reimbursement_terms_commitment: Hash::new(fixture_bytes(b"reimbursement", &[seed])),
-        reimbursement_leg_ordinal: 0,
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        network.network_id,
+        reserved,
+        heights.authority_context,
+        heights.expiry,
+        ALICE_ID.clone(),
+        None,
+        bounded_nexus_fee(),
+        reserved,
+        Hash::new(fixture_bytes(b"reimbursement", &[seed])),
+        0,
         legs,
-    };
+    );
     manifest.fee_intent_digest = manifest.computed_fee_intent_digest()?;
     manifest.bundle_id = manifest.computed_bundle_id()?;
     let sidecars = (0..LEG_COUNT)

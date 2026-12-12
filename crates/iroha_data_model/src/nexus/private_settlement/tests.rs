@@ -132,6 +132,7 @@ fn manifest(count: usize) -> AtomicPrivateSettlementV1 {
         authority_context_height: 10,
         expiry_height: 100,
         sponsor: AccountId::new(sponsor_key.public_key().clone()),
+        sponsor_policy: None,
         public_fee_intent: FeePaymentIntent::authority(Vec::new(), None),
         fee_intent_digest: hash(3),
         reimbursement_terms_commitment: hash(4),
@@ -456,6 +457,7 @@ fn placeholder_view_key_authorization(
             SignatureOf::try_new(signing.private_key(), &body)
                 .expect("placeholder authorization signs"),
         )],
+        None,
     )
 }
 
@@ -497,6 +499,7 @@ fn placeholder_payer_authorization(
             SignatureOf::try_new(signing.private_key(), &body)
                 .expect("placeholder payer authorization signs"),
         )],
+        None,
     )
 }
 
@@ -515,6 +518,7 @@ fn authorize_payer_inputs(
             SignatureOf::try_new(signer.private_key(), &body)
                 .expect("fixture payer authorization signs"),
         )],
+        None,
     );
 }
 
@@ -534,6 +538,7 @@ fn authorize_output_view_keys(
                     SignatureOf::try_new(signer.private_key(), &body)
                         .expect("fixture authorization signs"),
                 )],
+                None,
             );
     }
 }
@@ -3171,6 +3176,7 @@ fn proof_intent_constructor_derives_commitments_without_a_complete_manifest() {
         original.authority_context_height,
         original.expiry_height,
         original.sponsor.clone(),
+        None,
         original.public_fee_intent.clone(),
         original.reimbursement_terms_commitment,
         original.reimbursement_leg_ordinal,
@@ -3184,6 +3190,7 @@ fn proof_intent_constructor_derives_commitments_without_a_complete_manifest() {
             original.expiry_height,
             original.expiry_height,
             original.sponsor.clone(),
+            None,
             original.public_fee_intent.clone(),
             original.reimbursement_terms_commitment,
             original.reimbursement_leg_ordinal,
@@ -3191,6 +3198,45 @@ fn proof_intent_constructor_derives_commitments_without_a_complete_manifest() {
         )
         .is_err()
     );
+
+    // The producer binds the carried policy to the sponsor (`specs/account_id_commitment.md`
+    // section 5.1): a single-key sponsor with a policy, a multisig sponsor without its policy
+    // and a multisig sponsor with another policy are refused before any bundle ID is derived.
+    let members: Vec<_> = (0xB1..=0xB2_u8)
+        .map(|seed| {
+            let keypair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+            MultisigMember::new(keypair.public_key().clone(), 1).expect("sponsor member")
+        })
+        .collect();
+    let policy = MultisigPolicy::new(2, members.clone()).expect("sponsor policy");
+    let forged = MultisigPolicy::new(1, members[..1].to_vec()).expect("forged policy");
+    let multisig = AccountId::new_multisig(policy.clone());
+    let construct = |sponsor: &AccountId, sponsor_policy: Option<&MultisigPolicy>| {
+        PrivateSettlementProofIntentV1::new(
+            original.network_id,
+            original.authority_context_height,
+            original.expiry_height,
+            sponsor.clone(),
+            sponsor_policy.cloned(),
+            original.public_fee_intent.clone(),
+            original.reimbursement_terms_commitment,
+            original.reimbursement_leg_ordinal,
+            original.legs.clone(),
+        )
+    };
+    for (sponsor, sponsor_policy) in [
+        (original.sponsor(), Some(&policy)),
+        (&multisig, None),
+        (&multisig, Some(&forged)),
+    ] {
+        assert_eq!(
+            construct(sponsor, sponsor_policy),
+            Err(PrivateSettlementValidationError::SponsorWitness)
+        );
+    }
+    let bound = construct(&multisig, Some(&policy)).expect("bound multisig sponsor");
+    assert_eq!(bound.sponsor(), &multisig);
+    assert_eq!(bound.sponsor_policy(), Ok(Some(&policy)));
 }
 
 #[test]
@@ -3404,8 +3450,23 @@ fn original_preparation_rejects_changed_authorized_fields_and_malformed_openings
     }
 }
 
+/// Replace a manifest's sponsor and carried policy together, as a decoded manifest may carry any
+/// pair. Only this module can: elsewhere the pair is set by [`AtomicPrivateSettlementV1::new`],
+/// and no public setter replaces it (`specs/account_id_commitment.md` section 6.2).
+fn replace_sponsor(
+    manifest: &mut AtomicPrivateSettlementV1,
+    sponsor: AccountId,
+    sponsor_policy: Option<MultisigPolicy>,
+) {
+    manifest.sponsor = sponsor;
+    manifest.sponsor_policy = sponsor_policy;
+}
+
 #[test]
 fn sponsor_policy_and_validate_sponsor_follow_the_sponsor_controller() {
+    // TODO(account-id cutover): a protocol sponsor is refused with
+    // `SponsorWitness` by its class. No protocol ID exists before the cutover,
+    // so that row is not exercised here.
     let mut settlement = manifest(2);
     assert_eq!(settlement.sponsor_policy(), Ok(None));
     assert_eq!(settlement.validate_sponsor(), Ok(()));
@@ -3421,7 +3482,65 @@ fn sponsor_policy_and_validate_sponsor_follow_the_sponsor_controller() {
             })
             .collect();
     let within = MultisigPolicy::new(2, members.clone()).expect("sponsor policy");
-    settlement.sponsor = AccountId::new_multisig(within.clone());
+    let single = settlement.sponsor.clone();
+
+    // A single-key sponsor carrying a policy is refused before its geometry is read.
+    replace_sponsor(&mut settlement, single.clone(), Some(within.clone()));
+    assert_eq!(
+        settlement.sponsor_policy(),
+        Err(SignerPolicyError::PolicyPresence(single.class()))
+    );
+    assert_eq!(
+        settlement.validate_sponsor(),
+        Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+    );
+
+    // A multisig sponsor without its policy, or with another policy.
+    let multisig = AccountId::new_multisig(within.clone());
+    replace_sponsor(&mut settlement, multisig.clone(), None);
+    assert_eq!(
+        settlement.sponsor_policy(),
+        Err(SignerPolicyError::PolicyPresence(multisig.class()))
+    );
+    assert_eq!(
+        settlement.validate_sponsor(),
+        Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+    );
+    let forged = MultisigPolicy::new(1, members[..1].to_vec()).expect("forged policy");
+    replace_sponsor(&mut settlement, multisig.clone(), Some(forged));
+    assert_eq!(
+        settlement.sponsor_policy(),
+        Err(SignerPolicyError::PolicyMismatch)
+    );
+    assert_eq!(
+        settlement.validate_sponsor(),
+        Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+    );
+    // `new` is the only public way to set the sponsor, and it sets the policy with it: a
+    // manifest rebuilt for the multisig sponsor with the single-key sponsor's (absent) policy is
+    // refused like a decoded one.
+    let stale = AtomicPrivateSettlementV1::new(
+        settlement.version,
+        settlement.network_id,
+        settlement.bundle_id,
+        settlement.authority_context_height,
+        settlement.expiry_height,
+        multisig.clone(),
+        None,
+        settlement.public_fee_intent.clone(),
+        settlement.fee_intent_digest,
+        settlement.reimbursement_terms_commitment,
+        settlement.reimbursement_leg_ordinal,
+        settlement.legs.clone(),
+    );
+    assert_eq!(stale.sponsor(), &multisig);
+    assert_eq!(
+        stale.validate_sponsor(),
+        Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+    );
+
+    replace_sponsor(&mut settlement, multisig.clone(), Some(within.clone()));
+    assert_eq!(settlement.sponsor(), &multisig);
     assert_eq!(settlement.sponsor_policy(), Ok(Some(&within)));
     assert_eq!(settlement.validate_sponsor(), Ok(()));
     let material = settlement.bundle_id_material();
@@ -3433,19 +3552,158 @@ fn sponsor_policy_and_validate_sponsor_follow_the_sponsor_controller() {
         members,
     )
     .expect("sponsor policy");
-    settlement.sponsor = AccountId::new_multisig(beyond);
+    replace_sponsor(
+        &mut settlement,
+        AccountId::new_multisig(beyond.clone()),
+        Some(beyond.clone()),
+    );
     assert_eq!(
         settlement.validate_sponsor(),
         Err(PrivateSettlementValidityErrorV1::SponsorQuorum)
     );
     assert_eq!(
         settlement.bundle_id_material().validate_sponsor(),
-        validate_private_settlement_sponsor_v1(&settlement.sponsor)
+        validate_private_settlement_sponsor_v1(&settlement.sponsor, Some(&beyond))
+    );
+    // The same over-quorum policy, carried for another sponsor, is refused by its
+    // binding and never reaches the quorum check.
+    replace_sponsor(
+        &mut settlement,
+        AccountId::new_multisig(within),
+        Some(beyond),
+    );
+    assert_eq!(
+        settlement.validate_sponsor(),
+        Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+    );
+}
+
+#[test]
+fn sponsor_policy_follows_the_sponsor_in_codec_json_and_bundle_id() {
+    #[derive(Encode)]
+    struct ExpectedManifestLayout {
+        version: u8,
+        network_id: NetworkId,
+        bundle_id: Hash,
+        authority_context_height: u64,
+        expiry_height: u64,
+        sponsor: AccountId,
+        sponsor_policy: Option<MultisigPolicy>,
+        public_fee_intent: FeePaymentIntent,
+        fee_intent_digest: Hash,
+        reimbursement_terms_commitment: Hash,
+        reimbursement_leg_ordinal: u8,
+        legs: Vec<PrivateSettlementLegCommitmentV1>,
+    }
+    #[derive(Encode)]
+    struct ExpectedMaterialLayout {
+        network_id: NetworkId,
+        authority_context_height: u64,
+        expiry_height: u64,
+        sponsor: AccountId,
+        sponsor_policy: Option<MultisigPolicy>,
+        fee_intent_digest: Hash,
+        reimbursement_terms_commitment: Hash,
+        reimbursement_leg_ordinal: u8,
+        legs: Vec<PrivateSettlementBundleLegMaterialV1>,
+    }
+
+    let mut settlement = manifest(2);
+    let single_bundle_id = settlement.bundle_id;
+    let signers: Vec<_> = (0xA1..=0xA2_u8)
+        .map(|seed| {
+            let keypair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+            MultisigMember::new(keypair.public_key().clone(), 1).expect("sponsor member")
+        })
+        .collect();
+    let policy = MultisigPolicy::new(2, signers).expect("sponsor policy");
+    for sponsor_policy in [None, Some(policy.clone())] {
+        if let Some(policy) = &sponsor_policy {
+            replace_sponsor(
+                &mut settlement,
+                AccountId::new_multisig(policy.clone()),
+                Some(policy.clone()),
+            );
+        }
+        settlement.bundle_id = settlement.computed_bundle_id().expect("bundle id");
+        let expected = ExpectedManifestLayout {
+            version: settlement.version,
+            network_id: settlement.network_id,
+            bundle_id: settlement.bundle_id,
+            authority_context_height: settlement.authority_context_height,
+            expiry_height: settlement.expiry_height,
+            sponsor: settlement.sponsor.clone(),
+            sponsor_policy: sponsor_policy.clone(),
+            public_fee_intent: settlement.public_fee_intent.clone(),
+            fee_intent_digest: settlement.fee_intent_digest,
+            reimbursement_terms_commitment: settlement.reimbursement_terms_commitment,
+            reimbursement_leg_ordinal: settlement.reimbursement_leg_ordinal,
+            legs: settlement.legs.clone(),
+        };
+        // Field position: the bare payload equals the expected field sequence.
+        assert_eq!(
+            norito::codec::Encode::encode(&settlement),
+            norito::codec::Encode::encode(&expected)
+        );
+        let encoded = norito::encode_canonical(&settlement).expect("manifest encodes");
+        let decoded = norito::decode_canonical::<AtomicPrivateSettlementV1>(&encoded)
+            .expect("manifest decodes");
+        assert_eq!(decoded, settlement);
+        assert_eq!(decoded.sponsor_policy(), Ok(sponsor_policy.as_ref()));
+
+        let material = settlement.bundle_id_material();
+        let expected_material = ExpectedMaterialLayout {
+            network_id: material.network_id,
+            authority_context_height: material.authority_context_height,
+            expiry_height: material.expiry_height,
+            sponsor: material.sponsor.clone(),
+            sponsor_policy: sponsor_policy.clone(),
+            fee_intent_digest: material.fee_intent_digest,
+            reimbursement_terms_commitment: material.reimbursement_terms_commitment,
+            reimbursement_leg_ordinal: material.reimbursement_leg_ordinal,
+            legs: material.legs.clone(),
+        };
+        assert_eq!(
+            norito::codec::Encode::encode(&material),
+            norito::codec::Encode::encode(&expected_material)
+        );
+
+        // JSON always names the field (null for a single-key sponsor) and refuses
+        // its omission.
+        let value = norito::json::to_value(&settlement).expect("manifest JSON encodes");
+        assert!(value.get("sponsor_policy").is_some());
+        assert_eq!(
+            value.get("sponsor_policy") == Some(&norito::json::Value::Null),
+            sponsor_policy.is_none()
+        );
+        let decoded = norito::json::from_value::<AtomicPrivateSettlementV1>(value.clone())
+            .expect("manifest JSON decodes");
+        assert_eq!(decoded, settlement);
+        let mut omitted = value;
+        omitted
+            .as_object_mut()
+            .expect("manifest is a JSON object")
+            .remove("sponsor_policy");
+        let error = norito::json::from_value::<AtomicPrivateSettlementV1>(omitted)
+            .expect_err("omitted sponsor policy must reject");
+        assert!(error.to_string().contains("missing field `sponsor_policy`"));
+    }
+    // The bundle ID covers the carried policy.
+    assert_ne!(settlement.bundle_id, single_bundle_id);
+    let mut unbound = settlement.clone();
+    let sponsor = unbound.sponsor.clone();
+    replace_sponsor(&mut unbound, sponsor, None);
+    assert_ne!(
+        unbound.computed_bundle_id().expect("bundle id"),
+        settlement.bundle_id
     );
 }
 
 #[test]
 fn audit_authorizations_name_the_policy_of_their_account() {
+    // TODO(account-id cutover): a protocol authorized account is refused with
+    // `ProtocolAccount` by its class. No protocol ID exists before the cutover,
+    // so that row is not exercised here.
     let signing = KeyPair::from_seed(vec![0xC1; 32], Algorithm::Ed25519);
     let mut payer = placeholder_payer_authorization(&signing);
     let mut view_key = placeholder_view_key_authorization(&signing);
@@ -3468,10 +3726,151 @@ fn audit_authorizations_name_the_policy_of_their_account() {
         ],
     )
     .expect("policy");
-    payer.body.payer = AccountId::new_multisig(policy.clone());
-    view_key.body.authorized_account = AccountId::new_multisig(policy.clone());
-    assert_eq!(payer.account_policy(), Ok(Some(&policy)));
-    assert_eq!(view_key.account_policy(), Ok(Some(&policy)));
+    // A single-key account carrying a policy.
+    let single = payer.body.payer.clone();
+    let carrying = PrivateSettlementAuditPayerAuthorizationV1::new(
+        payer.body.clone(),
+        payer.signatures.clone(),
+        Some(policy.clone()),
+    );
+    assert_eq!(
+        carrying.account_policy(),
+        Err(SignerPolicyError::PolicyPresence(single.class()))
+    );
+    let carrying = PrivateSettlementAuditViewKeyAuthorizationV1::new(
+        view_key.body.clone(),
+        view_key.signatures.clone(),
+        Some(policy.clone()),
+    );
+    assert_eq!(
+        carrying.account_policy(),
+        Err(SignerPolicyError::PolicyPresence(single.class()))
+    );
+
+    // Multisig accounts: no policy, another policy, then their own.
+    let multisig = AccountId::new_multisig(policy.clone());
+    let forged = MultisigPolicy::new(
+        1,
+        vec![MultisigMember::new(second.public_key().clone(), 1).expect("member")],
+    )
+    .expect("forged policy");
+    payer.body.payer = multisig.clone();
+    view_key.body.authorized_account = multisig.clone();
+    for (carried, expected) in [
+        (
+            None,
+            Err(SignerPolicyError::PolicyPresence(multisig.class())),
+        ),
+        (Some(forged), Err(SignerPolicyError::PolicyMismatch)),
+        (Some(policy.clone()), Ok(Some(&policy))),
+    ] {
+        let payer = PrivateSettlementAuditPayerAuthorizationV1::new(
+            payer.body.clone(),
+            payer.signatures.clone(),
+            carried.clone(),
+        );
+        let view_key = PrivateSettlementAuditViewKeyAuthorizationV1::new(
+            view_key.body.clone(),
+            view_key.signatures.clone(),
+            carried,
+        );
+        assert_eq!(payer.account_policy(), expected);
+        assert_eq!(view_key.account_policy(), expected);
+    }
+}
+
+#[test]
+fn audit_authorizations_carry_the_policy_after_their_signatures() {
+    #[derive(Encode)]
+    struct ExpectedPayerLayout {
+        body: PrivateSettlementAuditPayerAuthorizationBodyV1,
+        signatures: Vec<PrivateSettlementAuditPayerSignatureV1>,
+        account_policy: Option<MultisigPolicy>,
+    }
+    #[derive(Encode)]
+    struct ExpectedViewKeyLayout {
+        body: PrivateSettlementAuditViewKeyAuthorizationBodyV1,
+        signatures: Vec<PrivateSettlementAuditViewKeySignatureV1>,
+        account_policy: Option<MultisigPolicy>,
+    }
+
+    let signing = KeyPair::from_seed(vec![0xC3; 32], Algorithm::Ed25519);
+    let second = KeyPair::from_seed(vec![0xC4; 32], Algorithm::Ed25519);
+    let policy = MultisigPolicy::new(
+        1,
+        vec![
+            MultisigMember::new(signing.public_key().clone(), 1).expect("member"),
+            MultisigMember::new(second.public_key().clone(), 1).expect("member"),
+        ],
+    )
+    .expect("policy");
+    let payer = placeholder_payer_authorization(&signing);
+    let view_key = placeholder_view_key_authorization(&signing);
+    for account_policy in [None, Some(policy)] {
+        let payer = PrivateSettlementAuditPayerAuthorizationV1::new(
+            payer.body.clone(),
+            payer.signatures.clone(),
+            account_policy.clone(),
+        );
+        assert_eq!(
+            norito::codec::Encode::encode(&payer),
+            norito::codec::Encode::encode(&ExpectedPayerLayout {
+                body: payer.body.clone(),
+                signatures: payer.signatures.clone(),
+                account_policy: account_policy.clone(),
+            })
+        );
+        let encoded = norito::encode_canonical(&payer).expect("payer authorization encodes");
+        assert_eq!(
+            norito::decode_canonical::<PrivateSettlementAuditPayerAuthorizationV1>(&encoded)
+                .expect("payer authorization decodes"),
+            payer
+        );
+        let value = norito::json::to_value(&payer).expect("payer authorization JSON");
+        assert_eq!(
+            norito::json::from_value::<PrivateSettlementAuditPayerAuthorizationV1>(value.clone())
+                .expect("payer authorization JSON decodes"),
+            payer
+        );
+        let mut omitted = value;
+        omitted
+            .as_object_mut()
+            .expect("payer authorization is a JSON object")
+            .remove("account_policy");
+        let error = norito::json::from_value::<PrivateSettlementAuditPayerAuthorizationV1>(omitted)
+            .expect_err("omitted account policy must reject");
+        assert!(error.to_string().contains("missing field `account_policy`"));
+
+        let view_key = PrivateSettlementAuditViewKeyAuthorizationV1::new(
+            view_key.body.clone(),
+            view_key.signatures.clone(),
+            account_policy.clone(),
+        );
+        assert_eq!(
+            norito::codec::Encode::encode(&view_key),
+            norito::codec::Encode::encode(&ExpectedViewKeyLayout {
+                body: view_key.body.clone(),
+                signatures: view_key.signatures.clone(),
+                account_policy,
+            })
+        );
+        let encoded = norito::encode_canonical(&view_key).expect("view-key authorization encodes");
+        assert_eq!(
+            norito::decode_canonical::<PrivateSettlementAuditViewKeyAuthorizationV1>(&encoded)
+                .expect("view-key authorization decodes"),
+            view_key
+        );
+        let value = norito::json::to_value(&view_key).expect("view-key authorization JSON");
+        let mut omitted = value;
+        omitted
+            .as_object_mut()
+            .expect("view-key authorization is a JSON object")
+            .remove("account_policy");
+        let error =
+            norito::json::from_value::<PrivateSettlementAuditViewKeyAuthorizationV1>(omitted)
+                .expect_err("omitted account policy must reject");
+        assert!(error.to_string().contains("missing field `account_policy`"));
+    }
 }
 
 #[path = "tests/account_ticket.rs"]

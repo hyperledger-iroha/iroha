@@ -573,7 +573,7 @@ fn observer_cannot_recompute_the_mapping(
             manifest.network_id,
             manifest.reimbursement_leg_ordinal,
             manifest.legs[reimbursement_leg].route,
-            &manifest.sponsor,
+            manifest.sponsor(),
             asset,
             5,
             manifest.fee_intent_digest,

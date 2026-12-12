@@ -10707,24 +10707,20 @@ mod tests {
         let instruction = InstructionBox::from(FinalizeAtomicPrivateSettlementV1::new(
             PrivateSettlementCommitBundleV1 {
                 version: AtomicPrivateSettlementV1::VERSION,
-                manifest: AtomicPrivateSettlementV1 {
-                    version: AtomicPrivateSettlementV1::VERSION,
-                    network_id: super::super::queue_test_network_id(),
-                    bundle_id: Hash::new(b"router-private-settlement-bundle"),
-                    authority_context_height: 10,
-                    expiry_height: 20,
+                manifest: AtomicPrivateSettlementV1::new(
+                    AtomicPrivateSettlementV1::VERSION,
+                    super::super::queue_test_network_id(),
+                    Hash::new(b"router-private-settlement-bundle"),
+                    10,
+                    20,
                     sponsor,
-                    public_fee_intent: iroha_data_model::transaction::FeePaymentIntent::authority(
-                        Vec::new(),
-                        None,
-                    ),
-                    fee_intent_digest: Hash::new(b"router-private-settlement-fee"),
-                    reimbursement_terms_commitment: Hash::new(
-                        b"router-private-settlement-reimbursement",
-                    ),
-                    reimbursement_leg_ordinal: 0,
-                    legs: Vec::new(),
-                },
+                    None,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                    Hash::new(b"router-private-settlement-fee"),
+                    Hash::new(b"router-private-settlement-reimbursement"),
+                    0,
+                    Vec::new(),
+                ),
                 authority_catalog:
                     iroha_data_model::nexus::PrivateSettlementAuthorityCatalogV1::default(),
                 legs: Vec::new(),
@@ -10758,26 +10754,20 @@ mod tests {
         let instruction = InstructionBox::from(RegisterAtomicPrivateSettlementPrepareV1::new(
             PrivateSettlementPrepareBarrierV1 {
                 version: AtomicPrivateSettlementV1::VERSION,
-                manifest: AtomicPrivateSettlementV1 {
-                    version: AtomicPrivateSettlementV1::VERSION,
-                    network_id: super::super::queue_test_network_id(),
-                    bundle_id: Hash::new(b"router-private-settlement-prepare-registration"),
-                    authority_context_height: 10,
-                    expiry_height: 20,
+                manifest: AtomicPrivateSettlementV1::new(
+                    AtomicPrivateSettlementV1::VERSION,
+                    super::super::queue_test_network_id(),
+                    Hash::new(b"router-private-settlement-prepare-registration"),
+                    10,
+                    20,
                     sponsor,
-                    public_fee_intent: iroha_data_model::transaction::FeePaymentIntent::authority(
-                        Vec::new(),
-                        None,
-                    ),
-                    fee_intent_digest: Hash::new(
-                        b"router-private-settlement-prepare-registration-fee",
-                    ),
-                    reimbursement_terms_commitment: Hash::new(
-                        b"router-private-settlement-prepare-registration-reimbursement",
-                    ),
-                    reimbursement_leg_ordinal: 0,
-                    legs: Vec::new(),
-                },
+                    None,
+                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                    Hash::new(b"router-private-settlement-prepare-registration-fee"),
+                    Hash::new(b"router-private-settlement-prepare-registration-reimbursement"),
+                    0,
+                    Vec::new(),
+                ),
                 authority_catalog:
                     iroha_data_model::nexus::PrivateSettlementAuthorityCatalogV1::default(),
                 deltas: Vec::new(),
@@ -10813,24 +10803,20 @@ mod tests {
     fn private_settlement_abort_routes_to_universal_without_state_lookup() {
         let (sponsor, _) = gen_account_in("settlement-abort");
         let instruction = InstructionBox::from(AbortAtomicPrivateSettlementV1::new(
-            AtomicPrivateSettlementV1 {
-                version: AtomicPrivateSettlementV1::VERSION,
-                network_id: super::super::queue_test_network_id(),
-                bundle_id: Hash::new(b"router-private-settlement-abort"),
-                authority_context_height: 10,
-                expiry_height: 20,
+            AtomicPrivateSettlementV1::new(
+                AtomicPrivateSettlementV1::VERSION,
+                super::super::queue_test_network_id(),
+                Hash::new(b"router-private-settlement-abort"),
+                10,
+                20,
                 sponsor,
-                public_fee_intent: iroha_data_model::transaction::FeePaymentIntent::authority(
-                    Vec::new(),
-                    None,
-                ),
-                fee_intent_digest: Hash::new(b"router-private-settlement-abort-fee"),
-                reimbursement_terms_commitment: Hash::new(
-                    b"router-private-settlement-abort-reimbursement",
-                ),
-                reimbursement_leg_ordinal: 0,
-                legs: Vec::new(),
-            },
+                None,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                Hash::new(b"router-private-settlement-abort-fee"),
+                Hash::new(b"router-private-settlement-abort-reimbursement"),
+                0,
+                Vec::new(),
+            ),
             PrivateSettlementAbortReasonV1::ParticipantRejected,
         ));
 

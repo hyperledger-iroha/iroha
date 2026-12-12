@@ -2080,7 +2080,10 @@ int32_t connect_norito_kagemusha_wallet_load_original_validate_v1(
     const uint8_t *receipt, size_t receipt_length,
     const uint8_t *finality, size_t finality_length, uint64_t *out_height);
 
-/* Native startup supplies the runtime handle. Foreign originals do not select trust pins. */
+/* Native startup supplies the runtime handle. Foreign originals do not select trust pins.
+ * account_public_key is the account's 32-byte Ed25519 key (length exactly 32, else -1): Native
+ * requires a single-key account, clear curve 0x01, a canonical Ed25519 key and
+ * AccountId::new(key) == account before it retains or uses the key. */
 typedef struct {
     const uint8_t* credential;
     size_t credential_length;
@@ -2088,9 +2091,11 @@ typedef struct {
     size_t certificates_length;
     const uint8_t* account;
     size_t account_length;
+    const uint8_t* account_public_key;
+    size_t account_public_key_length;
     const uint8_t* asset;
     size_t asset_length;
-} connect_norito_kagemusha_wallet_open_request_v1;
+} connect_norito_kagemusha_wallet_open_request_with_account_key_v1;
 /* Kind15: fresh account challenge32; kind16: admitted wallet handle in sequence_low. */
 /** Experimental Spartan owner. Installation consumes the same authenticated runtime,
  * never foreign root/genesis authority. 81 installed, 82 reviewed (291-byte projection),
@@ -2104,8 +2109,11 @@ typedef struct {
  * account original: the signed selected owner supplies its own asset and Enrollment certificate
  * and verifies the result against its retained E5, hardware key and evidence before retaining
  * the admission. A partial tuple, or a non-null pointer with zero length, is invalid (-1). */
-int32_t connect_norito_kagemusha_spartan_begin_account_v1(uint64_t handle, const connect_norito_kagemusha_wallet_open_request_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
-int32_t connect_norito_kagemusha_spartan_authorize_account_v1(uint64_t handle, const uint8_t* signature, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
+int32_t connect_norito_kagemusha_spartan_begin_account_with_account_key_v1(uint64_t handle, const connect_norito_kagemusha_wallet_open_request_with_account_key_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
+/* Both begin forms carry the account key; a retry must present the same key. Authorize takes
+ * the account's 32-byte key (length exactly 32, else -1) before the signature: Native refuses
+ * an unbound key or one other than the key begin retained (-1) before verifying the signature. */
+int32_t connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1(uint64_t handle, const uint8_t* account_public_key, size_t account_public_key_length, const uint8_t* signature, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
 /* Install has two argument forms. Bundle, manifest and signature all null with zero length
  * open the programs the owner authenticated from its installed carrier: only an owner of the
  * signed Spartan profile answers 81 with its parameter32, and every other owner refuses.
@@ -2154,8 +2162,11 @@ int32_t connect_norito_kagemusha_spartan_output_v1(uint64_t handle, const uint8_
 int32_t connect_norito_kagemusha_spartan_verify_payment_v1(uint64_t handle, const uint8_t* payment, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
 int32_t connect_norito_kagemusha_spartan_discard_v1(uint64_t handle, uint64_t token, connect_norito_kagemusha_wallet_result_v1* out);
 
-int32_t connect_norito_kagemusha_wallet_open_begin_v1(uint64_t runtime, const connect_norito_kagemusha_wallet_open_request_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
-int32_t connect_norito_kagemusha_wallet_open_finish_v1(uint64_t runtime, const uint8_t* signature, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
+int32_t connect_norito_kagemusha_wallet_open_begin_with_account_key_v1(uint64_t runtime, const connect_norito_kagemusha_wallet_open_request_with_account_key_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
+/* Finish takes the account's 32-byte key (length exactly 32, else -1 without touching the
+ * challenge) before the signature. Native refuses an unbound key or one other than the key begin
+ * retained (-1) before verifying the signature, and keeps the same pending challenge. */
+int32_t connect_norito_kagemusha_wallet_open_finish_with_account_key_v1(uint64_t runtime, const uint8_t* account_public_key, size_t account_public_key_length, const uint8_t* signature, size_t length, connect_norito_kagemusha_wallet_result_v1* out);
 int32_t connect_norito_kagemusha_wallet_open_cancel_v1(uint64_t runtime);
 int32_t connect_norito_kagemusha_wallet_close_v1(uint64_t handle);
 int32_t connect_norito_kagemusha_wallet_activity_v1(uint64_t handle, uint8_t foreground, uint8_t charging);
@@ -2382,18 +2393,24 @@ typedef struct connect_norito_kagemusha_wallet_enrollment_item_v1 {
     const uint8_t* bytes;
     size_t length;
 } connect_norito_kagemusha_wallet_enrollment_item_v1;
-typedef struct connect_norito_kagemusha_wallet_enrollment_request_v1 {
+/* account_public_key: the account's 32-byte Ed25519 key, exactly 32 bytes for selectors
+ * 0/1/5/8/12 (after the account original of 0 and 12) and null with zero length for every other
+ * selector (-1 otherwise). Native refuses a key that does not bind the account, or that differs
+ * from the key the pending dispatch retained, before records or signatures are used. */
+typedef struct connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1 {
     uint32_t selector;
     const uint8_t* first;
     size_t first_length;
     const uint8_t* second;
     size_t second_length;
+    const uint8_t* account_public_key;
+    size_t account_public_key_length;
     const uint8_t* third;
     size_t third_length;
     const connect_norito_kagemusha_wallet_enrollment_item_v1* certificates;
     size_t certificate_count;
-} connect_norito_kagemusha_wallet_enrollment_request_v1;
-int32_t connect_norito_kagemusha_wallet_enrollment_v1(uint64_t runtime, const connect_norito_kagemusha_wallet_enrollment_request_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
+} connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1;
+int32_t connect_norito_kagemusha_wallet_enrollment_with_account_key_v1(uint64_t runtime, const connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1* request, connect_norito_kagemusha_wallet_result_v1* out);
 /* Closed E1 refusal table (design 2.4). Returns the holder class of a relayed issuer code:
  * 1 Phone, 2 App, 3 Attempt, 4 Account. android is 1 (Android) or 0 (Apple). Zero, unknown and
  * platform-inapplicable codes, and any other android value, return -1. Pure: no handle or state. */

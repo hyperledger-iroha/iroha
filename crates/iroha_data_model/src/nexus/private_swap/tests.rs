@@ -287,6 +287,7 @@ pub(crate) mod fixtures {
             10,
             expiry_height,
             account(0x51),
+            None,
             FeePaymentIntent::authority(Vec::new(), None),
             Hash::new([4]),
             0,
@@ -547,7 +548,8 @@ fn ledger_hash_is_the_ordinary_helper_convention() {
         material.network_id,
         material.authority_context_height,
         material.expiry_height,
-        material.sponsor.clone(),
+        material.sponsor().clone(),
+        material.sponsor_policy().expect("bound sponsor").cloned(),
         fixture.barrier.manifest.intent.public_fee_intent.clone(),
         material.reimbursement_terms_commitment,
         material.reimbursement_leg_ordinal,
@@ -871,35 +873,35 @@ fn priced_identity_vectors() {
 const PRICED_IDENTITY_VECTORS: [(&str, &str); 15] = [
     (
         "base_in_01.B",
-        "c5a94623f8174830f5bf457328cb8bba396e1b17042f34ac3eeed31a3a9eaf87",
+        "b8f2a76717d809c3c7f22f6130c63fa426448590323e3463f6f2f477fbab3d6f",
     ),
     (
         "base_in_01.I",
-        "5df0fb15fbcee5e7e1b5ef3d499225cb98dae57989cfcbaf043159bdec3bfaeb",
+        "d4ffcdc63fb4bb8b08dc2be366b300d943cf396c5b2b78e45eecde0e8b26637d",
     ),
     (
         "base_in_10.B",
-        "09de9c699b1871972d9eb48f4ed7e8943965c2394e3683b9a62913cf568bae41",
+        "b1f0433ae0352f108d484b76643cc56b4d24c880c8a4fac7c5aff4980159f685",
     ),
     (
         "base_in_10.I",
-        "8c7e1939c3156cb08f21093046410fdd324489285351bb9f7c2f1073a29dc783",
+        "7fa9e8b1c176f7b32e553e0547e6bf6be86d0aed37252e1043fc2b0b68d8ae7d",
     ),
     (
         "quote_in_01.B",
-        "397c749a35ce8b448b4662cf158ff522e818fd6b38b05e8bb94b01ed6668c4e9",
+        "1b8ad85ccd0a53fc30b8b985a969c6c1778e5013f3359629fd9c0da0b8650fc1",
     ),
     (
         "quote_in_01.I",
-        "54fc8759a198097ca77c8ce71ef94fd12bbc03ac35421133bd794e03fc5827c3",
+        "466ed48cff444288845d1512608d2bef719e3e25152d0d173d31687848468565",
     ),
     (
         "quote_in_10.B",
-        "c58dd5f1e7affad46c136ca1d3559b13cd1d03e026aa3f49e072437ab22260a3",
+        "8e35826939f8943eaea7e8a68aed1b58f47a666bdcb7d8ec8539df92334f2ba5",
     ),
     (
         "quote_in_10.I",
-        "eb5f875b2507f54a85a926a2f1e54e41b32ea9d383483e7ddf89321a799685db",
+        "6b7603ef6fa7731d1e71f90b55a27b71804b8aedfcd4f19c68ee3464aeb5737d",
     ),
     (
         "pool_id",
@@ -1031,7 +1033,12 @@ fn priced_identity_is_not_the_ordinary_identity() {
         intent.material.network_id,
         intent.material.authority_context_height,
         intent.material.expiry_height,
-        intent.material.sponsor.clone(),
+        intent.material.sponsor().clone(),
+        intent
+            .material
+            .sponsor_policy()
+            .expect("bound sponsor")
+            .cloned(),
         intent.public_fee_intent.clone(),
         intent.material.reimbursement_terms_commitment,
         intent.material.reimbursement_leg_ordinal,
@@ -1052,6 +1059,61 @@ fn priced_identity_is_not_the_ordinary_identity() {
         Err(PrivateSettlementValidationError::BundleIdMismatch)
     );
     assert_eq!(intent.bundle_id.as_hash(), &intent.bundle_id.0);
+}
+
+/// A priced intent carries its sponsor's controller witness in its ordinary
+/// material (`specs/account_id_commitment.md` section 6.2): the producer
+/// refuses a policy that does not bind the sponsor, and the bound intent validates.
+#[test]
+fn priced_intent_binds_the_sponsor_policy_before_deriving_its_identity() {
+    let original = fixture(BASE_IN, [0, 1]).barrier.manifest.intent;
+    let legs: [PrivateSettlementBundleLegMaterialV1; 2] = original
+        .material
+        .legs
+        .clone()
+        .try_into()
+        .expect("two priced legs");
+    let members: Vec<_> = (0xB1..=0xB2_u8)
+        .map(|seed| {
+            let keypair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+            crate::account::MultisigMember::new(keypair.public_key().clone(), 1)
+                .expect("sponsor member")
+        })
+        .collect();
+    let policy = crate::account::MultisigPolicy::new(2, members.clone()).expect("sponsor policy");
+    let forged = crate::account::MultisigPolicy::new(1, members[..1].to_vec()).expect("forged");
+    let multisig = AccountId::new_multisig(policy.clone());
+    let construct = |sponsor: &AccountId, sponsor_policy: Option<&crate::account::MultisigPolicy>| {
+        PricedSettlementIntentV1::new(
+            original.material.network_id,
+            original.material.authority_context_height,
+            original.material.expiry_height,
+            sponsor.clone(),
+            sponsor_policy.cloned(),
+            original.public_fee_intent.clone(),
+            original.material.reimbursement_terms_commitment,
+            original.material.reimbursement_leg_ordinal,
+            legs.clone(),
+            original.swap,
+        )
+    };
+    for (sponsor, sponsor_policy) in [
+        (original.material.sponsor(), Some(&policy)),
+        (&multisig, None),
+        (&multisig, Some(&forged)),
+    ] {
+        assert_eq!(
+            construct(sponsor, sponsor_policy),
+            Err(PrivateSwapValidationErrorV1::OrdinaryIntent(
+                PrivateSettlementValidationError::SponsorWitness
+            ))
+        );
+    }
+    let bound = construct(&multisig, Some(&policy)).expect("bound multisig sponsor");
+    assert_eq!(bound.material.sponsor(), &multisig);
+    assert_eq!(bound.material.sponsor_policy(), Ok(Some(&policy)));
+    assert_eq!(bound.material.validate_sponsor(), Ok(()));
+    bound.validate().expect("bound priced intent");
 }
 
 #[test]
@@ -2103,7 +2165,14 @@ fn barrier_validation_rejects_each_misalignment() {
         barrier.manifest.intent.material.network_id,
         10,
         100,
-        barrier.manifest.intent.material.sponsor.clone(),
+        barrier.manifest.intent.material.sponsor().clone(),
+        barrier
+            .manifest
+            .intent
+            .material
+            .sponsor_policy()
+            .expect("bound sponsor")
+            .cloned(),
         barrier.manifest.intent.public_fee_intent.clone(),
         barrier
             .manifest

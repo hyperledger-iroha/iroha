@@ -1519,6 +1519,7 @@ fn placeholder_payer_authorization(
             payer.public_key().clone(),
             SignatureOf::try_new(payer.private_key(), &body).expect("placeholder signature"),
         )],
+        None,
     )
 }
 
@@ -1549,6 +1550,7 @@ fn placeholder_view_authorization(
             signer.public_key().clone(),
             SignatureOf::try_new(signer.private_key(), &body).expect("placeholder signature"),
         )],
+        None,
     )
 }
 
@@ -1924,7 +1926,7 @@ fn reimbursement_commitment(
             manifest.expiry_height,
         ),
         recipient: AccountId::new(signing_key(0x93).public_key().clone()),
-        sponsor: manifest.sponsor.clone(),
+        sponsor: manifest.sponsor().clone(),
         asset_definition_id: governed.governance.body.asset_definition_id.clone(),
         asset_binding_salt: governed.governance.body.asset_binding_salt,
         amount: 1,
@@ -1946,18 +1948,19 @@ fn proof_manifest(
     expiry_height: u64,
     governed: &[GovernedLeg],
 ) -> Result<AtomicPrivateSettlementV1> {
-    let mut manifest = AtomicPrivateSettlementV1 {
-        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id,
-        bundle_id: hash(0xA0),
+        hash(0xA0),
         authority_context_height,
         expiry_height,
-        sponsor: ALICE_ID.clone(),
-        public_fee_intent: bounded_nexus_fee(),
-        fee_intent_digest: hash(0xA1),
-        reimbursement_terms_commitment: hash(0xA2),
-        reimbursement_leg_ordinal: 0,
-        legs: governed
+        ALICE_ID.clone(),
+        None,
+        bounded_nexus_fee(),
+        hash(0xA1),
+        hash(0xA2),
+        0,
+        governed
             .iter()
             .enumerate()
             .map(|(ordinal, leg)| PrivateSettlementLegCommitmentV1 {
@@ -1971,7 +1974,7 @@ fn proof_manifest(
                 delta_digest: hash(0xD0 + ordinal as u8),
             })
             .collect(),
-    };
+    );
     manifest.fee_intent_digest = manifest.computed_fee_intent_digest()?;
     manifest.reimbursement_terms_commitment = reimbursement_commitment(&manifest, &governed[0])?;
     manifest.bundle_id = manifest.computed_bundle_id()?;
@@ -2320,7 +2323,7 @@ fn stage_leg_with_private_data_and_rngs(
             manifest.expiry_height,
         ),
         recipient: AccountId::new(recipient.public_key().clone()),
-        sponsor: manifest.sponsor.clone(),
+        sponsor: manifest.sponsor().clone(),
         asset_definition_id: governed.governance.body.asset_definition_id.clone(),
         asset_binding_salt: governed.governance.body.asset_binding_salt,
         amount,
@@ -2432,6 +2435,7 @@ fn stage_leg_with_private_data_and_rngs(
             payer.public_key().clone(),
             SignatureOf::try_new(payer.private_key(), &payer_body)?,
         )],
+        None,
     );
     for (index, signer) in [recipient, payer, &*ALICE_KEYPAIR].into_iter().enumerate() {
         let body = plaintext.output_view_key_authorization_body(index)?;
@@ -2442,6 +2446,7 @@ fn stage_leg_with_private_data_and_rngs(
                     signer.public_key().clone(),
                     SignatureOf::try_new(signer.private_key(), &body)?,
                 )],
+                None,
             );
     }
     statement.audit_plaintext_commitment = plaintext.commitment()?;

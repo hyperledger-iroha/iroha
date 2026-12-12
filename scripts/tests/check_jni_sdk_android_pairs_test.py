@@ -20,6 +20,8 @@ SPEC.loader.exec_module(GUARD)
 SOURCE = (
     REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/part_3.rs"
 ).read_text(encoding="utf-8")
+WALLET_SOURCES = GUARD.read_wallet_sources(REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni")
+OPEN_FINISH = "KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B("
 
 
 class JniSdkAndroidPairGuardTests(unittest.TestCase):
@@ -155,6 +157,83 @@ class JniSdkAndroidPairGuardTests(unittest.TestCase):
                     GUARD.audit_confidential_source(source.replace(symbol, "removed", 1))
                 with self.assertRaisesRegex(GUARD.AuditError, "retired Android"):
                     GUARD.audit_confidential_source(source + "\n" + symbol.replace("iroha_sdk_", "iroha_android_"))
+
+
+class WalletJniSignatureGuardTests(unittest.TestCase):
+    """Freeze the wallet JNI parameter lists and bind each long name to them."""
+
+    def mutated(self, name: str, old: str, new: str) -> dict[str, str]:
+        sources = dict(WALLET_SOURCES)
+        sources[name] = sources[name].replace(old, new, 1)
+        self.assertNotEqual(WALLET_SOURCES[name], sources[name], "mutation must alter the source")
+        return sources
+
+    def test_repository_wallet_signatures_are_exact(self) -> None:
+        count, digest = GUARD.audit_wallet_sources(WALLET_SOURCES)
+        self.assertEqual(GUARD.EXPECTED_WALLET_SIGNATURE_DIGEST, digest)
+        self.assertGreater(count, 40)
+
+    def test_every_platform_jni_wallet_source_is_covered(self) -> None:
+        self.assertEqual(set(GUARD.WALLET_JNI_SOURCES), set(WALLET_SOURCES))
+        for path in (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni").glob("*.rs"):
+            with self.subTest(path=path.name):
+                defines = 'extern "system" fn ' + GUARD.WALLET_PREFIX in path.read_text()
+                self.assertEqual(defines, path.name in GUARD.WALLET_JNI_SOURCES)
+
+    def test_account_key_methods_are_long_names_matching_their_rust_parameters(self) -> None:
+        records = [record for name in GUARD.WALLET_JNI_SOURCES
+                   for record in GUARD.wallet_jni_signatures(name, WALLET_SOURCES[name])]
+        long_names = sorted(record.split("\0")[1] for record in records if "__" in record.split("\0")[1])
+        self.assertEqual([
+            GUARD.WALLET_PREFIX + "KagemushaWalletNativeV1_enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B",
+            GUARD.WALLET_PREFIX + "KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B",
+            GUARD.WALLET_PREFIX + "KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B",
+            GUARD.WALLET_PREFIX + "NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B",
+            GUARD.WALLET_PREFIX + "NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B",
+        ], long_names)
+
+    def test_rejects_a_dropped_or_added_wallet_parameter(self) -> None:
+        start = WALLET_SOURCES["kagemusha_wallet_advance.rs"].index(OPEN_FINISH)
+        for old, new in (
+            ("    account_public_key: JByteArray<'_>,\n    signature", "    signature"),
+            ("    signature: JByteArray<'_>,\n", "    signature: JByteArray<'_>,\n    extra: JByteArray<'_>,\n"),
+            ("    runtime: jlong,\n    account_public_key", "    runtime: jint,\n    account_public_key"),
+        ):
+            with self.subTest(old=old):
+                source = WALLET_SOURCES["kagemusha_wallet_advance.rs"]
+                index = source.index(old, start)
+                sources = dict(WALLET_SOURCES)
+                sources["kagemusha_wallet_advance.rs"] = source[:index] + new + source[index + len(old):]
+                with self.assertRaisesRegex(GUARD.AuditError, "long name does not match its Rust parameters"):
+                    GUARD.audit_wallet_sources(sources)
+
+    def test_rejects_a_long_name_for_other_parameters(self) -> None:
+        sources = self.mutated("kagemusha_spartan.rs", "authorizeAccountWithAccountKey__J_3B_3B(",
+                               "authorizeAccountWithAccountKey__J_3B(")
+        with self.assertRaisesRegex(GUARD.AuditError, "long name does not match"):
+            GUARD.audit_wallet_sources(sources)
+
+    def test_rejects_short_name_signature_drift(self) -> None:
+        sources = self.mutated("kagemusha_wallet_advance.rs",
+                               "KagemushaWalletNativeV1_openCancel(\n    _env: jni::EnvUnowned<'_>,\n    _class: JClass<'_>,\n",
+                               "KagemushaWalletNativeV1_openCancel(\n    _env: jni::EnvUnowned<'_>,\n    _class: JClass<'_>,\n    extra: jint,\n")
+        with self.assertRaisesRegex(GUARD.AuditError, "wallet JNI signature contract changed"):
+            GUARD.audit_wallet_sources(sources)
+
+    def test_rejects_wallet_method_outside_the_covered_sources(self) -> None:
+        sources = dict(WALLET_SOURCES)
+        del sources["kagemusha_wallet_review.rs"]
+        with self.assertRaisesRegex(GUARD.AuditError, "inventory changed"):
+            GUARD.audit_wallet_sources(sources)
+
+    def test_rejects_wallet_export_without_no_mangle(self) -> None:
+        sources = self.mutated("kagemusha_spartan.rs",
+                               "#[unsafe(no_mangle)]\npub extern \"system\" fn " + GUARD.WALLET_PREFIX
+                               + "NativeSpartanBridge_authorizeAccountWithAccountKey",
+                               "pub extern \"system\" fn " + GUARD.WALLET_PREFIX
+                               + "NativeSpartanBridge_authorizeAccountWithAccountKey")
+        with self.assertRaisesRegex(GUARD.AuditError, "no_mangle"):
+            GUARD.audit_wallet_sources(sources)
 
 
 if __name__ == "__main__":

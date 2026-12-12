@@ -6,7 +6,7 @@ use crate::{
     managed::{PreparedLocalnet, service_authority::NetworkPurpose},
 };
 use iroha_fs::{PrivateDirectory, PublishMode};
-use std::{io, net::TcpListener};
+use std::{collections::BTreeSet, io, net::TcpListener};
 
 fn fixture(name: &str) -> (tempfile::TempDir, PreparedLocalnet) {
     let temporary = tempfile::tempdir().unwrap();
@@ -174,21 +174,33 @@ fn generated_policies_bind_exact_roles_native_policies_and_purpose_separated_com
         }
     );
     assert_eq!(
-        policies.providers[0].gateway.operators,
-        BTreeSet::from([authority.manifest.providers[0]
-            .authority(Role::GatewayOperator)
-            .map(|v| &v.account)
-            .unwrap()
-            .clone()])
+        policies.providers[0]
+            .gateway
+            .operators
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![
+            authority.manifest.providers[0]
+                .authority(Role::GatewayOperator)
+                .map(|v| &v.account)
+                .unwrap()
+        ]
     );
     assert_eq!(
-        policies.providers[0].gateway.observers,
-        BTreeSet::from([authority.manifest.providers[0]
-            .authority(Role::GatewayObserver)
-            .map(|v| &v.account)
-            .unwrap()
-            .clone()])
+        policies.providers[0]
+            .gateway
+            .observers
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![
+            authority.manifest.providers[0]
+                .authority(Role::GatewayObserver)
+                .map(|v| &v.account)
+                .unwrap()
+        ]
     );
+    // Each carried controller binds its role account.
+    policies.providers[0].gateway.validate().unwrap();
     for recorder in [
         &policies.network.reputation.por_recorder_authority,
         &policies.network.reputation.dispute_recorder_authority,

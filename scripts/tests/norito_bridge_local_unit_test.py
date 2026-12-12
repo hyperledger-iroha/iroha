@@ -133,12 +133,12 @@ def test_wrong_stale_archive_emitter_source_tool_and_component_relationship_refu
 
 def test_current_repository_owned_c_jni_and_privacy_policy_is_exact():
     policy = unit.native_policy(ROOT)
-    assert len(policy['c_jni']) == len(set(policy['c_jni'])) == 169
+    assert len(policy['c_jni']) == len(set(policy['c_jni'])) == 172
     assert sum(symbol.startswith('connect_norito_kagemusha_wallet_') for symbol in policy['c_jni']) == 37
     assert sum('offline_wallet_KagemushaWalletNativeV1_' in symbol for symbol in policy['c_jni']) == 25
     for c_name, jni_name in (
-        ('install', 'install'), ('begin_account', 'beginAccount'),
-        ('authorize_account', 'authorizeAccount'), ('prepare', 'prepare'),
+        ('install', 'install'), ('begin_account_with_account_key', 'beginAccountWithAccountKey__J_3B_3B_3B_3B_3B'),
+        ('authorize_account_with_account_key', 'authorizeAccountWithAccountKey__J_3B_3B'), ('prepare', 'prepare'),
         ('credit_status', 'creditStatus'), ('epoch', 'epoch'),
         ('activation_settlement', 'activationSettlement'), ('unload_settlement', 'unloadSettlement'),
         ('issue_open_request', 'issueOpenRequest'), ('install_blacklist', 'installBlacklist'),

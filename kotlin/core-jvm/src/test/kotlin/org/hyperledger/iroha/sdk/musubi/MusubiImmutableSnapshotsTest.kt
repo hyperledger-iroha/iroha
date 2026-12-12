@@ -112,6 +112,7 @@ class MusubiImmutableSnapshotsTest {
         val attestation = MusubiProviderBundleVerificationAttestationV1(
             fixtureRecord.attestation.payload,
             input,
+            null,
         )
         val record = MusubiProviderBundleAttestationRecordV1(
             fixtureRecord.key,
@@ -153,16 +154,16 @@ class MusubiImmutableSnapshotsTest {
         assertFailsWith<UnsupportedOperationException> { Collections.swap(publicList, 0, 1) }
         unchanged()
         assertFailsWith<IllegalArgumentException> {
-            MusubiProviderBundleVerificationAttestationV1(attestation.payload, sorted.reversed())
+            MusubiProviderBundleVerificationAttestationV1(attestation.payload, sorted.reversed(), null)
         }
         assertFailsWith<IllegalArgumentException> {
-            MusubiProviderBundleVerificationAttestationV1(attestation.payload, listOf(first, first))
+            MusubiProviderBundleVerificationAttestationV1(attestation.payload, listOf(first, first), null)
         }
         assertFailsWith<IllegalArgumentException> {
-            MusubiProviderBundleVerificationAttestationV1(attestation.payload, emptyList())
+            MusubiProviderBundleVerificationAttestationV1(attestation.payload, emptyList(), null)
         }
         assertFailsWith<IllegalArgumentException> {
-            MusubiProviderBundleVerificationAttestationV1(attestation.payload, List(65) { first })
+            MusubiProviderBundleVerificationAttestationV1(attestation.payload, List(65) { first }, null)
         }
     }
 

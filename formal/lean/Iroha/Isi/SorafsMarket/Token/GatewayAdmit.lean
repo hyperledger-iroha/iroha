@@ -8,7 +8,7 @@ open Authority (Exec Ctx)
 
 /-- `Prepared::new`. -/
 def Gw.prepared (o : Opaque) (g : Gw) (p : Policy) (e : Exec) : Bool :=
-  p.valid o && p.operators.contains e.by_ && Exec.ok e && decide (g.head.last ≤ e.at_) &&
+  p.valid o && (p.operators.map Prod.fst).contains e.by_ && Exec.ok e && decide (g.head.last ≤ e.at_) &&
   decide (g.head.acked ≤ g.head.high) && (g.head.revision != 0 || g.head == {}) &&
   (g.head.revision == 0 || g.head.last != 0) && decide (g.head.high ≤ g.head.revision) &&
   decide (g.head.live ≤ g.head.high)

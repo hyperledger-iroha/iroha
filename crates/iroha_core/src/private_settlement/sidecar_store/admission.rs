@@ -1536,7 +1536,10 @@ mod tests {
         );
         // Another leg by the same sponsor meets its one-record quota.
         let other_leg = other_leg_material();
-        assert_eq!(other_leg.manifest.sponsor, upload.material.manifest.sponsor);
+        assert_eq!(
+            other_leg.manifest.sponsor(),
+            upload.material.manifest.sponsor()
+        );
         assert_eq!(
             store
                 .precheck_provisional_admission_v1(&other_leg, 11)
@@ -1550,14 +1553,29 @@ mod tests {
         let upload = aligned_upload();
         let other_leg = other_leg_material();
         let mut other_sponsor = other_leg.clone();
-        other_sponsor.manifest.sponsor = AccountId::new(
-            KeyPair::from_seed(vec![0xEE; 32], Algorithm::Ed25519)
-                .public_key()
-                .clone(),
+        // `AtomicPrivateSettlementV1::new` sets the sponsor and its carried policy together
+        // (`specs/account_id_commitment.md` section 6.2).
+        other_sponsor.manifest = iroha_data_model::nexus::AtomicPrivateSettlementV1::new(
+            other_leg.manifest.version,
+            other_leg.manifest.network_id,
+            other_leg.manifest.bundle_id,
+            other_leg.manifest.authority_context_height,
+            other_leg.manifest.expiry_height,
+            AccountId::new(
+                KeyPair::from_seed(vec![0xEE; 32], Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            ),
+            None,
+            other_leg.manifest.public_fee_intent.clone(),
+            other_leg.manifest.fee_intent_digest,
+            other_leg.manifest.reimbursement_terms_commitment,
+            other_leg.manifest.reimbursement_leg_ordinal,
+            other_leg.manifest.legs.clone(),
         );
         assert_ne!(
-            other_sponsor.manifest.sponsor,
-            upload.material.manifest.sponsor
+            other_sponsor.manifest.sponsor(),
+            upload.material.manifest.sponsor()
         );
         let temp = tempfile::tempdir().expect("temporary parent");
 

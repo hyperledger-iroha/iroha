@@ -65,6 +65,7 @@ public final class AccountFaucetPreparedVerifier {
     }
     if (!AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
         policy.faucetAuthority(),
+        policy.faucetAuthorityPublicKey(),
         PreparedTransactionSignatureV1.digest(
             PreparedTransactionSignatureV1.faucetPrepared(prepared)),
         prepared.serverSignature())) {

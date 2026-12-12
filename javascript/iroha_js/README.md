@@ -4018,7 +4018,10 @@ authoritative. Bytecode helpers accept `Buffer`, typed arrays, or base64 strings
 `buildRemoveSmartContractBytesInstruction/Transaction` rejects empty reason strings.
 
 Use `deploySmartContractBrowser` for the alias-first upload, manifest, and binding
-workflow. Its authenticated deployment state supplies the dataspace ID.
+workflow. Its authenticated deployment state supplies the dataspace ID. Pass the
+authority's Ed25519 key as `signerPublicKey`: before any callback the deployment
+refuses a key whose account is not the authority, and every transaction
+signature, the manifest signature and its provenance signer use that key.
 `getContractManifest` and `getContractCodeBytes` take that explicit artifact ID
 and canonical account authentication, and verify the returned network and scope.
 Byte reads also verify the artifact hash. Standalone manifest registration uses

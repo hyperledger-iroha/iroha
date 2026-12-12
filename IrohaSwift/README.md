@@ -173,10 +173,13 @@ Rust provider. Trusted native application startup calls the bridge's
 `start_native_wallet` loader with independently provisioned installation pins,
 authenticated genesis and the complete signed producer graph. Swift receives only
 that opaque runtime handle. `KagemushaWalletRuntimeV1.begin` submits exact
-credential, Enrollment CertificateSet, account and asset-scope originals; the
-existing Ed25519 account signs the returned native challenge. A successful finish
-transfers custody to `KagemushaWalletV1`. Failed finish consumes the challenge and
-retains the runtime for a fresh begin. `cancelPendingOpen` recovers interrupted
+credential, Enrollment CertificateSet, account, account public key and asset-scope
+originals. The key is the account's 32-byte Ed25519 key; Native requires that it binds
+the account (`specs/account_id_commitment.md` section 6.5). The existing account signs
+the returned native challenge, and finish presents the same key with the signature. A successful finish
+transfers custody to `KagemushaWalletV1`. A refused finish, for a key that does not bind
+the account or a wrong signature, keeps the pending challenge, and begin returns that same
+challenge again. `cancelPendingOpen` recovers interrupted
 begin delivery; `retryOpenCompletion` recovers an interrupted finish response for
 the same live handle without repeating authorization.
 
@@ -231,8 +234,9 @@ the original server attempt for a fresh signed permit.
 The issuer still owns live-challenge, account eligibility and platform verification.
 Native authenticates and retains its exact E6 evidence and signed credential before
 selecting credential zero. `loadRuntime` qualifies the complete proof-source graph;
-`beginEnrolled` then starts the separate account-admission challenge using those retained
-originals. Missing artifacts remain unavailable without losing enrollment custody.
+`beginEnrolled(accountPublicKey:)` then starts the separate account-admission challenge
+using those retained originals. Enrollment begin, authorize and E5 retention carry the same
+account key. Missing artifacts remain unavailable without losing enrollment custody.
 
 E1 refusals use the closed `u16` codes 1–12 of the design's §2.4 table, relayed by BPNG
 Core unchanged and never replaced by free text. `KagemushaWalletEnrollmentRefusalV1`
@@ -722,7 +726,8 @@ let torii = ToriiClient(
 // contains a key or token.
 // The bundled Norito bridge encodes the exact receipt body and verifies its
 // domain-separated hash, exact genesis-derived network, and authority signature before
-// prepare or submit.
+// prepare or submit. The signature is checked under the receipt's
+// `authority_public_key` only after that key builds the receipt's authority account.
 // An older/missing bridge fails closed; JSON is never used as receipt hash input.
 let onboardingIntent = try ToriiAccountOnboardingPlanRequest(
     alias: "merchant@paynet",
@@ -802,8 +807,11 @@ case let .prepared(envelope):
 // bytes and this independently configured policy to both prepare and submit.
 // A V1 claim always carries a positive direct PoW anchor height and nonempty
 // canonical lowercase nonce hex; neither field has a null/optional form.
+// The faucet authority's key (canonical multihash) comes from the same trusted
+// configuration and must build `configuredFaucetAuthority`.
 let faucetPolicy = try ToriiAccountFaucetPolicyV1(
     faucetAuthority: configuredFaucetAuthority,
+    faucetAuthorityPublicKey: configuredFaucetAuthorityPublicKey,
     assetDefinitionId: configuredFaucetAssetDefinitionId,
     amount: try KotodamaQuantity(configuredFaucetAmount)
 )

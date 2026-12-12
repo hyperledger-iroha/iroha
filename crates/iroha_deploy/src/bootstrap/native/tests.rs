@@ -92,15 +92,13 @@ fn capabilities(fixture: &NativeFinalityFixture) -> AccountCapabilitiesV1 {
 }
 
 fn faucet(fixture: &NativeFinalityFixture) -> AccountFaucetAdvertisement {
+    let authority = KeyPair::from_seed(vec![45; 32], Algorithm::Ed25519);
     AccountFaucetAdvertisement {
         schema_version: 1,
         network_id: fixture.network_id(),
         network_prefix: 369,
-        authority: iroha_data_model::account::AccountId::new(
-            KeyPair::from_seed(vec![45; 32], Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        ),
+        authority: iroha_data_model::account::AccountId::new(authority.public_key().clone()),
+        authority_public_key: authority.public_key().clone(),
         asset_definition_id: "6TEAJqbb8oEPmLncoNiMRbLEK6tw".parse().unwrap(),
         amount: "25000".parse().unwrap(),
     }

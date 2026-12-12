@@ -4,10 +4,23 @@ use super::super::setup_test_support::{account, empty_quote, service};
 use super::*;
 use std::{sync::atomic::Ordering, time::Instant};
 
+use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
-    isi::GrantBox, sorafs::stream_token_gateway::StreamTokenGatewayAdmissionQualificationV1,
+    account::AccountController, isi::GrantBox,
+    sorafs::stream_token_gateway::StreamTokenGatewayAdmissionQualificationV1,
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+
+/// A gateway policy map entry: the account of `seed` (as [`account`]) with its controller.
+fn member(seed: u8) -> (AccountId, AccountController) {
+    let controller = AccountController::single(
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone(),
+    );
+    (controller.account_id(), controller)
+}
 
 fn request(config: &Config, now: u64) -> InitialGatewaySetupRequest {
     let label = "wallet-native-gateway".to_owned();
@@ -25,8 +38,8 @@ fn request(config: &Config, now: u64) -> InitialGatewaySetupRequest {
             max_tracked_tokens: 128,
             lease_ttl_ms: 30_000,
         },
-        operators: BTreeSet::from([operator.clone()]),
-        observers: BTreeSet::from([observer.clone()]),
+        operators: BTreeMap::from([member(21)]),
+        observers: BTreeMap::from([member(22)]),
         valid_from_unix_ms: now,
         valid_until_unix_ms: now + 600_000,
         max_observation_age_ms: 30_000,
@@ -148,12 +161,13 @@ fn all_gateway_selection_bindings_and_roles_refuse_before_http() {
         |r| r.selection.operator = account(31),
         |r| r.selection.observer = account(31),
         |r| {
-            r.policy.operators.insert(account(31));
+            let (id, carried) = member(31);
+            r.policy.operators.insert(id, carried);
             r.policy.qualification.policy_digest = r.policy.calculate_policy_digest().unwrap();
             r.selection.policy_digest = r.policy.qualification.policy_digest;
         },
         |r| {
-            r.policy.observers = BTreeSet::from([r.selection.operator.clone()]);
+            r.policy.observers = r.policy.operators.clone();
             r.selection.observer = r.selection.operator.clone();
             r.policy.qualification.policy_digest = r.policy.calculate_policy_digest().unwrap();
             r.selection.policy_digest = r.policy.qualification.policy_digest;

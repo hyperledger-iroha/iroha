@@ -185,7 +185,6 @@ struct TestMusubiAttestationSignerV1 {
     policy: ProviderIngestCompletionSignerPolicyV1,
     adapter_revision: AtomicU64,
     adapter_policy_digest: [u8; 32],
-    controller_policy_digest: [u8; 32],
     owner_authority: TestOwnerAuthorityV1,
     mutation: Mutex<Option<TestMusubiSignerMutationV1>>,
     qualification_calls: AtomicU64,
@@ -197,10 +196,6 @@ impl TestMusubiAttestationSignerV1 {
         let authority = AccountId::new(key.public_key().clone());
         Self {
             handle: "provider://sorafs/musubi/provider-attestation/primary".to_owned(),
-            controller_policy_digest: musubi_provider_attestation_controller_policy_digest_v1(
-                &authority,
-            )
-            .expect("test controller digest"),
             key,
             authority,
             policy: test_signer_policy(1),
@@ -219,9 +214,11 @@ impl TestMusubiAttestationSignerV1 {
     ) -> MusubiProviderAttestationApprovalFutureV1<'a> {
         Box::pin(async move {
             self.approval_calls.fetch_add(1, Ordering::SeqCst);
-            let attestation = MusubiProviderBundleVerificationAttestationV1 {
-                payload: payload.clone(),
-                approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+            // The test signer is one single key (`authority` is `AccountId::new(key)`), so the
+            // attestation carries no multisig policy (`specs/account_id_commitment.md` 6.2).
+            let attestation = MusubiProviderBundleVerificationAttestationV1::new(
+                payload.clone(),
+                vec![MusubiProviderBundleVerificationApprovalV1 {
                     public_key: self.key.public_key().clone(),
                     signature: SignatureOf::try_from_hash(
                         self.key.private_key(),
@@ -229,7 +226,8 @@ impl TestMusubiAttestationSignerV1 {
                     )
                     .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?,
                 }],
-            };
+                None,
+            );
             match self
                 .mutation
                 .lock()
@@ -267,7 +265,6 @@ impl MusubiProviderAttestationSignerV1 for TestMusubiAttestationSignerV1 {
             self.adapter_policy_digest,
             self.policy,
             self.authority.clone(),
-            self.controller_policy_digest,
         ))
     }
     fn signer_policy(&self) -> ProviderIngestCompletionSignerPolicyV1 {
@@ -550,13 +547,13 @@ fn test_musubi_inventory_item(
     payload.binding.archive_id = archive_id;
     payload.binding.replication_order = replication_order;
     payload.validate().expect("valid Musubi inventory payload");
-    let attestation = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+    let attestation = {
+        let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
             public_key: owner_key.public_key().clone(),
             signature: SignatureOf::try_from_hash(owner_key.private_key(), payload.signing_hash())
                 .expect("sign Musubi inventory payload"),
-        }],
-        payload,
+        }];
+        MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None)
     };
     MusubiProviderAttestationInventoryItemV1::new(attestation).expect("valid Musubi inventory item")
 }

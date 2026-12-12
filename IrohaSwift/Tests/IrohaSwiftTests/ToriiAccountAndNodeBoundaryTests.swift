@@ -265,7 +265,11 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
             planHash: try ToriiAccountOnboardingReceiptVerifier.canonicalHashLiteral(
                 canonicalBodyNorito: bodyBytes
             ),
-            signature: .string(try authorityKey.sign(planHash).hexUppercased())
+            signature: .string(try authorityKey.sign(planHash).hexUppercased()),
+            authorityPublicKey: CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519,
+                payload: try authorityKey.publicKey()
+            )
         )
     }
 
@@ -481,6 +485,10 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         )
         return try ToriiAccountFaucetPolicyV1(
             faucetAuthority: AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName),
+            faucetAuthorityPublicKey: CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519,
+                payload: try signer.publicKey()
+            ),
             assetDefinitionId: prepared.assetDefinitionId,
             amount: KotodamaQuantity(prepared.amount)
         )
@@ -562,7 +570,8 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         let badSignature = ToriiAccountOnboardingPlanReceipt(
             body: receipt.body,
             planHash: receipt.planHash,
-            signature: .string(signature.hexUppercased())
+            signature: .string(signature.hexUppercased()),
+            authorityPublicKey: receipt.authorityPublicKey
         )
         XCTAssertThrowsError(
             try ToriiAccountOnboardingReceiptVerifier.verify(
@@ -596,6 +605,60 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
                 .authorityMismatch
             )
         }
+
+        // The carried key must build `body.authority`: another account's key, the same key in
+        // another spelling, and a receipt without the key are refused before the signature.
+        let otherKey = CanonicalNorito.publicKeyMultihash(
+            algorithm: .ed25519,
+            payload: try SigningKey.ed25519(privateKey: Data(repeating: 0x52, count: 32)).publicKey()
+        )
+        let lowercaseKey = String(receipt.authorityPublicKey.prefix(6))
+            + receipt.authorityPublicKey.dropFirst(6).lowercased()
+        XCTAssertNotEqual(lowercaseKey, receipt.authorityPublicKey)
+        for (key, expected) in [
+            (otherKey, ToriiAccountOnboardingReceiptVerificationError.authorityPublicKeyMismatch),
+            (lowercaseKey, .invalidAuthorityPublicKey),
+            ("ed0120", .invalidAuthorityPublicKey),
+            ("", .invalidAuthorityPublicKey),
+        ] {
+            let substituted = ToriiAccountOnboardingPlanReceipt(
+                body: receipt.body,
+                planHash: receipt.planHash,
+                signature: receipt.signature,
+                authorityPublicKey: key
+            )
+            XCTAssertThrowsError(
+                try ToriiAccountOnboardingReceiptVerifier.verify(
+                    substituted,
+                    for: request,
+                    canonicalBodyNorito: canonicalBody,
+                    expectedAuthority: receipt.body.authority,
+                    expectedNetworkId: receipt.body.networkId
+                )
+            ) { error in
+                XCTAssertEqual(
+                    error as? ToriiAccountOnboardingReceiptVerificationError,
+                    expected,
+                    "authority_public_key \(key)"
+                )
+            }
+        }
+
+        var receiptObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt)) as? [String: Any]
+        )
+        XCTAssertEqual(
+            Set(receiptObject.keys),
+            ["body", "plan_hash", "signature", "authority_public_key"]
+        )
+        XCTAssertEqual(receiptObject["authority_public_key"] as? String, receipt.authorityPublicKey)
+        receiptObject.removeValue(forKey: "authority_public_key")
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                ToriiAccountOnboardingPlanReceipt.self,
+                from: JSONSerialization.data(withJSONObject: receiptObject)
+            )
+        )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -1233,10 +1296,23 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
             privateKey: Data(repeating: 0x61, count: 32)
         )
         let authority = try AccountId.makeI105(publicKey: signer.publicKey(), algorithm: signer.algorithm.wireName)
+        let authorityKey = CanonicalNorito.publicKeyMultihash(
+            algorithm: .ed25519,
+            payload: try signer.publicKey()
+        )
         let assetDefinitionId = "4rPeAP6jAjiLVZThZYwwPRBuQagt"
+        XCTAssertNoThrow(
+            try ToriiAccountFaucetPolicyV1(
+                faucetAuthority: authority,
+                faucetAuthorityPublicKey: authorityKey,
+                assetDefinitionId: assetDefinitionId,
+                amount: KotodamaQuantity("1")
+            )
+        )
         XCTAssertThrowsError(
             try ToriiAccountFaucetPolicyV1(
                 faucetAuthority: authority,
+                faucetAuthorityPublicKey: authorityKey,
                 assetDefinitionId: assetDefinitionId,
                 amount: KotodamaQuantity("0")
             )
@@ -1244,10 +1320,33 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         XCTAssertThrowsError(
             try ToriiAccountFaucetPolicyV1(
                 faucetAuthority: authority,
+                faucetAuthorityPublicKey: authorityKey,
                 assetDefinitionId: "not-an-asset-definition",
                 amount: KotodamaQuantity("1")
             )
         )
+        // A key that does not build the faucet authority, or the authority's key in another
+        // spelling, is refused at construction.
+        for key in [
+            CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519,
+                payload: try SigningKey.ed25519(privateKey: Data(repeating: 0x62, count: 32)).publicKey()
+            ),
+            String(authorityKey.prefix(6)) + authorityKey.dropFirst(6).lowercased(),
+        ] {
+            XCTAssertThrowsError(
+                try ToriiAccountFaucetPolicyV1(
+                    faucetAuthority: authority,
+                    faucetAuthorityPublicKey: key,
+                    assetDefinitionId: assetDefinitionId,
+                    amount: KotodamaQuantity("1")
+                )
+            ) { error in
+                guard case ToriiClientError.invalidPayload = error else {
+                    return XCTFail("unexpected faucet policy key error: \(error)")
+                }
+            }
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -1406,9 +1505,14 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         let substitutedAuthoritySigner = try SigningKey.ed25519(
             privateKey: Data(repeating: 0x51, count: 32)
         )
+        // Another self-consistent authority and key: the substitution is the authority.
         let substitutedAuthority = try ToriiAccountFaucetPolicyV1(
             faucetAuthority: AccountId.makeI105(
                 publicKey: substitutedAuthoritySigner.publicKey(), algorithm: substitutedAuthoritySigner.algorithm.wireName
+            ),
+            faucetAuthorityPublicKey: CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519,
+                payload: try substitutedAuthoritySigner.publicKey()
             ),
             assetDefinitionId: faucet.assetDefinitionId,
             amount: KotodamaQuantity(faucet.amount)
@@ -1423,11 +1527,13 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         )
         let substitutedAsset = try ToriiAccountFaucetPolicyV1(
             faucetAuthority: policy.faucetAuthority,
+            faucetAuthorityPublicKey: policy.faucetAuthorityPublicKey,
             assetDefinitionId: substitutedAssetId,
             amount: policy.amount
         )
         let substitutedAmount = try ToriiAccountFaucetPolicyV1(
             faucetAuthority: policy.faucetAuthority,
+            faucetAuthorityPublicKey: policy.faucetAuthorityPublicKey,
             assetDefinitionId: policy.assetDefinitionId,
             amount: KotodamaQuantity("26")
         )

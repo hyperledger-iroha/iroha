@@ -1223,14 +1223,12 @@ fn signed_receipt_at(
         issued_at_ms,
         expires_at_ms,
     };
-    MusubiSeedIngressReceiptV1 {
-        approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-            public_key: broker.public_key().clone(),
-            signature: SignatureOf::try_from_hash(broker.private_key(), payload.signing_hash())
-                .expect("sign fixture ingress receipt"),
-        }],
-        payload,
-    }
+    let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+        public_key: broker.public_key().clone(),
+        signature: SignatureOf::try_from_hash(broker.private_key(), payload.signing_hash())
+            .expect("sign fixture ingress receipt"),
+    }];
+    MusubiSeedIngressReceiptV1::new(payload, approvals, None)
 }
 fn archive_absence_evidence(
     request: &PublicationRequestV1,
@@ -1561,14 +1559,12 @@ fn provider_attestation(
         version: MUSUBI_REGISTRY_VERSION_V1,
         binding,
     };
-    MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-            public_key: keypair.public_key().clone(),
-            signature: SignatureOf::try_from_hash(keypair.private_key(), payload.signing_hash())
-                .expect("sign provider fixture attestation"),
-        }],
-        payload,
-    }
+    let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+        public_key: keypair.public_key().clone(),
+        signature: SignatureOf::try_from_hash(keypair.private_key(), payload.signing_hash())
+            .expect("sign provider fixture attestation"),
+    }];
+    MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None)
 }
 fn provider_attestation_set_digest(
     archive_id: ArchiveId,

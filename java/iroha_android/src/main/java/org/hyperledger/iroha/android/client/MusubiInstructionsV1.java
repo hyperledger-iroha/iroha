@@ -1061,6 +1061,8 @@ public final class MusubiInstructionsV1 {
         writeSized(child, item -> encodeSeedIngressApproval(item, approval));
       }
     });
+    writeSized(encoder, child -> encodeOption(
+        child, value.signerPolicy(), (item, policy) -> item.writeBytes(policy.bareBytes())));
   }
 
   private static void encodeSeedIngressPayload(
@@ -1258,6 +1260,8 @@ public final class MusubiInstructionsV1 {
         writeSized(child, item -> encodeNamespaceDelegationApproval(item, approval));
       }
     });
+    writeSized(encoder, child -> encodeOption(
+        child, value.signerPolicy(), (item, policy) -> item.writeBytes(policy.bareBytes())));
   }
 
   private static void encodeNamespaceDelegationPayload(

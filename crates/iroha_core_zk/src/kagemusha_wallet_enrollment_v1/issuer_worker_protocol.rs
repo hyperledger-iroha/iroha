@@ -17,6 +17,7 @@ pub struct VerifierPreparationV1 {
     app: KagemushaWalletAppPolicyV1,
     challenge: KagemushaWalletEnrollmentChallengeV1,
     account: iroha_data_model::account::AccountId,
+    account_public_key: iroha_crypto::PublicKey,
     asset: KagemushaWalletAssetScopeV1,
 }
 
@@ -75,15 +76,15 @@ impl VerifierPreparationV1 {
         if account.is_empty() || account.len() > 4096 {
             return Err(Error("account original bound"));
         }
-        // TODO(account-id cutover): take the owner key from the carried
-        // `PreKeyDispatchV1::account_public_key` once it is bound to `account`
-        // (`specs/account_id_commitment.md` section 6.5); an ID no longer
-        // yields its key.
-        let (algorithm, owner) = dispatch
-            .account
-            .try_signatory()
-            .ok_or(Error("account owner"))?
-            .to_bytes();
+        // The owner key is the dispatch's carried key, bound to `account` in the section 6.5
+        // order (`specs/account_id_commitment.md`); `validate` above bound it already, and
+        // the worker's preparation repeats the binding before it names the key.
+        let (algorithm, owner) = crate::kagemusha_wallet_intake_v1::bind_account_public_key(
+            &dispatch.account,
+            &dispatch.account_public_key,
+        )
+        .map_err(|_| Error("account owner"))?
+        .to_bytes();
         if algorithm != iroha_crypto::Algorithm::Ed25519 || owner.len() != 32 || owner == [0; 32] {
             return Err(Error("account owner"));
         }
@@ -111,6 +112,7 @@ impl VerifierPreparationV1 {
             app: dispatch.app.clone(),
             challenge,
             account: dispatch.account.clone(),
+            account_public_key: dispatch.account_public_key.clone(),
             asset: dispatch.asset.clone(),
         })
     }
@@ -149,6 +151,7 @@ impl VerifierPreparationV1 {
         let body = &request.body;
         if body.challenge != self.challenge
             || body.account != self.account
+            || body.account_public_key != self.account_public_key
             || body.asset != self.asset
             || body.app != self.app
             || body.policy != self.policy

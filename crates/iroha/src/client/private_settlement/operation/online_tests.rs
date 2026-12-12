@@ -131,7 +131,7 @@ impl Transport {
             let transaction = request.transaction;
             let manifest = exact_private_settlement_carrier_v1(&transaction)?.clone();
             transaction.verify_signature()?;
-            assert_eq!(transaction.payload().authority(), &manifest.sponsor);
+            assert_eq!(transaction.payload().authority(), manifest.sponsor());
             assert_eq!(
                 transaction.payload().fee_payment,
                 manifest.public_fee_intent

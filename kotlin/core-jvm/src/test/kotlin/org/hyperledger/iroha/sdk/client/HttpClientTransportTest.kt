@@ -5481,7 +5481,12 @@ class HttpClientTransportTest {
         val signer = Ed25519Signer()
         signer.init(true, privateKey)
         signer.update(hash, 0, hash.size)
-        return AccountOnboardingPlanReceiptV1(body, hex(hash), hex(signer.generateSignature()))
+        return AccountOnboardingPlanReceiptV1(
+            body,
+            hex(hash),
+            hex(signer.generateSignature()),
+            encodePublicKeyMultihash(0x01, privateKey.generatePublicKey().encoded),
+        )
     }
 
     private data class AtomicOnboardingProofFixture(

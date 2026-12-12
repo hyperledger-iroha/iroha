@@ -151,6 +151,7 @@ object AccountOnboardingPreparedVerifier {
         require(
             AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
                 receipt.body.authority,
+                receipt.authorityPublicKey,
                 PreparedTransactionSignatureV1.digest(transcript),
                 prepared.serverSignature,
             ),
@@ -239,6 +240,7 @@ object AccountOnboardingPreparedVerifier {
         require(
             AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
                 receipt.body.authority,
+                receipt.authorityPublicKey,
                 PreparedTransactionSignatureV1.digest(
                     PreparedTransactionSignatureV1.onboardingProofRequired(proofRequired),
                 ),

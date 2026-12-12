@@ -4,6 +4,7 @@ use super::*;
 use crate::managed::native_operation::Fees;
 use crate::managed::native_operation::attempts::metadata;
 use iroha_data_model::{
+    account::{AccountController, AccountId},
     sorafs::{
         reputation::stream_token_delivery::StreamTokenReputationDeliveryTemplateV1,
         stream_token_gateway::StreamTokenGatewayAdmissionQualificationV1,
@@ -11,10 +12,7 @@ use iroha_data_model::{
     transaction::FeePaymentIntent,
 };
 use iroha_primitives::numeric::Quantity;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 pub(super) fn fixture() -> (tempfile::TempDir, PreparedLocalnet) {
     let root = tempfile::tempdir().unwrap();
@@ -33,6 +31,13 @@ pub(super) fn options() -> BoundedTransactionOptions {
         max_total_fees: BTreeMap::new(),
         deadline: Instant::now() + Duration::from_secs(180),
     }
+}
+/// A gateway policy map entry for `account`: the account with its controller.
+///
+/// TODO(account-id cutover): an account no longer yields its controller; take it from the role's
+/// generated credential, as the generated service policy does (`service_policies.rs`).
+pub(super) fn member(account: &AccountId) -> (AccountId, AccountController) {
+    (account.clone(), account.controller().clone())
 }
 pub(super) fn gateway(
     authority: &ServiceAuthority,
@@ -53,20 +58,22 @@ pub(super) fn gateway(
             max_tracked_tokens: 128,
             lease_ttl_ms: 30_000,
         },
-        operators: BTreeSet::from([authority
-            .provider_inventory(provider)
-            .unwrap()
-            .authority(StreamTokenAuthorityRole::GatewayOperator)
-            .unwrap()
-            .account
-            .clone()]),
-        observers: BTreeSet::from([authority
-            .provider_inventory(provider)
-            .unwrap()
-            .authority(StreamTokenAuthorityRole::GatewayObserver)
-            .unwrap()
-            .account
-            .clone()]),
+        operators: BTreeMap::from([member(
+            &authority
+                .provider_inventory(provider)
+                .unwrap()
+                .authority(StreamTokenAuthorityRole::GatewayOperator)
+                .unwrap()
+                .account,
+        )]),
+        observers: BTreeMap::from([member(
+            &authority
+                .provider_inventory(provider)
+                .unwrap()
+                .authority(StreamTokenAuthorityRole::GatewayObserver)
+                .unwrap()
+                .account,
+        )]),
         valid_from_unix_ms: start,
         valid_until_unix_ms: start + 1_200_000,
         max_observation_age_ms: 30_000,
@@ -162,11 +169,11 @@ fn exact_generated_roles_and_separate_purposes_are_required() {
     gateway_owner.inner.validate_intent(&intent).unwrap();
     assert!(recorder_owner.inner.validate_intent(&intent).is_err());
     let mut wrong = policy.clone();
-    wrong.operators = BTreeSet::from([gateway_owner.inner.authority.config.account.clone()]);
+    wrong.operators = BTreeMap::from([member(&gateway_owner.inner.authority.config.account)]);
     wrong.qualification.policy_digest = wrong.calculate_policy_digest().unwrap();
     assert!(Intent::gateway(&gateway_owner.inner.authority, &wrong).is_err());
     let mut wrong = policy.clone();
-    wrong.observers = BTreeSet::from([gateway_owner.inner.authority.config.account.clone()]);
+    wrong.observers = BTreeMap::from([member(&gateway_owner.inner.authority.config.account)]);
     wrong.qualification.policy_digest = wrong.calculate_policy_digest().unwrap();
     assert!(Intent::gateway(&gateway_owner.inner.authority, &wrong).is_err());
     let recorder = reputation(

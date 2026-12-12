@@ -387,10 +387,12 @@ Trusted embedding-app native startup calls the Rust bridge's `start_native_walle
 with independently provisioned installation pins, authenticated genesis, the signed
 complete producer graph and exclusive provider/original store. Kotlin receives an
 opaque `KagemushaWalletRuntimeV1` handle. `begin` carries only original credential,
-Enrollment CertificateSet, AccountId and asset-scope frames; the existing Ed25519
-account signs its fresh native challenge. `finish` admits the shared wallet owner.
-Failed finish consumes the challenge while retaining runtime custody for a fresh
-begin; closing the pending challenge cancels it. `cancelPendingOpen` handles an
+Enrollment CertificateSet, AccountId and asset-scope frames and the account's 32-byte
+Ed25519 key, which Native checks against the account before it retains or uses it; the
+existing Ed25519 account signs its fresh native challenge. `finish` takes the same key and
+the signature and admits the shared wallet owner. A refused key or signature keeps the
+same pending challenge and runtime custody, and a repeated begin returns that challenge;
+closing the pending challenge cancels it. `cancelPendingOpen` handles an
 interrupted begin response, and `retryOpenCompletion` recovers the same live
 admitted handle after interrupted finish delivery without reauthorization. Foreign callers provide no trust
 pins, proof verdicts or payment-key replacement.

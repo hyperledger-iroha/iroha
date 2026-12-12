@@ -32,6 +32,7 @@
         },
         "operation": "onboarding",
         "receipt": {
+          "authority_public_key": "ed0120C050C5637A44FA8629FFF3CCCCE2300CB362A63D99D95FC54145266F4332445A",
           "body": {
             "acquisition": {
               "pricing_class_hint": null,

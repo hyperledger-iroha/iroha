@@ -693,7 +693,7 @@ pub(crate) fn priced_fixture_with_market(
             ..TestLedgerV1::default()
         },
         network_id,
-        sponsor: manifest.sponsor.clone(),
+        sponsor: manifest.sponsor().clone(),
         keys: sidecar.validator_keys.clone(),
         limits: PrivateSettlementValidityLimitsV1::protocol_default(),
         market,
@@ -836,6 +836,7 @@ impl PricedCoreFixtureV1 {
             spec.authority_context_height,
             spec.expiry_height,
             self.sponsor.clone(),
+            None,
             ordinary.public_fee_intent.clone(),
             ordinary.reimbursement_terms_commitment,
             ordinary.reimbursement_leg_ordinal,

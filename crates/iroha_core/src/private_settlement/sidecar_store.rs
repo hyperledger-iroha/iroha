@@ -1877,7 +1877,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         admit_new_record_v1(
             &state,
             self.config,
-            &candidate.material.manifest.sponsor,
+            candidate.material.manifest.sponsor(),
             encoded_len,
         )?;
         let next_bytes = state
@@ -2030,7 +2030,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         admit_new_record_v1(
             &state,
             self.config,
-            &candidate.sidecar.manifest.sponsor,
+            candidate.sidecar.manifest.sponsor(),
             encoded_len,
         )?;
         let next_bytes = state
@@ -2108,7 +2108,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
         }
-        admit_new_record_v1(&state, self.config, &material.manifest.sponsor, encoded_len)?;
+        admit_new_record_v1(&state, self.config, material.manifest.sponsor(), encoded_len)?;
         let ticket = state.next_pending_ticket;
         state.next_pending_ticket = ticket
             .checked_add(1)
@@ -2117,7 +2117,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             digest,
             PendingProvisionalAdmissionV1 {
                 leg_key,
-                sponsor: material.manifest.sponsor.clone(),
+                sponsor: material.manifest.sponsor().clone(),
                 canonical_bytes: encoded_len,
                 ticket,
             },
@@ -2273,7 +2273,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
-        if &durable.sidecar.manifest.sponsor != sponsor {
+        if durable.sidecar.manifest.sponsor() != sponsor {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         Ok(PrivateSettlementSponsorPhaseCertificatesV1 {
@@ -4323,7 +4323,7 @@ fn insert_provisional_index_v1(
     {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
-    let sponsor = &record.material.manifest.sponsor;
+    let sponsor = record.material.manifest.sponsor();
     let manifest_digest = projected_manifest_digest_v1(&record.material.manifest)
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     // Provisional material is live, and unbound until a committed receipt
@@ -4578,7 +4578,7 @@ fn indexed_metadata_v1(
         canonical_bytes,
         bundle_id: record.sidecar.manifest.bundle_id,
         leg_ordinal: record.sidecar.payload.statement.leg_ordinal,
-        sponsor: record.sidecar.manifest.sponsor.clone(),
+        sponsor: record.sidecar.manifest.sponsor().clone(),
         expiry_height: record.sidecar.manifest.expiry_height,
         retention_until_height: record
             .sidecar
@@ -6453,7 +6453,7 @@ pub(crate) mod tests {
         let commit_certified_record =
             fs::read(&record_path).expect("read Commit-certified journal");
         let sponsor_recovery = store
-            .sponsor_phase_certificates(digest, &fixture.sidecar.manifest.sponsor, 15)
+            .sponsor_phase_certificates(digest, fixture.sidecar.manifest.sponsor(), 15)
             .expect("exact sponsor recovers both durable QCs");
         assert_eq!(
             sponsor_recovery.prepare_certificate,
@@ -6479,7 +6479,7 @@ pub(crate) mod tests {
         assert_eq!(
             store.sponsor_phase_certificates(
                 digest,
-                &fixture.sidecar.manifest.sponsor,
+                fixture.sidecar.manifest.sponsor(),
                 fixture
                     .sidecar
                     .payload
@@ -6996,7 +6996,7 @@ pub(crate) mod tests {
     fn sponsor_recovery_refuses_another_account_from_the_index_before_reading_the_record() {
         let fixture = sidecar_fixture();
         let digest = fixture.sidecar.payload_digest();
-        let sponsor = fixture.sidecar.manifest.sponsor.clone();
+        let sponsor = fixture.sidecar.manifest.sponsor().clone();
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("sponsor-index-sidecars");
         let store = PrivateSettlementFileSidecarStoreV1::open(
@@ -7100,7 +7100,7 @@ pub(crate) mod tests {
         let fixture = sidecar_fixture();
         let material = provisional_material_fixture(&fixture);
         let digest = material.availability_body.payload_digest;
-        let sponsor = material.manifest.sponsor.clone();
+        let sponsor = material.manifest.sponsor().clone();
         let retention = material.availability_body.retention_until_height;
         let receipt = global_receipt_fixture(&fixture);
         let temp = tempfile::tempdir().expect("temporary parent");
@@ -7230,7 +7230,7 @@ pub(crate) mod tests {
         let fixture = sidecar_fixture();
         let material = provisional_material_fixture(&fixture);
         let digest = material.availability_body.payload_digest;
-        let sponsor = material.manifest.sponsor.clone();
+        let sponsor = material.manifest.sponsor().clone();
         let expiry = material.manifest.expiry_height;
         let receipt = global_receipt_fixture(&fixture);
         let alternate = recertified_sidecar(&fixture, 0b1110);
@@ -7241,7 +7241,7 @@ pub(crate) mod tests {
         assert_ne!(alternate.manifest, receipt.manifest);
         let other_leg =
             provisional_material_fixture(&sidecar_fixture_with_threshold_and_ordinal(1, 1));
-        assert_eq!(other_leg.manifest.sponsor, sponsor);
+        assert_eq!(other_leg.manifest.sponsor(), &sponsor);
         let config = PrivateSettlementSidecarStoreConfigV1::default()
             .with_sponsor_quota(1, 1 << 30)
             .expect("one-record sponsor quota");
@@ -7332,7 +7332,7 @@ pub(crate) mod tests {
         let fixture = sidecar_fixture();
         let material = provisional_material_fixture(&fixture);
         let digest = material.availability_body.payload_digest;
-        let sponsor = material.manifest.sponsor.clone();
+        let sponsor = material.manifest.sponsor().clone();
         let expiry = material.manifest.expiry_height;
         let retention = material.availability_body.retention_until_height;
         // The network finalized the manifest certified by validators 0, 1

@@ -71,6 +71,7 @@ pub fn discovered(checkpoint: &SumeragiFinalityCheckpoint) -> NativeBootstrap {
             network_id: checkpoint.network_id(),
             network_prefix: 753,
             authority: iroha_data_model::account::AccountId::new(key(81).public_key().clone()),
+            authority_public_key: key(81).public_key().clone(),
             asset_definition_id: "6TEAJqbb8oEPmLncoNiMRbLEK6tw".parse().unwrap(),
             amount: 25_000_u64.into(),
         },

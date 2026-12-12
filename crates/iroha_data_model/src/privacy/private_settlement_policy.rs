@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    account::{AccountController, AccountId},
+    account::{AccountId, MultisigPolicy},
     nexus::{
         ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1, ATOMIC_PRIVATE_SETTLEMENT_MIN_LEGS_V1,
         PRIVATE_SETTLEMENT_MAX_AUDITORS_V1, PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1,
@@ -473,6 +473,12 @@ pub enum PrivateSettlementValidityErrorV1 {
     /// A selected padding class cannot hold its complete minimum-auditor capsule.
     #[error("private-settlement capsule limit cannot hold a selected class")]
     CapsuleFraming,
+    /// The sponsor's carried multisig policy does not bind the sponsor
+    /// (`specs/account_id_commitment.md` section 6.2): a protocol sponsor, a
+    /// policy whose presence does not match the sponsor's class, or a policy
+    /// that is not the sponsor's.
+    #[error("private-settlement sponsor policy does not bind the sponsor")]
+    SponsorWitness,
     /// The complete original sponsor needs more than the fixed signing bound.
     #[error("private-settlement sponsor has no quorum within the native signing bound")]
     SponsorQuorum,
@@ -762,16 +768,27 @@ pub fn validate_private_settlement_drain_v1(
     Ok(())
 }
 
-/// Check that the exact sponsor controller can be satisfied within the native signing bound.
+/// Check the sponsor's carried multisig policy, then that the sponsor can be satisfied within
+/// the native signing bound (`specs/account_id_commitment.md` section 6.2).
+///
+/// `sponsor_policy` must bind `sponsor` ([`AccountId::bind_signer_policy`]): the sponsor is no
+/// protocol account, the policy is present exactly when the sponsor is multisig, and
+/// `AccountId::new_multisig(policy) == sponsor`. Only the bound policy's weights are read.
 ///
 /// This proves only possible quorum geometry. Actual carrier admission still verifies every
 /// original signature, key algorithm permission, account authorization and fee intent.
 /// # Errors
-/// A multisig threshold requires more than the fixed maximum number of signatures.
+/// [`PrivateSettlementValidityErrorV1::SponsorWitness`] when the policy does not bind the
+/// sponsor; [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when a multisig threshold
+/// requires more than the fixed maximum number of signatures.
 pub fn validate_private_settlement_sponsor_v1(
     sponsor: &AccountId,
+    sponsor_policy: Option<&MultisigPolicy>,
 ) -> Result<(), PrivateSettlementValidityErrorV1> {
-    let AccountController::Multisig(policy) = sponsor.controller() else {
+    let Some(policy) = sponsor
+        .bind_signer_policy(sponsor_policy)
+        .map_err(|_| PrivateSettlementValidityErrorV1::SponsorWitness)?
+    else {
         return Ok(());
     };
     let mut greatest_weights = [0_u16; PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1];
@@ -1248,7 +1265,7 @@ mod tests {
 
     #[test]
     fn original_sponsor_quorum_retains_large_rosters_with_bounded_signers() {
-        use crate::account::{MultisigMember, MultisigPolicy};
+        use crate::account::MultisigMember;
         use iroha_crypto::{Algorithm, KeyPair};
         let members: Vec<_> = (0..=PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1)
             .map(|index| {
@@ -1259,19 +1276,73 @@ mod tests {
                 MultisigMember::new(key.public_key().clone(), 1).unwrap()
             })
             .collect();
-        let sponsor = |threshold| {
-            AccountId::new_multisig(MultisigPolicy::new(threshold, members.clone()).unwrap())
+        let check = |threshold| {
+            let policy = MultisigPolicy::new(threshold, members.clone()).unwrap();
+            validate_private_settlement_sponsor_v1(
+                &AccountId::new_multisig(policy.clone()),
+                Some(&policy),
+            )
         };
-        validate_private_settlement_sponsor_v1(&sponsor(
-            u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap(),
-        ))
-        .unwrap();
+        check(u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap()).unwrap();
         assert_eq!(
-            validate_private_settlement_sponsor_v1(&sponsor(
-                u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap() + 1
-            )),
+            check(u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap() + 1),
             Err(PrivateSettlementValidityErrorV1::SponsorQuorum)
         );
-        validate_private_settlement_sponsor_v1(&sponsor(2)).unwrap();
+        check(2).unwrap();
+    }
+
+    #[test]
+    fn sponsor_policy_binds_the_sponsor_before_its_geometry_is_read() {
+        use crate::account::MultisigMember;
+        use iroha_crypto::{Algorithm, KeyPair};
+        let members = |first_seed: u8, count: u8| -> Vec<MultisigMember> {
+            (first_seed..first_seed + count)
+                .map(|seed| {
+                    let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+                    MultisigMember::new(key.public_key().clone(), 1).unwrap()
+                })
+                .collect()
+        };
+        let sponsor_policy = MultisigPolicy::new(2, members(1, 3)).unwrap();
+        let sponsor = AccountId::new_multisig(sponsor_policy.clone());
+        validate_private_settlement_sponsor_v1(&sponsor, Some(&sponsor_policy)).unwrap();
+
+        // Forgery: the forger's own policy, with a quorum geometry that would pass, named for
+        // sponsor A is refused as a witness failure, not checked for geometry.
+        let forged = MultisigPolicy::new(1, members(0x40, 2)).unwrap();
+        assert_eq!(
+            validate_private_settlement_sponsor_v1(&sponsor, Some(&forged)),
+            Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+        );
+        // A policy beyond the signing bound that does not bind reports the binding first.
+        let unbound_over_quorum = MultisigPolicy::new(
+            u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap() + 1,
+            members(
+                0x60,
+                u8::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap() + 1,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_private_settlement_sponsor_v1(&sponsor, Some(&unbound_over_quorum)),
+            Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+        );
+        // Presence follows the sponsor's class, both ways.
+        assert_eq!(
+            validate_private_settlement_sponsor_v1(&sponsor, None),
+            Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+        );
+        let single = AccountId::new(
+            KeyPair::from_seed(vec![0x70; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        validate_private_settlement_sponsor_v1(&single, None).unwrap();
+        assert_eq!(
+            validate_private_settlement_sponsor_v1(&single, Some(&sponsor_policy)),
+            Err(PrivateSettlementValidityErrorV1::SponsorWitness)
+        );
+        // TODO(account-id cutover): a protocol sponsor (`AccountClass::Protocol`) is refused as
+        // `SponsorWitness`; protocol IDs are constructible only once IDs carry their class.
     }
 }

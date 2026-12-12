@@ -495,6 +495,7 @@ class MusubiInstructionsV1FixtureTest {
                         receipt.payload.expiresAtMs,
                     ),
                     receipt.approvals,
+                    receipt.signerPolicy,
                 ),
                 register.bigInteger("expected_policy_revision"),
             )
@@ -1395,7 +1396,7 @@ class MusubiInstructionsV1FixtureTest {
     private fun parseSeedIngressReceipt(
         value: MutableMap<String, Any?>,
     ): MusubiSeedIngressReceiptV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys("version", "binding", "issued_at_ms", "expires_at_ms")
         assertEquals(BigInteger.ONE, payload.bigInteger("version"))
@@ -1436,13 +1437,30 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
+        )
+    }
+
+    /** The fixture's `signer_policy`: `null` for a single-key account. */
+    private fun parseSignerPolicy(value: Any?): MusubiSignerPolicyV1? {
+        if (value == null) return null
+        val policy = value.objectValue()
+        policy.requireKeys("version", "threshold", "members")
+        assertEquals(BigInteger.ONE, policy.bigInteger("version"))
+        return MusubiSignerPolicyV1(
+            policy.bigInteger("threshold").intValueExact(),
+            policy.arrayValue("members").map { raw ->
+                val member = raw.objectValue()
+                member.requireKeys("public_key", "weight")
+                MusubiSignerPolicyMemberV1(member.string("public_key"), member.bigInteger("weight").intValueExact())
+            },
         )
     }
 
     private fun parseProviderAttestation(
         value: MutableMap<String, Any?>,
     ): MusubiProviderBundleVerificationAttestationV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys("version", "binding")
         assertEquals(BigInteger.ONE, payload.bigInteger("version"))
@@ -1507,6 +1525,7 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
         )
     }
 
@@ -1708,7 +1727,7 @@ class MusubiInstructionsV1FixtureTest {
     private fun parseNamespaceDelegation(
         value: MutableMap<String, Any?>,
     ): MusubiNamespaceDelegationV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys(
             "version",
@@ -1735,6 +1754,7 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
         )
     }
 

@@ -12560,16 +12560,16 @@ mod decode_tests {
             issued_at_ms: 1,
             expires_at_ms: 2,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+        let receipt = {
+            let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
                 public_key: broker_keypair.public_key().clone(),
                 signature: SignatureOf::try_from_hash(
                     broker_keypair.private_key(),
                     receipt_payload.signing_hash(),
                 )
                 .expect("sign ingress receipt"),
-            }],
-            payload: receipt_payload,
+            }];
+            MusubiSeedIngressReceiptV1::new(receipt_payload, approvals, None)
         };
         let archive = MusubiArchiveRecordV1 {
             archive_id,

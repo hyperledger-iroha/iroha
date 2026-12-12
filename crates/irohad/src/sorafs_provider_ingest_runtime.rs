@@ -107,7 +107,6 @@ use sorafs_node::{
     MusubiProviderAttestationSignerErrorV1, MusubiProviderAttestationSignerQualificationV1,
     MusubiProviderAttestationSignerV1, ProviderIngestCompletedMusubiAttestationDriverV1,
     ProviderIngestMusubiAttestationApprovalRequestV1,
-    musubi_provider_attestation_controller_policy_digest_v1,
     validate_musubi_provider_attestation_inventory_binding_v1,
 };
 use std::{
@@ -779,16 +778,12 @@ impl GovernedMusubiProviderAttestationSignerV1 {
             return Err(MusubiProviderAttestationSignerErrorV1::Rejected);
         }
         let qualification = self.signer.qualification()?;
-        let expected_controller_policy_digest =
-            musubi_provider_attestation_controller_policy_digest_v1(&qualification.authority)
-                .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
         if self.signer.runtime_handle() != handle_before
             || qualification.validate().is_err()
             || qualification.adapter_revision() != self.configured_binding.revision
             || qualification.adapter_policy_digest() != self.configured_binding.policy_digest
             || self.signer.authority() != &qualification.authority
             || self.signer.signer_policy() != qualification.signer_policy
-            || qualification.controller_policy_digest != expected_controller_policy_digest
         {
             return Err(MusubiProviderAttestationSignerErrorV1::Rejected);
         }
@@ -821,14 +816,12 @@ impl GovernedMusubiProviderAttestationSignerV1 {
         }
         let qualification = self.qualification()?;
         let eligibility = self.current_eligibility()?;
-        let expected_controller_policy_digest =
-            musubi_provider_attestation_controller_policy_digest_v1(&binding.completed_by)
-                .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
+        // The qualified authority is the completion evidence's signer, byte for byte; the account
+        // identity commits to the controller whose quorum the adapter represents.
         let qualification_matches_completion_authority =
             qualification.authority == binding.completed_by;
         if !qualification_matches_completion_authority
             || qualification.signer_policy != request.signer_policy
-            || qualification.controller_policy_digest != expected_controller_policy_digest
             || self.signer.authority() != &binding.completed_by
             || self.signer.signer_policy() != request.signer_policy
             || eligibility != request.signer_policy

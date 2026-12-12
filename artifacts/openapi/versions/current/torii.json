@@ -337,6 +337,10 @@
           "authority": {
             "$ref": "#/components/schemas/CanonicalAccountId"
           },
+          "authority_public_key": {
+            "$ref": "#/components/schemas/NativePublicKeyV1",
+            "description": "Key of authority. Not signed: clients retain the advertisement, pin authority, and require AccountId::new(authority_public_key) == authority before a prepared claim envelope verifies under this key."
+          },
           "network_id": {
             "$ref": "#/components/schemas/NetworkId"
           },
@@ -355,11 +359,12 @@
           "network_id",
           "network_prefix",
           "authority",
+          "authority_public_key",
           "asset_definition_id",
           "amount"
         ],
         "type": "object",
-        "x-iroha-max-bytes": 4096
+        "x-iroha-max-bytes": 24576
       },
       "AccountFaucetClaim": {
         "additionalProperties": false,
@@ -927,6 +932,10 @@
       "AccountOnboardingPlanReceipt": {
         "additionalProperties": false,
         "properties": {
+          "authority_public_key": {
+            "$ref": "#/components/schemas/NativePublicKeyV1",
+            "description": "Onboarding authority's key, outside the signed bytes. Verifiers pin body.authority, then require AccountId::new(authority_public_key) == body.authority, then verify signature under this key."
+          },
           "body": {
             "$ref": "#/components/schemas/AccountOnboardingPlanBody",
             "description": "Canonical request, authority, chain/anchor, resolved intent, live disposition, guarded quote, exact server instruction frames, optional owner-signed auto-renew follow-up, and expiry."
@@ -941,6 +950,7 @@
           }
         },
         "required": [
+          "authority_public_key",
           "body",
           "plan_hash",
           "signature"

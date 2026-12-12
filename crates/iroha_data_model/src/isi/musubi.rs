@@ -1027,17 +1027,13 @@ mod tests {
             version: MUSUBI_REGISTRY_VERSION_V1,
             binding,
         };
-        let attestation = MusubiProviderBundleVerificationAttestationV1 {
-            approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-                public_key: keypair.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    keypair.private_key(),
-                    payload.signing_hash(),
-                )
+        let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+            public_key: keypair.public_key().clone(),
+            signature: SignatureOf::try_from_hash(keypair.private_key(), payload.signing_hash())
                 .expect("provider approval"),
-            }],
-            payload,
-        };
+        }];
+        let attestation =
+            MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None);
         attestation.validate().expect("provider attestation");
         attestation
     }

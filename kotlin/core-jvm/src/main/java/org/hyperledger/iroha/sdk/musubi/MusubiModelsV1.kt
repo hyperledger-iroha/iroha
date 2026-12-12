@@ -6,7 +6,9 @@ import java.text.Normalizer
 import java.util.Collections
 import java.util.LinkedHashMap
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
 import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
+import org.hyperledger.iroha.sdk.address.compareMultisigMemberKeys
 import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
@@ -1071,6 +1073,11 @@ class MusubiNamespaceDelegationApprovalV1(
 class MusubiNamespaceDelegationV1(
     @JvmField val payload: MusubiNamespaceDelegationPayloadV1,
     approvals: List<MusubiNamespaceDelegationApprovalV1>,
+    /**
+     * The owner's policy: `null` for a single-key owner, present for a multisig one
+     * (`specs/account_id_commitment.md` section 6.2).
+     */
+    @JvmField val signerPolicy: MusubiSignerPolicyV1?,
 ) : MusubiWireValueV1() {
     @JvmField val approvals: List<MusubiNamespaceDelegationApprovalV1> = MusubiValidationV1.immutableList(approvals)
 
@@ -1089,6 +1096,7 @@ class MusubiNamespaceDelegationV1(
     override fun wireValue(): Any = linkedMapOf(
         "payload" to payload.wireValue(),
         "approvals" to approvals.map { it.wireValue() },
+        "signer_policy" to signerPolicy?.wireValue(),
     )
 }
 
@@ -1953,10 +1961,86 @@ class MusubiSeedIngressReceiptPayloadV1(
     )
 }
 
+/** One member of a [MusubiSignerPolicyV1]: a canonical public key and its approval weight. */
+class MusubiSignerPolicyMemberV1(
+    @JvmField val publicKey: String,
+    @JvmField val weight: Int,
+) : MusubiWireValueV1() {
+    internal val publicKeyPayload = MusubiValidationV1.canonicalPublicKeyPayload(
+        publicKey,
+        "signerPolicy.member.publicKey",
+    )
+    internal val memberPayload: MultisigMemberPayload
+
+    init {
+        require(weight in 1..0xFFFF) { "Musubi signer-policy member weight must be a non-zero u16" }
+        val key = requireNotNull(decodePublicKeyLiteral(publicKey)) {
+            "signerPolicy.member.publicKey must be a supported canonical public-key multihash"
+        }
+        memberPayload = MultisigMemberPayload(key.curveId, weight, key.keyBytes)
+    }
+
+    override fun wireValue(): Any = linkedMapOf("public_key" to publicKey, "weight" to weight)
+}
+
+/**
+ * The multisig policy of a record's approving account, carried after the record's approvals and
+ * outside its signed payload (`specs/account_id_commitment.md` section 6.2; Rust
+ * `iroha_data_model::account::controller::MultisigPolicy`). A record names it as `signer_policy`:
+ * `null` for a single-key account, present for a multisig one. The node binds it to the account
+ * before it reads any approval; construction checks the policy rules only: version one, a
+ * non-zero threshold within the total weight, and between 1 and 65,535 members in strictly
+ * ascending canonical key order (algorithm name, then key bytes).
+ */
+class MusubiSignerPolicyV1(
+    @JvmField val threshold: Int,
+    members: List<MusubiSignerPolicyMemberV1>,
+) : MusubiWireValueV1() {
+    /** Parses the exact optional policy field of a record. */
+    companion object {
+        /** Returns null for a single-key record, otherwise the validated policy. */
+        @JvmStatic
+        fun fromJsonValue(value: Any?, field: String): MusubiSignerPolicyV1? =
+            MusubiJsonV1.parseSignerPolicy(value, field)
+    }
+
+    /** Returns the canonical field values for a containing Norito JSON object. */
+    fun toJsonValue(): Any = wireValue()
+
+    /** Returns the bare Norito policy inside the record's optional field. */
+    fun bareBytes(): ByteArray = musubiSignerPolicyBareV1(this)
+
+    /** Closed policy version. */
+    @JvmField val version: Int = 1
+    @JvmField val members: List<MusubiSignerPolicyMemberV1> = MusubiValidationV1.immutableList(members)
+
+    init {
+        require(threshold in 1..0xFFFF) { "Musubi signer-policy threshold must be a non-zero u16" }
+        require(this.members.size in 1..0xFFFF) { "Musubi signer policy needs between 1 and 65535 members" }
+        require(this.members.zipWithNext().all { (left, right) ->
+            compareMultisigMemberKeys(left.memberPayload, right.memberPayload) < 0
+        }) { "Musubi signer-policy members must be in canonical key order and distinct" }
+        require(this.members.sumOf { it.weight.toLong() } >= threshold) {
+            "Musubi signer-policy threshold exceeds the total member weight"
+        }
+    }
+
+    override fun wireValue(): Any = linkedMapOf(
+        "version" to version,
+        "threshold" to threshold,
+        "members" to members.map { it.wireValue() },
+    )
+}
+
 /** Authenticated seed-ingress receipt retained by an archive registration. */
 class MusubiSeedIngressReceiptV1(
     @JvmField val payload: MusubiSeedIngressReceiptPayloadV1,
     approvals: List<MusubiSeedIngressReceiptApprovalV1>,
+    /**
+     * The ingress broker's policy: `null` for a single-key broker, present for a multisig one
+     * (`specs/account_id_commitment.md` section 6.2).
+     */
+    @JvmField val signerPolicy: MusubiSignerPolicyV1?,
 ) : MusubiWireValueV1() {
     @JvmField val approvals: List<MusubiSeedIngressReceiptApprovalV1> = MusubiValidationV1.immutableList(approvals)
 
@@ -1975,6 +2059,7 @@ class MusubiSeedIngressReceiptV1(
     override fun wireValue(): Any = linkedMapOf(
         "payload" to payload.wireValue(),
         "approvals" to approvals.map { it.wireValue() },
+        "signer_policy" to signerPolicy?.wireValue(),
     )
 }
 
@@ -2170,6 +2255,11 @@ class MusubiProviderBundleVerificationApprovalV1(
 class MusubiProviderBundleVerificationAttestationV1(
     @JvmField val payload: MusubiProviderBundleVerificationPayloadV1,
     approvals: List<MusubiProviderBundleVerificationApprovalV1>,
+    /**
+     * The completion signer's policy: `null` for a single-key signer, present for a multisig one
+     * (`specs/account_id_commitment.md` section 6.2). The attestation digest covers it.
+     */
+    @JvmField val signerPolicy: MusubiSignerPolicyV1?,
 ) : MusubiWireValueV1() {
     @JvmField val approvals: List<MusubiProviderBundleVerificationApprovalV1> = MusubiValidationV1.immutableList(approvals)
 
@@ -2188,6 +2278,7 @@ class MusubiProviderBundleVerificationAttestationV1(
     override fun wireValue(): Any = linkedMapOf(
         "payload" to payload.wireValue(),
         "approvals" to approvals.map { it.wireValue() },
+        "signer_policy" to signerPolicy?.wireValue(),
     )
 }
 

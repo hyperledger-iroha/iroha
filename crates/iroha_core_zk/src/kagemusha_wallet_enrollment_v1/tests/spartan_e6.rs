@@ -677,7 +677,9 @@ fn installed_spartan_profile_admits_only_the_exact_real_e6_and_replays_its_accou
     .unwrap_or_else(|(_, error)| panic!("{error}"));
     let message = begin(&f, &mut owner);
     assert!(matches!(
-        owner.authorize(&sign(&f, &message)).unwrap(),
+        owner
+            .authorize(&f.account_public_key(), &sign(&f, &message))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     let requested = RequestV1::decode(&request(&f, &mut owner)).unwrap();
@@ -759,7 +761,13 @@ fn installed_spartan_profile_admits_only_the_exact_real_e6_and_replays_its_accou
             field: "enrolled producer manifest",
         });
         assert_eq!(
-            runtime.begin_account_result(&bytes, &account, &asset, &issuer),
+            runtime.begin_account_result(
+                &bytes,
+                &account,
+                &f.account_public_key(),
+                &asset,
+                &issuer
+            ),
             mismatch,
         );
         assert_eq!(
@@ -767,6 +775,7 @@ fn installed_spartan_profile_admits_only_the_exact_real_e6_and_replays_its_accou
                 &real.credential,
                 &spartan_signer_certificate_original_v1(&issuer),
                 &account,
+                &f.account_public_key(),
                 &asset,
             ),
             mismatch,
@@ -777,24 +786,42 @@ fn installed_spartan_profile_admits_only_the_exact_real_e6_and_replays_its_accou
     // Substitutions are refused and retain nothing.
     assert!(
         runtime
-            .begin_account_result(&evidence.encode().unwrap(), &account, &asset, &issuer)
+            .begin_account_result(
+                &evidence.encode().unwrap(),
+                &account,
+                &f.account_public_key(),
+                &asset,
+                &issuer
+            )
             .is_err()
     );
     assert!(
         runtime
-            .begin_account_result(&only_foreign.encode().unwrap(), &account, &asset, &issuer)
+            .begin_account_result(
+                &only_foreign.encode().unwrap(),
+                &account,
+                &f.account_public_key(),
+                &asset,
+                &issuer
+            )
             .is_err()
     );
     assert!(
         runtime
-            .begin_account_result(&bytes, &account, &asset, &foreign)
+            .begin_account_result(&bytes, &account, &f.account_public_key(), &asset, &foreign)
             .is_err()
     );
     // Another genuinely signed credential of the same wallet is not the retained one.
     let reissued = spartan_result(&f, &parameters, &requested, |c| c.issued_at_ms = 2001);
     assert!(
         runtime
-            .begin_account_result(&reissued.encode().unwrap(), &account, &asset, &issuer)
+            .begin_account_result(
+                &reissued.encode().unwrap(),
+                &account,
+                &f.account_public_key(),
+                &asset,
+                &issuer
+            )
             .is_err()
     );
     let other_account = norito::encode_canonical(&AccountId::new(
@@ -805,14 +832,26 @@ fn installed_spartan_profile_admits_only_the_exact_real_e6_and_replays_its_accou
     .unwrap();
     assert!(
         runtime
-            .begin_account_result(&bytes, &other_account, &asset, &issuer)
+            .begin_account_result(
+                &bytes,
+                &other_account,
+                &f.account_public_key(),
+                &asset,
+                &issuer
+            )
             .is_err()
     );
     let mut other_asset = asset.clone();
     *other_asset.last_mut().unwrap() ^= 1;
     assert!(
         runtime
-            .begin_account_result(&bytes, &account, &other_asset, &issuer)
+            .begin_account_result(
+                &bytes,
+                &account,
+                &f.account_public_key(),
+                &other_asset,
+                &issuer
+            )
             .is_err()
     );
     // Pre-admission regression: the same credential and evidence with a larger certificate
@@ -824,18 +863,47 @@ fn installed_spartan_profile_admits_only_the_exact_real_e6_and_replays_its_accou
         ..real.clone()
     };
     assert!(matches!(
-        runtime.begin_account_result(&superset.encode().unwrap(), &account, &asset, &issuer),
+        runtime.begin_account_result(
+            &superset.encode().unwrap(),
+            &account,
+            &f.account_public_key(),
+            &asset,
+            &issuer
+        ),
         Err(KagemushaWalletProviderErrorV1::Invalid { .. })
     ));
+    // A forged account key (valid Ed25519, another account's) is refused by the section 6.5
+    // binding before anything is retained, so the exact original below still begins fresh.
+    let forged = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    let forged_key: [u8; 32] = forged.public_key().to_bytes().1.try_into().unwrap();
+    assert!(matches!(
+        runtime.begin_account_result(&bytes, &account, &forged_key, &asset, &issuer),
+        Err(KagemushaWalletProviderErrorV1::Invalid { .. })
+    ));
+    // The split form (credential, certificate, account, asset) of the same originals, before
+    // any admission: the credential authenticates and the account decodes as for the E6
+    // form, then the key binding refuses the forged key and nothing is retained.
+    assert_eq!(
+        runtime.begin_account(
+            &real.credential,
+            &spartan_signer_certificate_original_v1(&issuer),
+            &account,
+            &forged_key,
+            &asset,
+        ),
+        Err(KagemushaWalletProviderErrorV1::Invalid {
+            field: "future original account admission"
+        })
+    );
     // The exact E6 yields a fresh challenge, and exact replay returns the retained one.
     let fresh = runtime
-        .begin_account_result(&bytes, &account, &asset, &issuer)
+        .begin_account_result(&bytes, &account, &f.account_public_key(), &asset, &issuer)
         .unwrap();
     assert_ne!(fresh, [0; 32]);
     for _ in 0..2 {
         assert_eq!(
             runtime
-                .begin_account_result(&bytes, &account, &asset, &issuer)
+                .begin_account_result(&bytes, &account, &f.account_public_key(), &asset, &issuer)
                 .unwrap(),
             fresh
         );
@@ -844,12 +912,24 @@ fn installed_spartan_profile_admits_only_the_exact_real_e6_and_replays_its_accou
     // not a replay of this admission; each refusal keeps the retained challenge.
     assert!(
         runtime
-            .begin_account_result(&superset.encode().unwrap(), &account, &asset, &issuer)
+            .begin_account_result(
+                &superset.encode().unwrap(),
+                &account,
+                &f.account_public_key(),
+                &asset,
+                &issuer
+            )
             .is_err()
     );
     assert!(
         runtime
-            .begin_account_result(&bytes, &other_account, &asset, &issuer)
+            .begin_account_result(
+                &bytes,
+                &other_account,
+                &f.account_public_key(),
+                &asset,
+                &issuer
+            )
             .is_err()
     );
     assert!(
@@ -858,18 +938,71 @@ fn installed_spartan_profile_admits_only_the_exact_real_e6_and_replays_its_accou
                 &real.credential,
                 &spartan_signer_certificate_original_v1(&issuer),
                 &account,
+                &f.account_public_key(),
                 &asset,
             )
             .is_err()
     );
     assert_eq!(
         runtime
-            .begin_account_result(&bytes, &account, &asset, &issuer)
+            .begin_account_result(&bytes, &account, &f.account_public_key(), &asset, &issuer)
+            .unwrap(),
+        fresh
+    );
+    // A retried begin with the forged key, and authorization under it (even with its own
+    // valid signature), are refused before any signature is read; the challenge is kept.
+    assert!(
+        runtime
+            .begin_account_result(&bytes, &account, &forged_key, &asset, &issuer)
+            .is_err()
+    );
+    // The split form (credential, certificate, account, asset) runs the same key checks: the
+    // key binding itself refuses a forged key, while the account's own key passes it and is
+    // refused only because the split form is not this retained E6 admission.
+    assert_eq!(
+        runtime.begin_account(
+            &real.credential,
+            &spartan_signer_certificate_original_v1(&issuer),
+            &account,
+            &forged_key,
+            &asset,
+        ),
+        Err(KagemushaWalletProviderErrorV1::Invalid {
+            field: "future original account admission"
+        })
+    );
+    assert_eq!(
+        runtime.begin_account(
+            &real.credential,
+            &spartan_signer_certificate_original_v1(&issuer),
+            &account,
+            &f.account_public_key(),
+            &asset,
+        ),
+        Err(KagemushaWalletProviderErrorV1::Invalid {
+            field: "retained future account originals changed"
+        })
+    );
+    let forged_signature = iroha_crypto::Signature::try_new(forged.private_key(), &fresh).unwrap();
+    assert!(
+        runtime
+            .authorize_account(&forged_key, forged_signature.payload())
+            .is_err()
+    );
+    assert_eq!(
+        runtime
+            .begin_account_result(&bytes, &account, &f.account_public_key(), &asset, &issuer)
             .unwrap(),
         fresh
     );
     // The same existing account then authorizes the same retained challenge.
-    assert!(runtime.authorize_account(&[0; 64]).is_err());
-    runtime.authorize_account(&sign(&f, &fresh)).unwrap();
+    assert!(
+        runtime
+            .authorize_account(&f.account_public_key(), &[0; 64])
+            .is_err()
+    );
+    runtime
+        .authorize_account(&f.account_public_key(), &sign(&f, &fresh))
+        .unwrap();
     d.platform.with(|state| assert_eq!(state.generate_calls, 1));
 }

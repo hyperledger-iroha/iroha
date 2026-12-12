@@ -1062,8 +1062,8 @@ fn token_projection_uses_exact_policies_credentials_and_fee_intent_without_claim
             gateway.fee_payment,
             fixture.selection.policies.network.runtime_fee_payment
         );
-        assert!(policies.gateway.operators.contains(&gateway.operator));
-        assert!(policies.gateway.observers.contains(&gateway.observer));
+        assert!(policies.gateway.operators.contains_key(&gateway.operator));
+        assert!(policies.gateway.observers.contains_key(&gateway.observer));
         assert_eq!(
             gateway.reputation_recorder,
             fixture
@@ -1293,7 +1293,23 @@ fn ingest_projection_retains_original_signer_policy_paths_and_all_four_execution
             assert_eq!(journal.inventory.handle, sorafs_node::provider_attestation_native::NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1);
             assert_eq!(journal.inventory.policy_digest, expected.digest().unwrap());
             assert_eq!(journal.approval_signer.handle, sorafs_node::provider_attestation_native::NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1);
-            assert_eq!(journal.approval_signer.policy_digest, sorafs_node::provider_attestation_journal::musubi_provider_attestation_controller_policy_digest_v1(signer).unwrap());
+            assert_eq!(journal.approval_signer.policy_digest, sorafs_node::provider_attestation_native::native_provider_attestation_approval_policy_digest_v1(signer).unwrap());
+            // The pin names this approver alone (`specs/account_id_commitment.md` section 6.2): it
+            // is neither the provider owner's pin nor the pin of a 1-of-1 multisig account over the
+            // same key, so it is computed from the completion signer's account, not from its key.
+            let same_key_multisig = iroha_data_model::account::AccountId::new_multisig(
+                iroha_data_model::account::MultisigPolicy::new(
+                    1,
+                    vec![
+                        iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                            .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+            for other in [provider_owner, &same_key_multisig] {
+                assert_ne!(journal.approval_signer.policy_digest, sorafs_node::provider_attestation_native::native_provider_attestation_approval_policy_digest_v1(other).unwrap());
+            }
             assert_eq!(
                 (
                     journal.clock.revision,

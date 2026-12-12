@@ -1497,20 +1497,19 @@ mod tests {
         let authority_digest = authority.digest().expect("fixture authority digest");
 
         let sponsor = KeyPair::from_seed(vec![0x61; 32], Algorithm::Ed25519);
-        let mut manifest = AtomicPrivateSettlementV1 {
-            version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        let mut manifest = AtomicPrivateSettlementV1::new(
+            ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             network_id,
-            bundle_id: Hash::new(b"shared response verifier provisional bundle"),
-            authority_context_height: 10,
-            expiry_height: 100,
-            sponsor: AccountId::new(sponsor.public_key().clone()),
-            public_fee_intent: FeePaymentIntent::authority(Vec::new(), None),
-            fee_intent_digest: Hash::new(b"shared response verifier provisional fee"),
-            reimbursement_terms_commitment: Hash::new(
-                b"shared response verifier reimbursement terms",
-            ),
-            reimbursement_leg_ordinal: 0,
-            legs: vec![
+            Hash::new(b"shared response verifier provisional bundle"),
+            10,
+            100,
+            AccountId::new(sponsor.public_key().clone()),
+            None,
+            FeePaymentIntent::authority(Vec::new(), None),
+            Hash::new(b"shared response verifier provisional fee"),
+            Hash::new(b"shared response verifier reimbursement terms"),
+            0,
+            vec![
                 PrivateSettlementLegCommitmentV1 {
                     ordinal: 0,
                     route,
@@ -1536,7 +1535,7 @@ mod tests {
                     delta_digest: Hash::new(b"shared response verifier second delta"),
                 },
             ],
-        };
+        );
         manifest.fee_intent_digest = manifest
             .computed_fee_intent_digest()
             .expect("fixture fee intent digest");

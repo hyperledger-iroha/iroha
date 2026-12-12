@@ -88,11 +88,23 @@ verifier pack/inventory, the exclusive Advance provider and its sole original-ke
 source. The loader qualifies the complete 22-route graph before registering a
 runtime; no default trust root or environment-selected installation exists.
 
-C/JNI `open_begin` accepts only bounded credential, Enrollment CertificateSet,
-AccountId and asset-scope originals. Native reconciles the actual enrolled slot and
-returns a fresh 32-byte account challenge. `open_finish` consumes that challenge
-and the existing Ed25519 account signature; errors retain unadmitted custody for a
-fresh begin. `open_cancel` abandons the challenge. Repeating finish after lost
+C/JNI open begin (`connect_norito_kagemusha_wallet_open_begin_with_account_key_v1`,
+JNI `openBeginWithAccountKey`) accepts only bounded credential, Enrollment
+CertificateSet, AccountId and asset-scope originals and the account's 32-byte Ed25519
+key. Native checks the key against the account (single-key class, curve `0x01`, canonical
+key, `AccountId::new(key) == account`) before it retains or uses it, reconciles the actual
+enrolled slot and returns a fresh 32-byte account challenge. Open finish
+(`connect_norito_kagemusha_wallet_open_finish_with_account_key_v1`, JNI
+`openFinishWithAccountKey`) takes the key begin retained, then the existing Ed25519
+account signature over that challenge. A refused key or signature keeps the same pending
+challenge and unadmitted custody; a repeated begin returns that same challenge.
+The five account-key JNI methods (`openBeginWithAccountKey`, `openFinishWithAccountKey`,
+`enrollmentWithAccountKey`, and Spartan `beginAccountWithAccountKey` and
+`authorizeAccountWithAccountKey`) are exported only under their JNI long names, which
+encode the parameter list (for example
+`Java_..._KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B`): a Kotlin declaration
+with other parameters fails to link with `UnsatisfiedLinkError` on its first call.
+`open_cancel` abandons the challenge. Repeating finish after lost
 output returns the same still-live admitted handle; closing never resurrects it. Internal registration failure
 retains an initialized owner until promotion succeeds. No foreign digest, proof
 verdict or replacement payment key can open a wallet.
@@ -200,7 +212,8 @@ App Attestation root DER. Android selects no root original: its leaf-first `KeyM
 carries its own root, which the issuer matches by SPKI against the policy's root set. A
 policy naming an unimplemented or unqualified vendor adapter fails installation. Native
 then registers `NativeEnrollmentRuntime` through `retain_native_enrollment`. The typed
-C/JNI enrollment begin accepts a retry ID and account/asset originals, returning native-selected
+C/JNI enrollment begin accepts a retry ID, the account original, the account's 32-byte Ed25519
+key and the asset original, returning native-selected
 issuer dispatch DATA. The signed pre-key permit must pass native scope, signature and elapsed-time
 checks before the existing-account challenge can authorize hardware generation. Android E5
 evidence is the `KeyMint` chain only (2–8 DER certificates, at most 65,536 bytes in all): no

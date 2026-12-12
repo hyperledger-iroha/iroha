@@ -10,7 +10,7 @@ use iroha::client::Client;
 use iroha_crypto::{KeyPair, PublicKey, SignatureOf};
 use iroha_data_model::{
     NetworkId,
-    account::{AccountController, AccountId, MultisigPolicy, SignerKeyError, SignerPolicyError},
+    account::{AccountId, MultisigPolicy, SignerKeyError, SignerPolicyError},
     musubi::{
         ArchiveId, MUSUBI_MAX_ARCHIVE_LOCATIONS_V1, MUSUBI_MAX_BUNDLE_PAYLOAD_BYTES_V1,
         MUSUBI_MAX_CAR_BYTES_V1, MUSUBI_MAX_CHUNKS_V1, MUSUBI_MAX_FILES_V1,
@@ -250,27 +250,50 @@ pub struct MusubiPublicationRuntimeAuthorizationV1 {
     pub payload: MusubiPublicationRuntimeAuthorizationPayloadV1,
     /// Canonically ordered, distinct publisher-controller approvals.
     pub approvals: Vec<MusubiPublicationRuntimeAuthorizationApprovalV1>,
+    /// The publisher's multisig policy, carried after the approvals and
+    /// outside the signed payload (`specs/account_id_commitment.md` section
+    /// 6.2): absent for a single-key publisher, present for a multisig one.
+    /// Private: other crates read it only through [`Self::signer_policy`],
+    /// which binds it to `payload.publisher`.
+    signer_policy: Option<MultisigPolicy>,
 }
 impl MusubiPublicationRuntimeAuthorizationV1 {
-    /// The publisher's multisig policy, bound to the publisher: `None` for a
-    /// single-key publisher, the policy for a multisig one
-    /// (`specs/account_id_commitment.md` section 6.2).
+    /// Assemble an authorization from its payload, approvals and the
+    /// publisher's policy (`None` for a single-key publisher). Nothing is
+    /// checked here: [`Self::verify`] checks the approvals, binds the policy
+    /// and verifies the signatures, as for a decoded authorization.
+    #[must_use]
+    pub fn new(
+        payload: MusubiPublicationRuntimeAuthorizationPayloadV1,
+        approvals: Vec<MusubiPublicationRuntimeAuthorizationApprovalV1>,
+        signer_policy: Option<MultisigPolicy>,
+    ) -> Self {
+        Self {
+            payload,
+            approvals,
+            signer_policy,
+        }
+    }
+    /// The carried publisher policy, once it binds `payload.publisher` with
+    /// [`AccountId::bind_signer_policy`] (`specs/account_id_commitment.md`
+    /// section 6.2): `None` for a single-key publisher, whose one approval key
+    /// a verifier then binds with [`AccountId::bind_signer_key`], and the
+    /// policy with `AccountId::new_multisig(policy) == payload.publisher` for a
+    /// multisig publisher.
     ///
-    /// TODO(account-id cutover): return the carried `signer_policy` field
-    /// checked with `AccountId::bind_signer_policy`, so a protocol publisher,
-    /// a policy present for a single-key publisher or absent for a multisig
-    /// one, and a policy that does not bind the publisher are refused. Until
-    /// then the policy is the one embedded in the publisher's ID and this never
-    /// fails.
+    /// After the approval-set checks [`Self::verify_with_clock_skew`] maps the
+    /// error to `MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH` before it
+    /// verifies any signature.
     ///
     /// # Errors
     ///
-    /// None until the cutover; then the [`SignerPolicyError`] of the binding.
+    /// [`SignerPolicyError`] for a protocol publisher, for a policy whose
+    /// presence does not match the publisher's class, and for a policy that is
+    /// not the publisher's.
     pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
-        Ok(match self.payload.publisher.controller() {
-            AccountController::Single(_) => None,
-            AccountController::Multisig(policy) => Some(policy),
-        })
+        self.payload
+            .publisher
+            .bind_signer_policy(self.signer_policy.as_ref())
     }
     /// Verify the exact operation, request digest, validity window, and account controller.
     ///
@@ -291,6 +314,13 @@ impl MusubiPublicationRuntimeAuthorizationV1 {
     ///
     /// Expiry remains strict: skew can accommodate a publisher clock that is slightly
     /// ahead of the service, but never extends an authorization beyond `expires_at_ms`.
+    ///
+    /// After the payload, clock, request and approval-set checks, the order is that of
+    /// `specs/account_id_commitment.md` section 6.2: the carried policy binds the publisher
+    /// (`MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH`), the bound policy fits one bounded
+    /// approval set, then a single-key publisher's one approval key binds it or every approval
+    /// key of a multisig publisher is a policy member, then the signatures, then the threshold.
+    /// No signature is verified before the binding and membership hold.
     ///
     /// # Errors
     ///
@@ -376,13 +406,25 @@ impl MusubiPublicationRuntimeAuthorizationV1 {
                     })
             }
             Some(policy) => {
-                let mut approved_weight = 0_u32;
-                for approval in &self.approvals {
-                    let Some(member) = policy
+                let member_of = |approval: &MusubiPublicationRuntimeAuthorizationApprovalV1| {
+                    policy
                         .members()
                         .iter()
                         .find(|member| member.public_key() == &approval.public_key)
-                    else {
+                };
+                // Every approval key is a member before any signature is verified.
+                if !self
+                    .approvals
+                    .iter()
+                    .all(|approval| member_of(approval).is_some())
+                {
+                    return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
+                        "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH",
+                    ));
+                }
+                let mut approved_weight = 0_u32;
+                for approval in &self.approvals {
+                    let Some(member) = member_of(approval) else {
                         return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                             "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH",
                         ));
@@ -1536,6 +1578,11 @@ pub struct MusubiPublicationPrivateHttpResponseV1 {
     pub body: Vec<u8>,
 }
 /// Public, non-secret identity constraints for one private publication service.
+///
+/// The configuration names the ingress broker by its ID alone. The broker's approval policy
+/// comes from the receipt signing provider: the service binds it to the broker and checks that
+/// it fits one bounded approval set when it is constructed
+/// ([`MusubiPublicationPrivateServiceV1::new`], `specs/account_id_commitment.md` section 6.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MusubiPublicationServiceConfigurationV1 {
     /// Exact deployment identity accepted by every request.
@@ -1556,7 +1603,7 @@ impl MusubiPublicationServiceConfigurationV1 {
             || self.max_future_clock_skew_ms > MUSUBI_PUBLICATION_SERVICE_MAX_CLOCK_SKEW_MS_V1
             || self.receipt_lifetime_ms == 0
             || self.receipt_lifetime_ms > MUSUBI_MAX_SEED_INGRESS_RECEIPT_LIFETIME_MS_V1
-            || !controller_fits_publication_approval_bound(&self.ingress_broker)
+            || validate_musubi_account_id_v1(&self.ingress_broker).is_err()
         {
             return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
         }
@@ -1598,7 +1645,7 @@ impl MusubiPublicationServiceJournalBindingV1 {
     fn validate(&self) -> Result<(), MusubiPublicationServiceJournalErrorV1> {
         if self.network_id.as_bytes()[31] & 1 != 1
             || self.seed_provider.as_bytes().iter().all(|byte| *byte == 0)
-            || !controller_fits_publication_approval_bound(&self.ingress_broker)
+            || validate_musubi_account_id_v1(&self.ingress_broker).is_err()
             || norito::encode_canonical(self)
                 .ok()
                 .is_none_or(|encoded| encoded.len() > MAX_SEED_INGRESS_METADATA_BYTES)
@@ -1607,21 +1654,6 @@ impl MusubiPublicationServiceJournalBindingV1 {
         }
         Ok(())
     }
-}
-/// Whether `account`'s embedded policy fits one bounded publication approval
-/// set (see [`policy_fits_publication_approval_bound`]).
-///
-/// TODO(account-id cutover): an ID no longer embeds its policy. The publisher
-/// check in `validate_configuration` reads the policy its authorization
-/// signing provider attaches, and the ingress broker's service configuration
-/// and journal binding carry the broker's policy, bound with
-/// `AccountId::bind_signer_policy`; this function is then deleted.
-fn controller_fits_publication_approval_bound(account: &AccountId) -> bool {
-    let policy = match account.controller() {
-        AccountController::Single(_) => None,
-        AccountController::Multisig(policy) => Some(policy),
-    };
-    policy_fits_publication_approval_bound(account, policy)
 }
 /// Whether `account` has a bounded canonical encoding and `policy`, the
 /// account's bound multisig policy (`None` for a single-key account), is
@@ -1637,9 +1669,9 @@ fn policy_fits_publication_approval_bound(
     let Some(policy) = policy else {
         return true;
     };
-    // `AccountId`'s generic Norito decode reconstructs its controller directly. Re-run the
-    // policy constructor here so a canonical but structurally invalid wire policy cannot turn a
-    // zero/duplicate/unsupported controller into publication authority.
+    // Re-run the policy constructor on the bound policy so a canonical but structurally invalid
+    // wire policy cannot turn a zero/duplicate/unsupported controller into publication authority,
+    // whatever the decoder that produced it checked.
     if MultisigPolicy::from_serialized(
         policy.version(),
         policy.threshold(),
@@ -2328,6 +2360,13 @@ impl MusubiPublicationServiceJournalV1 for InMemoryMusubiPublicationServiceJourn
 pub trait MusubiSeedIngressReceiptSigningProviderV1: Send {
     /// Exact broker account controlled by this signing provider.
     fn broker(&self) -> &AccountId;
+    /// The broker's multisig policy, which the service attaches to every receipt as its
+    /// `signer_policy` (`specs/account_id_commitment.md` section 6.2): `None` for a single-key
+    /// broker, whose one approval key the receipt verifier binds, and for a multisig broker the
+    /// policy with `AccountId::new_multisig(policy) == broker`. The service binds it to
+    /// [`Self::broker`] when it is constructed and refuses a provider whose policy does not bind
+    /// with `IdentityMismatch`.
+    fn signer_policy(&self) -> Option<&MultisigPolicy>;
     /// Sign the exact service-constructed payload with the broker controller.
     ///
     /// # Errors
@@ -2412,6 +2451,11 @@ impl MusubiSeedIngressReceiptSigningProviderV1 for SoftwareMusubiSeedIngressRece
     fn broker(&self) -> &AccountId {
         &self.broker
     }
+    /// Always `None`: [`Self::new`] admits only a single-key broker whose key it binds with
+    /// [`AccountId::bind_signer_key`].
+    fn signer_policy(&self) -> Option<&MultisigPolicy> {
+        None
+    }
     fn sign_approvals(
         &mut self,
         payload: &MusubiSeedIngressReceiptPayloadV1,
@@ -2440,6 +2484,9 @@ pub struct MusubiPublicationPrivateServiceV1 {
     clock: Box<dyn MusubiPublicationServiceClockV1>,
     last_clock_ms: Option<u64>,
     receipt_signer: Box<dyn MusubiSeedIngressReceiptSigningProviderV1>,
+    /// The receipt signer's policy as bound to the ingress broker at construction: what every
+    /// receipt carries as its `signer_policy` (`specs/account_id_commitment.md` section 6.2).
+    broker_policy: Option<MultisigPolicy>,
     journal: Box<dyn MusubiPublicationServiceJournalV1>,
     seed_ingress: Box<dyn MusubiSeedIngressBackendV1>,
     storage: Box<dyn MusubiStorageCoordinationBackendV1>,
@@ -2459,9 +2506,10 @@ impl MusubiPublicationPrivateServiceV1 {
     /// # Errors
     ///
     /// Returns an identity error when public configuration is invalid, differs from the injected
-    /// signing provider's broker, differs from the seed backend's admitted provider, or differs
-    /// from the journal's immutable deployment binding. Production clock and journal adapters
-    /// must reject rollback across service restarts.
+    /// signing provider's broker, when the provider's policy does not bind that broker or cannot
+    /// reach its threshold within one bounded approval set, differs from the seed backend's
+    /// admitted provider, or differs from the journal's immutable deployment binding. Production
+    /// clock and journal adapters must reject rollback across service restarts.
     pub fn new(
         config: MusubiPublicationServiceConfigurationV1,
         clock: Box<dyn MusubiPublicationServiceClockV1>,
@@ -2482,11 +2530,23 @@ impl MusubiPublicationPrivateServiceV1 {
         {
             return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
         }
+        // The policy every receipt carries binds the broker, as the receipt verifier will
+        // require (`specs/account_id_commitment.md` section 6.2): refused here, before any
+        // receipt is signed, rather than at every receipt.
+        let broker_policy = config
+            .ingress_broker
+            .bind_signer_policy(receipt_signer.signer_policy())
+            .map_err(|_| MusubiPublicationServiceErrorCodeV1::IdentityMismatch)?
+            .cloned();
+        if !policy_fits_publication_approval_bound(&config.ingress_broker, broker_policy.as_ref()) {
+            return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
+        }
         Ok(Self {
             config,
             clock,
             last_clock_ms: None,
             receipt_signer,
+            broker_policy,
             journal,
             seed_ingress,
             storage,
@@ -2730,7 +2790,10 @@ impl MusubiPublicationPrivateServiceV1 {
                     error,
                 )
             })?;
-        let receipt = MusubiSeedIngressReceiptV1 { payload, approvals };
+        // The receipt carries the broker policy bound at construction (`None` for a single-key
+        // broker), outside the signed payload (`specs/account_id_commitment.md` section 6.2).
+        let receipt =
+            MusubiSeedIngressReceiptV1::new(payload, approvals, self.broker_policy.clone());
         let verification_time_ms = self.sample_time()?;
         if verification_time_ms >= receipt.payload.expires_at_ms {
             return Err(MusubiPublicationServiceErrorV1::retryable(
@@ -3698,6 +3761,14 @@ pub enum MusubiPublicationRuntimeAuthorizationSigningErrorV1 {
 pub trait MusubiPublicationRuntimeAuthorizationSigningProviderV1: Send + Sync {
     /// Exact publisher account controlled by this provider.
     fn publisher(&self) -> &AccountId;
+    /// The publisher's multisig policy, which the client attaches to every
+    /// authorization as its `signer_policy` (`specs/account_id_commitment.md`
+    /// section 6.2): `None` for a single-key publisher, and for a multisig
+    /// publisher the policy with `AccountId::new_multisig(policy) ==
+    /// publisher`. The client binds it to [`Self::publisher`] when it is
+    /// constructed and refuses a provider whose policy does not bind with
+    /// `MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH`.
+    fn signer_policy(&self) -> Option<&MultisigPolicy>;
     /// Sign one exact client-constructed authorization payload.
     ///
     /// # Errors
@@ -3760,6 +3831,11 @@ impl MusubiPublicationRuntimeAuthorizationSigningProviderV1
 {
     fn publisher(&self) -> &AccountId {
         &self.publisher
+    }
+    /// Always `None`: [`Self::new`] admits only a single-key publisher whose
+    /// key it binds with [`AccountId::bind_signer_key`].
+    fn signer_policy(&self) -> Option<&MultisigPolicy> {
+        None
     }
     fn sign_approvals(
         &self,
@@ -4007,7 +4083,16 @@ impl AuthenticatedMusubiPublicationRuntimeClientV1 {
                 "MUSUBI_RUNTIME_SIGNER_MISMATCH",
             ));
         }
-        if !controller_fits_publication_approval_bound(publisher) {
+        // The policy the provider attaches to every authorization binds the publisher, as the
+        // verifier will require (`specs/account_id_commitment.md` section 6.2).
+        let signer_policy = publisher
+            .bind_signer_policy(authorization_signer.signer_policy())
+            .map_err(|_| {
+                MusubiPublicationRuntimeTransportErrorV1::permanent(
+                    "MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH",
+                )
+            })?;
+        if !policy_fits_publication_approval_bound(publisher, signer_policy) {
             return Err(MusubiPublicationRuntimeTransportErrorV1::permanent(
                 "MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED",
             ));
@@ -4335,7 +4420,11 @@ impl AuthenticatedMusubiPublicationRuntimeClientV1 {
                     )
                 }
             })?;
-        let authorization = MusubiPublicationRuntimeAuthorizationV1 { payload, approvals };
+        let authorization = MusubiPublicationRuntimeAuthorizationV1::new(
+            payload,
+            approvals,
+            self.authorization_signer.signer_policy().cloned(),
+        );
         authorization.verify(operation, operation_id, digest, current_time_ms)?;
         Ok(authorization)
     }

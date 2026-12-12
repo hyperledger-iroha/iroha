@@ -53,7 +53,7 @@ use iroha_wallet::operations::{
     InitialGatewaySetupSelection, InitialReputationPolicyRequest, InitialReputationPolicySelection,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -205,8 +205,10 @@ pub(in crate::managed) fn native_configured_gateway(
             max_tracked_tokens: 128,
             lease_ttl_ms: 30_000,
         },
-        operators: BTreeSet::from([operator.clone()]),
-        observers: BTreeSet::from([observer.clone()]),
+        // TODO(account-id cutover): an account no longer yields its controller; take each
+        // role's controller from its generated credential, as the generated service policy does.
+        operators: BTreeMap::from([(operator.clone(), operator.controller().clone())]),
+        observers: BTreeMap::from([(observer.clone(), observer.controller().clone())]),
         valid_from_unix_ms: start,
         valid_until_unix_ms: start + 1_200_000,
         max_observation_age_ms: 30_000,

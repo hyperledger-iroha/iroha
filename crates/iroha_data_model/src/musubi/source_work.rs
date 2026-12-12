@@ -211,6 +211,20 @@ impl SourceGeometry {
             }
         }
     }
+    /// A carried approval policy (`specs/account_id_commitment.md` section
+    /// 6.2): nothing when absent, and when present one node with one key per
+    /// member, as a multisig controller is counted.
+    fn signer_policy(&mut self, value: Option<&MultisigPolicy>) -> Result<(), SourceGeometryError> {
+        let Some(policy) = value else {
+            return Ok(());
+        };
+        self.node()?;
+        self.items(policy.members().len())?;
+        for member in policy.members() {
+            self.key(member.public_key())?;
+        }
+        Ok(())
+    }
     fn package_id(&mut self, value: &MusubiPackageIdV1) -> Result<(), SourceGeometryError> {
         let MusubiPackageIdV1 {
             home_dataspace: _,

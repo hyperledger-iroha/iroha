@@ -78,6 +78,7 @@ impl AliasAttester {
             self.account_id.clone(),
             signature,
             ALIAS_ATTESTATION_SIGNATURE_DOMAIN.to_vec(),
+            self.key_pair.public_key().clone(),
         ))
     }
 }
@@ -97,13 +98,12 @@ pub fn verify_alias_attestation(
     if attestation.context != ALIAS_ATTESTATION_SIGNATURE_DOMAIN {
         return Err(AliasError::InvalidAttestation("unsupported context"));
     }
-    // The attester key is read through its section 6.2 accessor.
+    // The carried attester key is read through its section 6.2 accessor, which binds it to the
+    // attester before the signature is verified under it.
     let public_key = attestation.attester_key().map_err(|error| match error {
         iroha_data_model::account::SignerKeyError::NotSingleKey(_) => {
             AliasError::InvalidAttestation("attester must use a single signatory")
         }
-        // TODO(account-id cutover): a carried `attester_key` can mismatch from then on; until
-        // then the key is the attester's embedded key, so this does not occur.
         iroha_data_model::account::SignerKeyError::MalformedKey
         | iroha_data_model::account::SignerKeyError::KeyMismatch => {
             AliasError::InvalidAttestation("attester key does not match the attester")
@@ -1085,6 +1085,45 @@ mod tests {
         assert!(matches!(
             err,
             AliasError::InvalidAttestation("attester must use a single signatory")
+        ));
+    }
+    #[test]
+    fn verify_alias_attestation_refuses_a_carried_key_that_does_not_bind_the_attester() {
+        // `specs/account_id_commitment.md` section 6.2: the carried attester key binds the
+        // attester before the signature is verified under it. The forgery names the original
+        // attester and carries the forger's key, with the forger's valid signature over the same
+        // preimage, so only the binding can refuse it.
+        let storage = alias_storage();
+        let alias = Name::from_str("forgedattester").expect("valid");
+        let record = AliasRecord::new(
+            alias,
+            owner(),
+            AliasTarget::Custom(vec![7, 8, 9]),
+            AliasIndex(5),
+        );
+        let AliasEvent::Recorded(event) = storage.put(record).expect("put signs") else {
+            panic!("unexpected event");
+        };
+        let forger = KeyPair::try_from_seed(vec![0xF0; 32], Algorithm::Ed25519)
+            .expect("derive checked forger key");
+        let preimage =
+            alias_attestation_signature_preimage(&event.record, &event.attestation.attester);
+        let forged = AliasAttestation::new(
+            event.attestation.alias.clone(),
+            event.attestation.attester.clone(),
+            Signature::try_new(forger.private_key(), &preimage).expect("forger signs"),
+            event.attestation.context.clone(),
+            forger.public_key().clone(),
+        );
+        assert_eq!(
+            forged.attester_key(),
+            Err(iroha_data_model::account::SignerKeyError::KeyMismatch)
+        );
+        let err = verify_alias_attestation(&event.record, &forged)
+            .expect_err("a key that does not bind the attester is refused");
+        assert!(matches!(
+            err,
+            AliasError::InvalidAttestation("attester key does not match the attester")
         ));
     }
 }

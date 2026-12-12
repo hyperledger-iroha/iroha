@@ -61,7 +61,11 @@ impl SourceGeometry {
         self.account(registered_by)
     }
     fn receipt(&mut self, value: &MusubiSeedIngressReceiptV1) -> Result<(), SourceGeometryError> {
-        let MusubiSeedIngressReceiptV1 { payload, approvals } = value;
+        let MusubiSeedIngressReceiptV1 {
+            payload,
+            approvals,
+            signer_policy,
+        } = value;
         let MusubiSeedIngressReceiptPayloadV1 {
             version: _,
             binding,
@@ -91,7 +95,7 @@ impl SourceGeometry {
             self.key(public_key)?;
             self.bytes(signature.payload())?;
         }
-        Ok(())
+        self.signer_policy(signer_policy.as_ref())
     }
     pub(super) fn attestation_record(
         &mut self,
@@ -104,7 +108,11 @@ impl SourceGeometry {
             registered_by,
             registered_at_height: _,
         } = value;
-        let MusubiProviderBundleVerificationAttestationV1 { payload, approvals } = attestation;
+        let MusubiProviderBundleVerificationAttestationV1 {
+            payload,
+            approvals,
+            signer_policy,
+        } = attestation;
         let MusubiProviderBundleVerificationPayloadV1 {
             version: _,
             binding,
@@ -138,7 +146,7 @@ impl SourceGeometry {
             self.key(public_key)?;
             self.bytes(signature.payload())?;
         }
-        Ok(())
+        self.signer_policy(signer_policy.as_ref())
     }
     fn completion_authority(
         &mut self,

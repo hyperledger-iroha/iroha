@@ -1235,6 +1235,23 @@ private fun encodeSeedIngressReceipt(
             encodeSeedIngressApproval(element, approval)
         }
     }
+    encodeField(encoder) { field -> encodeOption(field, receipt.signerPolicy, ::encodeSignerPolicy) }
+}
+
+/** The bare bytes every record writes for a present `signer_policy` (Rust `MultisigPolicy`). */
+internal fun musubiSignerPolicyBareV1(policy: MusubiSignerPolicyV1): ByteArray =
+    encodeBare { encodeSignerPolicy(it, policy) }
+
+/** Rust `MultisigPolicy`: version, threshold, then each member's key and weight in canonical order. */
+private fun encodeSignerPolicy(encoder: NoritoEncoder, policy: MusubiSignerPolicyV1) {
+    encodeField(encoder) { field -> field.writeByte(policy.version) }
+    encodeField(encoder) { field -> field.writeUInt(policy.threshold.toLong(), 16) }
+    encodeField(encoder) { field ->
+        encodeSequence(field, policy.members) { element, member ->
+            encodeField(element) { key -> encodeByteVector(key, member.publicKeyPayload) }
+            encodeField(element) { weight -> weight.writeUInt(member.weight.toLong(), 16) }
+        }
+    }
 }
 
 private fun encodeSeedIngressPayload(
@@ -1282,6 +1299,7 @@ private fun encodeProviderAttestation(
             encodeProviderApproval(element, approval)
         }
     }
+    encodeField(encoder) { field -> encodeOption(field, attestation.signerPolicy, ::encodeSignerPolicy) }
 }
 
 private fun encodeProviderPayload(
@@ -1527,6 +1545,7 @@ private fun encodeNamespaceDelegation(
             encodeNamespaceDelegationApproval(element, approval)
         }
     }
+    encodeField(encoder) { field -> encodeOption(field, delegation.signerPolicy, ::encodeSignerPolicy) }
 }
 
 private fun encodeNamespaceDelegationPayload(

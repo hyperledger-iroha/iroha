@@ -66,7 +66,7 @@ impl DurablePricedLocalV1 {
         }
         Ok(PricedLocalIndexV1 {
             body: self.body,
-            sponsor: self.intent.material.sponsor.clone(),
+            sponsor: self.intent.material.sponsor().clone(),
             local_digest: leg.digest().map_err(|_| invalid)?,
             bytes,
         })

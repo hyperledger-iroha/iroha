@@ -134,6 +134,12 @@ export interface BrowserContractDeploymentOptions
   chainId?: never;
   chainDiscriminant: BrowserTransactionUnsigned;
   authority: string;
+  /**
+   * The authority's 32-byte Ed25519 public key. Its account must be
+   * `authority` (`AccountId::new(key) == authority`); it is checked before any
+   * callback, and every signature and the manifest provenance use it.
+   */
+  signerPublicKey: Uint8Array;
   contractAlias: string;
   leaseExpiryMs?: BrowserTransactionUnsigned | null;
   ttlMs?: BrowserTransactionUnsigned | null;

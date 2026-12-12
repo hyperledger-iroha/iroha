@@ -29,7 +29,11 @@ public final class AccountOnboardingReceiptVerifier {
     return IrohaHash.prehash(preimage);
   }
 
-  /** Verifies the receipt against the exact local network and authority. */
+  /**
+   * Verifies the receipt against the exact local network and authority: the pinned network and
+   * authority, the body hash, the binding of the carried authority key to {@code body.authority},
+   * then the signature under that key ({@code specs/account_id_commitment.md} section 6.2).
+   */
   public static boolean verify(
       final AccountOnboardingPlanReceiptV1 receipt,
       final NetworkId expectedNetworkId,
@@ -52,16 +56,28 @@ public final class AccountOnboardingReceiptVerifier {
         || !MessageDigest.isEqual(carriedHash, canonicalHash(receipt.body()))) {
       return false;
     }
-    final byte[] signature = decodeHex(receipt.signature());
-    if (signature == null) return false;
-    return verifyAuthoritySignature(receipt.body().authority(), carriedHash, signature);
+    return verifyAuthoritySignature(
+        receipt.body().authority(), receipt.authorityPublicKey(), carriedHash, receipt.signature());
   }
 
-  /** Verifies an exact digest/message against the single-key authority encoded by an I105 account. */
+  /**
+   * Verifies an exact digest/message under {@code authorityPublicKey} (a canonical multihash),
+   * after checking that the single-key account it builds is {@code authority}
+   * ({@code specs/account_id_commitment.md} sections 5.1 and 6.2). A key that does not bind the
+   * authority is refused before the signature is read. The binding and the signature check are
+   * the canonical Kotlin owner's.
+   */
   public static boolean verifyAuthoritySignature(
-      final String authority, final byte[] message, final String signatureHex) {
-    final byte[] signature = decodeHex(signatureHex);
-    return signature != null && verifyAuthoritySignature(authority, message, signature);
+      final String authority,
+      final String authorityPublicKey,
+      final byte[] message,
+      final String signatureHex) {
+    try {
+      return org.hyperledger.iroha.sdk.alias.AccountOnboardingReceiptVerifier
+          .verifyAuthoritySignature(authority, authorityPublicKey, message, signatureHex);
+    } catch (final RuntimeException ignored) {
+      return false;
+    }
   }
 
   /** Compares universal account identities independently of the I105 display discriminant. */
@@ -85,6 +101,13 @@ public final class AccountOnboardingReceiptVerifier {
     }
   }
 
+  /**
+   * Verifies a prepared transaction's own signature under the key embedded in its authority.
+   *
+   * <p>TODO(account-id cutover, step 6): the key comes from the transaction's carried
+   * {@code authority_witness}, bound to the authority, and this read of a key out of an account
+   * id is deleted.
+   */
   static boolean verifyAuthoritySignature(
       final String authority, final byte[] message, final byte[] signature) {
     try {
@@ -179,17 +202,5 @@ public final class AccountOnboardingReceiptVerifier {
       default:
         return null;
     }
-  }
-
-  private static byte[] decodeHex(final String value) {
-    if (value == null || value.isEmpty() || (value.length() & 1) != 0) return null;
-    final byte[] result = new byte[value.length() / 2];
-    for (int index = 0; index < result.length; index++) {
-      final int high = Character.digit(value.charAt(index * 2), 16);
-      final int low = Character.digit(value.charAt(index * 2 + 1), 16);
-      if (high < 0 || low < 0) return null;
-      result[index] = (byte) ((high << 4) | low);
-    }
-    return result;
   }
 }

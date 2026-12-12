@@ -436,13 +436,14 @@ mod initial_publication_admission {
             };
             let signature =
                 SignatureOf::try_from_hash(signing.private_key(), payload.signing_hash()).unwrap();
-            let value = MusubiProviderBundleVerificationAttestationV1 {
+            let value = MusubiProviderBundleVerificationAttestationV1::new(
                 payload,
-                approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+                vec![MusubiProviderBundleVerificationApprovalV1 {
                     public_key: signing.public_key().clone(),
                     signature,
                 }],
-            };
+                None,
+            );
             value.verify(&value.payload.binding).unwrap();
             RegisterMusubiProviderBundleAttestationV1::new(value, revision)
         }

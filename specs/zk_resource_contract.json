@@ -24867,7 +24867,7 @@
               "ACCOUNT_FAUCET_POLICY_MAX_BYTES"
             ],
             "exprs": {
-              "ACCOUNT_FAUCET_POLICY_MAX_BYTES": "4096"
+              "ACCOUNT_FAUCET_POLICY_MAX_BYTES": "24 * 1024"
             }
           },
           {

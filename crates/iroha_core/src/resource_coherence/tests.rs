@@ -709,7 +709,7 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
     use iroha_data_model::{
         account::{AccountId, MultisigMember, MultisigPolicy},
         isi::private_settlement::AbortAtomicPrivateSettlementV1,
-        nexus::PrivateSettlementAbortReasonV1,
+        nexus::{AtomicPrivateSettlementV1, PrivateSettlementAbortReasonV1},
         transaction::TransactionBuilder,
     };
     let mut config = genesis_config(Some(2));
@@ -772,16 +772,32 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
     let keys: Vec<_> = (0..3)
         .map(|i| KeyPair::from_seed(vec![0x72 + i; 32], Algorithm::Ed25519))
         .collect();
-    let policy = MultisigPolicy::new(
+    let sponsor_policy = MultisigPolicy::new(
         2,
         keys.iter()
             .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
             .collect(),
     )
     .unwrap();
-    let sponsor = AccountId::new_multisig(policy.clone());
-    let mut manifest = bundle.manifest;
-    manifest.sponsor = sponsor.clone();
+    let sponsor = AccountId::new_multisig(sponsor_policy.clone());
+    // The manifest carries the multisig sponsor's policy with the sponsor
+    // (`specs/account_id_commitment.md` section 6.2); `new` sets the pair, and the carrier
+    // binding below refuses a multisig sponsor without it.
+    let original = bundle.manifest;
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        original.version,
+        original.network_id,
+        original.bundle_id,
+        original.authority_context_height,
+        original.expiry_height,
+        sponsor.clone(),
+        Some(sponsor_policy.clone()),
+        original.public_fee_intent,
+        original.fee_intent_digest,
+        original.reimbursement_terms_commitment,
+        original.reimbursement_leg_ordinal,
+        original.legs,
+    );
     manifest.bundle_id = manifest.computed_bundle_id().unwrap();
     let cleanup = TransactionBuilder::new(
         manifest.network_id,
@@ -793,7 +809,7 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
         PrivateSettlementAbortReasonV1::Expired,
     )])
     .sign_multisig_with_policy(
-        &policy,
+        &sponsor_policy,
         keys[..2].iter().map(iroha_crypto::KeyPair::private_key),
     );
     cleanup.verify_signature().unwrap();

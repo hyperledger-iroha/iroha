@@ -55,6 +55,51 @@ class PosManifestParserTest {
     }
 
     @Test
+    fun `fixture envelope carries the operator's own key`() {
+        val raw = readResource("manifest_v1.json")
+        assertEquals(publicKeyHex(OPERATOR_SEED_HEX), envelope(raw)["operator_public_key"])
+        assertEquals(
+            setOf("operator_public_key", "operator_signature", "payload_base64"),
+            envelope(raw).keys
+        )
+    }
+
+    @Test
+    fun `operator key that does not bind the operator is refused before the signature`() {
+        val original = readResource("manifest_v1.json")
+        val payload = Base64.getDecoder().decode(envelope(original)["payload_base64"] as String)
+        // Forgery: the signed payload names the fixture operator; the envelope carries the
+        // forger's own key and the forger's valid signature over the exact payload bytes.
+        val forged = signedEnvelope(payload, FORGER_SEED_HEX)
+        assertEquals(publicKeyHex(FORGER_SEED_HEX), envelope(forged)["operator_public_key"])
+        val error = assertFailsWith<IllegalArgumentException> { PosManifestLoader.parse(forged) }
+        assertEquals(OPERATOR_KEY_MISMATCH, error.message)
+        // A forged key whose signature does not verify still reports the binding: it is checked
+        // before any signature.
+        val zeroSignature = "0".repeat(128)
+        val unverified = JsonEncoder.encode(envelope(forged) + ("operator_signature" to zeroSignature)) + "\n"
+        val unverifiedError = assertFailsWith<IllegalArgumentException> { PosManifestLoader.parse(unverified) }
+        assertEquals(OPERATOR_KEY_MISMATCH, unverifiedError.message)
+        // The operator's own key with that signature reaches the signature check.
+        val ownKey = JsonEncoder.encode(envelope(original) + ("operator_signature" to zeroSignature)) + "\n"
+        val signatureError = assertFailsWith<IllegalArgumentException> { PosManifestLoader.parse(ownKey) }
+        assertEquals("manifest signature verification failed", signatureError.message)
+    }
+
+    @Test
+    fun `operator key must be present and canonical`() {
+        val original = readResource("manifest_v1.json")
+        val key = envelope(original)["operator_public_key"] as String
+        for (changed in listOf(
+            JsonEncoder.encode(envelope(original) - "operator_public_key") + "\n",
+            JsonEncoder.encode(envelope(original) + ("operator_public_key" to key.uppercase())) + "\n",
+            JsonEncoder.encode(envelope(original) + ("operator_public_key" to key.dropLast(2))) + "\n"
+        )) {
+            assertFailsWith<IllegalArgumentException> { PosManifestLoader.parse(changed) }
+        }
+    }
+
+    @Test
     fun `manifest status reports healthy dual signature`() {
         val manifest = PosManifestLoader.parse(readResource("manifest_v1.json"))
         val clock = Clock.fixed(Instant.ofEpochMilli(1732000000000L), ZoneOffset.UTC)
@@ -179,18 +224,32 @@ class PosManifestParserTest {
 
     private fun signedEnvelope(payload: String): String = signedEnvelope(payload.toByteArray(Charsets.UTF_8))
 
-    private fun signedEnvelope(payload: ByteArray): String {
-        // RFC 8032 vector 1 is public synthetic test material, shared by the signed fixture.
-        val seedHex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
-        val seed = ByteArray(32) { index -> seedHex.substring(index * 2, index * 2 + 2).toInt(16).toByte() }
+    /** An envelope signed by the key of `seedHex`, carrying that key. */
+    private fun signedEnvelope(payload: ByteArray, seedHex: String = OPERATOR_SEED_HEX): String {
         val signer = Ed25519Signer()
-        signer.init(true, Ed25519PrivateKeyParameters(seed, 0))
+        signer.init(true, Ed25519PrivateKeyParameters(seed(seedHex), 0))
         signer.update(payload, 0, payload.size)
         val signature = signer.generateSignature().joinToString("") { "%02x".format(it.toInt() and 0xff) }
         return JsonEncoder.encode(mapOf(
+            "operator_public_key" to publicKeyHex(seedHex),
             "operator_signature" to signature,
             "payload_base64" to Base64.getEncoder().encodeToString(payload)
         )) + "\n"
+    }
+
+    private fun seed(seedHex: String): ByteArray =
+        ByteArray(32) { index -> seedHex.substring(index * 2, index * 2 + 2).toInt(16).toByte() }
+
+    private fun publicKeyHex(seedHex: String): String =
+        Ed25519PrivateKeyParameters(seed(seedHex), 0).generatePublicKey().encoded
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private companion object {
+        // RFC 8032 vectors 1 and 2 are public synthetic test material. Vector 1 is the operator
+        // of the signed fixture; vector 2 is a forger.
+        const val OPERATOR_SEED_HEX = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        const val FORGER_SEED_HEX = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+        const val OPERATOR_KEY_MISMATCH = "manifest operator key does not match the operator"
     }
 
     private fun readResource(name: String): String {

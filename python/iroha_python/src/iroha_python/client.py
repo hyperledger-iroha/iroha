@@ -902,7 +902,6 @@ def _verify_prepared_transaction_authentication_v1(
     chain_discriminant: int,
     context: str,
 ) -> None:
-    from .crypto import AccountId as ExactAccountId
     from .crypto import (
         hash_blake2b_32,
         verify_ed25519,
@@ -951,9 +950,11 @@ def _verify_prepared_transaction_authentication_v1(
     )
     if not hmac.compare_digest(envelope.hash_hex(), str(prepared["transaction_hash_hex"])):
         raise ValueError(f"{context} transaction hash differs from the exact signed wire")
-    public_key = bytes.fromhex(ExactAccountId(expected_authority).public_key_hex)
-    if not hmac.compare_digest(public_key, bytes(envelope.public_key)):
-        raise ValueError(f"{context} prepared authority differs from the trust pin")
+    # The native verifier requires the transaction authority to equal the pin
+    # and binds the carried authority witness to it before the signature, so
+    # the envelope key is the pinned authority's key; it is never read from the
+    # account ID (`specs/account_id_commitment.md` sections 5.3 and 6.2).
+    public_key = bytes(envelope.public_key)
     signature = bytes.fromhex(str(prepared["server_signature"]))
     digest = hash_blake2b_32(_prepared_signature_transcript(prepared, context))
     if not verify_ed25519(public_key, digest, signature):
@@ -1006,8 +1007,14 @@ def _copy_account_onboarding_receipt_v1(
     from .crypto import verify_account_onboarding_receipt_v1
 
     receipt = _require_mapping(value, context)
-    if set(receipt) != {"body", "plan_hash", "signature"}:
+    if set(receipt) != {"body", "plan_hash", "signature", "authority_public_key"}:
         raise TypeError(f"{context} must contain exactly the V1 receipt fields")
+    # The carried key is outside the signed body; the native verifier binds it
+    # to the pinned authority before the signature
+    # (`specs/account_id_commitment.md` section 6.2).
+    decode_canonical_public_key_multihash(
+        receipt.get("authority_public_key"), f"{context}.authority_public_key"
+    )
     body = _require_mapping(receipt.get("body"), f"{context}.body")
     expected_body_fields = {
         "version",
@@ -1066,9 +1073,15 @@ def _copy_account_onboarding_proof_required_v1(
     *,
     expected_binding: Mapping[str, Any],
     expected_receipt: Mapping[str, Any],
-    expected_authority: str,
     context: str,
 ) -> Dict[str, Any]:
+    """Authenticate one proof-required outcome under ``expected_receipt``.
+
+    ``expected_receipt`` must come from ``_copy_account_onboarding_receipt_v1``,
+    which has bound its ``authority_public_key`` to the pinned authority; that
+    key verifies the server signature.
+    """
+
     proof_required = _require_mapping(value, context)
     expected_fields = {
         "schema",
@@ -1124,7 +1137,12 @@ def _copy_account_onboarding_proof_required_v1(
         or not any(bytes.fromhex(signature))
     ):
         raise ValueError(f"{context}.server_signature is not one exact Ed25519 signature")
-    from .crypto import AccountId as ExactAccountId
+    _key_literal, (key_algorithm, public_key) = decode_canonical_public_key_multihash(
+        expected_receipt.get("authority_public_key"),
+        f"{context}.receipt.authority_public_key",
+    )
+    if key_algorithm != 0:
+        raise ValueError(f"{context}.receipt.authority_public_key is not an Ed25519 key")
     from .crypto import hash_blake2b_32, verify_ed25519
 
     transcript = _prepared_binding_transcript(
@@ -1141,7 +1159,6 @@ def _copy_account_onboarding_proof_required_v1(
         ("disposition", "no_op"),
     ):
         transcript.extend(_prepared_signature_field(label, field_value))
-    public_key = bytes.fromhex(ExactAccountId(expected_authority).public_key_hex)
     digest = hash_blake2b_32(bytes(transcript))
     if not verify_ed25519(public_key, digest, bytes.fromhex(signature)):
         raise ValueError(f"{context}.server_signature is invalid")
@@ -18175,7 +18192,6 @@ class ToriiClient(
                     payload,
                     expected_binding=exact_binding,
                     expected_receipt=exact_receipt,
-                    expected_authority=canonical_authority,
                     context="prepare_account_onboarding.response",
                 )
             else:
@@ -18249,7 +18265,6 @@ class ToriiClient(
             proof_required,
             expected_binding=exact_binding,
             expected_receipt=exact_receipt,
-            expected_authority=canonical_authority,
             context="prove_account_onboarding_current_state.proof_required",
         )
         expected_account_id = str(exact_proof_required["account_id"])

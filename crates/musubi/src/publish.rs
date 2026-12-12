@@ -25,7 +25,7 @@
 use crate::atomic_io::{AtomicWriteError, AtomicWriteRoot};
 use iroha_data_model::{
     NetworkId,
-    account::{AccountId, AuthorityWitnessRef},
+    account::{AccountId, AuthorityWitness, AuthorityWitnessRef},
     isi::{
         InstructionBox,
         musubi::{AddMusubiArchiveLocationV1, PublishMusubiReleaseV1, RegisterMusubiArchiveV1},
@@ -1575,7 +1575,9 @@ impl PublicationReleasePreparationFloorV1 {
 /// Compact, reconstructable authorization envelope for an exact release transaction.
 ///
 /// Immutable request fields and the sole publish instruction are deliberately not duplicated.
-/// Metadata is always empty and proof attachments are always absent in V1.
+/// Metadata is always empty and proof attachments are always absent in V1. The publisher's
+/// authority witness is carried last (`specs/account_id_commitment.md` section 6.2), because the
+/// publisher's ID no longer yields its controller.
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "musubi::publish::PublicationReleaseSignedEnvelopeV1")]
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -1592,6 +1594,12 @@ pub struct PublicationReleaseSignedEnvelopeV1 {
     pub signature: TransactionSignature,
     /// Complete canonical multisig proof bundle, when the publisher is multisig.
     pub multisig_signatures: Option<MultisigSignatures>,
+    /// The release transaction's authority witness, after the bundle and outside the signed
+    /// payload (`specs/account_id_commitment.md` section 6.2): the publisher's key or multisig
+    /// policy as algorithm-tagged key bytes. Private: it is untrusted until it binds
+    /// `request.publisher`, so it is read only through [`Self::authority_witness`], and
+    /// [`Self::reconstruct_signed_transaction`] decodes no key of it before that binding.
+    authority_witness: AuthorityWitness,
 }
 impl PublicationReleaseSignedEnvelopeV1 {
     /// Extract a compact envelope only from the exact canonical V1 release transaction shape.
@@ -1606,6 +1614,16 @@ impl PublicationReleaseSignedEnvelopeV1 {
     ) -> Result<Self, PublicationError> {
         validate_release_signed_transaction_shape(request, signed_transaction)?;
         let payload = signed_transaction.payload();
+        // The shape check verified the transaction (section 5.3), so its witness binds the
+        // publisher; it is copied only through the checked accessor.
+        let authority_witness = signed_transaction
+            .bound_authority_witness()
+            .map_err(|_| PublicationError::InvalidEvidence {
+                phase: PublicationPhaseV1::ReleaseSubmission,
+                reason: "release transaction witness does not bind the publisher".to_owned(),
+            })?
+            .view()
+            .to_witness();
         let envelope = Self {
             creation_time_ms: payload.creation_time_ms,
             time_to_live_ms: payload
@@ -1615,6 +1633,7 @@ impl PublicationReleaseSignedEnvelopeV1 {
             fee_payment: payload.fee_payment.clone(),
             signature: signed_transaction.signature().clone(),
             multisig_signatures: signed_transaction.multisig_signatures().cloned(),
+            authority_witness,
         };
         let reconstructed = envelope.reconstruct_signed_transaction(request)?;
         if &reconstructed != signed_transaction
@@ -1631,10 +1650,21 @@ impl PublicationReleaseSignedEnvelopeV1 {
     }
     /// Reconstruct and validate the sole exact signed release transaction.
     ///
+    /// The carried witness must bind `request.publisher` ([`Self::authority_witness`]) before
+    /// any of its keys is decoded. The transaction is then rebuilt from the carried witness
+    /// itself (`TransactionBuilder::try_build_with_carried_witness`), which runs the bundle
+    /// checks of section 5.4 and decodes no key, never with a controller read from the
+    /// publisher's ID and never through a [`MultisigPolicy`](iroha_data_model::account::MultisigPolicy)
+    /// (which would decode every member): a member whose algorithm this build does not
+    /// implement is refused only if the bundle names it, at verification, as in admission
+    /// (`specs/account_id_commitment.md` sections 5.3 and 6.2). The rebuilt transaction must
+    /// carry exactly the envelope's signature, bundle and witness, and it must verify.
+    ///
     /// # Errors
     ///
-    /// Returns invalid evidence when the compact payload, multisig bundle, or signature cannot
-    /// reconstruct the fixed release transaction shape.
+    /// Returns invalid evidence when the witness does not bind the publisher, or when the
+    /// compact payload, witness, multisig bundle, or signature cannot reconstruct the fixed
+    /// release transaction shape.
     pub fn reconstruct_signed_transaction(
         &self,
         request: &PublicationRequestV1,
@@ -1650,48 +1680,73 @@ impl PublicationReleaseSignedEnvelopeV1 {
             metadata: Metadata::default(),
             attachments: None,
         };
-        let mut builder = TransactionBuilder::from_payload(payload).map_err(|error| {
+        let builder = TransactionBuilder::from_payload(payload).map_err(|error| {
             PublicationError::InvalidEvidence {
                 phase: PublicationPhaseV1::ReleaseSubmission,
                 reason: format!("compact release envelope has an invalid payload: {error}"),
             }
         })?;
-        if let Some(multisig_signatures) = &self.multisig_signatures {
-            builder = builder.with_multisig_signatures(multisig_signatures.clone());
+        // The witness binds the publisher (W3, W4) before anything else is read from it.
+        self.authority_witness(request)?;
+        let builder = match &self.multisig_signatures {
+            Some(multisig_signatures) => {
+                builder.with_multisig_signatures(multisig_signatures.clone())
+            }
+            None => builder,
+        };
+        // Bundle presence, canonical order, the primary signature being the first entry's and
+        // member references are the builder's section 5.4 checks, in admission's order.
+        let signed_transaction = builder
+            .try_build_with_carried_witness(
+                self.signature.payload().clone(),
+                self.authority_witness.clone(),
+            )
+            .map_err(release_rebuild_failed)?;
+        // The envelope is accepted only in the exact form it was extracted in.
+        if signed_transaction.signature() != &self.signature
+            || signed_transaction.multisig_signatures() != self.multisig_signatures.as_ref()
+            || signed_transaction.carried_authority_witness().encode()
+                != self.authority_witness.encode()
+        {
+            return Err(PublicationError::InvalidEvidence {
+                phase: PublicationPhaseV1::ReleaseSubmission,
+                reason: "compact release envelope does not rebuild its exact authorization"
+                    .to_owned(),
+            });
         }
-        let signed_transaction = builder.build_with_signature(self.signature.payload().clone());
         validate_release_signed_transaction_shape(request, &signed_transaction)?;
         Ok(signed_transaction)
     }
-    /// The authority witness of the release transaction this envelope
-    /// rebuilds, bound to `request.publisher`
-    /// (`specs/account_id_commitment.md` section 6.2): a single key or the
-    /// publisher's multisig policy, as algorithm-tagged key bytes.
-    ///
-    /// TODO(account-id cutover): the envelope gains an `authority_witness:
-    /// AuthorityWitness` field after `multisig_signatures`, which
-    /// [`Self::try_from_signed_transaction`] copies from the signed
-    /// transaction and [`Self::reconstruct_signed_transaction`] attaches to the
-    /// rebuilt one; this borrows that field and refuses a witness that does not
-    /// bind the publisher, and the rebuilt transaction then passes section 5.3.
-    /// Until then the witness is the controller embedded in `request.publisher`,
-    /// so it always binds.
+    /// The carried authority witness, once it binds `request.publisher`
+    /// (`specs/account_id_commitment.md` section 6.2): the publisher's single key
+    /// or multisig policy, as algorithm-tagged key bytes. Its structure is
+    /// checked (section 5.3 step W3), then the binding (step W4); neither
+    /// decodes a key, and the keys of the returned view are the publisher's own.
     ///
     /// # Errors
     ///
-    /// [`PublicationError::InvalidEvidence`] when the publisher's witness is
-    /// malformed, and from the cutover when it does not bind the publisher.
+    /// [`PublicationError::InvalidEvidence`] when the witness is structurally
+    /// invalid or does not bind the publisher.
     pub fn authority_witness<'a>(
         &'a self,
-        request: &'a PublicationRequestV1,
+        request: &PublicationRequestV1,
     ) -> Result<AuthorityWitnessRef<'a>, PublicationError> {
-        AuthorityWitnessRef::try_from_controller(request.publisher.controller())
-            .ok()
-            .filter(|witness| witness.binds(&request.publisher))
-            .ok_or_else(|| PublicationError::InvalidEvidence {
+        let witness = self.authority_witness.view();
+        if witness.check_structure().is_err() || !witness.binds(&request.publisher) {
+            return Err(PublicationError::InvalidEvidence {
                 phase: PublicationPhaseV1::ReleaseSubmission,
                 reason: "compact release envelope witness does not bind the publisher".to_owned(),
-            })
+            });
+        }
+        Ok(witness)
+    }
+}
+/// The refusal of a compact release envelope whose bound witness or bundle the transaction
+/// builder refuses.
+fn release_rebuild_failed(error: impl std::fmt::Display) -> PublicationError {
+    PublicationError::InvalidEvidence {
+        phase: PublicationPhaseV1::ReleaseSubmission,
+        reason: format!("compact release envelope cannot rebuild the transaction: {error}"),
     }
 }
 /// Durable compact intent for one exact fee-quoted release transaction.

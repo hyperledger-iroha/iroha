@@ -26,7 +26,7 @@ use iroha::{
             ChunkerProfileHandle, ManifestRootCid, ProviderIngestCompletionAuthorityV1,
             ProviderIngestCompletionSignerPolicyV1, ProviderIngestFinalizedAnchorV1,
         },
-        transaction::{FeePaymentIntent, TransactionBuilder},
+        transaction::{FeePaymentIntent, TransactionBuilder, signed::TransactionSignatureError},
     },
 };
 use iroha_model_base::topology::DataSpaceId;
@@ -829,24 +829,187 @@ fn compact_release_envelope_authority_witness_is_the_bound_witness_of_the_publis
         witness.single_public_key(),
         Ok(publisher_keypair.public_key().clone())
     );
-
-    let member =
-        KeyPair::try_from_seed(vec![0xA1; 32], Algorithm::Ed25519).expect("multisig fixture key");
-    let policy = MultisigPolicy::new(
-        1,
-        vec![MultisigMember::new(member.public_key().clone(), 1).expect("multisig member")],
-    )
-    .expect("one-of-one multisig policy");
-    request.publisher = AccountId::new_multisig(policy.clone());
-    let witness = envelope
-        .authority_witness(&request)
-        .expect("multisig publisher witness");
-    assert!(witness.binds(&request.publisher));
-    let controller = iroha::data_model::account::AccountController::Multisig(policy);
+    // The envelope keeps the witness byte for byte as the transaction carries it.
     assert_eq!(
-        witness,
-        AuthorityWitnessRef::try_from_controller(&controller).expect("policy witness")
+        envelope.authority_witness.encode(),
+        signed.carried_authority_witness().encode()
     );
+
+    // A multisig release carries the publisher's policy.
+    let (multisig_request, multisig_signed) = maximum_multisig_release_transaction(request.clone());
+    let multisig_envelope = PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(
+        &multisig_request,
+        &multisig_signed,
+    )
+    .expect("extract multisig release envelope");
+    let multisig_witness = multisig_envelope
+        .authority_witness(&multisig_request)
+        .expect("multisig publisher witness");
+    assert!(matches!(multisig_witness, AuthorityWitnessRef::Multisig(_)));
+    assert!(multisig_witness.binds(&multisig_request.publisher));
+    assert_eq!(
+        multisig_witness,
+        multisig_signed
+            .bound_authority_witness()
+            .expect("bound multisig release witness")
+            .view()
+    );
+
+    // Naming another publisher, the carried witness does not bind: nothing is read from the
+    // other publisher's ID instead.
+    request.publisher = multisig_request.publisher.clone();
+    assert!(matches!(
+        envelope.authority_witness(&request),
+        Err(PublicationError::InvalidEvidence {
+            phase: PublicationPhaseV1::ReleaseSubmission,
+            ..
+        })
+    ));
+    assert!(envelope.reconstruct_signed_transaction(&request).is_err());
+}
+#[test]
+fn compact_release_envelope_refuses_a_witness_that_does_not_bind_before_decoding_it() {
+    let refused_with = |result: Result<SignedTransaction, PublicationError>, expected: &str| {
+        matches!(
+            result,
+            Err(PublicationError::InvalidEvidence {
+                phase: PublicationPhaseV1::ReleaseSubmission,
+                reason,
+            }) if reason == expected
+        )
+    };
+    const UNBOUND: &str = "compact release envelope witness does not bind the publisher";
+    let (request, _) = request();
+    let signed = signed_release_transaction(&request, 1);
+    let envelope =
+        PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(&request, &signed)
+            .expect("extract compact release envelope");
+    assert_eq!(
+        envelope
+            .reconstruct_signed_transaction(&request)
+            .expect("the publisher's own witness rebuilds"),
+        signed
+    );
+
+    // Forgery: the envelope names single-key publisher V but carries the forger's own key as its
+    // witness and the forger's valid signature over V's release payload.
+    let forger = KeyPair::try_from_seed(vec![0xF0; 32], Algorithm::Ed25519).expect("forger key");
+    let (algorithm, forger_key) = forger.public_key().to_bytes();
+    let mut forged = envelope.clone();
+    forged.signature =
+        TransactionSignature(SignatureOf::new(forger.private_key(), signed.payload()));
+    forged
+        .signature
+        .0
+        .verify(forger.public_key(), signed.payload())
+        .expect("the forger's signature over V's payload is valid");
+    forged.authority_witness = AuthorityWitness::single(algorithm, forger_key.to_vec());
+    assert!(forged.authority_witness(&request).is_err());
+    assert!(refused_with(
+        forged.reconstruct_signed_transaction(&request),
+        UNBOUND
+    ));
+
+    // No key of a witness is decoded before it binds: a structurally valid Ed25519 value that is
+    // no curve point reports the binding, not the decoding; a structurally invalid one likewise.
+    let not_a_point = (0_u8..=u8::MAX)
+        .map(|byte| [byte; 32])
+        .find(|bytes| {
+            iroha::crypto::validate_public_key_structure(Algorithm::Ed25519, bytes).is_ok()
+                && iroha::crypto::PublicKey::from_bytes(Algorithm::Ed25519, bytes).is_err()
+        })
+        .expect("some repeated byte is no Ed25519 point");
+    for key in [not_a_point.to_vec(), vec![0x11; 31]] {
+        let mut unbound = envelope.clone();
+        unbound.authority_witness = AuthorityWitness::single(Algorithm::Ed25519, key);
+        assert!(refused_with(
+            unbound.reconstruct_signed_transaction(&request),
+            UNBOUND
+        ));
+    }
+
+    // Forgery against a multisig publisher A: the forgers' own 2-of-2 policy as the witness and
+    // their valid bundle over A's release payload, meeting that policy's threshold.
+    let (multisig_request, multisig_signed) = maximum_multisig_release_transaction(request.clone());
+    let multisig_envelope = PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(
+        &multisig_request,
+        &multisig_signed,
+    )
+    .expect("extract multisig release envelope");
+    let forgers: Vec<_> = (0xF1_u8..=0xF2)
+        .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("forger key"))
+        .collect();
+    let forged_policy = MultisigPolicy::new(
+        2,
+        forgers
+            .iter()
+            .map(|forger| {
+                MultisigMember::new(forger.public_key().clone(), 1).expect("forger member")
+            })
+            .collect(),
+    )
+    .expect("forger policy");
+    let forged_bundle = MultisigSignatures::from_signers(
+        multisig_signed.payload(),
+        &forged_policy,
+        forgers.iter().map(KeyPair::private_key),
+    )
+    .expect("forger bundle");
+    let mut forged_multisig = multisig_envelope.clone();
+    forged_multisig.signature = TransactionSignature(forged_bundle.signatures[0].signature.clone());
+    forged_multisig.multisig_signatures = Some(forged_bundle);
+    forged_multisig.authority_witness = AuthorityWitness::try_from_controller(
+        &iroha::data_model::account::AccountController::Multisig(forged_policy),
+    )
+    .expect("forger policy witness");
+    assert!(refused_with(
+        forged_multisig.reconstruct_signed_transaction(&multisig_request),
+        UNBOUND
+    ));
+
+    // Once the witness binds, the carried-witness builder runs the bundle checks of section 5.4
+    // in admission's order: bundle presence must match the bound witness, and the primary
+    // signature must be the first entry's (an envelope is refused rather than repaired).
+    let rebuild_refused = |error: TransactionSignatureError| {
+        format!("compact release envelope cannot rebuild the transaction: {error}")
+    };
+    let mut stray_bundle = envelope.clone();
+    stray_bundle.multisig_signatures = multisig_envelope.multisig_signatures.clone();
+    assert!(refused_with(
+        stray_bundle.reconstruct_signed_transaction(&request),
+        &rebuild_refused(TransactionSignatureError::UnexpectedMultisigSignatures)
+    ));
+    let mut missing_bundle = multisig_envelope.clone();
+    missing_bundle.multisig_signatures = None;
+    assert!(refused_with(
+        missing_bundle.reconstruct_signed_transaction(&multisig_request),
+        &rebuild_refused(TransactionSignatureError::MissingMultisigSignatures)
+    ));
+    // A forged witness with a stray bundle still reports the binding first.
+    let mut forged_stray = forged.clone();
+    forged_stray.multisig_signatures = multisig_envelope.multisig_signatures.clone();
+    assert!(refused_with(
+        forged_stray.reconstruct_signed_transaction(&request),
+        UNBOUND
+    ));
+    // TODO(account-id cutover): from the flip a commitment ID can name a policy with a member
+    // this build cannot decode; then add the case that such an envelope rebuilds when its bundle
+    // does not name that member (the builder decodes no key). Before the flip every member of a
+    // bound policy is a decoded key.
+    let mut wrong_primary = multisig_envelope.clone();
+    wrong_primary.signature = TransactionSignature(
+        multisig_envelope
+            .multisig_signatures
+            .as_ref()
+            .expect("multisig bundle")
+            .signatures[1]
+            .signature
+            .clone(),
+    );
+    assert!(refused_with(
+        wrong_primary.reconstruct_signed_transaction(&multisig_request),
+        &rebuild_refused(TransactionSignatureError::NonCanonicalMultisigSignatures)
+    ));
 }
 #[test]
 fn compact_release_envelope_rejects_omitted_and_noncanonical_payload_fields() {

@@ -1478,26 +1478,37 @@ pub struct AccountOnboardingPlanReceiptV1 {
     pub plan_hash: Hash,
     /// Onboarding-authority signature over [`Self::plan_hash`].
     pub signature: Signature,
+    /// Onboarding authority's key. It is outside the signed bytes:
+    /// [`Self::bound_authority_public_key`] binds it to `body.authority`
+    /// before [`Self::signature`] is checked (`specs/account_id_commitment.md`
+    /// section 6.2).
+    pub authority_public_key: PublicKey,
 }
 impl AccountOnboardingPlanReceiptV1 {
-    /// Verify the body hash and configured-authority signature.
+    /// [`Self::authority_public_key`], once `AccountId::new` of it is
+    /// `body.authority` (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// # Errors
+    /// [`iroha_data_model::account::SignerKeyError`] when the authority is not
+    /// a single-key account or the carried key is not its key.
+    pub fn bound_authority_public_key(
+        &self,
+    ) -> core::result::Result<&PublicKey, iroha_data_model::account::SignerKeyError> {
+        self.body
+            .authority
+            .bind_signer_key(&self.authority_public_key)
+    }
+
+    /// Verify the body hash, the binding of the carried authority key, then the
+    /// authority signature under that key.
+    ///
+    /// Callers pin `body.authority` to their trusted issuer before this.
     #[must_use]
     pub fn verify(&self) -> bool {
-        // TODO(account-id cutover): the receipt carries no key, so the
-        // authority's key is read from its ID. The receipt then gains
-        // `authority_public_key` (`specs/account_id_commitment.md` section
-        // 6.2), bound with `body.authority.bind_signer_key` before the
-        // signature is checked.
         self.plan_hash == self.body.canonical_hash()
             && self
-                .body
-                .authority
-                .try_signatory()
-                .is_some_and(|signatory| {
-                    self.signature
-                        .verify(signatory, self.plan_hash.as_ref())
-                        .is_ok()
-                })
+                .bound_authority_public_key()
+                .is_ok_and(|key| self.signature.verify(key, self.plan_hash.as_ref()).is_ok())
     }
 }
 /// Deterministic sponsored-onboarding fixtures exposed only to repository tooling and tests.
@@ -1622,6 +1633,7 @@ pub mod account_onboarding_test_fixture {
             body,
             plan_hash,
             signature,
+            authority_public_key: onboarding_signer.public_key().clone(),
         };
         let instructions = decode_and_verify_account_onboarding_plan_for_request(
             network_id,
@@ -2103,17 +2115,26 @@ impl AccountFaucetPreparedTransactionV1 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountFaucetPolicyV1 {
     faucet_authority: AccountId,
+    faucet_authority_public_key: PublicKey,
     asset_definition_id: AssetDefinitionId,
     amount: Quantity,
 }
 impl AccountFaucetPolicyV1 {
     /// Construct one exact first-release faucet policy.
     ///
+    /// `faucet_authority_public_key` is the faucet authority's key, taken from the retained
+    /// faucet advertisement or from the same trusted input that pins `faucet_authority`. It is
+    /// bound here, at construction, before any amount check: the policy never holds a key that
+    /// is not `faucet_authority`'s (`specs/account_id_commitment.md` sections 5.1 and 6.2).
+    /// The prepared-envelope verifier binds it again before the server signature.
+    ///
     /// # Errors
-    /// Returns an error when the authority is not a single-signatory account or the configured
+    /// Returns an error when the authority is not a single-signatory account, when the key does
+    /// not bind the authority ("faucet policy authority key is invalid"), or when the configured
     /// issuance amount is zero.
     pub fn try_new(
         faucet_authority: AccountId,
+        faucet_authority_public_key: PublicKey,
         asset_definition_id: AssetDefinitionId,
         amount: Quantity,
     ) -> Result<Self> {
@@ -2122,11 +2143,15 @@ impl AccountFaucetPolicyV1 {
                 "faucet policy authority must be a single-signatory account"
             ));
         }
+        faucet_authority
+            .bind_signer_key(&faucet_authority_public_key)
+            .map_err(|error| eyre!("faucet policy authority key is invalid: {error}"))?;
         if amount.is_zero() {
             return Err(eyre!("faucet policy amount must be positive"));
         }
         Ok(Self {
             faucet_authority,
+            faucet_authority_public_key,
             asset_definition_id,
             amount,
         })
@@ -2136,6 +2161,13 @@ impl AccountFaucetPolicyV1 {
     #[must_use]
     pub fn faucet_authority(&self) -> &AccountId {
         &self.faucet_authority
+    }
+
+    /// Return the faucet authority key, bound to [`Self::faucet_authority`] by
+    /// [`Self::try_new`]; the prepared-envelope verifier binds it again before use.
+    #[must_use]
+    pub fn faucet_authority_public_key(&self) -> &PublicKey {
+        &self.faucet_authority_public_key
     }
 
     /// Return the exact asset definition the faucet may issue.
@@ -3925,20 +3957,19 @@ trait PreparedSignatureTranscriptV1 {
     fn signature_transcript(&self) -> Result<Vec<u8>>;
 }
 
+/// Verify a prepared envelope's server signature under `authority_public_key`,
+/// the key of the plan receipt verified first or of the retained faucet
+/// advertisement, once it binds `authority` (`specs/account_id_commitment.md`
+/// section 6.2). The envelopes themselves carry no key.
 fn verify_prepared_payload_signature(
     payload: &impl PreparedSignatureTranscriptV1,
     signature: &Signature,
     authority: &AccountId,
+    authority_public_key: &PublicKey,
 ) -> Result<()> {
-    // TODO(account-id cutover): the prepared envelopes carry no key, so the
-    // server authority's key is read from its ID. They then carry
-    // `authority_public_key` next to the server signature, and the faucet
-    // policy the faucet authority's key (`specs/account_id_commitment.md`
-    // section 6.2); this takes that key and binds it with
-    // `authority.bind_signer_key` before verifying.
     let key = authority
-        .try_signatory()
-        .ok_or_else(|| eyre!("prepared transaction authority is not a single-signatory account"))?;
+        .bind_signer_key(authority_public_key)
+        .map_err(|error| eyre!("prepared transaction envelope signature is invalid: {error}"))?;
     let transcript = payload.signature_transcript()?;
     let hash = iroha_torii_shared::prepared_transaction::prepared_signature_digest_v1(&transcript);
     signature
@@ -4205,6 +4236,7 @@ pub fn verify_account_onboarding_prepared_transaction_v1(
         &AccountOnboardingPreparedSignaturePayloadV1::from(prepared),
         &prepared.server_signature,
         &receipt.body.authority,
+        &receipt.authority_public_key,
     )?;
     let transaction = decode_canonical_prepared_transaction(
         &prepared.transaction_hash_hex,
@@ -4294,6 +4326,7 @@ pub fn verify_account_faucet_prepared_transaction_v1(
         &AccountFaucetPreparedSignaturePayloadV1::from(prepared),
         &prepared.server_signature,
         policy.faucet_authority(),
+        policy.faucet_authority_public_key(),
     )?;
     let transaction = decode_canonical_prepared_transaction(
         &prepared.transaction_hash_hex,
@@ -4370,6 +4403,7 @@ pub fn verify_account_onboarding_proof_required_result_v1(
         &AccountOnboardingProofRequiredSignaturePayloadV1::from(proof_required),
         &proof_required.server_signature,
         &receipt.body.authority,
+        &receipt.authority_public_key,
     )
 }
 
@@ -25247,6 +25281,125 @@ mod tests {
         receipt.plan_hash = receipt.body.canonical_hash();
         assert!(!receipt.verify());
     }
+    fn onboarding_binding_test_key(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("deterministic test key")
+    }
+    #[test]
+    fn account_onboarding_receipt_refuses_a_forged_authority_key_by_its_binding() {
+        let mut receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
+        assert!(receipt.verify());
+        let forged = onboarding_binding_test_key(0x7f);
+        receipt.authority_public_key = forged.public_key().clone();
+        receipt.signature = Signature::try_new(forged.private_key(), receipt.plan_hash.as_ref())
+            .expect("forged receipt signature");
+        // The forged signature verifies under the carried key, so only the
+        // binding can refuse the receipt.
+        assert!(
+            receipt
+                .signature
+                .verify(forged.public_key(), receipt.plan_hash.as_ref())
+                .is_ok()
+        );
+        assert_eq!(
+            receipt.bound_authority_public_key(),
+            Err(iroha_data_model::account::SignerKeyError::KeyMismatch)
+        );
+        assert!(!receipt.verify());
+    }
+    #[test]
+    fn account_onboarding_receipt_checks_its_signature_only_under_the_bound_key() {
+        let mut receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
+        let bound = receipt.authority_public_key.clone();
+        receipt.signature = Signature::try_new(
+            onboarding_binding_test_key(0x7f).private_key(),
+            receipt.plan_hash.as_ref(),
+        )
+        .expect("another signer's signature");
+        assert_eq!(receipt.bound_authority_public_key(), Ok(&bound));
+        assert!(!receipt.verify());
+    }
+    #[test]
+    fn account_onboarding_receipt_carries_its_authority_key_after_the_signature() {
+        use norito::codec::{Decode as _, Encode as _};
+        let receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
+        let json = norito::json::to_json(&receipt).expect("encode receipt JSON");
+        let signature_at = json.rfind("\"signature\"").expect("signature field");
+        let key_at = json.rfind("\"authority_public_key\"").expect("key field");
+        assert!(signature_at < key_at);
+        let decoded: AccountOnboardingPlanReceiptV1 =
+            norito::json::from_str(&json).expect("decode receipt JSON");
+        assert_eq!(decoded, receipt);
+        let without_key = json.replace(
+            &format!(
+                ",\"authority_public_key\":{}",
+                norito::json::to_json(&receipt.authority_public_key).expect("key JSON")
+            ),
+            "",
+        );
+        assert_ne!(without_key, json);
+        assert!(norito::json::from_str::<AccountOnboardingPlanReceiptV1>(&without_key).is_err());
+        let bytes = receipt.encode();
+        assert_eq!(
+            AccountOnboardingPlanReceiptV1::decode(&mut bytes.as_slice()).expect("decode receipt"),
+            receipt
+        );
+    }
+    struct FixedPreparedTranscript(Vec<u8>);
+    impl super::PreparedSignatureTranscriptV1 for FixedPreparedTranscript {
+        fn signature_transcript(&self) -> eyre::Result<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+    }
+    fn sign_fixed_prepared_transcript(
+        signer: &KeyPair,
+        transcript: &FixedPreparedTranscript,
+    ) -> Signature {
+        let digest =
+            iroha_torii_shared::prepared_transaction::prepared_signature_digest_v1(&transcript.0);
+        Signature::try_new(signer.private_key(), digest.as_ref()).expect("sign transcript")
+    }
+    #[test]
+    fn prepared_payload_forged_server_key_is_refused_by_its_binding_before_the_signature() {
+        let server = onboarding_binding_test_key(0x51);
+        let forged = onboarding_binding_test_key(0x7f);
+        let authority = AccountId::new(server.public_key().clone());
+        let transcript = FixedPreparedTranscript(b"prepared transcript".to_vec());
+        let forged_signature = sign_fixed_prepared_transcript(&forged, &transcript);
+        let error = super::verify_prepared_payload_signature(
+            &transcript,
+            &forged_signature,
+            &authority,
+            forged.public_key(),
+        )
+        .expect_err("a forged server key must not bind");
+        assert!(
+            error.to_string().contains("does not match the account"),
+            "{error:#}"
+        );
+    }
+    #[test]
+    fn prepared_payload_bound_server_key_still_requires_its_signature() {
+        let server = onboarding_binding_test_key(0x51);
+        let authority = AccountId::new(server.public_key().clone());
+        let transcript = FixedPreparedTranscript(b"prepared transcript".to_vec());
+        super::verify_prepared_payload_signature(
+            &transcript,
+            &sign_fixed_prepared_transcript(&server, &transcript),
+            &authority,
+            server.public_key(),
+        )
+        .expect("the bound key and its signature verify");
+        let error = super::verify_prepared_payload_signature(
+            &transcript,
+            &sign_fixed_prepared_transcript(&onboarding_binding_test_key(0x7f), &transcript),
+            &authority,
+            server.public_key(),
+        )
+        .expect_err("another signer's signature is refused");
+        let message = error.to_string();
+        assert!(message.contains("signature is invalid"), "{error:#}");
+        assert!(!message.contains("does not match the account"), "{error:#}");
+    }
     #[test]
     fn shared_account_onboarding_receipt_vector_matches_rust_canonicalization() {
         use norito::codec::Decode as _;
@@ -25434,6 +25587,7 @@ mod tests {
                 body,
                 plan_hash,
                 signature,
+                authority_public_key: signer.public_key().clone(),
             },
         )
     }
@@ -25442,6 +25596,7 @@ mod tests {
         signer: &KeyPair,
     ) {
         receipt.body.authority = AccountId::new(signer.public_key().clone());
+        receipt.authority_public_key = signer.public_key().clone();
         receipt.plan_hash = receipt.body.canonical_hash();
         receipt.signature = Signature::try_new(signer.private_key(), receipt.plan_hash.as_ref())
             .expect("re-sign onboarding receipt fixture");
@@ -25468,6 +25623,7 @@ mod tests {
         let signer = faucet_signer_fixture();
         AccountFaucetPolicyV1::try_new(
             AccountId::new(signer.public_key().clone()),
+            signer.public_key().clone(),
             "4rPeAP6jAjiLVZThZYwwPRBuQagt"
                 .parse()
                 .expect("canonical faucet asset definition"),
@@ -27375,6 +27531,7 @@ mod tests {
         assert!(
             AccountFaucetPolicyV1::try_new(
                 policy.faucet_authority().clone(),
+                policy.faucet_authority_public_key().clone(),
                 expected_asset.clone(),
                 Quantity::zero(),
             )
@@ -27394,6 +27551,7 @@ mod tests {
         assert!(
             AccountFaucetPolicyV1::try_new(
                 AccountId::new_multisig(multisig),
+                signer.public_key().clone(),
                 expected_asset,
                 expected_amount,
             )
@@ -27533,6 +27691,50 @@ mod tests {
     }
 
     #[test]
+    fn faucet_policy_binds_its_authority_key_at_construction() {
+        let trusted = faucet_policy_fixture();
+        // The trusted authority with a forged key: construction refuses it, so
+        // no policy, and no envelope verification, ever holds an unbound key.
+        let forged = AccountFaucetPolicyV1::try_new(
+            trusted.faucet_authority().clone(),
+            checked_random_keypair().public_key().clone(),
+            trusted.asset_definition_id().clone(),
+            trusted.amount().clone(),
+        )
+        .expect_err("a forged faucet authority key must be refused at construction");
+        let message = forged.to_string();
+        assert!(
+            message.starts_with("faucet policy authority key is invalid: ")
+                && message.contains("does not match the account"),
+            "{message}"
+        );
+        // The binding runs before the amount check: a forged key with a zero
+        // amount reports the key, not the amount.
+        let ordered = AccountFaucetPolicyV1::try_new(
+            trusted.faucet_authority().clone(),
+            checked_random_keypair().public_key().clone(),
+            trusted.asset_definition_id().clone(),
+            Quantity::zero(),
+        )
+        .expect_err("a forged key with a zero amount must be refused");
+        assert!(
+            ordered
+                .to_string()
+                .starts_with("faucet policy authority key is invalid: "),
+            "{ordered:#}"
+        );
+        // The bound key still forms the policy and is returned as given.
+        let bound = AccountFaucetPolicyV1::try_new(
+            trusted.faucet_authority().clone(),
+            trusted.faucet_authority_public_key().clone(),
+            trusted.asset_definition_id().clone(),
+            trusted.amount().clone(),
+        )
+        .expect("the bound key forms the policy");
+        assert_eq!(bound, trusted);
+    }
+
+    #[test]
     fn faucet_prepared_verifier_rejects_substituted_authority_asset_and_amount_policy() {
         let mut client = client_with_base_url(base_url());
         let faucet = faucet_prepared_signature_fixture(&mut client);
@@ -27550,9 +27752,10 @@ mod tests {
 
         assert_faucet_claim_marker_binding(&client, &faucet, &transaction, &fee_payment, &trusted);
 
-        let substituted_authority = AccountId::new(checked_random_keypair().public_key().clone());
+        let substituted_signer = checked_random_keypair();
         let authority_policy = AccountFaucetPolicyV1::try_new(
-            substituted_authority,
+            AccountId::new(substituted_signer.public_key().clone()),
+            substituted_signer.public_key().clone(),
             trusted.asset_definition_id().clone(),
             trusted.amount().clone(),
         )
@@ -27563,12 +27766,14 @@ mod tests {
         );
         let asset_policy = AccountFaucetPolicyV1::try_new(
             trusted.faucet_authority().clone(),
+            trusted.faucet_authority_public_key().clone(),
             substituted_asset,
             trusted.amount().clone(),
         )
         .expect("valid substituted asset policy");
         let amount_policy = AccountFaucetPolicyV1::try_new(
             trusted.faucet_authority().clone(),
+            trusted.faucet_authority_public_key().clone(),
             trusted.asset_definition_id().clone(),
             6_u64.into(),
         )
@@ -28273,13 +28478,10 @@ mod tests {
     }
     #[test]
     fn sponsored_onboarding_rejects_unbounded_or_misdirected_owner_follow_up() {
+        // Re-signing also carries the new authority's key, which binds it
+        // (`specs/account_id_commitment.md` section 6.2), so only the body fault is refused.
         fn resign(receipt: &mut AccountOnboardingPlanReceiptV1) {
-            let signer = checked_random_keypair();
-            receipt.body.authority = AccountId::new(signer.public_key().clone());
-            receipt.plan_hash = receipt.body.canonical_hash();
-            receipt.signature =
-                Signature::try_new(signer.private_key(), receipt.plan_hash.as_ref())
-                    .expect("re-sign onboarding receipt fixture");
+            resign_account_onboarding_receipt(receipt, &checked_random_keypair());
         }
         let client = client_with_base_url(base_url());
         let (request, mut receipt) = account_onboarding_plan_fixture(&client);

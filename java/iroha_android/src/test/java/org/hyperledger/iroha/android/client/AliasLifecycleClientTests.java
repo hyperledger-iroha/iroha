@@ -532,7 +532,11 @@ public final class AliasLifecycleClientTests {
     signer.init(true, privateKey);
     signer.update(hash, 0, hash.length);
     return new AccountOnboardingPlanReceiptV1(
-        body, hex(hash), hex(signer.generateSignature()));
+        body,
+        hex(hash),
+        hex(signer.generateSignature()),
+        org.hyperledger.iroha.sdk.address.PublicKeyCodecKt.encodePublicKeyMultihash(
+            0x01, privateKey.generatePublicKey().getEncoded()));
   }
 
   private static String hex(final byte[] bytes) {

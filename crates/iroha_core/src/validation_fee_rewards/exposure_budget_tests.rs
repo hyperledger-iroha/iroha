@@ -143,12 +143,15 @@ fn oversized_reference_is_refused_before_retention_or_conversion_mutations() {
         };
         // Native oracle admission authenticates the signature before this hook;
         // the isolated hook test exercises the additional retained-byte refusal.
-        let key = iroha_crypto::KeyPair::from_seed(vec![42; 32], iroha_crypto::Algorithm::Ed25519);
+        // The record is signed by the reference provider's own key (account seed 10 of the
+        // validation fee fixture); `try_sign` refuses a key that does not bind the provider
+        // (`specs/account_id_commitment.md` section 6.2), so the size is the only fault.
+        let key =
+            iroha_crypto::KeyPair::try_from_seed(vec![10; 32], iroha_crypto::Algorithm::Ed25519)
+                .expect("derive the reference provider key");
         let record = ValidationFeeReferenceObservation {
-            observation: Observation {
-                signature: iroha_crypto::SignatureOf::new(key.private_key(), &body),
-                body,
-            },
+            observation: Observation::try_sign(body, key.private_key())
+                .expect("the reference provider's key binds it"),
             admitted_height: stx.block_height(),
             admitted_at_ms: stx.block_unix_timestamp_ms(),
         };

@@ -12,11 +12,13 @@ import {
   AccountIdLayoutError,
   accountCurveForWireTag,
   accountCurveWireTag,
+  accountIdBindsSingleKey,
   accountIdClass,
   encodeAccountController,
   isSingleKeyAccountId,
   readAccountController,
   readAccountControllerPrefix,
+  singleKeyAccountCurve,
 } from "../src/accountId.js";
 import { CurveId, getCurveEntryByAlgorithm } from "../src/curveRegistry.js";
 
@@ -209,4 +211,34 @@ test("controller writer is the reader's inverse on every corpus ID", () => {
     () => encodeAccountController({ kind: "single", curve: 1, publicKey: new Uint8Array(0x10000) }),
     (error) => error instanceof AccountIdLayoutError && error.reason === "key-too-long",
   );
+});
+
+test("single-key curve accessor reads the curve and refuses other accounts", () => {
+  for (const [name, bytes] of CORPUS) {
+    if (name.startsWith("multisig")) {
+      assert.throws(() => singleKeyAccountCurve(bytes), AccountIdLayoutError, name);
+    } else {
+      assert.equal(singleKeyAccountCurve(bytes), readAccountController(bytes).curve, name);
+    }
+  }
+  assert.throws(() => singleKeyAccountCurve(Uint8Array.of(0x04, 0x01)), AccountIdLayoutError);
+});
+
+test("key binding is AccountId::new(key) == account for exactly the account's key", () => {
+  for (const [curve, length] of CURVE_KEY_LENGTHS) {
+    const account = single(curve, length);
+    const own = key(curve, length);
+    assert.equal(accountIdBindsSingleKey(account, curve, own), true, `curve ${curve}`);
+    const other = Uint8Array.from(own);
+    other[other.length - 1] ^= 1;
+    assert.equal(accountIdBindsSingleKey(account, curve, other), false, `other key ${curve}`);
+    assert.equal(accountIdBindsSingleKey(account, curve, own.subarray(1)), false, `short key ${curve}`);
+    assert.equal(accountIdBindsSingleKey(account, curve === 0x01 ? 0x04 : 0x01, own), false, `curve ${curve}`);
+  }
+  const member = key(0x01, 32, 1);
+  assert.equal(accountIdBindsSingleKey(CORPUS.get("multisig-one"), 0x01, member), false);
+  // Malformed or foreign bytes never bind; only layout faults are absorbed.
+  for (const bytes of [[], [0x02, 0x00], [0x02, 0x00, 0x01, 0x20, 1], [0x04, 0x01, ...new Array(48).fill(0)]]) {
+    assert.equal(accountIdBindsSingleKey(Uint8Array.from(bytes), 0x01, member), false, `${bytes.slice(0, 4)}`);
+  }
 });

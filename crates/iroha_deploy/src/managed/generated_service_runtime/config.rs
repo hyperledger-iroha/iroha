@@ -779,20 +779,18 @@ fn configure_attestation_journal(
     table: &mut Table,
     completion_signer: &iroha_data_model::account::AccountId,
 ) -> Result<()> {
-    use sorafs_node::{
-        provider_attestation_journal::musubi_provider_attestation_controller_policy_digest_v1,
-        provider_attestation_native::{
-            NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1,
-            NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1,
-            NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1,
-        },
+    use sorafs_node::provider_attestation_native::{
+        NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1,
+        NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1,
+        NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1,
+        native_provider_attestation_approval_policy_digest_v1,
     };
     let policy = crate::localnet::service_authorities::RetainedProviderServicePlan::attestation_journal_policy();
     let digest = policy
         .digest()
         .map_err(|_| invalid("original attestation journal policy differs"))?;
-    let controller = musubi_provider_attestation_controller_policy_digest_v1(completion_signer)
-        .map_err(|_| invalid("original completion signer controller differs"))?;
+    let approval_policy = native_provider_attestation_approval_policy_digest_v1(completion_signer)
+        .map_err(|_| invalid("original completion signer differs"))?;
     flag(table, "enabled", true);
     for (prefix, handle, selected) in [
         ("clock", NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1, digest),
@@ -804,7 +802,7 @@ fn configure_attestation_journal(
         (
             "approval_signer",
             NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1,
-            controller,
+            approval_policy,
         ),
     ] {
         text(table, &format!("{prefix}_handle"), handle);

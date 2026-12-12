@@ -25,6 +25,7 @@ mod doctor_account_tests {
             network_id: network(),
             network_prefix: DEFAULT_CHAIN_DISCRIMINANT,
             authority: iroha_test_samples::ALICE_ID.clone(),
+            authority_public_key: iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
             asset_definition_id: DEFAULT_GAS_ASSET_ID.parse().unwrap(),
             amount: Quantity::from(100_u32),
         };

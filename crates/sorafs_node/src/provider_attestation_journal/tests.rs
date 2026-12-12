@@ -514,10 +514,8 @@ fn signed_attestation(fixture: &Fixture) -> MusubiProviderBundleVerificationAtte
         )
         .expect("sign fixture attestation"),
     };
-    let attestation = MusubiProviderBundleVerificationAttestationV1 {
-        payload,
-        approvals: vec![approval],
-    };
+    let attestation =
+        MusubiProviderBundleVerificationAttestationV1::new(payload, vec![approval], None);
     attestation
         .verify(&attestation.payload.binding)
         .expect("fixture attestation verifies");
@@ -531,7 +529,8 @@ struct FakeApprovalSigner {
     rotate_after_approval: AtomicBool,
     rotate_adapter_after_approval: AtomicBool,
     approve_calls: AtomicUsize,
-    controller_policy_digest: [u8; 32],
+    /// The account the qualification names; the coordinator requires `owner` byte for byte.
+    qualified_authority: AccountId,
     adapter_policy_digest: Mutex<[u8; 32]>,
     delay_ms: AtomicU64,
     blocking_approve_ms: AtomicU64,
@@ -541,10 +540,7 @@ impl FakeApprovalSigner {
         let owner = fixture.request.payload().binding.completed_by.clone();
         Self {
             handle: "provider://sorafs/musubi/provider-attestation/primary".to_owned(),
-            controller_policy_digest: musubi_provider_attestation_controller_policy_digest_v1(
-                &owner,
-            )
-            .expect("fixture controller digest"),
+            qualified_authority: owner.clone(),
             owner,
             owner_key: fixture.owner_key.clone(),
             policy: Mutex::new(fixture.request.signer_policy()),
@@ -580,8 +576,7 @@ impl MusubiProviderAttestationSignerV1 for FakeApprovalSigner {
                 .lock()
                 .map_err(|_| MusubiProviderAttestationSignerErrorV1::Unavailable)?,
             self.policy(),
-            self.owner.clone(),
-            self.controller_policy_digest,
+            self.qualified_authority.clone(),
         ))
     }
     fn signer_policy(&self) -> ProviderIngestCompletionSignerPolicyV1 {
@@ -611,17 +606,16 @@ impl MusubiProviderAttestationSignerV1 for FakeApprovalSigner {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             let payload = request.payload().clone();
-            let attestation = MusubiProviderBundleVerificationAttestationV1 {
-                approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-                    public_key: self.owner_key.public_key().clone(),
-                    signature: SignatureOf::try_from_hash(
-                        self.owner_key.private_key(),
-                        payload.signing_hash(),
-                    )
-                    .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?,
-                }],
-                payload,
-            };
+            let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+                public_key: self.owner_key.public_key().clone(),
+                signature: SignatureOf::try_from_hash(
+                    self.owner_key.private_key(),
+                    payload.signing_hash(),
+                )
+                .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?,
+            }];
+            let attestation =
+                MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None);
             if self.rotate_after_approval.load(Ordering::SeqCst) {
                 *self
                     .policy
@@ -1287,17 +1281,19 @@ async fn pre_enqueue_probe_suppresses_only_an_exact_inventory_payload() {
     );
     let mut substituted_payload = fixture.request.payload().clone();
     substituted_payload.binding.bundle_digest = MusubiContentDigestV1::new([0xD4; 32]);
-    let substituted_attestation = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-            public_key: fixture.owner_key.public_key().clone(),
-            signature: SignatureOf::try_from_hash(
-                fixture.owner_key.private_key(),
-                substituted_payload.signing_hash(),
-            )
-            .expect("sign substituted inventory payload"),
-        }],
-        payload: substituted_payload,
-    };
+    let substituted_approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+        public_key: fixture.owner_key.public_key().clone(),
+        signature: SignatureOf::try_from_hash(
+            fixture.owner_key.private_key(),
+            substituted_payload.signing_hash(),
+        )
+        .expect("sign substituted inventory payload"),
+    }];
+    let substituted_attestation = MusubiProviderBundleVerificationAttestationV1::new(
+        substituted_payload,
+        substituted_approvals,
+        None,
+    );
     let substituted_item = MusubiProviderAttestationInventoryItemV1::new(substituted_attestation)
         .expect("valid same-key substituted inventory item");
     {
@@ -2706,7 +2702,6 @@ async fn signer_validation_rechecks_eligibility_after_approval() {
             [0; 32],
             qualification.signer_policy,
             qualification.authority.clone(),
-            qualification.controller_policy_digest,
         )
         .validate(),
         Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)
@@ -2743,16 +2738,44 @@ async fn signer_validation_rechecks_eligibility_after_approval() {
         Err(MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification)
     );
     assert_eq!(invalid_adapter.approve_calls.load(Ordering::SeqCst), 0);
-    let mut substituted_controller = FakeApprovalSigner::new(&fixture);
-    substituted_controller.controller_policy_digest = [0xFF; 32];
-    assert_eq!(
-        approve_musubi_provider_attestation_v1(&substituted_controller, &fixture.request, 5,).await,
-        Err(MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification)
-    );
-    assert_eq!(
-        substituted_controller.approve_calls.load(Ordering::SeqCst),
-        0
-    );
+    // A qualification naming another account is refused before approval, including one whose
+    // controller uses the same key under another policy: the account identity commits to its
+    // controller, so the byte comparison with the completion evidence's signer covers it.
+    let same_key_other_controller = iroha_data_model::account::AccountController::multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    fixture.owner_key.public_key().clone(),
+                    1,
+                )
+                .expect("fixture member"),
+            ],
+        )
+        .expect("fixture policy"),
+    )
+    .account_id();
+    let other_key_account = iroha_data_model::account::AccountController::single(
+        KeyPair::try_from_seed(vec![0x75; 32], Algorithm::Ed25519)
+            .expect("substitute key")
+            .public_key()
+            .clone(),
+    )
+    .account_id();
+    for substitute in [same_key_other_controller, other_key_account] {
+        assert_ne!(&substitute, &signer.owner);
+        let mut substituted_authority = FakeApprovalSigner::new(&fixture);
+        substituted_authority.qualified_authority = substitute;
+        assert_eq!(
+            approve_musubi_provider_attestation_v1(&substituted_authority, &fixture.request, 5)
+                .await,
+            Err(MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification)
+        );
+        assert_eq!(
+            substituted_authority.approve_calls.load(Ordering::SeqCst),
+            0
+        );
+    }
 }
 
 #[test]

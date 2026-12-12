@@ -1320,7 +1320,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         _ raw: Any
     ) throws -> MusubiProviderBundleVerificationAttestationV1 {
         let attestation = try fixtureObject(raw)
-        try requireKeys(attestation, ["payload", "approvals"])
+        try requireKeys(attestation, ["payload", "approvals", "signer_policy"])
         let payload = try fixtureObject(attestation["payload"])
         try requireKeys(payload, ["version", "binding"])
         let binding = try providerBinding(payload["binding"])
@@ -1329,7 +1329,28 @@ final class MusubiInstructionsV1Tests: XCTestCase {
                 version: try XCTUnwrap(UInt8(exactly: fixtureUInt64(payload, "version"))),
                 binding: binding
             ),
-            approvals: fixtureArray(attestation["approvals"]).map(controllerApproval)
+            approvals: fixtureArray(attestation["approvals"]).map(controllerApproval),
+            signerPolicy: signerPolicy(attestation["signer_policy"])
+        )
+    }
+
+    /// A record's `signer_policy`: JSON `null` for a single-key signer, else the Rust
+    /// `MultisigPolicy` object (`specs/account_id_commitment.md` section 6.2).
+    private func signerPolicy(_ raw: Any?) throws -> MusubiSignerPolicyV1? {
+        if raw is NSNull { return nil }
+        let policy = try fixtureObject(raw)
+        try requireKeys(policy, ["version", "threshold", "members"])
+        XCTAssertEqual(try fixtureUInt64(policy, "version"), 1)
+        return try MusubiSignerPolicyV1(
+            threshold: XCTUnwrap(UInt16(exactly: fixtureUInt64(policy, "threshold"))),
+            members: fixtureArray(policy["members"]).map { raw in
+                let member = try fixtureObject(raw)
+                try requireKeys(member, ["public_key", "weight"])
+                return try MusubiSignerPolicyMemberV1(
+                    publicKey: XCTUnwrap(member["public_key"] as? String),
+                    weight: XCTUnwrap(UInt16(exactly: fixtureUInt64(member, "weight")))
+                )
+            }
         )
     }
 
@@ -1540,7 +1561,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
 
     private func namespaceDelegation(_ raw: Any?) throws -> MusubiNamespaceDelegationV1 {
         let delegation = try fixtureObject(raw)
-        try requireKeys(delegation, ["payload", "approvals"])
+        try requireKeys(delegation, ["payload", "approvals", "signer_policy"])
         let payload = try fixtureObject(delegation["payload"])
         try requireKeys(
             payload,
@@ -1558,7 +1579,8 @@ final class MusubiInstructionsV1Tests: XCTestCase {
                 delegate: XCTUnwrap(payload["delegate"] as? String),
                 expiresAtHeight: fixtureUInt64(payload, "expires_at_height")
             ),
-            approvals: fixtureArray(delegation["approvals"]).map(controllerApproval)
+            approvals: fixtureArray(delegation["approvals"]).map(controllerApproval),
+            signerPolicy: signerPolicy(delegation["signer_policy"])
         )
     }
 

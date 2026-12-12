@@ -34,8 +34,10 @@ class KagemushaWalletEnrollmentV1Test {
         var closeStatus = 0
         var retainedCertificates = emptyArray<ByteArray>()
         var retainedFrames = emptyList<ByteArray>()
-        override fun call(handle: Long, selector: Int, first: ByteArray, second: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1 {
+        var retainedKey = byteArrayOf()
+        override fun call(handle: Long, selector: Int, first: ByteArray, second: ByteArray, accountPublicKey: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1 {
             retainedFrames = listOf(first, second, third).map { it.copyOf() }
+            retainedKey = accountPublicKey.copyOf(); accountPublicKey.fill(0)
             assertEquals(7,handle); lastSelector=selector; calls++; original=first.copyOf();first.fill(0)
             retainedCertificates = certificates.map { it.copyOf() }.toTypedArray()
             certificates.forEach { it.fill(0) }; return reply
@@ -113,16 +115,18 @@ class KagemushaWalletEnrollmentV1Test {
     @Test fun `wrapper copies inputs requires exact projection and closes once`() {
         val driver=Driver();val owner=KagemushaWalletEnrollmentV1(7,driver,byteArrayOf(1,2),Any(),2);val input=byteArrayOf(1,2)
         driver.reply=KagemushaWalletCallV1(27,-1,0,7,0,0,byteArrayOf(6,7))
-        assertContentEquals(byteArrayOf(6,7),owner.begin(ByteArray(32){8},input));assertContentEquals(byteArrayOf(1,2),input)
+        val key=ByteArray(32){3}
+        assertContentEquals(byteArrayOf(6,7),owner.begin(ByteArray(32){8},input,key));assertContentEquals(byteArrayOf(1,2),input)
+        assertContentEquals(ByteArray(32){3},driver.retainedKey);assertContentEquals(ByteArray(32){3},key)
         driver.reply=KagemushaWalletCallV1(18,-1,0,7,0,0,ByteArray(32){4})
         assertContentEquals(ByteArray(32){4},owner.acceptPermit(input))
         val beforePermit=driver.calls
         assertFailsWith<IllegalArgumentException>{owner.acceptPermit(ByteArray(2049))}
-        assertFailsWith<IllegalArgumentException>{owner.begin(ByteArray(31),input)}
+        assertFailsWith<IllegalArgumentException>{owner.begin(ByteArray(31),input,key)}
         assertEquals(beforePermit,driver.calls)
         driver.reply=KagemushaWalletCallV1(20,-1,0,7,0,0,byteArrayOf())
         assertSame(KagemushaWalletEnrollmentProgressV1.Pending,owner.progress())
-        assertFailsWith<KagemushaWalletExceptionV1>{owner.retainRequest(ByteArray(64))}
+        assertFailsWith<KagemushaWalletExceptionV1>{owner.retainRequest(key,ByteArray(64))}
         driver.reply=KagemushaWalletCallV1(24,-1,0,7,0,0,byteArrayOf(9,8,7))
         assertContentEquals(byteArrayOf(9,8,7),assertIs<KagemushaWalletEnrollmentRequestV1.Retained>(owner.prepareRequest(listOf(byteArrayOf(1),byteArrayOf(2)))).bytes())
         // The chain is the whole Android evidence: every other original frame is empty.
@@ -296,9 +300,35 @@ class KagemushaWalletEnrollmentV1Test {
     }
 
     @Test fun `canonical JNI enrollment carries only native selector and original frames`() {
-        val method = JvmApiInventory.read(KagemushaWalletNativeV1::class.java).methods.single { it.name == "enrollment" && it.isNative }
+        val method = JvmApiInventory.read(KagemushaWalletNativeV1::class.java).methods.single { it.name == "enrollmentWithAccountKey" && it.isNative }
         assertTrue(method.isStatic)
-        assertEquals("(JI[B[B[B[[B)Lorg/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletCallV1;", method.descriptor)
+        // Selector, first, second, the account key, third and the certificate chain.
+        assertEquals("(JI[B[B[B[B[[B)Lorg/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletCallV1;", method.descriptor)
+    }
+    @Test fun `account key rides exactly with begin authorize and E5 retention`() {
+        val driver = Driver()
+        val owner = KagemushaWalletEnrollmentV1(7, driver, byteArrayOf(1), Any(), 2)
+        val key = ByteArray(32) { 9 }
+        driver.reply = KagemushaWalletCallV1(27,-1,0,7,0,0,byteArrayOf(6))
+        owner.begin(ByteArray(32) { 8 }, byteArrayOf(1), key)
+        assertEquals(0, driver.lastSelector); assertContentEquals(key, driver.retainedKey)
+        driver.reply = KagemushaWalletCallV1(20,-1,0,7,0,0,byteArrayOf())
+        assertSame(KagemushaWalletEnrollmentProgressV1.Pending, owner.authorize(key, ByteArray(64)))
+        assertEquals(1, driver.lastSelector); assertContentEquals(key, driver.retainedKey)
+        driver.reply = KagemushaWalletCallV1(24,-1,0,7,0,0,byteArrayOf(4))
+        assertContentEquals(byteArrayOf(4), owner.retainRequest(key, ByteArray(64)))
+        assertEquals(5, driver.lastSelector); assertContentEquals(key, driver.retainedKey)
+        // Selectors without account authorization carry no key.
+        driver.reply = KagemushaWalletCallV1(20,-1,0,7,0,0,byteArrayOf())
+        owner.progress(); assertEquals(2, driver.lastSelector); assertTrue(driver.retainedKey.isEmpty())
+        // A key of any other length is refused before Native is called.
+        val before = driver.calls
+        for (size in listOf(0, 31, 33)) {
+            assertFailsWith<IllegalArgumentException> { owner.begin(ByteArray(32) { 8 }, byteArrayOf(1), ByteArray(size)) }
+            assertFailsWith<IllegalArgumentException> { owner.authorize(ByteArray(size), ByteArray(64)) }
+            assertFailsWith<IllegalArgumentException> { owner.retainRequest(ByteArray(size), ByteArray(64)) }
+        }
+        assertEquals(before, driver.calls)
     }
     @Test fun `private chain callback deep copies every bounded DER original`() {
         val one = byteArrayOf(1)

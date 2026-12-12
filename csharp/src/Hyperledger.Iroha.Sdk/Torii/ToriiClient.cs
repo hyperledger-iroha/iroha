@@ -4384,7 +4384,11 @@ public sealed partial class ToriiClient : IDisposable
         if (!string.Equals(prepared.Schema, ToriiAccountOnboardingPreparedTransactionV1.SchemaV1, StringComparison.Ordinal)
             || !string.Equals(prepared.Operation, ToriiAccountOnboardingPreparedTransactionV1.OperationV1, StringComparison.Ordinal)
             || !string.Equals(prepared.Receipt.PlanHash, expectedReceipt.PlanHash, StringComparison.Ordinal)
-            || !string.Equals(prepared.Receipt.Signature, expectedReceipt.Signature, StringComparison.Ordinal))
+            || !string.Equals(prepared.Receipt.Signature, expectedReceipt.Signature, StringComparison.Ordinal)
+            || !string.Equals(
+                prepared.Receipt.AuthorityPublicKey,
+                expectedReceipt.AuthorityPublicKey,
+                StringComparison.Ordinal))
         {
             throw new JsonException("prepared onboarding response differs from its exact receipt or protocol identity.");
         }
@@ -4447,7 +4451,10 @@ public sealed partial class ToriiClient : IDisposable
                 prepared,
                 transaction.Wire),
             prepared.ServerSignature,
-            signerPublicKey,
+            PreparedBoundEd25519AuthorityKey(
+                expectedReceipt.AuthorityPublicKey,
+                expectedAuthority,
+                "prepared onboarding response"),
             "prepared onboarding response");
     }
 
@@ -4513,7 +4520,8 @@ public sealed partial class ToriiClient : IDisposable
         ToriiPreparedTransactionSignatureV1.Verify(
             ToriiPreparedTransactionSignatureV1.OnboardingProofRequiredTranscript(proofRequired),
             proofRequired.ServerSignature,
-            PreparedEd25519PublicKeyFromAccountId(
+            PreparedBoundEd25519AuthorityKey(
+                expectedReceipt.AuthorityPublicKey,
                 expectedAuthority,
                 "proof-required onboarding response"),
             "proof-required onboarding response");
@@ -4691,7 +4699,10 @@ public sealed partial class ToriiClient : IDisposable
                 prepared,
                 transaction.Wire),
             prepared.ServerSignature,
-            signerPublicKey,
+            PreparedBoundEd25519AuthorityKey(
+                policy.FaucetAuthorityPublicKey,
+                policy.FaucetAuthority,
+                "prepared faucet response"),
             "prepared faucet response");
     }
 
@@ -5285,6 +5296,32 @@ public sealed partial class ToriiClient : IDisposable
         return decoded;
     }
 
+    /// <summary>
+    /// The server-signature key: the receipt's or the trusted faucet policy's key, bound to the
+    /// authority (<c>specs/account_id_commitment.md</c> sections 5.1 and 6.2), never read out of
+    /// the account id.
+    /// </summary>
+    private static byte[] PreparedBoundEd25519AuthorityKey(
+        string publicKeyMultihash,
+        string authority,
+        string context)
+    {
+        try
+        {
+            return ToriiAccountOnboardingReceiptVerifier.RequireBoundEd25519AuthorityKey(
+                publicKeyMultihash,
+                authority,
+                "authority_public_key");
+        }
+        catch (ArgumentException error)
+        {
+            throw new JsonException($"{context} authority key is not the authority's key.", error);
+        }
+    }
+
+    // TODO(account-id cutover, step 6): the transaction signer key comes from the transaction's
+    // carried `authority_witness`, bound to the authority, and this read of a key out of an
+    // account id is deleted.
     private static byte[] PreparedEd25519PublicKeyFromAccountId(
         string accountId,
         string context)

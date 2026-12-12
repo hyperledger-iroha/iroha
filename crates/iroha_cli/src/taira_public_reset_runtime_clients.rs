@@ -551,11 +551,15 @@ fn canonical_account(text: &str, public: &PublicKey, label: &str) -> Result<()> 
     Ok(())
 }
 
+/// `faucet_public_key` is the generated operator key, which the localnet uses as the faucet
+/// authority; the returned policy carries it only after `validate_faucet_policy` binds it to the
+/// configured faucet authority.
 fn peer_config(
     config: &[u8],
     row: &LaneManifestValidator,
     index: usize,
     staging: Option<&StagedRuntimeLayout>,
+    faucet_public_key: &str,
 ) -> Result<(PublicKey, FaucetPolicyV1)> {
     let text = std::str::from_utf8(config)
         .map_err(|_| eyre!("generated validator config is not UTF-8"))?;
@@ -614,6 +618,7 @@ fn peer_config(
         }
         let policy = FaucetPolicyV1 {
             authority: toml_text(faucet, "authority")?.to_owned(),
+            authority_public_key: faucet_public_key.to_owned(),
             asset_definition_id: toml_text(faucet, "asset_definition_id")?.to_owned(),
             amount: amount_text
                 .parse()
@@ -802,7 +807,8 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             let path = args.localnet_dir.join(format!("peer{index}.toml"));
             let config =
                 private_bytes(&path, MAX_CLIENT_INPUT_BYTES, "generated validator config")?;
-            let (signer_public, policy) = peer_config(&config, row, index, staging.as_ref())?;
+            let (signer_public, policy) =
+                peer_config(&config, row, index, staging.as_ref(), admin)?;
             let private = parse_private_text(
                 &private_bytes(
                     &args.localnet_dir.join(format!(
@@ -1032,21 +1038,35 @@ mod tests {
             AccountId::new(faucet.public_key().clone()).to_string(),
             crate::taira::DEFAULT_GAS_ASSET_ID,
         );
-        let (actual_signer, policy) = peer_config(config.as_bytes(), &row, 0, None).unwrap();
+        let faucet_key = faucet.public_key().to_string();
+        let (actual_signer, policy) =
+            peer_config(config.as_bytes(), &row, 0, None, &faucet_key).unwrap();
         assert_eq!(actual_signer, *signer.public_key());
         assert_eq!(policy.amount, Quantity::from(100_u32));
+        assert_eq!(policy.authority_public_key, faucet_key);
+        // A key that does not bind the configured faucet authority is refused.
+        assert!(
+            peer_config(
+                config.as_bytes(),
+                &row,
+                0,
+                None,
+                &signer.public_key().to_string()
+            )
+            .is_err()
+        );
         let wrong_address = json::to_json(&iroha_primitives::addr::SocketAddr::from((
             [127, 0, 0, 1],
             8081,
         )))
         .unwrap();
         let wrong_port = config.replace(&address, &wrong_address);
-        assert!(peer_config(wrong_port.as_bytes(), &row, 0, None).is_err());
+        assert!(peer_config(wrong_port.as_bytes(), &row, 0, None, &faucet_key).is_err());
         let wrong_account = LaneManifestValidator {
             validator: AccountId::new(faucet.public_key().clone()).to_string(),
             peer_id: row.peer_id.clone(),
         };
-        assert!(peer_config(config.as_bytes(), &wrong_account, 0, None).is_err());
+        assert!(peer_config(config.as_bytes(), &wrong_account, 0, None, &faucet_key).is_err());
         let layout = staged_selection(28080, 21337).layout().unwrap().unwrap();
         let staging_address =
             iroha_primitives::addr::SocketAddr::from(([127, 0, 0, 1], 28080)).to_literal();
@@ -1056,12 +1076,27 @@ mod tests {
             "{}\n[network]\naddress = {p2p_address:?}\npublic_address = {p2p_address:?}\n",
             config.replace(&address, &format!("{staging_address:?}"))
         );
-        let (staged_signer, staged_policy) =
-            peer_config(staging_config.as_bytes(), &row, 0, Some(&layout)).unwrap();
+        let (staged_signer, staged_policy) = peer_config(
+            staging_config.as_bytes(),
+            &row,
+            0,
+            Some(&layout),
+            &faucet_key,
+        )
+        .unwrap();
         assert_eq!(staged_signer, actual_signer);
         assert_eq!(staged_policy, policy);
-        assert!(peer_config(config.as_bytes(), &row, 0, Some(&layout)).is_err());
-        assert!(peer_config(staging_config.as_bytes(), &row, 1, Some(&layout)).is_err());
+        assert!(peer_config(config.as_bytes(), &row, 0, Some(&layout), &faucet_key).is_err());
+        assert!(
+            peer_config(
+                staging_config.as_bytes(),
+                &row,
+                1,
+                Some(&layout),
+                &faucet_key
+            )
+            .is_err()
+        );
     }
 
     #[test]

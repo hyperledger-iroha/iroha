@@ -21,6 +21,7 @@ import org.hyperledger.iroha.android.address.AccountIdLiteral;
 import org.hyperledger.iroha.android.address.PublicKeyCodec;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.instructions.TransferWirePayloadEncoder;
+import org.hyperledger.iroha.sdk.musubi.MusubiSignerPolicyV1;
 
 /** First-release-only Musubi package, SemVer, query, cursor, and page DTOs. */
 public final class MusubiModelsV1 {
@@ -2079,28 +2080,40 @@ public final class MusubiModelsV1 {
     }
   }
 
-  /** Authenticated seed-ingress receipt retained by archive registration. */
+  /**
+   * Authenticated seed-ingress receipt retained by archive registration. {@code signerPolicy} is
+   * the ingress broker's policy, the canonical Kotlin {@link MusubiSignerPolicyV1}: {@code null}
+   * for a single-key broker, present for a multisig one ({@code specs/account_id_commitment.md}
+   * section 6.2).
+   */
   public static final class SeedIngressReceipt extends WireValue {
     private final SeedIngressReceiptPayload payload;
     private final List<SeedIngressReceiptApproval> approvals;
+    private final MusubiSignerPolicyV1 signerPolicy;
     public SeedIngressReceipt(
         final SeedIngressReceiptPayload payload,
-        final List<SeedIngressReceiptApproval> approvals) {
+        final List<SeedIngressReceiptApproval> approvals,
+        final MusubiSignerPolicyV1 signerPolicy) {
       this.payload = Objects.requireNonNull(payload, "payload");
       this.approvals = immutableList(approvals);
       if (this.approvals.isEmpty() || this.approvals.size() > 64) {
         throw new IllegalArgumentException("Musubi seed-ingress receipt needs bounded approvals");
       }
       requireStrictlyOrderedApprovals(this.approvals);
+      this.signerPolicy = signerPolicy;
     }
     public SeedIngressReceiptPayload payload() { return payload; }
     public List<SeedIngressReceiptApproval> approvals() { return approvals; }
+    public MusubiSignerPolicyV1 signerPolicy() { return signerPolicy; }
     @Override Object toJsonValue() {
       final List<Object> values = new ArrayList<>();
       for (final SeedIngressReceiptApproval approval : approvals) {
         values.add(approval.toJsonValue());
       }
-      return object("payload", payload.toJsonValue(), "approvals", values);
+      return object(
+          "payload", payload.toJsonValue(),
+          "approvals", values,
+          "signer_policy", signerPolicy == null ? null : signerPolicy.toJsonValue());
     }
   }
 
@@ -2624,10 +2637,17 @@ public final class MusubiModelsV1 {
   public static final class NamespaceDelegation extends WireValue {
     private final NamespaceDelegationPayload payload;
     private final List<NamespaceDelegationApproval> approvals;
+    private final MusubiSignerPolicyV1 signerPolicy;
 
+    /**
+     * {@code signerPolicy} is the owner's policy, the canonical Kotlin {@link MusubiSignerPolicyV1}:
+     * {@code null} for a single-key owner, present for a multisig one
+     * ({@code specs/account_id_commitment.md} section 6.2).
+     */
     public NamespaceDelegation(
         final NamespaceDelegationPayload payload,
-        final List<NamespaceDelegationApproval> approvals) {
+        final List<NamespaceDelegationApproval> approvals,
+        final MusubiSignerPolicyV1 signerPolicy) {
       this.payload = Objects.requireNonNull(payload, "payload");
       this.approvals = immutableList(approvals);
       if (this.approvals.isEmpty() || this.approvals.size() > 64) {
@@ -2641,19 +2661,25 @@ public final class MusubiModelsV1 {
               "Musubi namespace approvals must be sorted by distinct public keys");
         }
       }
+      this.signerPolicy = signerPolicy;
     }
 
     public NamespaceDelegationPayload payload() { return payload; }
     public List<NamespaceDelegationApproval> approvals() { return approvals; }
+    public MusubiSignerPolicyV1 signerPolicy() { return signerPolicy; }
 
     @Override Object toJsonValue() {
       final List<Object> values = new ArrayList<>();
       for (final NamespaceDelegationApproval approval : approvals) {
         values.add(approval.toJsonValue());
       }
-      return object("payload", payload.toJsonValue(), "approvals", values);
+      return object(
+          "payload", payload.toJsonValue(),
+          "approvals", values,
+          "signer_policy", signerPolicy == null ? null : signerPolicy.toJsonValue());
     }
   }
+
 
   /** Prospective whole-XOR prices for permanent global aliases. */
   public static final class AliasPricingPolicy extends WireValue {

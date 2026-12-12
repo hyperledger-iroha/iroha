@@ -1506,6 +1506,8 @@ fn taira_write_canary_cli_parses_defaults_and_overrides() {
         "asset",
         "--faucet-authority",
         "authority",
+        "--faucet-authority-public-key",
+        "authority-key",
         "--faucet-amount",
         "25000",
         "--onboarding-token-file",
@@ -1532,6 +1534,10 @@ fn taira_write_canary_cli_parses_defaults_and_overrides() {
     };
     assert_eq!(cmd.public_root, "https://taira.sora.org");
     assert_eq!(cmd.faucet_authority.as_deref(), Some("authority"));
+    assert_eq!(
+        cmd.faucet_authority_public_key.as_deref(),
+        Some("authority-key")
+    );
     assert_eq!(cmd.faucet_asset_id.as_deref(), Some("asset"));
     assert_eq!(cmd.faucet_amount.as_deref(), Some("25000"));
     assert_eq!(

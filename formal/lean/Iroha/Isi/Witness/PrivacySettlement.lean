@@ -44,7 +44,7 @@ witness "iroha.private_settlement.rotate_pool_policy.v1" := rotate_succeeds
 /-! ## Abort -/
 
 def manifest : Manifest :=
-  ⟨1, 1, 55, 1, 5, gov, ⟨none, [], none⟩, 7, 2, 0,
+  ⟨1, 1, 55, 1, 5, gov, none, ⟨none, [], none⟩, 7, 2, 0,
     [⟨0, ⟨⟨1, 1, 3⟩, 4⟩, 2, 2, 2, 2, 2⟩, ⟨1, ⟨⟨2, 1, 3⟩, 4⟩, 2, 2, 2, 2, 2⟩]⟩
 
 def wire : Wire :=
@@ -58,8 +58,8 @@ def material : Material :=
 
 def carrier : CarrierState :=
   ⟨start, 1, none, policy, some ⟨66, 77, 100, 100, true, false⟩, [], fun _ => none, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun _ => [], fun _ => [], fun _ => none, fun _ => none,
-    fun _ => none, 0⟩
+    fun _ => none, fun _ => none, fun _ => none, fun _ => [], fun _ => [], fun _ => none,
+    fun _ p => p.isNone, fun _ => (0, []), fun _ => none, 0⟩
 
 theorem abort_succeeds :
     (abort material gov manifest .expired).succeeds ⟨emptyLedger, govAuthz, carrier⟩ = true := by

@@ -14357,8 +14357,16 @@ export function claimFaucet(
     requestId?: string;
     executionTtlMs?: number;
     timeoutMs?: number;
-    /** Trusted faucet policy; defaults to the advertised policy of the selected network. */
-    policy?: { authority: string; assetDefinitionId: string; amount: string };
+    /**
+     * Trusted faucet policy; defaults to the advertised policy of the selected network.
+     * `authorityPublicKey` is required and must bind `authority`.
+     */
+    policy?: {
+      authority: string;
+      authorityPublicKey: string;
+      assetDefinitionId: string;
+      amount: string;
+    };
   },
 ): Promise<{ hash: string; blockHeight: number }>;
 
