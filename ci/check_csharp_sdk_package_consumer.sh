@@ -133,7 +133,9 @@ require_dotnet() {
     return 1
   fi
   local dotnet_version
-  dotnet_version="$(run_dotnet "${sdk_dir}" --version)"
+  dotnet_version="$(run_dotnet "${sdk_dir}" --version)" || return 1
+  # Git Bash removes the LF from native dotnet.exe output but retains the CR.
+  dotnet_version="${dotnet_version%$'\r'}"
   printf 'C# SDK package consumer dotnet version: %s\n' "${dotnet_version}"
   if [[ ! "${dotnet_version}" =~ ^10\.0\.[1-9][0-9]*$ ]]; then
     echo "error: C# SDK package consumer smoke requires a stable canonical .NET SDK 10.0.x with a non-zero patch; got ${dotnet_version}" >&2

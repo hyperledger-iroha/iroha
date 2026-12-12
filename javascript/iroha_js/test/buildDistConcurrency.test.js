@@ -24,6 +24,7 @@ import {
   acquireDistLock,
   directoryDigest,
   releaseDistLock,
+  syncFile,
 } from "../scripts/build-dist.mjs";
 
 const TEST_DIR = resolve(fileURLToPath(import.meta.url), "..");
@@ -92,6 +93,20 @@ function assertPublishedGeneration(root, generation) {
     );
   }
 }
+
+test("staged file sync preserves the payload and refuses a missing file", () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "iroha-js-sync-"));
+  try {
+    const payload = join(fixtureRoot, "staged");
+    assert.throws(() => syncFile(payload), { code: "ENOENT" });
+    assert.equal(existsSync(payload), false);
+    writeFileSync(payload, "staged bytes");
+    syncFile(payload);
+    assert.equal(readFileSync(payload, "utf8"), "staged bytes");
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
 
 test("parallel build:dist processes publish one complete distribution", async () => {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "iroha-js-build-dist-"));

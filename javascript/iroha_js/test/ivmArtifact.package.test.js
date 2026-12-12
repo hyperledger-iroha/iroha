@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
+import { npmCommand } from "../scripts/npm-command.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -61,8 +62,7 @@ test("packed ivm-artifact subpath bundles and compiles without ambient Node type
   );
   try {
     const packed = spawnSync(
-      "npm",
-      ["pack", "--ignore-scripts", "--json", "--pack-destination", tempRoot],
+      ...npmCommand(["pack", "--ignore-scripts", "--json", "--pack-destination", tempRoot]),
       { cwd: packageRoot, encoding: "utf8" },
     );
     assert.equal(
@@ -73,8 +73,8 @@ test("packed ivm-artifact subpath bundles and compiles without ambient Node type
     const [packResult] = JSON.parse(packed.stdout);
     const extracted = spawnSync(
       "tar",
-      ["-xzf", path.join(tempRoot, packResult.filename), "-C", tempRoot],
-      { encoding: "utf8" },
+      ["-xzf", packResult.filename],
+      { cwd: tempRoot, encoding: "utf8" },
     );
     assert.equal(
       extracted.status,

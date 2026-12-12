@@ -16,15 +16,12 @@ import sorafs_javascript_dependencies as dependencies
 CHECKSUM = b'{"component_control":"opaque original manifest; not native qualification"}'
 # Reviewed census of the captured candidate, shared by every SoraFS JavaScript
 # test so that adding or removing an SDK module changes it in one place.
-# The reviewed expansion adds 28 source modules and iso_bridge_context.mjs;
-# seven dependency fixtures contribute 14 members plus one hidden lock. The
-# private-settlement/privacy-X509 exports add five modules and two typings, and
-# Petal and query helpers add four more modules. The current package also
-# includes five additional SDK modules and three published declaration files.
-SOURCE_FILES = 280
-PROJECTED_MEMBERS = 277
-PROJECTED_DIST_MEMBERS = 233
-INSTALLED_MEMBERS = 292
+# The source projection includes the separate original checksum manifest.
+# Thirteen two-file dependency fixtures and the hidden lock complete the tree.
+SOURCE_FILES = 289
+PROJECTED_MEMBERS = 286
+PROJECTED_DIST_MEMBERS = 241
+INSTALLED_MEMBERS = 313
 REQUIRED_OUTPUTS = (
     "address.js", "atomicPrivateSettlement.js", "privateSettlement.js", "browser.js", "curveRegistry.js",
     "ivmArtifact.js", "native.js", "nativeArtifactHash.js", "numericV1.js",
@@ -44,7 +41,7 @@ def source_inputs():
     names = set(recipe["files"]) - {"dist", "native/iroha_js_host.checksums.json"}
     names |= {"recipes/README.md", "scripts/build-dist.mjs", "scripts/check-node-engine.mjs",
               "scripts/node-engine-contract.mjs", "package-lock.json"}
-    names |= {str(path.relative_to(package)) for path in (package / "src").rglob("*") if path.is_file()}
+    names |= {path.relative_to(package).as_posix() for path in (package / "src").rglob("*") if path.is_file()}
     sources = {name: (package / name).read_bytes() for name in sorted(names)}
     raw = sources["package-lock.json"]
     lock = dependencies.parse_dependency_lock(raw, expected_sha256=hashlib.sha256(raw).hexdigest())

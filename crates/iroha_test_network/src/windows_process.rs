@@ -72,10 +72,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "launched with a parent-owned stdin pipe by the process lifetime test"]
     fn process_child() {
-        if std::env::var_os(CHILD_ENV).is_none() {
-            return;
-        }
+        assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("1"));
         let mut input = Vec::new();
         std::io::stdin()
             .read_to_end(&mut input)
@@ -89,6 +88,7 @@ mod tests {
     fn original_child_changes_from_alive_to_dead_even_with_exit_code_259() {
         let mut child = Command::new(std::env::current_exe().expect("test executable"))
             .args([
+                "--ignored",
                 "--exact",
                 "windows_process::tests::process_child",
                 "--nocapture",

@@ -12,7 +12,6 @@ import {
   copyFileSync,
   existsSync,
   fstatSync,
-  fsyncSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -39,6 +38,7 @@ import {
   assertDistLockOwnership,
   releaseDistLock,
   syncDirectory,
+  syncFile,
 } from "./build-dist.mjs";
 import { resolveNativeBuildProfile } from "./native-build-profile.mjs";
 import { nativeBuildOutputPath } from "./build-native.mjs";
@@ -180,15 +180,6 @@ function assertDirectory(path, label) {
   const metadata = lstatSync(path);
   if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
     throw new Error(`${label} must be a regular non-symbolic-link directory: ${path}`);
-  }
-}
-
-function syncFile(path) {
-  const descriptor = openSync(path, constants.O_RDONLY);
-  try {
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
   }
 }
 
@@ -2299,7 +2290,9 @@ export async function publishNativeBinding({
       lock,
       phaseHook,
     );
-    if (platform !== "win32") chmodSync(transaction.directory, 0o700);
+    // File modes depend on the host, even when a fixture targets another
+    // platform. Windows maps 0500 to read-only, preventing a durable flush.
+    if (process.platform !== "win32") chmodSync(transaction.directory, 0o700);
     const stagedNative = join(transaction.directory, NEXT_NATIVE_FILENAME);
     const stagedManifest = join(transaction.directory, NEXT_MANIFEST_FILENAME);
 
@@ -2308,7 +2301,7 @@ export async function publishNativeBinding({
       throw new Error("Staged native module does not match its build provenance.");
     }
     signNative(stagedNative, { platform, cwd: repoRoot });
-    if (platform !== "win32") chmodSync(stagedNative, 0o500);
+    if (process.platform !== "win32") chmodSync(stagedNative, 0o500);
     syncFile(stagedNative);
     syncDirectory(transaction.directory);
     phaseHook?.("staged-native-synced");

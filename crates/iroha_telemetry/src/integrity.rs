@@ -969,6 +969,7 @@ async fn sync_parent_directory(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const TEST_KIND: &str = "test";
@@ -990,6 +991,7 @@ mod tests {
         ChainState::new_with_state_path(config, state_path, TEST_KIND, TEST_SINK_IDENTITY)
     }
 
+    #[cfg(not(windows))]
     fn temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "iroha-telemetry-{label}-{}",

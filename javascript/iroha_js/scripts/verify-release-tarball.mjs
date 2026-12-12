@@ -8,6 +8,7 @@ import path from "node:path";
 import os from "node:os";
 import process from "node:process";
 import { spawn } from "node:child_process";
+import { npmCommand } from "./npm-command.mjs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { verifyNativeBinding } from "../src/native.js";
@@ -241,7 +242,7 @@ async function runNpmPack({ args, packDir }) {
   if (!packDir) {
     throw new Error("runNpmPack requires packDir");
   }
-  const { stdout } = await runCommand("npm", args, { cwd: JS_DIR });
+  const { stdout } = await runCommand(...npmCommand(args), { cwd: JS_DIR });
   const trimmed = stdout.trim();
   const entries = trimmed ? JSON.parse(trimmed) : [];
   const filename = entries.at(-1)?.filename;
