@@ -184,19 +184,25 @@ fn approval_evidence_failure(error: eyre::Report) -> StepFailure {
         use iroha_data_model::sumeragi_finality::{FinalityReadError, GenesisReadError};
         match failure {
             FinalityReadError::Invalid(_)
-            | FinalityReadError::Genesis(GenesisReadError::Invalid(_)) => {
-                WorkflowErrorCode::ProofInvalid
-            }
+            | FinalityReadError::Genesis(
+                GenesisReadError::Invalid(_)
+                | GenesisReadError::MessageUnencoded(
+                    iroha_data_model::transaction::signed::EncodeRefusal::NoCanonicalEncoding,
+                ),
+            ) => WorkflowErrorCode::ProofInvalid,
             FinalityReadError::DecodeResource(source) => decode_code(source),
             FinalityReadError::ScratchLimit(_) | FinalityReadError::Allocator(_) => {
                 WorkflowErrorCode::LocalResourceUnavailable
             }
-            // This build lacks the key parser or verifier the genesis signer needs. That is
-            // not a verdict on the genesis: a fully built node authenticates the same bytes, so
-            // the relay keeps custody and reports a local refusal, never an invalid proof.
-            FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(_)) => {
-                WorkflowErrorCode::LocalResourceUnavailable
-            }
+            // This build lacks the key parser or verifier the genesis signer needs, or this
+            // node could not encode a signed genesis message (a local allocation or encode-work
+            // refusal). That is not a verdict on the genesis: a fully built node with the memory
+            // authenticates the same bytes, so the relay keeps custody and reports a local
+            // refusal, never an invalid proof.
+            FinalityReadError::Genesis(
+                GenesisReadError::CryptoImplementationUnavailable(_)
+                | GenesisReadError::MessageUnencoded(_),
+            ) => WorkflowErrorCode::LocalResourceUnavailable,
             FinalityReadError::Genesis(GenesisReadError::Json(source)) => {
                 // This JSON bound does not retain a classified
                 // original decoder attempt. Do not guess capacity from its label.

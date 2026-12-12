@@ -777,8 +777,10 @@ pub fn json_decode_attempt_error<E>(
 
 /// Preserve the original signed-genesis decoder before projecting completed authentication errors.
 ///
-/// A key or signature this build has no implementation for is not a verdict on the genesis:
-/// a node with the implementation authenticates the same bytes, so it defers.
+/// A key or signature this build has no implementation for, or a signed message this node
+/// could not encode (a local allocation or encode-work refusal), is not a verdict on the
+/// genesis: a node with the implementation or the memory authenticates the same bytes, so it
+/// defers.
 pub(crate) fn genesis_read_attempt_error<E>(
     error: iroha_data_model::sumeragi_finality::GenesisReadError,
     rejected: impl FnOnce(iroha_data_model::sumeragi_finality::GenesisReadError) -> E,
@@ -792,6 +794,16 @@ pub(crate) fn genesis_read_attempt_error<E>(
             ExecutionAttemptError::Deferred(
                 ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
             )
+        }
+        // The reader builds this variant only for a local refusal; a message with no
+        // canonical encoding arrives as `Invalid`.
+        GenesisReadError::MessageUnencoded(refusal) => {
+            match crate::tx::encode_refusal_deferral(refusal) {
+                Some(deferral) => ExecutionAttemptError::Deferred(deferral.into()),
+                None => ExecutionAttemptError::Rejected(rejected(
+                    GenesisReadError::MessageUnencoded(refusal),
+                )),
+            }
         }
         error @ GenesisReadError::Invalid(_) => ExecutionAttemptError::Rejected(rejected(error)),
     }
@@ -993,6 +1005,37 @@ mod tests {
             rejected,
             super::ExecutionAttemptError::Rejected(message) if message == "signature refused"
         ));
+    }
+
+    /// Unit B9: a genesis transaction whose signed message this node could not encode defers
+    /// every genesis reader's consumer (the certified-chain adapter, SNS, the snapshot floor,
+    /// block post-execution and native genesis policy), with the encoder's own deferral.
+    #[test]
+    fn a_genesis_message_this_node_cannot_encode_defers() {
+        use iroha_data_model::{
+            sumeragi_finality::GenesisReadError, transaction::signed::EncodeRefusal,
+        };
+        for (refusal, expected) in [
+            (
+                EncodeRefusal::EncodeWork,
+                super::ExecutionDeferral::ActiveMemoryCapacity,
+            ),
+            (
+                EncodeRefusal::Allocation,
+                super::ExecutionDeferral::AllocationUnavailable,
+            ),
+        ] {
+            let deferred = super::genesis_read_attempt_error(
+                GenesisReadError::MessageUnencoded(refusal),
+                |_| -> String {
+                    panic!("a local encode refusal never reaches the rejection mapper")
+                },
+            );
+            let super::ExecutionAttemptError::Deferred(original) = deferred else {
+                panic!("a local encode refusal is not a verdict on the genesis");
+            };
+            assert_eq!(original.reason(), expected);
+        }
     }
 
     #[test]

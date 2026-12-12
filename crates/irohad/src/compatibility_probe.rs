@@ -160,12 +160,7 @@ pub fn config_compatibility_v1(
     let (status, config_fingerprint, execution_policy_hash, nexus_amx_context_hash, node_identity) =
         match genesis {
             Some((block, bootstrap)) => {
-                let (_, _, handshake, _, _) = consensus_caps_from_genesis(block, &caps)
-                .ok_or_else(|| {
-                    Report::new(MainError::Config).attach(
-                        "local genesis does not contain one valid canonical Sumeragi handshake context",
-                    )
-                })?;
+                let (_, _, handshake, _, _) = consensus_caps_from_genesis(block, &caps)?;
                 let context = bootstrap;
                 let node_id = iroha_model_base::peer::PeerId::new(
                     config.common.key_pair.public_key().clone(),

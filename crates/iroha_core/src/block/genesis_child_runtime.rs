@@ -77,24 +77,25 @@ fn child_admin_error(error: ChildAdminErrorV1) -> BlockValidationError {
 }
 
 fn signed_scope(block: &SignedBlock) -> Result<SumeragiRootScope, BlockValidationError> {
-    // Keep the typed signed-body reader's original JSON refusal inside its classifier.
-    // The convenience iroha_genesis wrapper erases this distinction into eyre text.
-    // A missing crypto implementation is no decode error and no verdict: it leaves the
-    // classifier as its own value and defers. This reader checks no signature today.
+    use crate::execution_attempt::{ExecutionAttemptError, genesis_read_attempt_error};
     use iroha_data_model::sumeragi_finality::GenesisReadError;
+
+    // Only the original JSON decoder error belongs to this decode scope. Preserve the
+    // other typed failures for the same genesis classifier used by startup and replay.
     let metadata = norito::core::classify_decode_attempt(|| {
         match iroha_data_model::sumeragi_finality::signed_genesis_consensus_metadata(block) {
-            Ok(metadata) => Ok(Ok(metadata)),
-            Err(GenesisReadError::CryptoImplementationUnavailable(original)) => Ok(Err(original)),
             Err(GenesisReadError::Json(original)) => Err(original.into_core_error()),
-            Err(GenesisReadError::Invalid(reason)) => Err(norito::Error::Message(reason)),
+            result => Ok(result),
         }
     })
     .map_err(decoding)?
-    .map_err(|original| {
-        BlockValidationError::ExecutionDeferred(
-            ivm::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
-        )
+    .map_err(|error| {
+        match genesis_read_attempt_error(error, |error| invalid(error.to_string())) {
+            ExecutionAttemptError::Rejected(error) => error,
+            ExecutionAttemptError::Deferred(reason) => {
+                BlockValidationError::ExecutionDeferred(reason)
+            }
+        }
     })?;
     Ok(metadata.sumeragi_context.root_scope)
 }
@@ -102,6 +103,9 @@ fn signed_scope(block: &SignedBlock) -> Result<SumeragiRootScope, BlockValidatio
 fn selection_identity(selection: &RootSelectionV1) -> Result<SelectionId, BlockValidationError> {
     // Use the frozen selection preimage/domain while preserving the original local refusal;
     // RootSelectionV1::id's public SelectionError::Encoding stores only a diagnostic string.
+    // The decode classifier keeps an allocation or enclosing-scope refusal. An exhausted
+    // encode-work allowance is read while its scope is still live (unit B9): it is this
+    // node's refusal, never an invalid selection.
     norito::core::classify_decode_attempt(|| {
         let mut encoded = Ok(());
         let hash = iroha_crypto::Hash::new_from_writer(|writer| {
@@ -110,10 +114,24 @@ fn selection_identity(selection: &RootSelectionV1) -> Result<SelectionId, BlockV
             Ok(())
         })
         .map_err(norito::Error::Io)?;
-        encoded?;
-        Ok(SelectionId(hash.into()))
+        match encoded {
+            Ok(()) => Ok(Ok(SelectionId(hash.into()))),
+            Err(
+                error @ (norito::Error::AllocationFailed { .. }
+                | norito::Error::ScopedDecodeResource(_)),
+            ) => Err(error),
+            Err(error) => {
+                let refusal =
+                    iroha_data_model::transaction::signed::EncodeRefusal::classify(&error);
+                match crate::tx::encode_refusal_deferral(refusal) {
+                    Some(reason) => Ok(Err(reason)),
+                    None => Err(error),
+                }
+            }
+        }
     })
-    .map_err(decoding)
+    .map_err(decoding)?
+    .map_err(|reason| BlockValidationError::ExecutionDeferred(reason.into()))
 }
 
 impl AuthenticatedGenesisOutputSource {

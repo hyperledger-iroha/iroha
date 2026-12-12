@@ -33,6 +33,7 @@ use std::{
 // These are source failures only; no synthetic success or consensus branch is added.
 #[derive(Clone, Copy, Debug)]
 enum ApprovalFailure {
+    GenesisEncoding,
     Capacity,
     CutChanged,
     Unclassified,
@@ -47,6 +48,14 @@ enum ApprovalFailure {
 impl ApprovalFailure {
     fn report(self, approval: &AmxDebitApprovalV1, relay: &AccountId, height: u64) -> eyre::Report {
         match self {
+            Self::GenesisEncoding => {
+                iroha_data_model::sumeragi_finality::FinalityReadError::Genesis(
+                    iroha_data_model::sumeragi_finality::GenesisReadError::MessageUnencoded(
+                        iroha_data_model::transaction::signed::EncodeRefusal::EncodeWork,
+                    ),
+                )
+                .into()
+            }
             Self::Capacity => iroha_torii_shared::amx_approval_read::AmxApprovalReadFailureV1::new(
                 approval,
                 relay,
@@ -122,7 +131,7 @@ impl ApprovalFailure {
     }
     fn code(self) -> WorkflowErrorCode {
         match self {
-            Self::Capacity => WorkflowErrorCode::LocalResourceUnavailable,
+            Self::Capacity | Self::GenesisEncoding => WorkflowErrorCode::LocalResourceUnavailable,
             Self::CutChanged | Self::Unclassified => WorkflowErrorCode::EvidenceUnavailable,
             Self::Permission | Self::Signing => WorkflowErrorCode::AuthorizationDenied,
             Self::Proof | Self::FinalityProof => WorkflowErrorCode::ProofInvalid,
@@ -646,6 +655,7 @@ fn restart_ledger(original: &RelayLedger, trust: &SumeragiFinalityVerifier) -> A
 async fn approval_gate_failures_preserve_exact_reservations_across_file_restart() {
     use iroha::workflow::{TransactionStateV1, WorkflowJournalV1, WorkflowStage, WorkflowStorage};
     for cause in [
+        ApprovalFailure::GenesisEncoding,
         ApprovalFailure::Capacity,
         ApprovalFailure::CutChanged,
         ApprovalFailure::Unclassified,
@@ -828,6 +838,24 @@ fn original_finality_errors_keep_completed_invalid_and_resource_categories() {
             approval_evidence_failure(unavailable.into()).code,
             WorkflowErrorCode::LocalResourceUnavailable,
             "a missing local implementation is not an invalid genesis"
+        );
+    }
+    let completed = FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(
+        iroha_data_model::transaction::signed::EncodeRefusal::NoCanonicalEncoding,
+    ));
+    assert_eq!(
+        approval_evidence_failure(completed.into()).code,
+        WorkflowErrorCode::ProofInvalid
+    );
+    for refusal in [
+        iroha_data_model::transaction::signed::EncodeRefusal::Allocation,
+        iroha_data_model::transaction::signed::EncodeRefusal::EncodeWork,
+    ] {
+        let unencoded = FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(refusal));
+        assert_eq!(
+            approval_evidence_failure(unencoded.into()).code,
+            WorkflowErrorCode::LocalResourceUnavailable,
+            "a signed genesis message this node could not encode is not an invalid genesis"
         );
     }
     let json_limit = FinalityReadError::Genesis(GenesisReadError::Json(

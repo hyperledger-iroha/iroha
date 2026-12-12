@@ -536,12 +536,20 @@ fn assert_genesis_capacity(
         panic!("expected the original genesis owner at {phase:?}: {error:?}")
     };
     match (phase, original) {
+        // Unit B9: an unfinished validation is startup's own deferral, never an invalid genesis.
+        (Phase::Validation, StartupError::Deferred(reason)) => {
+            assert!(
+                matches!(
+                    reason.allocation_refusal(),
+                    Some(AllocationRefusal::Capacity { .. })
+                ),
+                "validation must retain its actual original capacity: {reason:?}"
+            );
+        }
         (Phase::Validation, StartupError::InvalidGenesis(original)) => {
             use crate::block::BlockValidationError;
             assert!(
-                matches!(original.as_ref(),
-                BlockValidationError::ExecutionDeferred(reason) if matches!(reason.allocation_refusal(), Some(AllocationRefusal::Capacity { .. })))
-                    || matches!(original.as_ref(), BlockValidationError::StateStorageAdmission(error) if error.release_wait().is_some())
+                matches!(original.as_ref(), BlockValidationError::StateStorageAdmission(error) if error.release_wait().is_some())
                     || matches!(original.as_ref(), BlockValidationError::MembershipAdmission(error) if error.release_wait().is_some())
                     || matches!(original.as_ref(), BlockValidationError::BlockHashAdmission(error) if error.release_wait().is_some()),
                 "validation must retain its actual original capacity: {original:?}"
@@ -755,13 +763,16 @@ fn isolated_genesis_original_fixed_bounds_and_invariants_never_request_retry() {
             iroha_data_model::block::CertificateAdmissionError::ControlAdmission(overflow.clone()),
         ),
         StartupError::InvalidGenesis(Box::new(
-            crate::block::BlockValidationError::ExecutionDeferred(overflow.into()),
+            crate::block::BlockValidationError::ExecutionDeferred(overflow.clone().into()),
         )),
         StartupError::InvalidGenesis(Box::new(
             crate::block::BlockValidationError::ExecutionDeferred(
                 ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
             ),
         )),
+        // Startup reports an unfinished validation as its own deferral (unit B9).
+        StartupError::Deferred(overflow.into()),
+        StartupError::Deferred(ivm::error::ExecutionDeferral::LocalInvariantViolation.into()),
         StartupError::StatePublication(GenesisStatePublicationError(
             crate::state::storage_transactions::TransactionsBlockError::PublicationRecoveryRequired,
         )),

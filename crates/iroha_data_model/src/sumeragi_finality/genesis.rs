@@ -15,7 +15,10 @@ use crate::{
     sumeragi::epoch::{
         ValidatorCommitteeMemberV1, ValidatorEpochAuthorizationV1, ValidatorEpochContextV1,
     },
-    transaction::{Executable, TransactionDomain, signed::TransactionSignatureError},
+    transaction::{
+        Executable, TransactionDomain,
+        signed::{EncodeRefusal, TransactionSignatureError},
+    },
 };
 use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_model_base::peer::PeerId;
@@ -39,9 +42,44 @@ pub enum GenesisReadError {
     /// the genesis invalid or foreign.
     #[error("{0}")]
     CryptoImplementationUnavailable(iroha_crypto::UnsupportedImplementation),
+    /// This node could not encode a signed genesis message: the signed message
+    /// of an original transaction signature, or the signed genesis block that
+    /// the pinned reader encodes again to compare with the pinned bytes,
+    /// including checkpoint wire and configuration fingerprint work. A
+    /// local allocation failed, or the caller's encode-work allowance ran out
+    /// ([`EncodeRefusal::is_local`]). Not a verdict on the genesis: a node with
+    /// the memory or the allowance authenticates the same bytes, so a caller
+    /// defers (`ExecutionDeferral::AllocationUnavailable` or
+    /// `ActiveMemoryCapacity`) and never reports the genesis invalid or foreign.
+    /// A message with no canonical encoding, which every node finds, stays
+    /// invalid.
+    #[error("this node could not encode a signed genesis message: {0}")]
+    MessageUnencoded(EncodeRefusal),
 }
 
 impl GenesisReadError {
+    /// Whether this is a refusal of this node and not of the genesis: a missing
+    /// implementation or a signed message this node could not encode. A caller
+    /// defers on it.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        match self {
+            Self::CryptoImplementationUnavailable(_) => true,
+            Self::MessageUnencoded(refusal) => refusal.is_local(),
+            Self::Invalid(_) | Self::Json(_) => false,
+        }
+    }
+
+    /// Preserve an unfinished canonical encoding before its work scope ends.
+    pub(super) fn from_encoding(error: norito::Error) -> Self {
+        let refusal = EncodeRefusal::classify(&error);
+        if refusal.is_local() {
+            Self::MessageUnencoded(refusal)
+        } else {
+            Self::Invalid(error.to_string())
+        }
+    }
+
     /// Keep a missing local implementation apart from a refused signature or key.
     fn from_crypto(error: iroha_crypto::Error) -> Self {
         match error {
@@ -52,11 +90,15 @@ impl GenesisReadError {
         }
     }
 
-    /// As [`Self::from_crypto`], for a transaction signature.
+    /// As [`Self::from_crypto`], for a transaction signature, which also keeps a
+    /// signed message this node could not encode apart from a refused signature.
     fn from_transaction_signature(error: TransactionSignatureError) -> Self {
         match error {
             TransactionSignatureError::UnsupportedImplementation(original) => {
                 Self::CryptoImplementationUnavailable(original)
+            }
+            TransactionSignatureError::MessageUnencoded(refusal) if refusal.is_local() => {
+                Self::MessageUnencoded(refusal)
             }
             refused => Self::Invalid(refused.to_string()),
         }
@@ -421,6 +463,20 @@ impl AuthenticatedSignedGenesisV1 {
     }
 }
 
+/// The refusal of the pinned reader's canonical encoding of the decoded block,
+/// and of a finality checkpoint's resultless projection and encoding of its
+/// genesis. A local refusal (an allocation, or the caller's encode-work
+/// allowance) is this node's and defers; any other refusal is a block that does
+/// not encode canonically.
+pub(super) fn genesis_wire_error(error: &norito::Error) -> super::FinalityReadError {
+    let refusal = EncodeRefusal::classify(error);
+    if refusal.is_local() {
+        super::FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(refusal))
+    } else {
+        super::malformed("signed genesis cannot encode canonically").into()
+    }
+}
+
 /// Authenticate one exact framed signed genesis original against independent pins.
 ///
 /// # Errors
@@ -429,8 +485,9 @@ impl AuthenticatedSignedGenesisV1 {
 /// malformed pre-executed output structure; anything other than the sole
 /// index-zero authority signature; non-explicit or foreign-authority transactions; an invalid
 /// transaction signature; or a reconstructed epoch whose mode, network or ordered committee
-/// differs from the pins. Original allocator/enclosing binary limits and signed JSON
-/// refusal causes remain typed in [`super::FinalityReadError`]; they are not invalid pins.
+/// differs from the pins. Original allocator/enclosing binary limits, signed JSON
+/// refusal causes, a missing crypto implementation and a signed message this node could
+/// not encode remain typed in [`super::FinalityReadError`]; they are not invalid pins.
 pub fn authenticate_signed_genesis_v1(
     wire: &[u8],
     pins: &SignedGenesisPinsV1,
@@ -485,7 +542,7 @@ pub fn authenticate_signed_genesis_v1(
         })?;
     if block
         .encode_wire()
-        .map_err(|_| super::malformed("signed genesis cannot encode canonically"))?
+        .map_err(|error| genesis_wire_error(&error))?
         != wire
         || !block.header().is_genesis()
         || block.commit_certificate().is_some()
@@ -548,16 +605,12 @@ pub fn authenticate_signed_genesis_v1(
             )
             .into());
         }
-        transaction
-            .verify_signature()
-            .map_err(|error| match error {
-                TransactionSignatureError::UnsupportedImplementation(original) => {
-                    super::FinalityReadError::Genesis(
-                        GenesisReadError::CryptoImplementationUnavailable(original),
-                    )
-                }
+        transaction.verify_signature().map_err(|error| {
+            match GenesisReadError::from_transaction_signature(error) {
+                local if local.is_local() => super::FinalityReadError::Genesis(local),
                 _ => super::malformed("signed genesis transaction signature is invalid").into(),
-            })?;
+            }
+        })?;
     }
     // Native epoch validation verifies canonical BLS keys, all proofs of possession,
     // signed current metadata and the complete signed genesis authority generation.
@@ -578,9 +631,8 @@ pub fn authenticate_signed_genesis_v1(
             GenesisReadError::Invalid(_) => super::FinalityReadError::Invalid(super::malformed(
                 "signed genesis native epoch is invalid",
             )),
-            unavailable @ GenesisReadError::CryptoImplementationUnavailable(_) => {
-                super::FinalityReadError::Genesis(unavailable)
-            }
+            local @ (GenesisReadError::CryptoImplementationUnavailable(_)
+            | GenesisReadError::MessageUnencoded(_)) => super::FinalityReadError::Genesis(local),
         })?;
     if (&epoch.mode, &epoch.network_id, epoch.committee.len())
         != (&pins.mode, &pins.network_id, pins.roster.len())
@@ -663,6 +715,146 @@ mod crypto_cause_tests {
         assert!(matches!(
             GenesisReadError::from_transaction_signature(refused),
             GenesisReadError::Invalid(message) if message == text
+        ));
+    }
+
+    /// The real refused input of unit B9: a valid genesis transaction whose
+    /// signed message this node cannot encode within its encode-work allowance.
+    /// Every allowance too small for the check gives the verifier's own local
+    /// refusal, which the reader keeps as a local refusal; none is a verdict. A
+    /// message with no canonical encoding, which every node finds, stays an
+    /// invalid signature.
+    #[test]
+    fn a_signed_message_this_node_cannot_encode_stays_a_local_refusal() {
+        use crate::{prelude::*, transaction::signed::EncodeRefusal};
+        let key_pair = iroha_crypto::KeyPair::from_seed(vec![0x47; 32], Algorithm::Ed25519);
+        let transaction = TransactionBuilder::new_genesis(
+            AccountId::new(key_pair.public_key().clone()),
+            crate::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
+        .sign(key_pair.private_key());
+        let under_an_allowance = |operations: usize| {
+            let allowance = norito::core::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: operations,
+                max_depth: usize::MAX,
+            };
+            let mut outcome = None;
+            let _ = norito::core::with_bounded_encode_work(allowance, || {
+                outcome = Some(transaction.verify_signature());
+                Ok(())
+            });
+            outcome.expect("the check ran inside the scope")
+        };
+        let mut refused = 0;
+        for operations in 0.. {
+            match under_an_allowance(operations) {
+                Ok(()) => break,
+                Err(error) => {
+                    assert_eq!(
+                        error,
+                        TransactionSignatureError::MessageUnencoded(EncodeRefusal::EncodeWork),
+                        "an allowance of {operations} operations is this node's refusal"
+                    );
+                    let local = GenesisReadError::from_transaction_signature(error);
+                    assert!(
+                        matches!(
+                            local,
+                            GenesisReadError::MessageUnencoded(EncodeRefusal::EncodeWork)
+                        ) && local.is_local()
+                    );
+                    refused += 1;
+                }
+            }
+            assert!(
+                operations < 1 << 20,
+                "a finite allowance verifies the signature"
+            );
+        }
+        assert!(
+            refused > 0,
+            "the empty allowance cannot encode the signed message"
+        );
+        transaction
+            .verify_signature()
+            .expect("outside a scope the genesis transaction verifies");
+        let completed = GenesisReadError::from_transaction_signature(
+            TransactionSignatureError::MessageUnencoded(EncodeRefusal::NoCanonicalEncoding),
+        );
+        assert!(matches!(completed, GenesisReadError::Invalid(_)) && !completed.is_local());
+        assert!(!GenesisReadError::MessageUnencoded(EncodeRefusal::NoCanonicalEncoding).is_local());
+    }
+
+    /// The pinned reader encodes the decoded genesis again to compare it with the
+    /// pinned bytes. Every allowance too small for that encoding gives the
+    /// encoder's own local refusal, which the reader keeps as a local refusal
+    /// of this node, never a block that does not encode canonically. Outside a
+    /// scope the same block encodes; a block with no canonical encoding stays
+    /// invalid.
+    #[test]
+    fn a_genesis_wire_this_node_cannot_encode_stays_a_local_refusal() {
+        use super::super::FinalityReadError;
+        use crate::{prelude::*, transaction::signed::EncodeRefusal};
+        let key_pair = iroha_crypto::KeyPair::from_seed(vec![0x48; 32], Algorithm::Ed25519);
+        let transaction = TransactionBuilder::new_genesis(
+            AccountId::new(key_pair.public_key().clone()),
+            crate::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
+        .sign(key_pair.private_key());
+        let block = SignedBlock::genesis(vec![transaction], key_pair.private_key(), None, None);
+        let wire = block
+            .encode_wire()
+            .expect("outside a scope the genesis encodes");
+        let under_an_allowance = |operations: usize| {
+            let allowance = norito::core::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: operations,
+                max_depth: usize::MAX,
+            };
+            let mut outcome = None;
+            let _ = norito::core::with_bounded_encode_work(allowance, || {
+                outcome = Some(
+                    block
+                        .encode_wire()
+                        .map_err(|error| super::genesis_wire_error(&error)),
+                );
+                Ok(())
+            });
+            outcome.expect("the encoding ran inside the scope")
+        };
+        let mut refused = 0;
+        for operations in 0.. {
+            match under_an_allowance(operations) {
+                Ok(encoded) => {
+                    assert_eq!(encoded, wire);
+                    break;
+                }
+                Err(error) => {
+                    assert!(
+                        matches!(
+                            error,
+                            FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(
+                                EncodeRefusal::EncodeWork
+                            ))
+                        ),
+                        "an allowance of {operations} operations is this node's refusal: {error:?}"
+                    );
+                    refused += 1;
+                }
+            }
+            assert!(
+                operations < 1 << 24,
+                "a finite allowance encodes the genesis"
+            );
+        }
+        assert!(refused > 0, "the empty allowance cannot encode the genesis");
+        assert!(matches!(
+            super::genesis_wire_error(&norito::Error::NonCanonicalEncoding),
+            FinalityReadError::Invalid(_)
         ));
     }
 }
