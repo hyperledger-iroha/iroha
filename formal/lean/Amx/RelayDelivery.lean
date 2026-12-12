@@ -16,13 +16,17 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay.rs::async fn deliver(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn select_carrier_identity_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn authorize_new_identity_native(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn carrier_index(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn carrier_evidence(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verified_outcome(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn outcome(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn check_payload(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn check_authorized_payload(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn authorize_debit(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn sign<'a>(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn dispatch<'a>(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn conservative_dispatch(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_rejected_attempt(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
@@ -109,6 +113,55 @@ def selected (id : Identity) (n : Nat) (prior : List Identity := []) : State :=
 def AtReceipt (p : Plan) (a : Archive) (s : State) (result : Bool) : Prop :=
   2 ≤ s.cursor.target ∧ s.cursor.tip = s.cursor.target ∧
     evidence p a s.cursor.target s.id = some result
+
+/-- The workflow may be interrupted after the final checkpoint is published.
+Reopen that checkpoint under the original genesis and check the selected carrier
+before consulting a locator or dispatching. A wrong target with no such input can
+be corrected. A matching input without valid execution evidence fails closed. -/
+inductive Recovery where
+  | consult
+  | refuse
+  | terminal (applied : Bool)
+  deriving DecidableEq, Repr
+
+def recover (p : Plan) (a : Archive) (s : State) : Recovery :=
+  if s.id.signedHash ≠ s.id.entryHash then .refuse
+  else if 2 ≤ s.cursor.target ∧ s.cursor.tip = s.cursor.target then
+    match evidence p a s.cursor.target s.id with
+    | some result => .terminal result
+    | none =>
+      if (a s.cursor.target).any (fun r => r.external && r.id == s.id) then .refuse else .consult
+  else .consult
+
+/-- A complete receipt determines the outcome even when status has disappeared.
+Both V1 identity words must agree. Partial progress grants no terminal outcome. -/
+theorem recover_terminal_iff {p a s result} :
+    recover p a s = .terminal result ↔
+      s.id.signedHash = s.id.entryHash ∧ AtReceipt p a s result := by
+  unfold recover AtReceipt
+  split
+  · simp_all
+  · split
+    · cases he : evidence p a s.cursor.target s.id with
+      | some value => simp_all
+      | none => simp_all; split <;> simp
+    · simp_all
+
+/-- Publication for one authenticated step of the carrier walk. Stop at the
+first matching external input even if the untrusted locator points higher. -/
+def checkpoint (a : Archive) (id : Identity) (hint height : Nat) : Cursor :=
+  if 2 ≤ height ∧ height < hint ∧ (a height).any (fun r => r.external && r.id == id)
+  then ⟨height, height⟩ else ⟨hint, height⟩
+
+theorem earlier_execution_survives {p a} {s : State} {hint height result}
+    (same : s.id.signedHash = s.id.entryHash) (lo : 2 ≤ height) (early : height < hint)
+    (execution : evidence p a height s.id = some result) :
+    recover p a {s with cursor := checkpoint a s.id hint height} = .terminal result := by
+  obtain ⟨r,mem,ext,eq,_⟩ := evidence_origin execution
+  have hit : (a height).any (fun r => r.external && r.id == s.id) = true :=
+    List.any_eq_true.mpr ⟨r,mem,by simp [ext,eq]⟩
+  rw [recover_terminal_iff]
+  simp [AtReceipt,checkpoint,lo,early,hit,same,execution]
 
 /-- These two numbers stand for the complete independently selected debit approval
 and relay identity. The height is the authenticated destination cut, taken from
@@ -434,6 +487,15 @@ private def carrier (id : Identity) (ok : Bool) : Row :=
   ⟨true, id, some 7, 4, some [30], true, true, true, ok⟩
 private def blocks : Archive := fun h =>
   if h = 3 then [carrier firstId false] else if h = 5 then [carrier nextId true] else []
+
+theorem recovery_controls :
+    let s := { selected nextId 2 [firstId] with cursor := ⟨5,5⟩ }
+    recover route blocks s = .terminal true ∧
+    recover route blocks { selected firstId 1 with cursor := ⟨3,3⟩ } = .terminal false ∧
+    recover route blocks { s with cursor := ⟨5,4⟩ } = .consult ∧
+    recover route blocks { s with cursor := ⟨3,3⟩ } = .consult ∧
+    recover route blocks { s with id := ⟨1,2⟩ } = .refuse ∧
+    recover {route with instruction := 31} blocks s = .refuse := by decide
 
 /-- Mutating either identity word, the authenticated source payload or its execution
 evidence cannot authorize a replacement or delivery. -/

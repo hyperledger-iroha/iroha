@@ -57,6 +57,9 @@ pub mod owned_task;
 /// relays read the same bounded query capacity concurrently with the test.
 pub const FINALITY_READ_BOUND: Duration = Duration::from_secs(60);
 
+// Fixed principal terms shared by the successful intent and its independent bank audits.
+const LEG_AMOUNTS: [u32; 2] = [125, 250];
+
 /// Read one finality proof, backing off on the node's bounded query-capacity refusals.
 pub async fn finality_proof(
     client: &iroha::client::Client,
@@ -189,16 +192,31 @@ pub fn authenticated_parent_sources(
     Ok((genesis, successor))
 }
 
+// The transaction identifier excludes authorization proofs. Preserve the exact
+// signed wire digest independently to catch witness replacement after restart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CarrierReceipt {
+    pub(crate) height: u64,
+    pub(crate) hash: iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
+    pub(crate) wire: iroha_crypto::Hash,
+}
+
+#[derive(PartialEq, Eq)]
 pub struct ExchangeReceipt {
-    pub(crate) deliveries: [Option<(
-        u64,
-        iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
-    )>; 2],
+    pub(crate) preparations: [Option<CarrierReceipt>; 2],
+    pub(crate) deliveries: [Option<CarrierReceipt>; 2],
     pub(crate) decisions: [Option<iroha_data_model::sumeragi_amx::AmxCertifiedBlockV1>; 2],
     pub(crate) results: [Option<
         iroha_crypto::HashOf<iroha_data_model::block::execution_output::ExecutionOutputV1>,
     >; 2],
     pub(crate) fees: [Option<iroha_data_model::block::consensus::NexusFeeReceipt>; 2],
+}
+
+#[derive(Clone, Copy)]
+pub enum GlobalProgress<'a> {
+    FirstYes,
+    Refusal(&'a [u8]),
+    Expiry,
 }
 
 pub struct Exchange {
@@ -271,10 +289,19 @@ impl Exchange {
         for root in &roots {
             ensure!(root.network.validators().len() == 4 && root.pins.roster.len() == 4);
         }
-        ensure!(
-            roots[0].network.network_id() != roots[1].network.network_id()
-                && roots[1].network.network_id() != roots[2].network.network_id()
-        );
+        for (index, root) in roots.iter().enumerate() {
+            for other in &roots[..index] {
+                ensure!(root.network.network_id() != other.network.network_id());
+                ensure!(root.instance != other.instance);
+                ensure!(root.pins.genesis_hash != other.pins.genesis_hash);
+                ensure!(
+                    root.pins
+                        .roster
+                        .iter()
+                        .all(|peer| !other.pins.roster.contains(peer))
+                );
+            }
+        }
         ensure!(currency(0) != currency(1));
         ensure!(account(&payer(0)) != account(&payer(1)));
         ensure!((0..2).all(|bank| account(&payer(bank)) != account(&relay(bank + 1))));
@@ -310,7 +337,7 @@ impl Exchange {
                                 AssetBalanceScope::Dataspace(DATASPACES[bank]),
                             ),
                             destination: account(&payer(1 - bank)),
-                            amount: Quantity::from([125_u32, 250_u32][bank]),
+                            amount: Quantity::from(LEG_AMOUNTS[bank]),
                         })?,
                     })
                 })
@@ -341,7 +368,22 @@ impl Exchange {
         stop_second_bank: bool,
     ) -> Result<(AmxTransactionV1, [AmxDebitApprovalV1; 2])> {
         let (transaction, approvals) = self.intent(seconds_until_expiry, nonce)?;
+        self.submit_begin(&transaction, &approvals, stop_second_bank)?;
+        Ok((transaction, approvals))
+    }
+    pub(crate) fn submit_begin(
+        &self,
+        transaction: &AmxTransactionV1,
+        approvals: &[AmxDebitApprovalV1; 2],
+        stop_second_bank: bool,
+    ) -> Result<()> {
         let global = &self.roots[0];
+        let tx = transaction.id()?;
+        ensure!(
+            approvals
+                .iter()
+                .all(|approval| approval.transaction_id == tx)
+        );
         // Independent bank roots approve the same immutable intent concurrently.
         // Each worker retains the ordinary successful-execution and authenticated
         // approval checks. Join both before stopping a bank or submitting Begin;
@@ -390,7 +432,7 @@ impl Exchange {
             ],
             &self.runtime,
         )?;
-        Ok((transaction, approvals))
+        Ok(())
     }
     pub(crate) fn observe(
         &self,
@@ -425,6 +467,12 @@ impl Exchange {
                         if observers[bank].decision != Some(outcome) {
                             continue;
                         }
+                        if outcome == AmxOutcomeV1::Commit {
+                            ensure!(
+                                observers[bank].preparation.is_some(),
+                                "Commit requires a successful original Prepare on this bank"
+                            );
+                        }
                         let proof = match observers[bank]
                             .world(&self.roots[bank + 1], &approvals[bank], deadline)
                             .await
@@ -450,11 +498,11 @@ impl Exchange {
                             }
                         };
                         let moved = if outcome == AmxOutcomeV1::Commit {
-                            [125, 250][bank]
+                            LEG_AMOUNTS[bank]
                         } else {
                             0
                         };
-                        let escrowed = [125, 250][bank];
+                        let escrowed = LEG_AMOUNTS[bank];
                         if observers[bank].balance_observation(
                             &proof,
                             bank,
@@ -484,6 +532,7 @@ impl Exchange {
                         .all(|(bank, height)| !required_banks[bank] || *height > 0)
                     {
                         return Ok(ExchangeReceipt {
+                            preparations: std::array::from_fn(|bank| observers[bank].preparation),
                             deliveries: std::array::from_fn(|bank| observers[bank].delivery),
                             decisions: std::array::from_fn(|bank| {
                                 observers[bank].decision_source.clone()
@@ -531,7 +580,7 @@ impl Exchange {
                             if observer.balance_observation(
                                 &proof,
                                 0,
-                                [PRINCIPAL - 125, 0, 125],
+                                [PRINCIPAL - LEG_AMOUNTS[0], 0, LEG_AMOUNTS[0]],
                                 &[[PRINCIPAL, 0, 0]],
                             )? {
                                 return Ok(());
@@ -579,7 +628,7 @@ impl Exchange {
     pub(crate) fn global_progress(
         &self,
         transaction: &AmxTransactionV1,
-        expiry: bool,
+        progress: GlobalProgress<'_>,
     ) -> Result<iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock> {
         use iroha_data_model::{
             isi::sumeragi_amx::{ExpireAmxV1, RelayAmxPreparedV1},
@@ -605,14 +654,16 @@ impl Exchange {
                         let TransactionEntrypoint::External(signed) = entry else { continue; };
                         let Executable::Instructions(instructions) = signed.instructions() else { continue; };
                         let selected = instructions.iter().any(|instruction| {
-                            if expiry {
-                                instruction.as_any().downcast_ref::<ExpireAmxV1>().is_some_and(|value| value.tx == tx)
-                            } else {
-                                instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
-                                    AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[0] && matches!(&prepared.vote, AmxVoteV1::Yes(_))))
+                            match progress {
+                                GlobalProgress::Expiry => instruction.as_any().downcast_ref::<ExpireAmxV1>().is_some_and(|value| value.tx == tx),
+                                GlobalProgress::FirstYes => instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
+                                    AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[0] && matches!(&prepared.vote, AmxVoteV1::Yes(_)))),
+                                GlobalProgress::Refusal(_) => instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
+                                    AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[1] && matches!(&prepared.vote, AmxVoteV1::No))),
                             }
                         });
                         if !selected { continue; }
+                        ensure!(instructions.len() == 1, "Global progress must be a standalone carrier");
                         let carrier = proofs::evidence(block.block(), index.try_into()?)?;
                         block.verify_transaction_execution(&root.network.network_id(), &carrier)?;
                         if !carrier.output.result().is_ok() { continue; }
@@ -621,10 +672,14 @@ impl Exchange {
                         ensure!(fee.debit_source == iroha_data_model::nexus::FeeDebitSource::Account(account(&relay(0))) && fee.fee_asset_id == fee_asset() && !fee.fee_amount.is_zero());
                         ensure!(fee.dataspace_id == DataSpaceId::UNIVERSAL && fee.block_height == block.height());
                         let time = block.header().creation_time_ms;
-                        if expiry {
-                            ensure!(time >= transaction.expires_at_ms && block.height() < transaction.deadline, "autonomous signed-time expiry must precede the height deadline");
+                        if let GlobalProgress::Refusal(original) = progress {
+                            ensure!(signed.encode_wire_v1()? == original, "bank refusal must recover the exact original signed carrier");
+                        }
+                        ensure!(block.height() < transaction.deadline, "Global progress must precede the height deadline");
+                        if matches!(progress, GlobalProgress::Expiry) {
+                            ensure!(time >= transaction.expires_at_ms, "autonomous Expire preceded the signed time boundary");
                         } else {
-                            ensure!(time < transaction.expires_at_ms, "first Yes must be consumed before signed-time expiry");
+                            ensure!(time < transaction.expires_at_ms, "the vote must be consumed before signed-time expiry");
                         }
                         progressed = true;
                         break;

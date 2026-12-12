@@ -225,7 +225,7 @@ impl BindingInvocation {
     /// Rejoin the actual State read and complete only its original funded decoder.
     pub(crate) fn read(
         &self,
-        path: &StatePath,
+        path: &impl AsRef<str>,
         row: Option<&[u8]>,
         definition: &AssetDefinitionId,
         account: &AccountId,

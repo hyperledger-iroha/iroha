@@ -122,9 +122,13 @@ fn insert_pending_claim(
         .unwrap()
         .fields();
     fields.committee_root = generation.committee_root;
+    fields.generation = generation.generation;
     forgery.evidence.header = *SccpFinalityHeaderV1::from_fields(&fields)
         .unwrap()
         .as_bytes();
+    data.attribution.scope = EvidenceScope::SccpGeneration {
+        generation: generation.generation,
+    };
     data.attribution.authority_generation = generation.committee_root;
     data.attribution.height = generation.start_height;
     let budget = world.sccp_forgery_offences.allocation_budget();
@@ -143,6 +147,67 @@ fn insert_pending_claim(
     let id = Hash::prehashed(id);
     world.consensus_evidence.insert(id, record);
     id
+}
+
+/// Retained DATA for a pending first-generation offence against fixture member 50.
+/// The enclosing transaction sets the maximum and installs the original generation.
+pub(in crate::smartcontracts::isi::sccp) fn first_generation_claim(
+    world: &mut World,
+) -> (Hash, SccpCommitteeGenerationV1) {
+    let mut v = validator();
+    v.validator = authority(50);
+    let mut g = sample_generation_at(1, 1);
+    for (i, slot) in g.members.iter_mut().enumerate() {
+        *slot = Some(SccpGenerationMemberV1 {
+            lane_id: v.lane_id,
+            validator: authority(50 + u8::try_from(i).unwrap()),
+            activation_height: v.activation_height,
+        });
+    }
+    g.end = Some(SccpGenerationEndV1 {
+        end_height: 1,
+        end_timestamp_ms: g.start_timestamp_ms + 1,
+        successor_validity_ms: g.validity_ms,
+        next_committee_root: g.committee_root,
+    });
+    assert!(g.is_well_formed());
+    (insert_pending_claim(world, &v, &g), g)
+}
+
+#[test]
+fn pending_cut_tracks_latest_overlapping_claim_and_original_activation() {
+    use crate::smartcontracts::isi::sccp::test_support::{blank_state, header, install_generation};
+    let mut state = blank_state();
+    let (_, first) = first_generation_claim(&mut state.world);
+    let mut second = sample_generation_at(2, 2);
+    second.members = first.members.clone();
+    let mut v = validator();
+    v.validator = authority(50);
+    let id = insert_pending_claim(&mut state.world, &v, &second);
+    let mut block = state.block(header(4));
+    let mut stx = block.transaction();
+    install_generation(&mut stx, 1, &first).unwrap();
+    install_generation(&mut stx, 2, &second).unwrap();
+    store::raise_forgery_max_generation(&mut stx, 2);
+    let mut members = first.members.clone();
+    members.swap(0, 3);
+    fn price(
+        world: &(impl WorldReadOnly + ?Sized),
+        members: &[Option<SccpGenerationMemberV1>],
+    ) -> [u64; 31] {
+        prior_pending_cuts(world, 3, members, || Ok(()), || "invalid").unwrap()
+    }
+    assert_eq!(&price(&*stx.world, &members)[..4], &[0, 0, 0, 2]);
+    let mut record = stx.world.consensus_evidence.get(&id).unwrap().clone();
+    record.penalty_status = EvidencePenaltyStatus::Applied { height: 4 };
+    stx.world.consensus_evidence.insert(id, record);
+    assert_eq!(&price(&*stx.world, &members)[..4], &[0, 0, 0, 1]);
+    members[3].as_mut().unwrap().activation_height = 3;
+    assert_eq!(&price(&*stx.world, &members)[..4], &[0, 0, 0, 0]);
+    assert_eq!(
+        prior_pending_cuts(&*stx.world, 3, &members, || Err("deadline"), || "invalid"),
+        Err("deadline")
+    );
 }
 
 #[test]

@@ -864,6 +864,8 @@ impl<'policy> Admissibility<'policy> {
 mod tests;
 
 #[cfg(test)]
+pub(super) use tests::retirement_fixture;
+#[cfg(test)]
 pub(crate) use tests::with_original_lane_merge_fixture;
 
 #[cfg(test)]

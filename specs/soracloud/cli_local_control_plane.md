@@ -82,6 +82,16 @@ generic embedded store; a storage-disabled validator returns not found.
   placement incarnation for the whole economic lease. Loss of host eligibility
   marks that assignment unavailable and stops it; V1 never moves the replica or
   its disks in-lease, and only the exact original host may reactivate it.
+  Before an upgrade or rollback, Core checks every reserved slot against the
+  proposed revision, including host freshness, trusted guest, physical CPU,
+  memory, disk and the remaining per-slot egress allowance. A missing host
+  blocks the switch. Lower resource requirements or additional quota can
+  restore a previously unavailable slot on the original host.
+- The daemon rechecks authority after fetching artifacts and before publishing
+  health. An unrelated block can reuse verified artifacts. A changed launch
+  target forces replanning, with quarantine after three unsuccessful passes.
+  A healthy report requires an owned running worker and the matching open
+  usage reporter. Disk handoff waits for confirmed shutdown of the old worker.
 - At runtime, each mounted volume is exposed as:
   - `SORACLOUD_LEASE_VOLUME_<NAME>_DIR`
   - `SORACLOUD_LEASE_VOLUME_<NAME>_MOUNT_PATH`
@@ -253,8 +263,8 @@ commands are Torii-backed and require `--torii-url`.
 
 Every `HttpService + Inrou` publication qualifies the exact artifacts before
 the online mutation. The roster contains three or four distinct validator
-accounts and peer IDs, enough for the largest requested replica count and
-the SoraFS pin minimum. All stores use the same configured capacity.
+accounts and peer IDs, enough for the sum of the requested Inrou replica counts
+and the SoraFS pin minimum. All stores use the same configured capacity.
 
 Online preseed keeps qualified validators running during artifact distribution.
 The subsequent Inrou service upgrade still replaces all replicas atomically.
@@ -344,8 +354,19 @@ never open target stores. They rebuild byte-identical artifacts with the
 same retention epoch and signing identity and require any source placement
 set to match the qualified targets exactly. Immediately before pinning and
 again before mutation, the CLI rereads every receipt and checks the exact
-validator/peer bindings against Torii's active Inrou hosts. Pin registration
-remains idempotent and the control-plane mutation is last.
+validator/peer bindings against Torii's active Inrou hosts. At both checks the
+CLI accounts for existing reservations, competing unfilled services and other
+replicas in the same app. It checks guest trust and resources including VMM
+overhead and replica-private volumes. Upgrades also check immutable terms and
+the projected lease allowance. Pin registration remains idempotent and the
+control-plane mutation is last. A snapshot cannot reserve future capacity.
+If capacity changes after pinning, those pins may remain without a deployment.
+
+The status fields `inrou_requirements` and `inrou_placement` describe the
+current revision's scheduling inputs and unexpired reservations, respectively.
+The former includes the block height and accounted storage used for quota
+projection. The latter includes unavailable slots and is omitted when no slots
+are reserved. Only `inrou_readiness` reports whether the revision can serve.
 
 - `iroha soracloud service deploy`
   - validates a single `SoraDeploymentBundleV1` locally and submits it to

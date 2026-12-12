@@ -6,10 +6,10 @@
 //! transitions are permissionless (`iroha gov parliament`).
 //!
 //! `drive` is the Parliament driver of §4.14.5 item 4. It has no discretion: it creates the
-//! first attempt of every admissible open proposal, oldest first, and submits the five
+//! first attempt of every eligible open proposal, oldest first, and submits the five
 //! permissionless manager intents advised by Core's attempt plan. Shared block-start work and
 //! keepalives advance the clock. The driver has no ballot, exact-height or tick authority.
-//! Several drivers are harmless: a duplicate transition fails and pays its fee.
+//! Registration bundles wait for reconciliation readiness. Several drivers are harmless: a duplicate transition fails and pays its fee.
 //!
 //! `show` returns the proposal body, current-revision verdict, deployment checks and attempts.
 //!
@@ -119,10 +119,21 @@ impl DriveStep {
 }
 
 /// Admissible open proposals without an attempt, in canonical creation order.
-fn proposals_to_attempt(proposals: &[SccpGovernanceProposalStatusV1]) -> Vec<ProposalKind> {
+fn proposals_to_attempt(
+    proposals: &[SccpGovernanceProposalStatusV1],
+    reconciliation_available: bool,
+) -> Vec<ProposalKind> {
     let mut proposals: Vec<_> = proposals
         .iter()
         .filter(|proposal| proposal.admissible && proposal.latest_attempt.is_none())
+        // Only new registrations need this predicate. Never suppress progress
+        // on an existing attempt or unrelated governance work.
+        .filter(|p| {
+            reconciliation_available
+                || !p.proposal.actions.iter().any(|a| {
+                    matches!(a, SccpGovernanceActionV1::RegisterRoute(_))
+                })
+        })
         .collect();
     proposals.sort_by_key(|proposal| (proposal.created_height, *proposal.content_id.as_bytes()));
     proposals
@@ -202,6 +213,8 @@ fn validate_drive_source(
     network: NetworkId,
     observed: [u8; 32],
     binding_available: bool,
+    hold_ms: Option<u64>,
+    latency_ms: Option<u64>,
 ) -> Result<()> {
     if &observed != network.as_bytes() {
         return Err(eyre!(
@@ -213,18 +226,17 @@ fn validate_drive_source(
             "the qualified Parliament ballot is unavailable; SCCP governance remains closed"
         ));
     }
+    if !matches!((hold_ms, latency_ms), (Some(hold), Some(ms)) if ms > 0 && ms < u64::MAX && ms <= hold) {
+        return Err(eyre!(
+            "SCCP needs a finite qualified Parliament attempt latency covered by the fast pause hold"
+        ));
+    }
     Ok(())
 }
 
 /// Run the Parliament driver until `args.polls` polls (0: until interrupted).
 fn drive<C: RunContext>(context: &mut C, args: &DriveArgs) -> Result<()> {
     let client = super::blocking(context)?;
-    let capabilities = client.sccp().capabilities()?;
-    validate_drive_source(
-        context.config().network_id,
-        capabilities.network_id,
-        capabilities.parliament_binding_ballot_available,
-    )?;
     let parliament: Client = context.client_from_config()?;
     let poll_interval = Duration::from_millis(args.poll_interval_ms.max(100));
     let retry_interval = Duration::from_millis(args.retry_interval_ms.max(100));
@@ -233,10 +245,23 @@ fn drive<C: RunContext>(context: &mut C, args: &DriveArgs) -> Result<()> {
     let mut polls = 0_u64;
     loop {
         polls = polls.saturating_add(1);
+        let capabilities = client.sccp().capabilities()?;
+        let readiness = client.sccp().governance_readiness()?;
+        validate_drive_source(
+            context.config().network_id,
+            capabilities.network_id,
+            capabilities.parliament_binding_ballot_available
+                && readiness.parliament_binding_ballot_available,
+            capabilities.parameters.map(|p| p.fast_pause_hold_ms),
+            readiness.attempt_latency_ms,
+        )?;
         let tip = client.status().get()?.blocks;
         retire_submissions(&mut sent, tip, Instant::now(), retry_interval);
         let proposals = client.sccp().governance_proposals()?;
-        let mut steps: Vec<_> = proposals_to_attempt(&proposals)
+        let mut steps: Vec<_> = proposals_to_attempt(
+            &proposals,
+            capabilities.reconciliation_available && readiness.reconciliation_available,
+        )
             .into_iter()
             .map(|kind| DriveStep::CreateAttempt(Box::new(kind)))
             .collect();
@@ -410,7 +435,7 @@ mod tests {
         let fresh = open_proposal(true, None);
         let stale = open_proposal(false, None);
         let running = open_proposal(true, Some(attempt(GovernanceAttemptStatusV1::Active)));
-        let kinds = proposals_to_attempt(&[fresh.clone(), stale.clone(), running.clone()]);
+        let kinds = proposals_to_attempt(&[fresh.clone(), stale.clone(), running.clone()], false);
         assert_eq!(kinds.len(), 1);
         assert_eq!(
             kinds[0],
@@ -421,9 +446,39 @@ mod tests {
     }
 
     #[test]
+    fn driver_skips_only_new_registrations_without_reconciliation() {
+        use iroha::data_model::{
+            bridge::SccpNetworkV1,
+            sccp::{
+                deployment::{SccpCommitteePinV1, SccpDeploymentV1, SccpEvmDeploymentV1},
+                governance::SccpRegisterRouteActionV1,
+            },
+        };
+        let ordinary = open_proposal(true, None);
+        let mut bundled = ordinary.clone();
+        bundled.proposal.actions.push(SccpGovernanceActionV1::RegisterRoute(
+            SccpRegisterRouteActionV1 {
+                network: SccpNetworkV1::EthereumMainnet,
+                revision: 1,
+                deployment: SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
+                    address: [3; 20],
+                    runtime_code_hash: [4; 32],
+                }),
+                initial_committee: SccpCommitteePinV1 {
+                    generation: 1, committee_root: [5; 32], start_height: 1, until_ms: 7_000,
+                },
+                max_wrapped_supply: 1_000,
+            },
+        ));
+        let proposals = [bundled, ordinary.clone()];
+        assert_eq!(proposals_to_attempt(&proposals, false), proposals_to_attempt(&[ordinary], true));
+        assert_eq!(proposals_to_attempt(&proposals, true).len(), 2);
+    }
+
+    #[test]
     fn queued_create_attempt_preserves_canonical_fingerprint_and_instruction() {
         let proposal = open_proposal(true, None);
-        let kind = proposals_to_attempt(&[proposal])
+        let kind = proposals_to_attempt(&[proposal], true)
             .pop()
             .expect("one proposal");
         let expected_key = format!("create:{}", hex::encode(kind.fingerprint()));
@@ -519,7 +574,7 @@ mod tests {
         late.created_height = 10;
         late.proposal.base_revisions[0].revision = 8;
         let early = open_proposal(true, None);
-        let kinds = proposals_to_attempt(&[late, early.clone()]);
+        let kinds = proposals_to_attempt(&[late, early.clone()], true);
         assert_eq!(kinds.len(), 2);
         let ProposalKind::SccpRouteGovernance(first) = &kinds[0] else {
             panic!("SCCP proposal");
@@ -530,9 +585,17 @@ mod tests {
     #[test]
     fn driver_preserves_closed_binding_gate_and_configured_chain() {
         let network = network_id();
-        assert!(validate_drive_source(network, *network.as_bytes(), true).is_ok());
-        assert!(validate_drive_source(network, *network.as_bytes(), false).is_err());
-        assert!(validate_drive_source(network, [0; 32], true).is_err());
+        let observed = *network.as_bytes();
+        let check = |binding, hold, latency| {
+            validate_drive_source(network, observed, binding, hold, latency)
+        };
+        assert!(check(true, Some(10), Some(10)).is_ok());
+        assert!(check(false, Some(10), Some(1)).is_err());
+        assert!(check(true, None, Some(1)).is_err());
+        for latency in [None, Some(0), Some(11), Some(u64::MAX)] {
+            assert!(check(true, Some(10), latency).is_err());
+        }
+        assert!(validate_drive_source(network, [0; 32], true, Some(10), Some(1)).is_err());
     }
 
     #[test]

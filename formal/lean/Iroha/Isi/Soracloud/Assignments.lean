@@ -9,6 +9,31 @@ import Iroha.Isi.Soracloud.Reconcile
 
 namespace Iroha.Isi.Soracloud
 
+/-- `requires_reporting_rollover_for_revision`. Before opening a fresh revision,
+reserve room for every slot. Already admitted identities may update their own counters. -/
+def Lease.needsRollover (l : Lease) (version : Nat) : Bool :=
+  decide (maxCheckpoints ≤ l.checkpoints.length) ||
+    (decide (maxCheckpoints < l.checkpoints.length + l.replicas) &&
+      !(l.checkpoints.any (·.version == version)))
+
+/-- A first checkpoint in the current epoch cannot consume the space needed by
+the rest of its revision. This says nothing about the timing of finalization. -/
+theorem first_open_fits {l : Lease} {v : Nat}
+    (fresh : l.checkpoints.any (·.version == v) = false)
+    (same : l.needsRollover v = false) :
+    l.checkpoints.length + l.replicas ≤ maxCheckpoints := by
+  simp [Lease.needsRollover, fresh] at same
+  omega
+
+/-- `validate_inrou_revision_reporter_capacity`. Matching counters remain reusable
+when returning to a prior revision, including its finalized counters. -/
+def Lease.reportersFit (l : Lease) (v : Nat) (slots : List Placement) : Bool :=
+  let missing := slots.filter (fun p => !l.checkpoints.any (fun c =>
+    c.epoch == l.epoch && c.version == v && c.placement.slot == p.slot &&
+    c.placement.incarnation == p.incarnation && c.placement.validator == p.validator))
+  decide (missing.length ≤ maxCheckpoints - l.checkpoints.length) ||
+    (missing.length == slots.length && l.needsRollover v && decide (l.epoch < maxU64))
+
 /-- `validate_soracloud_deployment_lease_volume_bindings`. -/
 def Deployment.volumesBound (d : Deployment) (b : Bundle) : Bool :=
   d.volumes.length == b.volumes.length &&
@@ -37,6 +62,7 @@ def State.placementRecordAt (s : State) (service version : Nat) (requireServing 
               b.plane == .http && d.volumesBound b) then none
           else if !d.lease.any (fun l => decide (l.started ≤ s.env.height ∧ s.env.height < l.expires))
             then some none
+          else if !d.lease.any (fun l => r.placements.all (·.leaseStarted == l.started)) then none
           else match (if requireServing then d.leaseActive s.env.height else some true) with
             | none => none
             | some false => some none

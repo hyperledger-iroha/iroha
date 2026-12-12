@@ -2634,6 +2634,29 @@ fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> 
         !initialized_disks[0].initialize_filesystem,
         "only a healthy guest may commit initialization and permanently disable formatting"
     );
+    let marker = &initialized_disks[0].initialized_marker_path;
+    let marker_inode = fs::metadata(marker)?.ino();
+    let confirm_reused = |disks: &[PortableVmLeaseDisk]| -> Result<()> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disks[0].image_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o660))?;
+        let result = mark_inrou_portable_lease_disks_initialized(
+            disks,
+            std::slice::from_ref(&file),
+            InrouDiskCustody {
+                uid: disk_metadata.uid(),
+                gid: disk_metadata.gid(),
+                mode: 0o660,
+            },
+        );
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        result?;
+        assert_eq!(fs::metadata(marker)?.ino(), marker_inode);
+        Ok(())
+    };
+    confirm_reused(&initialized_disks)?;
     // A fresh revision of the same lease must see the current data. Rolling
     // back its code must also preserve subsequent writes to that same disk.
     use std::os::unix::fs::FileExt as _;
@@ -2669,6 +2692,7 @@ fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> 
     drop(file);
     let upgraded = ensure_inrou_portable_lease_disks(&qemu_img, &upgraded_plan)?;
     assert!(!upgraded[0].initialize_filesystem);
+    confirm_reused(&upgraded)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2680,8 +2704,15 @@ fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> 
     drop(file);
     let rollback = ensure_inrou_portable_lease_disks(&qemu_img, &replica_plan)?;
     assert!(!rollback[0].initialize_filesystem);
+    confirm_reused(&rollback)?;
     fs::File::open(&rollback[0].image_path)?.read_exact_at(&mut bytes, 0)?;
     assert_eq!(&bytes, b"latest");
+    fs::remove_file(marker)?;
+    assert_eyre_error_contains(
+        &confirm_reused(&rollback).expect_err("a missing marker must not be silently recreated"),
+        "initialized marker disappeared",
+    );
+    assert!(!marker.exists());
     fs::write(
         &initialized_disks[0].binding_path,
         Hash::new(b"substituted-lease-binding").to_string(),
@@ -2693,6 +2724,83 @@ fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> 
     );
     Ok(())
 }
+#[cfg(unix)]
+#[test]
+fn inrou_unmarked_lease_disks_only_format_provably_unwritten_images() -> Result<()> {
+    use std::os::unix::fs::FileExt as _;
+
+    let bundle = sample_inrou_test_bundle()?;
+    let (temp_dir, plan, cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let qemu_img = temp_dir.path().join("deliberately-absent-qemu-img");
+    let fresh = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    assert!(fresh[0].initialize_filesystem && fresh[0].needs_initialization_marker);
+    let pending = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    let disk = &pending[0];
+    assert!(disk.initialize_filesystem && disk.needs_initialization_marker);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&disk.image_path)?;
+    let metadata = file.metadata()?;
+    let custody = InrouDiskCustody {
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        mode: metadata.mode() & 0o7777,
+    };
+    validate_inrou_lease_disk_before_launch(disk, &file, custody)?;
+
+    // A blank superblock does not imply a blank disk. The launch descriptor
+    // must still match the format authorization computed before this write.
+    let offset = disk.exact_bytes - 4;
+    file.write_all_at(b"data", offset)?;
+    file.sync_all()?;
+    assert_eyre_error_contains(
+        &validate_inrou_lease_disk_before_launch(disk, &file, custody)
+            .expect_err("the pending format permission is stale"),
+        "not provably unwritten",
+    );
+    let recovering = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    assert!(!recovering[0].initialize_filesystem && recovering[0].needs_initialization_marker);
+    validate_inrou_lease_disk_before_launch(&recovering[0], &file, custody)?;
+    let user_data = build_inrou_user_data(
+        &cache_key,
+        8080,
+        &bundle.container.resources,
+        &build_inrou_portable_data_volume_mounts(&recovering),
+        Duration::from_secs(10),
+        None,
+        None,
+    )?;
+    assert!(!user_data.contains("mkfs.ext4"));
+    assert!(user_data.contains("actual_uuid=$(blkid"));
+    assert!(user_data.contains(disk.filesystem_uuid.as_str()));
+    assert!(!disk.initialized_marker_path.exists());
+
+    // Simulate the post-health commit after successful UUID verification.
+    let commit = |disks: &[PortableVmLeaseDisk]| {
+        mark_inrou_portable_lease_disks_initialized(disks, std::slice::from_ref(&file), custody)
+    };
+    commit(&recovering)?;
+    let marker = fs::metadata(&disk.initialized_marker_path)?.ino();
+    assert!(
+        commit(&recovering).is_err(),
+        "the first marker is exclusive"
+    );
+    let restarted = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    assert!(!restarted[0].initialize_filesystem && !restarted[0].needs_initialization_marker);
+    validate_inrou_lease_disk_before_launch(&restarted[0], &file, custody)?;
+    commit(&restarted)?;
+    assert_eq!(fs::metadata(&disk.initialized_marker_path)?.ino(), marker);
+    fs::remove_file(&disk.initialized_marker_path)?;
+    assert!(validate_inrou_lease_disk_before_launch(&restarted[0], &file, custody).is_err());
+    let missing = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    assert!(!missing[0].initialize_filesystem && missing[0].needs_initialization_marker);
+    let mut bytes = [0; 4];
+    file.read_exact_at(&mut bytes, offset)?;
+    assert_eq!(&bytes, b"data");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn inrou_post_health_marker_commit_uses_the_retained_lease_directory() -> Result<()> {

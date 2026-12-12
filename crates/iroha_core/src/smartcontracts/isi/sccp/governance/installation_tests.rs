@@ -411,6 +411,32 @@ fn registration_requires_both_launch_gates_even_after_native_preconditions() {
     }
 }
 
+#[test]
+fn registration_rechecks_the_independent_service_bound_before_any_write() {
+    let (chain, header) = chain_and_header();
+    let mut block = chain.state().block(header);
+    let mut stx = block.transaction_for_callback_testing();
+    let register = initialize(&mut stx, chain.instance().0);
+    let proposal = proposal(&stx, &register);
+    let before = store::routes::get(&*stx.world, &NETWORK).unwrap().clone();
+    let hold = SccpParametersV1::taira_default().fast_pause_hold_ms;
+    stx.world.take_external_events();
+    for latency in [None, Some(0), Some(hold + 1), Some(u64::MAX)] {
+        let error = super::tests::with_launch_inputs((true, true, latency), || {
+            enact(&mut stx, CERTIFICATE_ID, EFFECT_HASH, casting_open(), &proposal)
+        })
+        .expect_err("two available predicates cannot supply an attempt bound");
+        assert!(error.to_string().contains("attempt latency"), "{error}");
+        assert_eq!(store::routes::get(&*stx.world, &NETWORK), Some(&before));
+        assert!(store::destination_words::is_empty(&*stx.world));
+        assert_eq!(
+            store::governance_revision(&*stx.world, &SccpGovernanceSubjectV1::Route(NETWORK)),
+            0
+        );
+        assert!(stx.world.take_external_events().is_empty());
+    }
+}
+
 fn propose(
     proposal: &SccpGovernanceProposalV1,
     authority: &AccountId,

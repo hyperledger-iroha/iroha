@@ -83,7 +83,7 @@ class DemoTransactionCodec:
 
 class DemoToriiClient:
     def submit_transaction(self, signed_transaction):
-        return {"accepted": True}
+        return None  # Empty HTTP 202 acknowledgment.
 
     def wait_for_transaction_status(self, hash_hex, **options):
         return {

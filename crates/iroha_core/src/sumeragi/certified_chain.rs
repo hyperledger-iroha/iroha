@@ -2941,17 +2941,27 @@ fn authenticate_genesis_with(
     Ok((epoch, instance, root_scope))
 }
 
-// Borrow representations only: both feed the same pinned native decoder and
+// Borrow representations only: all feed the same pinned native decoder and
 // signed-genesis prefix verifier. Neither a journal nor a hash grants authority.
 enum PinnedHashes<'v> {
     Slice(&'v [HashOf<IrohaHeader>]),
     Captured(&'v dyn crate::state::BlockHashRead),
+    // The successor certifies the restored publication but is not part of it.
+    Snapshot {
+        prefix: &'v dyn crate::state::BlockHashRead,
+        successor: HashOf<IrohaHeader>,
+    },
 }
 impl PinnedHashes<'_> {
     fn get(&self, index: usize) -> Option<&HashOf<IrohaHeader>> {
         match self {
             Self::Slice(hashes) => hashes.get(index),
             Self::Captured(hashes) => hashes.get(index),
+            Self::Snapshot { prefix, successor } => match index.cmp(&prefix.len()) {
+                core::cmp::Ordering::Less => prefix.get(index),
+                core::cmp::Ordering::Equal => Some(successor),
+                core::cmp::Ordering::Greater => None,
+            },
         }
     }
 }
@@ -3775,6 +3785,29 @@ impl<'v> CertifiedChain<'v, StateView<'v>> {
             network,
             hashes,
             frames,
+        })
+    }
+
+    /// Borrow the original snapshot journal plus exactly one separately pinned successor.
+    /// Like `from_pinned`, this never borrows authority from a live State or its cursor cache.
+    pub(crate) fn for_snapshot(
+        chain_id: &'v ChainId,
+        network: &'v NetworkId,
+        prefix: &'v dyn crate::state::BlockHashRead,
+        successor: HashOf<IrohaHeader>,
+        kura: &'v Kura,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
+        if prefix.is_empty() || prefix.len().checked_add(1).is_none() {
+            return Err(ChainReadError::ForeignGenesis.into());
+        }
+        Self::from_source(ChainSource::Pinned {
+            chain_id,
+            network,
+            hashes: PinnedHashes::Snapshot { prefix, successor },
+            kura,
+            budget: budget.clone(),
+            maximum_wire_bytes: usize::MAX,
         })
     }
 

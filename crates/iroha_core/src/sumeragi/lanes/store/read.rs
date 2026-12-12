@@ -218,6 +218,8 @@ enum RestoreState {
 /// Recovery verifies the original full QC against independent historical authority before
 /// using its authenticated hash to reconstruct available custody.
 pub(super) struct RestoreFrame {
+    // Exclusive readers already retain the actual store lock via LaneReadCustody.
+    history: Option<(iroha_fs::OwnerDirectory, std::fs::File)>,
     height: u64,
     custody: Option<super::LaneReadCustody>,
     state: RestoreState,
@@ -232,6 +234,17 @@ impl RestoreFrame {
         schedule: Arc<dyn AvailabilitySchedule>,
         crypto: SharedCrypto,
     ) -> io::Result<Self> {
+        let directory = iroha_fs::OwnerDirectory::open(
+            path.parent()
+                .ok_or_else(|| invalid("missing lane directory"))?,
+        )?;
+        // Join the original branch before opening the target. The first publication may
+        // race an absent branch. Never return an unpinned reader in that case.
+        let history = match super::retirement::pin_history(&directory) {
+            Ok(first) => Some((directory, first)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let read = ReadRecord::open(path, budget)?;
         // Read-only source inspection has not certified this path as committed.
         // Initial absence must be retried after publication, never retained as a
@@ -243,7 +256,13 @@ impl RestoreFrame {
                 "read-only lane frame is not available",
             ));
         }
+        if let Some((directory, first)) = &history {
+            directory.require_same_regular_file(super::frame_name(1), first)?;
+        } else if !matches!(read.state, RecordState::Absent) {
+            return Err(invalid("lane frame has no pinned first frame"));
+        }
         Ok(Self {
+            history,
             height,
             custody: None,
             state: RestoreState::Reading(read),
@@ -264,6 +283,7 @@ impl RestoreFrame {
             .map_or(RecordState::Absent, RecordState::Reading);
         custody.revalidate()?;
         Ok(Self {
+            history: None,
             height,
             state: RestoreState::Reading(ReadRecord {
                 state,
@@ -284,6 +304,9 @@ impl RestoreFrame {
             // Refusal after cryptographic work cannot drop it or restart from another file.
             if let Some(custody) = &self.custody {
                 custody.revalidate()?;
+            }
+            if let Some((directory, first)) = &self.history {
+                directory.require_same_regular_file(super::frame_name(1), first)?;
             }
             match std::mem::replace(&mut self.state, RestoreState::Consumed) {
                 RestoreState::Reading(mut read) => match read.poll(budget) {

@@ -77,9 +77,8 @@ impl PrivacyOuterDomainPrefixV1 {
         Ok(prefix)
     }
 
-    /// Frame two rows with their original public row coordinates.
-    ///
-    /// Owners that build many pairs read [`Self::pair_prefix_v1`] once instead.
+    /// Single-pair reference for tests of cached framing.
+    #[cfg(test)]
     pub(crate) fn last_field_pair_at_with_counter_v1(
         &self,
         indices: [u64; 2],

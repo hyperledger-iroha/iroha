@@ -305,7 +305,17 @@ For a direct transaction-authority submission, each effective policy must reserv
 X.509 request and raw proof count toward the action. Its signed attachment and
 executable add 317 bytes to the fixed context. Private settlement uses its own
 projected continuation frame and the same signer allowance. Actual frames and
-decompressed attachments remain subject to their separate limits.
+decompressed attachments remain subject to their separate limits. An explicit
+account binding that repeats the transaction authority consumes additional
+frame space outside this minimum reservation.
+
+For an offline native transport check, run
+`cargo test --locked --release -p iroha_core_privacy --lib native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers -- --ignored --nocapture`.
+It derives the ordered intent before proving and verifies the decoded attachment
+against that intent. Consensus activation, resource qualification and network
+finality have separate gates. The four-validator policy test funds the local
+HTTP read of full transaction details with the same finite 24 MiB query phase
+as the X.509 network test. This leaves the signed byte limits unchanged.
 
 This changes consensus validation. At the default action cap and 16 signers,
 transaction caps from 9,983,052 through 9,983,368 bytes now fail. Check current,

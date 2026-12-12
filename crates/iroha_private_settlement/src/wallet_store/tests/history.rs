@@ -1,0 +1,416 @@
+//! Wallet replay from certified native cuts over synthetic transitions.
+
+use super::super::test_fixture;
+use super::*;
+use iroha_data_model::{nexus::PrivateSettlementPoolStateV1, privacy::PrivacyRootV1};
+
+const RECIPIENT: PrivateSettlementReceiveKey<'static> = PrivateSettlementReceiveKey {
+    view: &[0xA1; 32],
+    spending: &[0x91; 32],
+};
+
+// Reopen under the original key after every refusal. Check the actual file in addition
+// to the cursor, so a rewrite that lost reservations or changed an opening cannot pass.
+fn assert_unchanged(root: &tempfile::TempDir, active: &cut::CertifiedPool, original: &[u8]) {
+    let wallet = open_wallet(root);
+    let cut = active.verified();
+    let cursor = wallet
+        .pool_cursor(cut.network(), cut.key())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (cursor.height, cursor.epoch, cursor.tree_size),
+        (cut.height(), cut.pool().epoch, cut.pool().tree_size)
+    );
+    assert!(std::fs::read(wallet.directory.path().join(STATE_NAME)).unwrap() == original);
+}
+
+#[test]
+fn stale_skipped_duplicate_and_reordered_receipts_preserve_the_last_good_scan() {
+    let label = "wallet-ordered-updates";
+    let mut chain = test_fixture::genesis(label);
+    let fixture = test_fixture::complete_at_three(label);
+    let governance = &fixture.openings[0].governance;
+    let mut leaves = test_fixture::initial_commitments(&fixture.authorized[0]).to_vec();
+    let activated = cut::certify(
+        &mut chain,
+        governance,
+        cut::pool(governance, &leaves, 1),
+        &[],
+    );
+    let root = tempfile::tempdir().unwrap();
+    let wallet = open_wallet(&root);
+    let state = wallet.directory.path().join(STATE_NAME);
+    let activation = activated.verified();
+    for funding in [
+        vec![],
+        vec![leaves[1], leaves[0]],
+        vec![leaves[0]; 2],
+        vec![leaves[0]],
+    ] {
+        assert!(
+            wallet
+                .scan_pool(&activation, &activated.block, &funding, &[], &[])
+                .is_err()
+        );
+        assert!(!state.exists());
+    }
+    // Matching heights alone do not bind the independently selected certified decision.
+    let alternate = cut::certify(
+        &mut test_fixture::genesis(label),
+        governance,
+        cut::pool(governance, &leaves[..1], 1),
+        &[],
+    );
+    assert_eq!(alternate.block.height(), activation.height());
+    assert_ne!(alternate.block.context_id(), activation.context_id());
+    assert!(matches!(
+        wallet.scan_pool(&activation, &alternate.block, &leaves, &[], &[]),
+        Err(Error::IncompleteHistory)
+    ));
+    assert!(!state.exists());
+    let cursor = wallet
+        .scan_pool(&activation, &activated.block, &leaves, &[], &[])
+        .unwrap();
+    assert_eq!(
+        (
+            cursor.height,
+            cursor.epoch,
+            cursor.tree_size,
+            cursor.spendable
+        ),
+        (2, 1, 2, 0)
+    );
+    let before = std::fs::read(&state).unwrap();
+    let first = fixture.receipt.receipt();
+    let first_only = std::slice::from_ref(first);
+    leaves.extend_from_slice(&first.legs[0].delta.output_commitments);
+    let received = cut::certify(
+        &mut chain,
+        governance,
+        cut::pool(governance, &leaves, 2),
+        first_only,
+    );
+    let second = cut::advance(first, 0, &received.proof.pool, None);
+    leaves.extend_from_slice(&second.legs[0].delta.output_commitments);
+    let history = [first.clone(), second.clone()];
+    let latest = cut::certify(
+        &mut chain,
+        governance,
+        cut::pool(governance, &leaves, 3),
+        &history,
+    );
+    let head = latest.verified();
+    let mut forged = first.clone();
+    forged.legs[1].commit.aggregate_signature[0] ^= 1;
+    forged.validate_shape().unwrap();
+    for updates in [
+        vec![],
+        vec![first.clone()],
+        vec![second.clone()],
+        vec![first.clone(), first.clone()],
+        vec![second.clone(), first.clone()],
+        vec![forged, second.clone()],
+    ] {
+        assert!(matches!(
+            wallet.scan_pool(&head, &latest.block, &[], &updates, &[RECIPIENT]),
+            Err(Error::IncompleteHistory)
+        ));
+        assert_unchanged(&root, &activated, &before);
+    }
+    // A real certified cut below the independently selected tip has no freshness authority.
+    assert!(matches!(
+        wallet.scan_pool(
+            &received.verified(),
+            &latest.block,
+            &[],
+            first_only,
+            &[RECIPIENT]
+        ),
+        Err(Error::IncompleteHistory)
+    ));
+    assert_unchanged(&root, &activated, &before);
+    let cursor = wallet
+        .scan_pool(&head, &latest.block, &[], &history, &[RECIPIENT])
+        .unwrap();
+    assert_eq!(
+        (
+            cursor.height,
+            cursor.epoch,
+            cursor.tree_size,
+            cursor.spendable
+        ),
+        (4, 3, 8, 1)
+    );
+    let after = std::fs::read(&state).unwrap();
+    // Even an internally consistent older proof and tip cannot roll back the local checkpoint.
+    assert!(matches!(
+        wallet.scan_pool(
+            &received.verified(),
+            &received.block,
+            &[],
+            first_only,
+            &[RECIPIENT]
+        ),
+        Err(Error::IncompleteHistory)
+    ));
+    assert_unchanged(&root, &latest, &after);
+}
+
+#[test]
+fn certified_frontier_must_match_every_reconstructed_field() {
+    let label = "wallet-frontier-equality";
+    let mut chain = test_fixture::genesis(label);
+    let fixture = test_fixture::complete_at_three(label);
+    let governance = &fixture.openings[0].governance;
+    let mut leaves = test_fixture::initial_commitments(&fixture.authorized[0]).to_vec();
+    let activated = cut::certify(
+        &mut chain,
+        governance,
+        cut::pool(governance, &leaves, 1),
+        &[],
+    );
+    let root = tempfile::tempdir().unwrap();
+    let wallet = open_wallet(&root);
+    wallet
+        .scan_pool(&activated.verified(), &activated.block, &leaves, &[], &[])
+        .unwrap();
+    let before = std::fs::read(wallet.directory.path().join(STATE_NAME)).unwrap();
+    let first = fixture.receipt.receipt();
+    let updates = std::slice::from_ref(first);
+    leaves.extend_from_slice(&first.legs[0].delta.output_commitments);
+    let expected = cut::pool(governance, &leaves, 2);
+    let substitutions: [fn(&mut PrivateSettlementPoolStateV1); 6] = [
+        |pool| pool.version += 1,
+        |pool| pool.root = PrivacyRootV1::new([0x99; 32]),
+        |pool| pool.epoch += 1,
+        |pool| pool.tree_size += 1,
+        |pool| pool.leaf.as_mut().unwrap()[0] ^= 1,
+        |pool| pool.ommers[0][0] ^= 1,
+    ];
+    for substitute in substitutions {
+        let mut wrong = expected.clone();
+        substitute(&mut wrong);
+        let signed = cut::certify(&mut chain, governance, wrong, updates);
+        assert!(matches!(
+            wallet.scan_pool(
+                &signed.verified(),
+                &signed.block,
+                &[],
+                updates,
+                &[RECIPIENT]
+            ),
+            Err(Error::IncompleteHistory)
+        ));
+        assert_unchanged(&root, &activated, &before);
+    }
+    // Even a correct successor row is insufficient when the history row is missing.
+    let missing = cut::certify(&mut chain, governance, expected, &[]);
+    assert!(matches!(
+        wallet.scan_pool(
+            &missing.verified(),
+            &missing.block,
+            &[],
+            updates,
+            &[RECIPIENT]
+        ),
+        Err(Error::IncompleteHistory)
+    ));
+    assert_unchanged(&root, &activated, &before);
+}
+
+#[test]
+fn wrong_receive_keys_and_interrupted_publication_cannot_advance_the_cursor() {
+    let label = "wallet-interrupted-scan";
+    let mut chain = test_fixture::genesis(label);
+    let fixture = test_fixture::complete_at_three(label);
+    let governance = &fixture.openings[0].governance;
+    let mut leaves = test_fixture::initial_commitments(&fixture.authorized[0]).to_vec();
+    let activated = cut::certify(
+        &mut chain,
+        governance,
+        cut::pool(governance, &leaves, 1),
+        &[],
+    );
+    let root = tempfile::tempdir().unwrap();
+    let wallet = open_wallet(&root);
+    wallet
+        .scan_pool(&activated.verified(), &activated.block, &leaves, &[], &[])
+        .unwrap();
+    let before = std::fs::read(wallet.directory.path().join(STATE_NAME)).unwrap();
+    let first = fixture.receipt.receipt();
+    let updates = std::slice::from_ref(first);
+    leaves.extend_from_slice(&first.legs[0].delta.output_commitments);
+    let received = cut::certify(
+        &mut chain,
+        governance,
+        cut::pool(governance, &leaves, 2),
+        updates,
+    );
+    let cut = received.verified();
+    assert!(matches!(
+        wallet.scan_pool(&cut, &received.block, &[], updates, &[RECIPIENT, RECIPIENT]),
+        Err(Error::Binding)
+    ));
+    assert_unchanged(&root, &activated, &before);
+    for wrong in [
+        PrivateSettlementReceiveKey {
+            view: &[0xB1; 32],
+            ..RECIPIENT
+        },
+        PrivateSettlementReceiveKey {
+            spending: &[0xB1; 32],
+            ..RECIPIENT
+        },
+    ] {
+        assert!(
+            wallet
+                .scan_pool(&cut, &received.block, &[], updates, &[wrong])
+                .is_err()
+        );
+        assert_unchanged(&root, &activated, &before);
+    }
+    let limited = FilePrivateSettlementWallet::open(
+        wallet.directory.path(),
+        &[61; 32],
+        before.len() - AEAD_OVERHEAD,
+    )
+    .unwrap();
+    assert!(matches!(
+        limited.scan_pool(&cut, &received.block, &[], updates, &[RECIPIENT]),
+        Err(Error::Capacity)
+    ));
+    assert_unchanged(&root, &activated, &before);
+    // Simulate a crash after writing a complete new ciphertext, before its atomic rename.
+    let other = tempfile::tempdir().unwrap();
+    let copy = open_wallet(&other);
+    copy.directory
+        .write_atomic(STATE_NAME, &before, PublishMode::CreateNew)
+        .unwrap();
+    copy.scan_pool(&cut, &received.block, &[], updates, &[RECIPIENT])
+        .unwrap();
+    let candidate = std::fs::read(copy.directory.path().join(STATE_NAME)).unwrap();
+    let staging = ".iroha-fs-713-0.tmp";
+    wallet
+        .directory
+        .write_atomic(staging, &candidate, PublishMode::CreateNew)
+        .unwrap();
+    drop(wallet);
+    assert_unchanged(&root, &activated, &before);
+    let reopened = open_wallet(&root);
+    let cursor = reopened
+        .scan_pool(&cut, &received.block, &[], updates, &[RECIPIENT])
+        .unwrap();
+    assert!(!reopened.directory.path().join(staging).exists());
+    assert_eq!(
+        (
+            cursor.height,
+            cursor.epoch,
+            cursor.tree_size,
+            cursor.spendable
+        ),
+        (3, 2, 5, 1)
+    );
+}
+
+#[test]
+fn positive_sponsor_reimbursement_survives_reopen_and_zero_change_stays_unspendable() {
+    let label = "wallet-reimbursement";
+    let fixture = test_fixture::complete_for(label);
+    let governance = &fixture.openings[0].governance;
+    let funding = test_fixture::initial_commitments(&fixture.authorized[0]);
+    let mut leaves = funding.to_vec();
+    let receipt = fixture.receipt.receipt();
+    leaves.extend_from_slice(&receipt.legs[0].delta.output_commitments);
+    let history = std::slice::from_ref(receipt);
+    let signed = cut::certify(
+        &mut test_fixture::genesis(label),
+        governance,
+        cut::pool(governance, &leaves, 2),
+        history,
+    );
+    let cut = signed.verified();
+    let cover = PrivateSettlementReceiveKey {
+        view: &[0xA2; 32],
+        spending: &[0x92; 32],
+    };
+    let sponsor = PrivateSettlementReceiveKey {
+        view: &[0xA3; 32],
+        spending: &[0x93; 32],
+    };
+    let keys = [cover, sponsor];
+    for (selected, spendable) in [(&keys[..1], 0), (&keys[1..], 1), (&keys[..], 1)] {
+        let root = tempfile::tempdir().unwrap();
+        let cursor = open_wallet(&root)
+            .scan_pool(&cut, &signed.block, &funding, history, selected)
+            .unwrap();
+        assert_eq!(cursor.spendable, spendable);
+        let saved = open_wallet(&root)
+            .pool_cursor(cut.network(), cut.key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.spendable, spendable);
+        assert_eq!(saved.tree_size, 5);
+    }
+}
+
+#[test]
+fn watched_outputs_require_their_original_reconciliation_before_later_scans() {
+    let mut chain = test_fixture::genesis("wallet-watched-receipt");
+    let (mut originals, manifest) = test_fixture::original_materials(chain.network_id(), 2, 4);
+    let owner = test_fixture::authorize_original(&manifest.proof_intent(), 0, &mut originals[0]);
+    let governance = &originals[0].pool_governance;
+    let mut leaves = test_fixture::initial_commitments(&owner).to_vec();
+    let activation = cut::certify(
+        &mut chain,
+        governance,
+        cut::pool(governance, &leaves, 1),
+        &[],
+    );
+    let root = tempfile::tempdir().unwrap();
+    let wallet = open_wallet(&root);
+    wallet
+        .scan_pool(&activation.verified(), &activation.block, &leaves, &[], &[])
+        .unwrap();
+    let mut fixture = test_fixture::complete_on_chain(&mut chain);
+    stage_complete(&wallet, &mut fixture);
+    wallet
+        .watch_outputs(&fixture.intent, 0, &[RECIPIENT])
+        .unwrap();
+    let round = [83; 32];
+    claim_complete(&wallet, &fixture, round);
+    let pending = std::fs::read(wallet.directory.path().join(STATE_NAME)).unwrap();
+    drop(wallet);
+
+    // The scan has every canonical row at H4, including the successful H3 receipt,
+    // but only original settlement cleanup owns the encrypted receive credential.
+    let receipt = fixture.receipt.receipt();
+    leaves.extend_from_slice(&receipt.legs[0].delta.output_commitments);
+    let updates = std::slice::from_ref(receipt);
+    let head = cut::certify(
+        &mut chain,
+        governance,
+        cut::pool(governance, &leaves, 2),
+        updates,
+    );
+    let cut = head.verified();
+    assert_eq!(cut.height(), 4);
+    let wallet = open_wallet(&root);
+    assert!(matches!(
+        wallet.scan_pool(&cut, &head.block, &[], updates, &[]),
+        Err(Error::IncompleteHistory)
+    ));
+    assert_unchanged(&root, &activation, &pending);
+    wallet
+        .reconcile_verified(round, &fixture.prepared, &fixture.receipt)
+        .unwrap();
+    drop(wallet);
+    let wallet = open_wallet(&root);
+    let cursor = wallet
+        .pool_cursor(cut.network(), cut.key())
+        .unwrap()
+        .unwrap();
+    assert_eq!((cursor.height, cursor.spendable), (3, 1));
+    let cursor = wallet.scan_pool(&cut, &head.block, &[], &[], &[]).unwrap();
+    assert_eq!((cursor.height, cursor.spendable), (4, 1));
+}

@@ -1,49 +1,38 @@
 # GPU Zstd (Metal) Pipeline
 
-This document describes the deterministic GPU pipeline used by the Metal helper
-for zstd compression. It is a design and implementation guide for the
-`gpuzstd_metal` helper that emits standard zstd frames and deterministic bytes
-for a given sequence stream. Outputs must roundtrip with CPU decoders; byte-for-
-byte parity with the CPU compressor is not required because sequence generation
-differs.
+Metal finds matches and emits sequences. The host-side `gpuzstd_codec` crate
+assembles a deterministic standard Zstd frame for a given sequence stream.
+The Metal Huffman and FSE kernels run in hardware parity tests. Both native
+plugins use the same standard CPU Zstd decoder.
 
 ## Goals
 
-- Emit standard zstd frames that decode identically with CPU zstd; byte parity
-  with the CPU compressor is not required.
-- Deterministic outputs across hardware, drivers, and thread scheduling.
-- Explicit bounds checks and predictable buffer lifetimes.
-
-## Current implementation note
-
-- Match finding and sequence generation run on GPU.
-- Frame assembly and entropy coding (Huffman/FSE) currently run on the host
-  using the shared `gpuzstd_codec` encoder; GPU Huffman/FSE kernels are parity-tested but not
-  yet wired into the full frame path.
-- Decode uses the shared frame decoder with a CPU zstd fallback for unsupported frames;
-  full GPU block decode remains in progress.
+- Emit frames that standard Zstd decoders recover byte for byte.
+- Preserve deterministic outputs across hardware, drivers and thread scheduling.
+- Check buffer bounds and sequence contents before returning a frame.
 
 ## Encoding pipeline (high level)
 
 1. Input staging
-   - Copy the input into a device buffer.
-   - Partition into fixed-size chunks (for sequence generation) and blocks (for
-     zstd frame assembly).
+   - Partition the input into 32 KiB chunks. The last chunk may be shorter.
 2. Match finding and sequence emission
-   - GPU kernels scan each chunk and emit sequences (literal length, match
-     length, offset).
-   - Sequence ordering is stable and deterministic.
+   - Run the same chunk-local scan twice. Count matches plus one literal tail,
+     then write each chunk's sequences into its assigned output range.
+   - The host checks counts before allocating, verifies that the ranges partition
+     the sequence buffer and checks each match against the input bytes.
 3. Literal preparation
    - Collect literals referenced by sequences.
    - Build literal histograms and select literal block mode (raw, RLE, or
      Huffman) deterministically.
 4. Huffman tables (literals)
-   - Generate code lengths from the histogram.
-   - Build canonical tables with deterministic tie-breaking that matches CPU
-     zstd output.
+   - Resolve equal weights by the smallest symbol in each subtree. Assign
+     codes from longest to shortest length and in symbol order within a length.
+   - Store direct weights in pairs, omitting the final weight inferred by Zstd.
+     Use raw literals when the table exceeds the direct representation or
+     the table and encoded bytes together would be as large as the literals.
 5. FSE tables (LL/ML/OF)
-   - Build each pair of encoding and decoding tables once from the default
-     normalized frequencies. Share the immutable tables across blocks.
+   - Build each default encoding table once. Only the GPU parity tests construct
+     inverse tables for the standalone FSE fixture.
 6. Bitstream writer
    - Pack literal and sequence codes LSB-first with the same writer.
    - End each Zstd bitstream with a set bit and zero padding to the next byte
@@ -54,56 +43,26 @@ differs.
    - Serialize literals and sequences into compressed blocks.
    - Emit standard zstd frame headers and optional checksums.
 
-## Decoding pipeline (high level)
+## Decoding and buffer ownership
 
-1. Frame parse
-   - Validate magic bytes, window settings, and frame header fields.
-2. Bitstream reader
-   - Read Huffman codes forward and FSE fields in reverse order. Preserve
-     LSB-first bit order within each field and check input bounds.
-3. Literal decode
-   - Decode literal blocks (raw, RLE, or Huffman) into the literal buffer.
-4. Sequence decode
-   - Decode LL/ML/OF values using FSE tables.
-   - Reconstruct matches using the sliding window.
-5. Output and checksum
-   - Write reconstructed bytes into the output buffer.
-   - Verify optional checksums when enabled.
+The Rust API and both plugins require one standard, dictionary-free frame.
+The shared decoder checks the frame boundary and uses the workspace Zstd
+library to decompress and verify any checksum. A plugin reads at most one
+byte past the supplied capacity to detect overflow. It copies the result and
+updates the output length only after success.
 
-## Buffer lifetimes and ownership
-
-- Input buffer: host -> device, read-only.
-- Sequence buffer: device, produced by match-finding and consumed by entropy
-  coding; no cross-block reuse.
-- Literal buffer: device, produced for each block and released after block
-  emission.
-- Output buffer: device, holds the final frame bytes until the host copies them
-  out.
-- Scratch buffers: reused across kernels, but always overwritten deterministically.
-
-## Kernel responsibilities
-
-- Match finding kernels: find matches and emit sequences (LL/ML/OF + literals).
-- Huffman build kernels: derive code lengths and canonical tables.
-- FSE build kernels: build LL/ML/OF tables and state machines.
-- Block encode kernels: serialize literals and sequences into the bitstream.
-- Block decode kernels: parse bitstream and reconstruct literals/sequences.
-
-## Determinism and parity constraints
-
-- Canonical table builds must use the same ordering and tie-breaking as CPU
-  zstd.
-- No atomics or reductions that depend on thread scheduling for any output byte.
-- Bitstream packing is little-endian, LSB-first; byte alignment pads with zeros.
-- All bounds checks are explicit; invalid inputs fail deterministically.
+Metal caches the library and immutable compute pipelines for the active device.
+Each dispatch owns its queue, command buffer and input and output buffers.
+A pipeline compilation failure on a present device is a codec error, so the
+hardware tests cannot mistake it for a missing GPU.
 
 ## Validation
 
 - CPU golden vectors for the bitstream writer/reader.
 - Corpus parity tests comparing GPU and CPU outputs.
-- Fuzz coverage for malformed frames and boundary conditions.
-- Portable codec tests live in `gpuzstd_codec`; Metal retains its public Rust
-  codec modules and sequence type through re-exports from that owner. The
+- [Frame contract tests](../crates/gpuzstd_codec/tests/frame_contract.rs) cover
+  malformed frames, literal header boundaries and output limits.
+- Metal re-exports the public Rust codec modules and sequence type. The
   [co-built plugin regression](../crates/gpuzstd_cuda/README.md) checks that
   enabling both backend packages preserves separate C exports and device code.
 

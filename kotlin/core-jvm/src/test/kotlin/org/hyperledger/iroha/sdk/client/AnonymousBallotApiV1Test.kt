@@ -168,7 +168,10 @@ class AnonymousBallotApiV1Test {
         assertFailsWith<IllegalArgumentException> {
             client(local, URI.create("https://torii.example/api?x=1"))
         }
-        assertFailsWith<IllegalArgumentException> { client(local, URI.create("ftp://torii.example")) }
+        for (invalid in listOf("ftp://torii.example", "https://voter@torii.example", "https://@torii.example", "https:/api")) {
+            assertFailsWith<IllegalArgumentException> { client(local, URI.create(invalid)) }
+        }
+        assertEquals(1, local.requests.size)
     }
 
     @Test

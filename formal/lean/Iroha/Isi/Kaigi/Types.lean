@@ -58,13 +58,15 @@ structure Record where
   gas : Nat
   segments : Nat
   participants : List AccountId
-  /-- Accounts with participant metadata. -/
+  /-- Accounts with participant metadata apart from admission decisions. -/
   noted : List AccountId
   /-- Title, description, metadata and schedule. -/
   rest : Nat
   authenticated : Bool
   /-- One-use pending invitations for authenticated rooms, bans for public ones. -/
   admission : List AccountId
+  /-- Other entries sharing the host's bounded admission map. -/
+  hostOtherEntries : Nat
   rate : Nat
   deriving DecidableEq, Repr
 
@@ -131,6 +133,8 @@ structure Pure where
   rosterRoot : List Nat → Nat
   /-- Canonical JSON length of a stored record, registration and feedback. -/
   size : Record → Nat
+  /-- Byte length of a quoted account literal in the canonical JSON. -/
+  literalBytes : AccountId → Nat
   relaySize : AccountId → Relay → Nat
   feedbackSize : AccountId → Feedback → Nat
   /-- The HPKE descriptor has a known suite and its exact length. -/
@@ -146,6 +150,24 @@ def Manifest.valid (p : Pure) (m : Manifest) : Bool :=
   m.hops.all (fun h => p.keyOk h.key && h.weight != 0) && decide (m.hops.map (·.relay)).Nodup
 
 def Record.capacity (r : Record) : Nat := r.limit.getD maxParticipants
+
+def Record.hostEntries (r : Record) : Nat := r.hostOtherEntries + r.admission.length
+
+def Record.liveSeats (r : Record) : Nat := r.participants.length + r.roster.length
+
+/-- In active public rooms every live seat needs space for a future ban. -/
+def Record.evictionSlots (r : Record) : Nat :=
+  if r.ended || r.authenticated then 0 else r.liveSeats
+
+def Record.admissionOk (r : Record) : Bool :=
+  decide (r.hostEntries + r.evictionSlots ≤ maxParticipants)
+
+/-- Replacing any number of public seats with bans preserves the slot bound. -/
+theorem Record.roomForBans (r : Record) (ok : r.admissionOk = true)
+    (active : r.ended = false) (pub : r.authenticated = false) (k : Nat) (hk : k ≤ r.liveSeats) :
+    r.hostEntries + k + (r.liveSeats - k) ≤ maxParticipants := by
+  simp [admissionOk, evictionSlots, active, pub] at ok
+  omega
 
 /-- Sort key of accounts. -/
 def ordered (xs : List AccountId) : Bool := decide (xs.Pairwise fun a b => a.id < b.id)
@@ -165,7 +187,7 @@ def seatsValid (ss : List Seat) : Bool :=
 
 /-- `validate_kaigi_record_v1`. -/
 def Record.valid (p : Pure) (r : Record) : Bool :=
-  decide (r.admission.length ≤ maxParticipants) && decide r.admission.Nodup &&
+  r.admissionOk && decide r.admission.Nodup &&
   r.limit.all (fun n => n != 0 && decide (n ≤ maxParticipants)) &&
   decide (r.participants.length ≤ r.capacity) && ordered r.participants &&
   !r.participants.contains r.host && r.billing.all (· == r.host) &&

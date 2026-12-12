@@ -38,17 +38,89 @@ impl State {
                 "restored keyed State differs from its snapshot claim".into(),
             ));
         }
-        // The native tip restore verified the certified prefix through this height and its
-        // successor. An omitted checkpoint body stays absent: the separate portable verifier
-        // supplies only its successor-authenticated header and P_H, never a native receipt.
-        let header = if self.kura.checkpoint_prefix_height() == Some(claim.tip.height()) {
-            let hashes = self.committed_block_hashes_snapshot();
+        let header = self.authenticated_snapshot_header(&view, claim)?;
+        drop(view);
+        let (schema, published) = self.cold_committed_keyed_image(claim.tip, header)?;
+        let captured = KeyedStateRoot(published.root());
+        if captured != claim.certified {
+            return Err(Error::RestoredKeyedMismatch {
+                height: claim.tip.height(),
+                certified: claim.certified,
+                captured,
+            });
+        }
+        let mut versions = self.keyed_versions.lock();
+        // Publication cannot have run on a State without a version at its tip.
+        if versions.restored_claim() != Some(claim) {
+            return Err(Error::Capture(
+                "restored keyed State claim changed during authentication".into(),
+            ));
+        }
+        drop(versions.install(Some(KeyedCut {
+            tip: claim.tip,
+            execution: None,
+            published,
+            schema,
+        })));
+        Ok(true)
+    }
+
+    /// Recheck the durable source at the point where a claim can acquire publication
+    /// authority. A decoded body or a shared prefix from an earlier read cannot establish
+    /// that every retained frame, including the certified successor, is still available.
+    #[inline(never)]
+    fn authenticated_snapshot_header(
+        &self,
+        view: &StateView<'_>,
+        claim: RestoredKeyedClaim,
+    ) -> Result<BlockHeader, WorldStateVerificationError> {
+        use WorldStateVerificationError as Error;
+        let hashes = view.block_hashes();
+        let height = claim.tip.height();
+        let successor = height
+            .checked_add(1)
+            .filter(|_| usize::try_from(height) == Ok(hashes.len()))
+            .ok_or_else(|| Error::Capture("snapshot history differs from its native tip".into()))?;
+        let successor_hash = usize::try_from(successor)
+            .ok()
+            .and_then(std::num::NonZeroUsize::new)
+            .and_then(|index| self.kura.get_block_hash(index))
+            .ok_or_else(|| Error::Capture("snapshot certified successor is unavailable".into()))?;
+        let chain = CertifiedChain::for_snapshot(
+            self.chain_id_ref(),
+            self.network_id_ref(),
+            hashes,
+            successor_hash,
+            &self.kura,
+            &self.ivm_execution_budget(),
+        )
+        .map_err(history_error)?;
+        // The pinned verifier checks the whole prefix without borrowing the restored
+        // World's committee. A portable checkpoint still requires the actual H+1 frame.
+        let next = chain
+            .certified(successor)
+            .map_err(history_error)?
+            .into_committed();
+        if next.block().header().prev_block_hash() != Some(claim.tip.iroha_hash())
+            || !next.header().is_some_and(|header| {
+                header.parent_hash == claim.tip.core_hash()
+                    && header.parent_result == claim.tip.result()
+            })
+            || next.commitment().execution.parent_world_state_root != claim.certified
+        {
+            return Err(Error::Capture(
+                "restored keyed State differs from its certified successor".into(),
+            ));
+        }
+        drop(next);
+        let header = if self.kura.checkpoint_prefix_height() == Some(height) {
             let portable = self
                 .kura
-                .walk_checkpoint_prefix(
+                .walk_checkpoint_prefix_lookup(
                     self.chain_id_ref(),
                     *self.network_id_ref(),
-                    &hashes,
+                    hashes.len(),
+                    &|index| hashes.get(index).copied(),
                     &mut |_| Ok(()),
                 )
                 .map_err(history_error)?
@@ -68,8 +140,7 @@ impl State {
             }
             *block.header()
         } else {
-            let chain = CertifiedChain::new(&view).map_err(history_error)?;
-            let block = chain.committed(claim.tip.height()).map_err(history_error)?;
+            let block = chain.committed(height).map_err(history_error)?;
             if block.block_hash() != claim.tip.iroha_hash()
                 || block.core_hash() != claim.tip.core_hash()
                 || block.result() != claim.tip.result()
@@ -81,30 +152,7 @@ impl State {
             }
             block.block().header()
         };
-        drop(view);
-        let (schema, published) = self.cold_committed_keyed_image(claim.tip, header)?;
-        let captured = KeyedStateRoot(published.root());
-        if captured != claim.certified {
-            return Err(Error::RestoredKeyedMismatch {
-                height: claim.tip.height(),
-                certified: claim.certified,
-                captured,
-            });
-        }
-        let mut versions = self.keyed_versions.lock();
-        // Publication cannot have run on a State without a version at its tip.
-        if versions.restored_claim().map(|pending| pending.tip) != Some(claim.tip) {
-            return Err(Error::Capture(
-                "restored keyed State claim changed during authentication".into(),
-            ));
-        }
-        drop(versions.install(Some(KeyedCut {
-            tip: claim.tip,
-            execution: None,
-            published,
-            schema,
-        })));
-        Ok(true)
+        Ok(header)
     }
 
     /// Build the complete selected State published at `tip` from a pristine acquisition of
@@ -637,6 +685,56 @@ mod tests {
     }
 
     #[test]
+    fn funded_queue_payment_recovers_from_the_authenticated_publication() {
+        use crate::sumeragi::test_chain::{
+            Signers,
+            native_payment::{QueuedPayment, assert_single_effect, queued_payment},
+        };
+        let QueuedPayment {
+            mut chain,
+            queue,
+            original,
+            body,
+            admission: _admission,
+        } = queued_payment();
+        let mut pending = chain.begin_available_proposal(body).unwrap();
+        pending.publish(Signers::Quorum).unwrap();
+        drop(pending);
+        assert_eq!(queue.queued_len(), 0);
+        assert_single_effect(chain.state(), &original);
+        let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        let paid = chain.state().verify_replayed_state_commitment().unwrap();
+        chain.commit(Vec::new());
+        assert_eq!(
+            chain
+                .committed(3)
+                .commitment()
+                .execution
+                .parent_world_state_root,
+            paid
+        );
+        let restored: Arc<State> = Arc::from(decode(&chain, snapshot.as_json()).unwrap());
+        assert!(restored.authenticate_restored_keyed_state().unwrap());
+        assert_single_effect(&restored, &original);
+        let _prepared = replay_successors(&chain, &restored);
+        assert_eq!(restored.committed_height(), 3);
+        assert_eq!(
+            restored.committed_entrypoint_height(&original.hash_as_entrypoint()),
+            std::num::NonZeroUsize::new(2),
+        );
+        assert_eq!(
+            restored.verify_replayed_state_commitment().unwrap(),
+            chain.state().verify_replayed_state_commitment().unwrap()
+        );
+        assert_eq!(
+            CapturedStateSnapshot::capture(&restored).unwrap().as_json(),
+            CapturedStateSnapshot::capture(chain.state())
+                .unwrap()
+                .as_json(),
+        );
+    }
+
+    #[test]
     fn keyed_restore_rejects_state_level_and_world_differences() {
         let (chain, snapshot) = keyed_chain_with_snapshot();
         // A State-level field outside World, which no LtHash root ever covered.
@@ -685,6 +783,205 @@ mod tests {
     }
 
     #[test]
+    fn keyed_restore_rechecks_retained_prefix_and_successor_after_decode() {
+        use std::num::NonZeroUsize;
+
+        for damaged in [2, 3, 4] {
+            let mut world = World::new();
+            runtime::keyed_state::install_for_test(&mut world);
+            let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1000)).unwrap();
+            chain.commit(Vec::new());
+            chain.commit(Vec::new());
+            let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+            chain.commit(Vec::new());
+            let restored = decode(&chain, snapshot.as_json()).unwrap();
+            let tip = restored.view().native_execution_tip().unwrap();
+            assert_eq!(tip.height(), 3);
+            // Decode already verified the original prefix. Leave both its pinned header
+            // hashes and its decoded Kura cache untouched and damage only durable bytes.
+            chain
+                .kura()
+                .corrupt_native_frame_for_test(NonZeroUsize::new(damaged).unwrap());
+            assert!(
+                matches!(
+                    restored.authenticate_restored_keyed_state(),
+                    Err(WorldStateVerificationError::Capture(_))
+                ),
+                "corrupt retained frame at {damaged}"
+            );
+            let versions = restored.keyed_versions.lock();
+            assert!(versions.restored_claim().is_some());
+            assert!(versions.published_at(tip).is_none());
+        }
+    }
+
+    #[test]
+    fn keyed_restore_rejects_missing_hot_and_historical_membership() {
+        let (mut chain, _) = keyed_chain_with_snapshot();
+        let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        chain.commit(Vec::new());
+        let original = decode(&chain, snapshot.as_json()).unwrap();
+        let membership = norito::json::to_json(&original.transactions).unwrap();
+        assert_eq!(snapshot.as_json().matches(&membership).count(), 1);
+        // Keep the frontier and canonical syntax intact. Both the freshly committed
+        // transaction and the promoted height-two transaction own authenticated rows.
+        let (prefix, entries) = membership.split_once(r#""transactions":["#).unwrap();
+        let (hot, suffix) = entries.split_once(']').unwrap();
+        assert!(!hot.is_empty());
+        let (latest, history) = membership.split_once(r#""blocks":{"#).unwrap();
+        assert_ne!(history, "}}");
+        for changed in [
+            format!(r#"{prefix}"transactions":[]{suffix}"#),
+            format!(r#"{latest}"blocks":{{}}}}"#),
+        ] {
+            let raw = snapshot.as_json().replacen(&membership, &changed, 1);
+            let restored = decode(&chain, &raw).expect("well-formed subset of membership");
+            assert!(matches!(
+                restored.authenticate_restored_keyed_state(),
+                Err(WorldStateVerificationError::RestoredKeyedMismatch { height: 3, .. })
+            ));
+            assert!(restored.keyed_versions.lock().current.is_none());
+        }
+    }
+
+    #[test]
+    fn retired_version_stays_funded_until_its_last_reader_releases_it() {
+        let (mut chain, _) = keyed_chain_with_snapshot();
+        let state = Arc::clone(chain.state());
+        let tip = state.view().native_execution_tip().unwrap();
+        let budget = state.world.sccp_committee_generations.allocation_budget();
+        let (ready, pinned) = std::sync::mpsc::sync_channel(0);
+        let (release, retired) = std::sync::mpsc::sync_channel(0);
+        let reader = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let cut = reader
+                .keyed_versions
+                .lock()
+                .published_at(tip)
+                .unwrap()
+                .clone();
+            ready.send(()).unwrap();
+            let expected = retired.recv().unwrap();
+            assert_eq!(cut.published.root(), expected);
+            assert!(cut.execution.is_some());
+            assert!(!cut.published.is_empty());
+        });
+        pinned.recv().unwrap();
+        chain.commit(Vec::new());
+        let certified = chain
+            .committed(4)
+            .commitment()
+            .execution
+            .parent_world_state_root;
+        assert!(state.keyed_versions.lock().published_at(tip).is_some());
+        chain.commit(Vec::new());
+        assert!(state.keyed_versions.lock().published_at(tip).is_none());
+        let before = budget.reserved_bytes();
+        release.send(certified.0).unwrap();
+        handle.join().unwrap();
+        assert!(budget.reserved_bytes() < before);
+        state.verify_replayed_state_commitment().unwrap();
+    }
+
+    #[test]
+    fn every_selected_table_and_cell_opens_against_the_certified_publication() {
+        use iroha_data_model::sumeragi_finality::keyed_schema::TableShape;
+        let (chain, snapshot) = keyed_chain_with_snapshot();
+        let restored = decode(&chain, snapshot.as_json()).unwrap();
+        assert!(restored.authenticate_restored_keyed_state().unwrap());
+        let tip = restored.view().native_execution_tip().unwrap();
+        let cut = restored
+            .keyed_versions
+            .lock()
+            .published_at(tip)
+            .unwrap()
+            .clone();
+        let source = chain
+            .state()
+            .keyed_versions
+            .lock()
+            .published_at(tip)
+            .unwrap()
+            .clone();
+        let certified = chain
+            .committed(3)
+            .commitment()
+            .execution
+            .parent_world_state_root;
+        let mut total = 0;
+        for table in source.schema.schema.tables() {
+            let id = table.id();
+            let mut values = Vec::new();
+            total += source
+                .published
+                .visit_table(id, source.published.len(), |key, value| {
+                    values.push((key.to_vec(), value.to_vec()));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            if table.shape() == TableShape::Cell {
+                assert_eq!(values.len(), 1, "{id}");
+                assert!(values[0].0.is_empty(), "{id}");
+            }
+            let rows: Vec<_> = values
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            let proof = cut
+                .published
+                .prove_range(id, &[], None, rows.len())
+                .unwrap();
+            let verify = |rows: &[(&[u8], &[u8])]| {
+                proof.verify(
+                    &source.schema.digest,
+                    certified.payload(),
+                    id,
+                    &[],
+                    None,
+                    rows,
+                )
+            };
+            assert!(verify(&rows), "{id}");
+            if let Some((first, rest)) = rows.split_first() {
+                assert!(!verify(rest), "omitted {id}");
+                let mut altered = first.1.to_vec();
+                altered.push(0);
+                let mut replaced = rows.clone();
+                replaced[0].1 = &altered;
+                assert!(!verify(&replaced), "substituted {id}");
+            } else {
+                assert!(!verify(&[(b"extra", b"")]), "extra {id}");
+            }
+        }
+        assert_eq!(total, source.published.len());
+        assert_eq!(total, cut.published.len());
+    }
+
+    #[test]
+    fn keyed_restore_local_refusal_keeps_the_claim_for_the_same_source() {
+        let (chain, snapshot) = keyed_chain_with_snapshot();
+        let restored = decode(&chain, snapshot.as_json()).unwrap();
+        let budget = restored.ivm_execution_budget();
+        let claim = restored.keyed_versions.lock().restored_claim().unwrap();
+        let blocker = budget
+            .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+            .unwrap();
+        let result = restored.authenticate_restored_keyed_state();
+        drop(blocker);
+        assert!(
+            matches!(
+                result,
+                Err(WorldStateVerificationError::KeyedDeferred(_)
+                    | WorldStateVerificationError::KeyedAdmission(_))
+            ),
+            "{result:?}"
+        );
+        assert!(restored.keyed_versions.lock().restored_claim() == Some(claim));
+        assert!(restored.authenticate_restored_keyed_state().unwrap());
+        assert!(!restored.authenticate_restored_keyed_state().unwrap());
+    }
+
+    #[test]
     fn keyed_restore_requires_the_exact_stored_tip() {
         let (chain, snapshot) = keyed_chain_with_snapshot();
         let restored = decode(&chain, snapshot.as_json()).unwrap();
@@ -701,8 +998,8 @@ mod tests {
             });
         assert!(matches!(
             restored.authenticate_restored_keyed_state(),
-            Err(WorldStateVerificationError::RestoredKeyedMismatch { height: 2, certified, .. })
-                if certified == foreign
+            Err(WorldStateVerificationError::Capture(reason))
+                if reason.contains("certified successor")
         ));
         // An LtHash State carries no claim and is left untouched.
         let lthash = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).unwrap();

@@ -27,6 +27,8 @@ cli-orchestrator = [
     "iroha_data_model/transparent_api",
 ]
 local-quic-proxy = ["dep:quinn", "dep:rcgen", "dep:sha2"]
+# Outbound ordered private reads over a caller-owned QUIC endpoint.
+private-read-quic = ["dep:quinn"]
 # gRPC moderation-runner service hosted by the `sorafs_cli` binary. Library
 # consumers select `cli-orchestrator` alone and never compile tonic/prost.
 moderation-grpc = ["cli-orchestrator", "dep:tonic", "dep:prost", "dep:tonic-prost"]

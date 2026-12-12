@@ -173,16 +173,6 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
                 require(parsed.height == uint(transition["successor_height"], "transition successor height"), "transition successor height mismatch")
         certificates.append(Certificate(role, raw_bytes(row["aggregate_signature"], 96, "original signature"), qc, header, parsed, certificate_keys, next_keys))
         previous_height, previous_time = parsed.height, parsed.timestamp_ms
-    if transition is not None:
-        records = source.get("generations")
-        require(isinstance(records, list) and len(records) == 2, "original ended and successor generation records required")
-        ended, successor = records
-        boundary = certificates[1].parsed
-        require(uint(ended["generation"], "ended generation") == generation, "ended generation mismatch")
-        require(tuple(raw_bytes(key, 48, "ended key") for key in ended["keys"]) == keys and raw_bytes(ended["committee_root"], 32, "ended root") == ton.committee_root(keys).to_bytes(32, "big"), "ended generation keys/root mismatch")
-        require(uint(successor["generation"], "successor generation") == current_generation, "successor generation mismatch")
-        require(tuple(raw_bytes(key, 48, "successor key") for key in successor["keys"]) == current_keys and raw_bytes(successor["committee_root"], 32, "successor root") == root, "successor generation keys/root mismatch")
-        require(uint(successor["start_height"], "successor start") == boundary.height + 1 and uint(successor["deadline_ms"], "successor deadline") == current_deadline, "successor generation start/deadline mismatch")
     latch = None
     if roles == ROLES:
         require("destination_latch" in source, "heartbeat export requires explicit destination latch certificate")
@@ -206,6 +196,30 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
         require(((parsed.timestamp_ms + 999) // 1000) * 1000 <= until_ms, "conflict replay must remain within original deadline")
         require(checkpoint_id(header) != checkpoint_id(normal.header), "conflicting checkpoint id must differ")
         latch = Certificate("malicious_test_v1", raw_bytes(row["aggregate_signature"], 96, "malicious test signature"), qc, header, parsed, committee)
+    if len(certificates) == 3:
+        # Both native exporters include the last block before the handoff,
+        # the outgoing generation's end and the original successor record.
+        records = source.get("generations")
+        require(isinstance(records, list) and len(records) == 2, "original ended and successor generation records required")
+        ended, successor = records
+        boundary = certificates[1].parsed
+        require(boundary.height == certificates[0].parsed.height + 1, "missing predecessor before handoff")
+        if roles == ROLES:
+            beat = source.get("heartbeat")
+            require("transition" not in source and isinstance(beat, dict), "heartbeat metadata required")
+            require(uint(beat.get("height"), "heartbeat height") == boundary.height, "heartbeat height mismatch")
+            require(bool(raw_bytes(beat.get("signed_block_wire"), None, "heartbeat block")), "original heartbeat block required")
+        require(uint(ended["generation"], "ended generation") == generation, "ended generation mismatch")
+        require(uint(ended["start_height"], "ended start") == start and uint(ended["deadline_ms"], "ended deadline") == until_ms, "ended generation pin mismatch")
+        require(tuple(raw_bytes(key, 48, "ended key") for key in ended["keys"]) == keys and raw_bytes(ended["committee_root"], 32, "ended root") == ton.committee_root(keys).to_bytes(32, "big"), "ended generation keys/root mismatch")
+        end = ended.get("end")
+        require(isinstance(end, dict) and "end" in successor and successor["end"] is None, "one closed generation followed by one open successor required")
+        require(uint(end.get("end_height"), "end height") == boundary.height and uint(end.get("end_timestamp_ms"), "end time") == boundary.timestamp_ms, "generation end mismatch")
+        require(raw_bytes(end.get("next_committee_root"), 32, "handoff root") == root and uint(end.get("successor_validity_ms"), "handoff validity") == boundary.validity_ms, "handoff root or validity mismatch")
+        require(uint(successor["generation"], "successor generation") == current_generation, "successor generation mismatch")
+        require(tuple(raw_bytes(key, 48, "successor key") for key in successor["keys"]) == current_keys and raw_bytes(successor["committee_root"], 32, "successor root") == root, "successor generation keys/root mismatch")
+        require(uint(successor["start_height"], "successor start") == boundary.height + 1 and uint(successor["deadline_ms"], "successor deadline") == current_deadline, "successor generation start/deadline mismatch")
+        require(uint(successor.get("start_timestamp_ms"), "successor timestamp") == boundary.timestamp_ms and uint(successor.get("validity_ms"), "successor validity") == boundary.validity_ms, "successor generation time or validity mismatch")
     return Bundle(network, instance, keys, generation, start, until_ms, tuple(certificates), latch)
 
 

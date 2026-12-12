@@ -16,7 +16,7 @@ use iroha_data_model::{
     block::BlockHeader,
     bridge::SccpNetworkV1,
     sccp::{
-        governance::{SccpGovernanceActionV1, SccpGovernanceProposalV1},
+        governance::{SccpGovernanceActionV1, SccpGovernanceProposalV1, SccpGovernanceSubjectV1},
         outbound::SccpVoidKindV1,
         registry::SccpRouteActivationV1,
     },
@@ -37,6 +37,65 @@ fn attest_action(at: SccpDeploymentProgressV1) -> SccpAttestDeploymentProgressAc
         network: NETWORK,
         revision: 1,
         at,
+    }
+}
+
+#[test]
+fn profile_transition_applies_a_frozen_void_but_waits_to_authenticate_progress() {
+    use crate::smartcontracts::isi::sccp::{risk, test_support::exposure_client};
+    use iroha_data_model::sccp::light_client::SccpLcProfileActivationV1;
+
+    let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+    let subject = SccpGovernanceSubjectV1::LightClient(NETWORK);
+    for (height, available) in [(5, false), (6, true)] {
+        let mut block = state.block(header(height));
+        let mut stx = block.transaction();
+        store::routes::insert(&mut stx, NETWORK, sample_route(NETWORK)).unwrap();
+        registry::set_activation(&mut stx, NETWORK, 1, SccpRouteActivationV1::Bidirectional)
+            .unwrap();
+        assert_eq!(light_clients::progress_revision(&stx, NETWORK), None);
+        store::light_clients::insert(&mut stx, NETWORK, exposure_client(NETWORK)).unwrap();
+        assert_eq!(light_clients::progress_revision(&stx, NETWORK), None);
+        store::set_governance_revision(&mut stx, subject, 2);
+        let activation = SccpLcProfileActivationV1 {
+            activation_height: 6,
+            profile_hash: [3; 32],
+            proposal_id: [4; 32],
+        };
+        store::light_client_profiles::insert(&mut stx, (SccpNetworkV1::BscMainnet, 2), activation)
+            .unwrap();
+        assert_eq!(light_clients::progress_revision(&stx, NETWORK), Some(2));
+        store::light_client_profiles::insert(&mut stx, (NETWORK, 2), activation).unwrap();
+        assert_eq!(
+            light_clients::progress_revision(&stx, NETWORK),
+            available.then_some(2)
+        );
+
+        // Drive the effects of an already authenticated void. Its ordinary effects
+        // survive the transition even though a reproof is needed for the review.
+        apply_void(
+            &mut stx,
+            NETWORK,
+            1,
+            SccpProvenVoidV1 {
+                kind: SccpVoidKindV1::Frozen,
+                first_nonce: 9,
+                count: 1,
+                message_id_or_zero: [0; 32],
+            },
+        )
+        .unwrap();
+        let revision = &store::routes::get(&*stx.world, &NETWORK).unwrap().revisions[&1];
+        assert!(revision.destination_frozen);
+        assert_eq!(revision.activation, SccpRouteActivationV1::InboundOnly);
+        let row = risk::get(&*stx.world, (NETWORK, 1));
+        assert_eq!(
+            row.frozen_void_client_revision,
+            if available { 2 } else { 0 }
+        );
+        let action = attest_action(SccpDeploymentProgressV1::Frozen);
+        assert_eq!(attest(&mut stx, &action).is_ok(), available);
     }
 }
 

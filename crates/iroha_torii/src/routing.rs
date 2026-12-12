@@ -24828,7 +24828,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff, 0xff, 0xff, 0x7f,
         ];
-        let (state, multisig_account_id, _authority_account_id, signer_two_id, _alias_literal, _) =
+        let (state, multisig_account_id, signer_id, _, _, signer_keypair) =
             multisig_contract_test_fixture();
         let instruction: dm::InstructionBox =
             dm::Log::new(dm::Level::INFO, "multisig propose".to_owned()).into();
@@ -24839,7 +24839,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some("not hex".to_owned()),
                 signature_b64: Some("AQID".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24864,7 +24864,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
                 NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                     selector: concrete_selector(multisig_account_id.clone()),
-                    signer_account_id: signer_two_id.clone(),
+                    signer_account_id: signer_id.clone(),
                     public_key_hex: Some(hex::encode(public_key)),
                     signature_b64: Some("AQID".to_owned()),
                     creation_time_ms: Some(1_700_000_000_345),
@@ -24897,7 +24897,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some(other_public_key_hex),
                 signature_b64: Some("AQID".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24910,10 +24910,8 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
         .await
         .expect_err("mismatched public key must be rejected");
         assert!(expect_conversion(err).contains("public_key_hex does not match signer_account_id"));
-        let signer_two_keypair =
-            checked_multisig_selector_keypair(0x61, "derive multisig selector signer two key");
-        assert_eq!(signer_two_id, dm::AccountId::new(signer_two_keypair.public_key().clone()));
-        let (_, signer_public_key) = signer_two_keypair
+        assert_eq!(signer_id, dm::AccountId::new(signer_keypair.public_key().clone()));
+        let (_, signer_public_key) = signer_keypair
             .public_key()
             .try_to_bytes()
             .expect("fixture signer public key must be well-formed");
@@ -24925,7 +24923,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some(signer_public_key_hex.clone()),
                 signature_b64: Some("not base64".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24946,7 +24944,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id),
-                signer_account_id: signer_two_id,
+                signer_account_id: signer_id,
                 public_key_hex: Some(signer_public_key_hex),
                 signature_b64: Some(forged_signature_b64),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -59948,8 +59946,24 @@ fn validator_status_to_json(status: &PublicLaneValidatorStatus) -> Value {
 fn waiting_validator_status_names_cancelled_target_epoch() {
     assert_eq!(
         validator_status_to_json(&PublicLaneValidatorStatus::AwaitingReadiness(7)),
-        norito::json::json!({"type": "AwaitingReadiness", "missed_target_epoch": 7_u64})
+        norito::json!({"type": "AwaitingReadiness", "missed_target_epoch": 7_u64})
     );
+}
+/// Preserve the order used by the withdrawal commitment. Quantities must
+/// survive clients which would otherwise round JSON numbers to a double.
+fn stake_lots_to_json(
+    lots: &std::collections::BTreeMap<u64, iroha_primitives::numeric::Quantity>,
+) -> Value {
+    Value::Array(
+        lots.iter()
+            .map(|(&height, amount)| {
+                let mut row = Map::new();
+                row.insert("liability_start_height".into(), Value::from(height));
+                row.insert("amount".into(), Value::from(amount.to_string()));
+                Value::Object(row)
+            })
+            .collect(),
+    )
 }
 fn stake_share_to_json(share: &PublicLaneStakeShare) -> (String, Value) {
     let mut map = Map::new();
@@ -59961,6 +59975,7 @@ fn stake_share_to_json(share: &PublicLaneStakeShare) -> (String, Value) {
     map.insert("validator".into(), Value::from(validator_literal));
     map.insert("staker".into(), Value::from(staker_literal));
     map.insert("bonded".into(), Value::from(share.bonded.to_string()));
+    map.insert("lots".into(), stake_lots_to_json(&share.lots));
     map.insert("metadata".into(), metadata_to_json(&share.metadata));
     let pending: Vec<_> = share
         .pending_unbonds
@@ -59999,6 +60014,7 @@ fn public_lane_unbonding_to_json(unbonding: &PublicLaneUnbonding) -> Value {
         Value::from(hex::encode(unbonding.request_id.as_ref())),
     );
     map.insert("amount".into(), Value::from(unbonding.amount.to_string()));
+    map.insert("lots".into(), stake_lots_to_json(&unbonding.lots));
     map.insert("release_at_ms".into(), Value::from(unbonding.release_at_ms));
     map.insert(
         "slashable_through_height".into(),
@@ -60009,6 +60025,55 @@ fn public_lane_unbonding_to_json(unbonding: &PublicLaneUnbonding) -> Value {
         Value::from(unbonding.liability_release_height),
     );
     Value::Object(map)
+}
+#[cfg(test)]
+#[test]
+fn withdrawal_readback_preserves_the_original_lots_and_commitment() {
+    use iroha_data_model::nexus::public_lane_unbonding_commitment;
+    use iroha_primitives::numeric::Quantity;
+
+    let request = PublicLaneUnbonding {
+        request_id: iroha_crypto::Hash::new("two distinct deposits"),
+        amount: "9007199254740993.000000001".parse().unwrap(),
+        lots: [
+            (27, "0.000000001".parse().unwrap()),
+            (3, Quantity::from(9_007_199_254_740_993_u64)),
+        ]
+        .into(),
+        release_at_ms: 15_000,
+        slashable_through_height: 29,
+        liability_release_height: 40,
+    };
+    let json = public_lane_unbonding_to_json(&request);
+    let rows = json["lots"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["liability_start_height"].as_u64(), Some(3));
+    assert_eq!(rows[1]["liability_start_height"].as_u64(), Some(27));
+    let restored = PublicLaneUnbonding {
+        request_id: json["request_id"].as_str().unwrap().parse().unwrap(),
+        amount: json["amount"].as_str().unwrap().parse().unwrap(),
+        lots: rows
+            .iter()
+            .map(|row| {
+                (
+                    row["liability_start_height"].as_u64().unwrap(),
+                    row["amount"].as_str().unwrap().parse().unwrap(),
+                )
+            })
+            .collect(),
+        release_at_ms: json["release_at_ms"].as_u64().unwrap(),
+        slashable_through_height: json["slashable_through_height"].as_u64().unwrap(),
+        liability_release_height: json["liability_release_height"].as_u64().unwrap(),
+    };
+    assert_eq!(restored, request);
+    assert_eq!(
+        public_lane_unbonding_commitment(&restored).unwrap(),
+        public_lane_unbonding_commitment(&request).unwrap()
+    );
+    assert_eq!(
+        stake_lots_to_json(&Default::default()),
+        Value::Array(Vec::new())
+    );
 }
 fn exact_field_filter_candidates<T>(
     expr: Option<&crate::filter::FilterExpr>,

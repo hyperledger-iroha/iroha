@@ -160,6 +160,7 @@ isi "soracloud::AdvanceSoracloudRollout" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollout_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",

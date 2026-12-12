@@ -35,7 +35,8 @@ def rotationState : Rotation.Store where
   current := 2
   route := fun k => if k = (1, 0) then
     some ⟨⟨1, 1, 24, 1209600000⟩, 1, { rev0 with activation := .staged, liability := 0 }⟩ else none
-  clientRevision := fun _ => 2
+  height := 10
+  client := fun _ => ⟨2, some false, 10⟩
   proven := fun k => if k = (1, 0) then some (1, ⟨2, 9, 27, 1209604000⟩) else none
   lc := 1
   generation := fun g => if g = 2 then some ⟨2, 9, 27, 5000, 1209600000⟩ else none
@@ -51,5 +52,13 @@ theorem rotation_succeeds :
     (Rotation.exec alice handoff).succeeds ⟨(w s0).ledger, (w s0).authz, rotationState⟩ = true := by
   decide +kernel
 witness "iroha.sccp.prove_rotation.v1" := rotation_succeeds
+
+/-- The same proof cannot be stamped with a revision before the verifier's first
+height, during a freeze, with no client, or with the absent revision zero. -/
+example : [⟨2, some false, 11⟩, ⟨2, some true, 10⟩, ⟨2, none, 0⟩, ⟨0, some false, 0⟩].all
+    (fun (c : ProgressClient) =>
+      !(Rotation.exec alice handoff).succeeds
+        ⟨(w s0).ledger, (w s0).authz, { rotationState with client := fun _ => c }⟩) = true := by
+  decide +kernel
 
 end Iroha.Isi.Witness.SccpRecovery

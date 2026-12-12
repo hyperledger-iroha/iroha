@@ -52,7 +52,7 @@ mod effects;
 pub mod preparation;
 #[path = "staking_rewards.rs"]
 mod rewards;
-pub(crate) use rewards::ensure_public_lane_reserves_after_debit;
+pub(crate) use rewards::{ensure_public_lane_reserves_after_debit, public_lane_reserve_floor};
 #[path = "staking_custody.rs"]
 mod custody;
 pub(crate) use custody::{
@@ -1596,6 +1596,16 @@ fn register_public_lane_validator(
     ensure_positive_amount(&registration.initial_stake, "initial stake")?;
     iroha_data_model::nexus::DelegationTerms::read(&registration.metadata)
         .map_err(|message| Error::InvariantViolation(message.into()))?;
+    // Establish the currency before comparing a deposit to either floor.
+    // Genesis with no XOR pin must fail at the shared currency guard.
+    let stake_ctx = stake_context(
+        &state_transaction.world,
+        state_transaction
+            .staking_monetary_policy()
+            .map_err(|error| Error::InvariantViolation(error.to_string().into_boxed_str()))?,
+        &registration.stake_account,
+    )
+    .map_err(|error| retain_staking_attempt(state_transaction, error))?;
     let election = if registration.lane_id == LaneId::SINGLE {
         Some(delegation::admission_policy(state_transaction)?)
     } else {
@@ -1609,14 +1619,6 @@ fn register_public_lane_validator(
             .min_validator_stake,
         election.as_ref().map(|policy| &policy.min_self_bond),
     )?;
-    let stake_ctx = stake_context(
-        &state_transaction.world,
-        state_transaction
-            .staking_monetary_policy()
-            .map_err(|error| Error::InvariantViolation(error.to_string().into_boxed_str()))?,
-        &registration.stake_account,
-    )
-    .map_err(|error| retain_staking_attempt(state_transaction, error))?;
     assert_stake_amount_matches_spec(
         state_transaction,
         &stake_ctx.asset_definition,

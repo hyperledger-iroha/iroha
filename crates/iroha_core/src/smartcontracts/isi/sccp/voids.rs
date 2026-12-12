@@ -133,7 +133,7 @@ pub fn execute_submit_void(
     super::reconciliation::accept_proof(
         state_transaction,
         (network, revision),
-        verified.finality_height,
+        verified.finality,
     )?;
     apply_void(
         state_transaction,
@@ -225,12 +225,13 @@ pub fn apply_void(
         changed |= registry::apply_frozen_void(state_transaction, network, revision)?;
         // The freeze is sticky. A replacement client can independently confirm
         // the deployment fact, but only Recorded nonces above can move funds.
-        let subject =
-            iroha_data_model::sccp::governance::SccpGovernanceSubjectV1::LightClient(network);
-        let client_revision = store::governance_revision(&*state_transaction.world, &subject);
+        // While a new profile is pending, apply the void and leave attestation
+        // evidence for a fresh proof under the next block's verifier.
         let key = (network, revision);
         let mut row = super::risk::get(&*state_transaction.world, key);
-        if client_revision > row.frozen_void_client_revision {
+        if let Some(client_revision) = light_clients::progress_revision(state_transaction, network)
+            && client_revision > row.frozen_void_client_revision
+        {
             row.frozen_void_client_revision = client_revision;
             super::risk::put(state_transaction, key, row)?;
             changed = true;

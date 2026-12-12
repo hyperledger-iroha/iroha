@@ -118,11 +118,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Source-access contract bytes of the sealed point lookup and ordered scan capabilities included in a migration adapter identity.",
+        reason: "Sealed migration adapter identity binding source access, bounded row effects and the full barrier after copy completion.",
         literals: &[
-            r"table-migration.v1/original-refusal/fixed-original-scratch/source-point",
-            r"table-migration.v1/original-refusal/fixed-original-scratch/source-point-and-scan",
-            r"table-migration.v1/original-refusal/fixed-original-scratch/source-scan",
+            r"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point",
+            r"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point-and-scan",
+            r"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-scan",
         ],
     },
     OtherDomains {
@@ -390,7 +390,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root",
+        reason: "Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root",
         literals: &[
             r"asset_fi_link_attestation_v1/",
             r"asset_fi_link_v1/",
@@ -404,6 +404,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"asset_uid_usage_v1/",
             r"sc/native/asset_escrow_scope_v1/",
             r"sc/native/asset_fi_transfer_receipt_v1/",
+            r"sc/native/payment_return_v1/",
         ],
     },
     OtherDomains {
@@ -1153,9 +1154,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.private_dataspace.anchor.v1",
             r"iroha.private_dataspace.register.v1",
             r"iroha.private_settlement.abort_atomic_bundle.v1",
+            r"iroha.private_settlement.activate_padded_pool.v1",
             r"iroha.private_settlement.activate_pool.v1",
             r"iroha.private_settlement.finalize_atomic_bundle.v1",
             r"iroha.private_settlement.register_atomic_prepare.v1",
+            r"iroha.private_settlement.rotate_padded_pool_policy.v1",
             r"iroha.private_settlement.rotate_pool_policy.v1",
             r"iroha.streaming.snapshot.v1",
             r"iroha.sumeragi.amx.begin.v1",
@@ -1399,6 +1402,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:ivm:queued-call-hash:v1|",
             r"iroha:jurisdiction:attestation:v1\x00",
             r"iroha:jurisdiction:sdn:commitment:v1\x00",
+            r"iroha:native-payment:full-return-id:v1\0",
+            r"iroha:native-payment:partial-return-id:v1\0",
             r"iroha:nft-market:v1:owner-reservation:exact-terms:atomic-payment:immutable-content:height-expiry:one-shot",
             r"iroha:nft:custody:v1",
             r"iroha:nft:exact-price-offer:v1\0",
@@ -1912,6 +1917,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.parameter.content_and_router_policy.v1",
             r"iroha.parameters.v1",
             r"iroha.permission.content_publish.v1",
+            r"iroha.private_settlement.padding.v1",
             r"iroha.private_swap.v1",
             r"iroha.runtime.deferred_consent.v1",
             r"iroha.runtime.endorsed_change_set_proposal.v1",

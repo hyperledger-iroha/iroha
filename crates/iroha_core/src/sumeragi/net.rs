@@ -903,7 +903,8 @@ impl P2pNet<IrohaNetwork> {
 }
 
 /// Drain `subscription` into `ingress` on a dedicated thread (decoding stays off the async
-/// runtime), control first, then proposal, then bulk. The thread ends when every FIFO closes.
+/// runtime). Prefer control, then proposal, then bulk, with bounded service for waiting
+/// proposals and rows across instances. The thread ends when every FIFO closes.
 ///
 /// # Errors
 /// The thread could not be spawned.
@@ -921,12 +922,31 @@ pub fn spawn_ingress(
                 mut bulk,
             } = subscription;
             runtime.block_on(async move {
+                // The FIFOs are shared *before* per-instance scheduling. A control
+                // backlog (even for a refusing instance) must not starve another
+                // instance's manifest or rows. Stagger the two service turns so
+                // control retains first choice on the intervening receives.
+                let period = super::driver::ingress::IngressLimits::default()
+                    .bulk_every
+                    .max(3);
+                let mut turn = 0;
                 loop {
+                    turn = (turn + 1) % period;
+                    if cfg!(all(test, sumeragi_core_mutation = "HC840")) {
+                        turn = 1;
+                    }
+                    let [first, second, third] = if turn == 0 {
+                        [&mut bulk, &mut control, &mut proposal]
+                    } else if turn == period / 2 {
+                        [&mut proposal, &mut control, &mut bulk]
+                    } else {
+                        [&mut control, &mut proposal, &mut bulk]
+                    };
                     let message = tokio::select! {
                         biased;
-                        Some(message) = control.recv() => message,
-                        Some(message) = proposal.recv() => message,
-                        Some(message) = bulk.recv() => message,
+                        Some(message) = first.recv() => message,
+                        Some(message) = second.recv() => message,
+                        Some(message) = third.recv() => message,
                         else => break,
                     };
                     ingress.route(message);
@@ -2101,6 +2121,92 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(sink.frames.lock().len(), 3);
         assert_eq!(ingress.stats().delivered, 3);
+    }
+
+    /// Pre-fill the real FIFOs before starting the worker so no timer or thread race
+    /// decides whether a refused control flood can starve a disjoint lane.
+    #[test]
+    fn saturated_instance_cannot_starve_disjoint_manifests_and_rows() {
+        struct ObservedRoute {
+            instance: Hash32,
+            accept: bool,
+            deliveries: Arc<Mutex<Vec<(Hash32, Vec<u8>)>>>,
+        }
+        impl FrameSink for ObservedRoute {
+            fn deliver(&self, _: &PublicKey, bytes: &[u8]) -> bool {
+                self.deliveries.lock().push((self.instance, bytes.to_vec()));
+                self.accept
+            }
+        }
+
+        let ingress = Arc::new(SumeragiIngress::new(FrameCaps::TRANSPORT));
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let busy = Hash32([1; 32]);
+        let other = Hash32([9; 32]);
+        for instance in [busy, other] {
+            ingress.register(
+                instance,
+                Arc::new(ObservedRoute {
+                    instance,
+                    accept: instance == other,
+                    deliveries: Arc::clone(&deliveries),
+                }),
+            );
+        }
+        let (ctx, control) = mpsc::channel(30);
+        let (ptx, proposal) = mpsc::channel(3);
+        let (btx, bulk) = mpsc::channel(3);
+        let sender = bls(5);
+        let enqueue = |tx: &mpsc::Sender<_>, frame: Frame| {
+            let data = NetworkMessage::Sumeragi(Arc::new(SumeragiFrame::from_frame(&frame)));
+            tx.try_send(peer_message(&sender, data)).unwrap();
+            (frame.instance, frame.bytes.to_vec())
+        };
+        let mut expected = (1..=30)
+            .map(|height| {
+                enqueue(
+                    &ctx,
+                    frame_of(&WireMessage::PayloadRequest(PayloadRequest {
+                        instance: busy,
+                        height,
+                        block_hash: Hash32::ZERO,
+                    })),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut rng = StdRng::seed_from_u64(840);
+        for round in 0..3 {
+            let metadata = WireMessage::PayloadManifest(manifest(&mut rng, other));
+            expected.insert(10 * round + 4, enqueue(&ptx, frame_of(&metadata)));
+            expected.insert(
+                10 * round + 9,
+                enqueue(&btx, row_frame(u32::try_from(round).unwrap())),
+            );
+        }
+        drop((ctx, ptx, btx));
+        spawn_ingress(
+            SumeragiSubscription {
+                control,
+                proposal,
+                bulk,
+            },
+            Arc::clone(&ingress),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(
+            ingress.stats(),
+            IngressStats {
+                delivered: 6,
+                dropped: 30
+            }
+        );
+        let actual = deliveries.lock();
+        assert!(
+            *actual == expected,
+            "a refused control backlog must preserve disjoint FIFO service and exact routing"
+        );
     }
 }
 

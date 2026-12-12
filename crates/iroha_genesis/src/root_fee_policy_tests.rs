@@ -103,6 +103,96 @@ fn authenticated_signed_policy_has_one_exact_original_owner() {
 }
 
 #[test]
+fn fee_authoring_rejects_repeated_assignments_before_snapshot_collapse() {
+    init_instruction_registry();
+    let builder = || {
+        GenesisBuilder::new_without_executor(
+            ChainId::from("fee-declarations"),
+            ".",
+            CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::BlsNormal]).unwrap(),
+        )
+        .with_staking_policy(crate::staking_policy_authoring::fixture_policy())
+        .unwrap()
+        .with_sumeragi_context_parameters(SumeragiGenesisContextParameters::recommended())
+        .set_topology(deterministic_test_genesis_topology_entries())
+    };
+    let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    fees.base_fee = 17_u32.into();
+    let first = Parameter::Custom(fees.clone().into_custom_parameter().unwrap());
+    let raw = builder()
+        .append_parameter(first.clone())
+        .build_raw()
+        .unwrap();
+    let mut changed = fees.clone();
+    changed.base_fee = 23_u32.into();
+    let replacement = Parameter::Custom(changed.clone().into_custom_parameter().unwrap());
+    for draft in [builder(), raw.clone().into_builder()] {
+        let error = draft
+            .append_parameter(first.clone())
+            .next_transaction()
+            .append_parameter(replacement.clone())
+            .build_raw()
+            .unwrap_err();
+        assert!(error.to_string().contains("repeated root_fees_v1"));
+    }
+    assert!(
+        builder()
+            .append_parameter(first.clone())
+            .append_parameter(first)
+            .build_raw()
+            .unwrap_err()
+            .to_string()
+            .contains("repeated root_fees_v1")
+    );
+
+    let key = KeyPair::from_seed(vec![0x73; 32], Algorithm::Ed25519);
+    // Deployment generators edit unsigned recipes to bind generated custody.
+    for (draft, expected) in [
+        (
+            raw.clone()
+                .into_builder()
+                .domain(DomainId::try_new("new", "universal").unwrap())
+                .finish_domain(),
+            fees,
+        ),
+        (
+            raw.clone().into_builder().append_parameter(replacement),
+            changed,
+        ),
+    ] {
+        let block = draft.build_and_sign(&key).unwrap().0;
+        assert_eq!(signed_genesis_root_fee_policy(&block).unwrap(), expected);
+    }
+
+    let mut missing = raw.clone();
+    missing.transactions[0]
+        .parameters
+        .as_mut()
+        .unwrap()
+        .custom
+        .remove(&RootFeePolicy::parameter_id())
+        .unwrap();
+    assert!(missing.clone().build_and_sign(&key).is_err());
+    let mut no_snapshot = raw.clone();
+    no_snapshot.transactions[0].parameters = None;
+    let mut duplicates = raw;
+    duplicates
+        .transactions
+        .push(duplicates.transactions[0].clone());
+    for draft in [
+        missing.into_builder(),
+        no_snapshot
+            .into_builder()
+            .with_staking_policy(crate::staking_policy_authoring::fixture_policy())
+            .unwrap(),
+        duplicates.into_builder(),
+    ] {
+        let error = draft.build_raw().unwrap_err();
+        assert!(error.to_string().contains("exactly one root_fees_v1"));
+    }
+}
+
+#[test]
 fn authenticated_policy_validates_the_original_dataspace_root() {
     let mut policy = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
     policy.base_fee = 1_u32.into();

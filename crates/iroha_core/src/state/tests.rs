@@ -23962,6 +23962,197 @@ state_test! { sync inrou_sticky_unavailable_placement_survives_pruned_capability
         "unexpected missing available-capability restore error: {error}"
     );
 }
+state_test! { sync inrou_restore_binds_open_reporters_to_retained_slots_across_upgrades
+    use iroha_data_model::soracloud::{
+        SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+        SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1, SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
+        SoraRolloutStageV1, SoraServiceLeaseEgressCheckpointV1,
+        SoraServiceLeaseReporterAssignmentV1, SoraServiceLeaseUsageAuditV1,
+        SoraServiceLifecycleActionV1, SoraServiceRolloutStateV1,
+        derive_soracloud_service_lease_commitment_v1,
+    };
+    let baseline = sample_snapshot_hosted_service_bundle();
+    let mut candidate = baseline.clone();
+    candidate.service.service_version = "2026.03.0".to_owned();
+    let name = &candidate.service.service_name;
+    let version = &candidate.service.service_version;
+    let snapshot = |terminal: bool, change: fn(&mut SoraInrouServicePlacementRecordV1)| {
+        let mut world = World::default();
+        for bundle in [&baseline, &candidate] {
+            world.soracloud_service_revisions.insert(
+                (name.to_string(), bundle.service.service_version.clone()),
+                bundle.clone(),
+            );
+        }
+        world
+            .soracloud_service_audit_events
+            .insert(1, sample_snapshot_service_audit_event(&baseline, 1));
+        let mut placement =
+            sample_snapshot_inrou_placement(name.clone(), version.clone(), ALICE_ID.clone());
+        let assignment = SoraServiceLeaseReporterAssignmentV1 {
+            schema_version: SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+            service_version: baseline.service.service_version.clone(),
+            placement: placement.placements[0].clone(),
+            placement_reconciled_at_ms: placement.reconciled_at_ms,
+        };
+        let mut deployment = sample_snapshot_hosted_service_deployment(&candidate);
+        deployment.process_started_sequence = 3;
+        deployment.revision_count = 2;
+        deployment.process_generation = 2;
+        let lease = deployment.service_lease.as_mut().unwrap();
+        lease
+            .egress_reporter_checkpoints
+            .push(SoraServiceLeaseEgressCheckpointV1 {
+                reporting_epoch: lease.reporting_epoch,
+                assignment: assignment.clone(),
+                accounted_egress_bytes: 0,
+                last_updated_height: 2,
+                finalize_reporter: false,
+            });
+        let mut open = sample_snapshot_service_audit_event(&baseline, 2);
+        open.action = SoraServiceLifecycleActionV1::LeaseUsage;
+        open.from_version = Some(assignment.service_version.clone());
+        open.lease_usage = Some(SoraServiceLeaseUsageAuditV1 {
+            schema_version: SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+            reporting_epoch: lease.reporting_epoch,
+            assignment: assignment.clone(),
+            replica_accounted_egress_bytes: 0,
+            finalize_reporter: false,
+        });
+        open.service_lease_commitment = Some(derive_soracloud_service_lease_commitment_v1(lease));
+        let mut upgrade = sample_snapshot_service_audit_event(&candidate, 3);
+        upgrade.action = SoraServiceLifecycleActionV1::Upgrade;
+        upgrade.from_version = Some(assignment.service_version);
+        upgrade.process_generation = deployment.process_generation;
+        upgrade.service_lease_commitment = open.service_lease_commitment;
+        upgrade.rollout_state = Some(SoraServiceRolloutStateV1 {
+            schema_version: SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
+            rollout_handle: format!("{name}:rollout:3"),
+            baseline_version: baseline.service.service_version.clone(),
+            candidate_version: version.clone(),
+            canary_percent: 0,
+            traffic_percent: 100,
+            stage: SoraRolloutStageV1::Promoted,
+            health_failures: 0,
+            max_health_failures: candidate.service.rollout.automatic_rollback_failures.get(),
+            health_window_secs: candidate.service.rollout.health_window_secs.get(),
+            created_sequence: 3,
+            updated_sequence: 3,
+        });
+        deployment.last_rollout = upgrade.rollout_state.clone();
+        if terminal {
+            let checkpoint = &mut lease.egress_reporter_checkpoints[0];
+            checkpoint.finalize_reporter = true;
+            checkpoint.last_updated_height = 4;
+            let mut closed = sample_snapshot_service_audit_event(&candidate, 4);
+            closed.action = SoraServiceLifecycleActionV1::LeaseUsage;
+            closed.from_version = Some(version.clone());
+            closed.process_generation = deployment.process_generation;
+            closed.lease_usage = open.lease_usage.clone();
+            closed.lease_usage.as_mut().unwrap().finalize_reporter = true;
+            closed.service_lease_commitment =
+                Some(derive_soracloud_service_lease_commitment_v1(lease));
+            world.soracloud_service_audit_events.insert(4, closed);
+        }
+        world.soracloud_service_audit_events.insert(2, open);
+        world.soracloud_service_audit_events.insert(3, upgrade);
+        world
+            .soracloud_service_deployments
+            .insert(name.clone(), deployment);
+
+        // The host subsequently withdrew. No capability or health row remains.
+        placement.reconciled_at_ms = 5_000;
+        placement.eligible_validator_count = 0;
+        placement.last_error = Some("host unavailable".to_owned());
+        placement.placements[0].host_availability = SoraInrouReplicaHostAvailabilityV1::Unavailable;
+        change(&mut placement);
+        world
+            .soracloud_inrou_service_placements
+            .insert((name.to_string(), version.clone()), placement);
+        norito::json::to_value(&snapshot_state_from_world(world)).expect("serialize upgraded lease")
+    };
+    let replace = |record: &mut SoraInrouServicePlacementRecordV1| {
+        record.placements[0].placement_incarnation = Hash::new(b"another placement");
+    };
+    deserialize_state_snapshot_value(snapshot(false, |_| {}))
+        .expect("an earlier revision can owe its terminal report after host withdrawal");
+    deserialize_state_snapshot_value(snapshot(true, replace))
+        .expect("a terminal historical checkpoint does not claim the current slot");
+    for value in [
+        snapshot(false, replace),
+        snapshot(false, |record| record.placements.clear()),
+        snapshot(false, |record| {
+            record.placements[0].selected_guest_isa = SoraInrouGuestIsaV1::X8664
+        }),
+    ] {
+        let error = deserialize_state_snapshot_value(value)
+            .err()
+            .expect("an open reporter must retain its exact disk assignment");
+        assert!(
+            error.to_string().contains("open Inrou reporter must match"),
+            "{error}"
+        );
+    }
+}
+state_test! { sync inrou_restore_rejects_overlapping_unavailable_reservations_across_services
+    let snapshot = |shared_host: bool| {
+        let mut world = World::default();
+        for (sequence, name) in [(1_u64, "reserved_one"), (2, "reserved_two")] {
+            let (validator, keypair) = if sequence == 1 || shared_host {
+                (ALICE_ID.clone(), &*ALICE_KEYPAIR)
+            } else {
+                (BOB_ID.clone(), &*BOB_KEYPAIR)
+            };
+            let peer_id = PeerId::from(keypair.public_key().clone()).to_string();
+            let mut bundle = sample_snapshot_hosted_service_bundle();
+            bundle.service.service_name = name.parse().unwrap();
+            bundle.service.placement_targets = BTreeSet::from([SoraInrouPlacementTargetV1 {
+                validator_account_id: validator.clone(),
+                peer_id: peer_id.clone(),
+            }]);
+            let key = (name.to_owned(), bundle.service.service_version.clone());
+            let mut placement = sample_snapshot_inrou_placement(
+                bundle.service.service_name.clone(),
+                key.1.clone(),
+                validator,
+            );
+            placement.eligible_validator_count = 0;
+            placement.last_error = Some("host unavailable".to_owned());
+            let slot = &mut placement.placements[0];
+            slot.peer_id = peer_id;
+            slot.placement_incarnation = Hash::new(name.as_bytes());
+            slot.host_availability = SoraInrouReplicaHostAvailabilityV1::Unavailable;
+
+            // Both leases start in the same block with distinct audit sequences.
+            let mut deployment = sample_snapshot_hosted_service_deployment(&bundle);
+            deployment.process_started_sequence = sequence;
+            let mut event = sample_snapshot_service_audit_event(&bundle, 1);
+            event.sequence = sequence;
+            world.soracloud_service_audit_events.insert(sequence, event);
+            world
+                .soracloud_service_deployments
+                .insert(deployment.service_name.clone(), deployment);
+            world
+                .soracloud_service_revisions
+                .insert(key.clone(), bundle);
+            world
+                .soracloud_inrou_service_placements
+                .insert(key, placement);
+        }
+        norito::json::to_value(&snapshot_state_from_world(world)).expect("serialize reservations")
+    };
+    deserialize_state_snapshot_value(snapshot(false))
+        .expect("distinct validators may retain unavailable disks after both adverts are pruned");
+    let error = deserialize_state_snapshot_value(snapshot(true))
+        .err()
+        .expect("two unavailable disks cannot reserve the same V1 validator");
+    assert!(
+        error
+            .to_string()
+            .contains("aggregate Inrou reservations exceed the V1 per-validator replica limit"),
+        "unexpected reservation restore error: {error}"
+    );
+}
 state_test! { sync runtime_and_inrou_restore_require_authoritative_references
     let service_name: Name = "snapshot_runtime_refs".parse().expect("valid service name");
 

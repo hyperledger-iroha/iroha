@@ -92,6 +92,21 @@ fn certificate_capacity_refusal_reaches_scheduler_with_original_release_and_exec
             else {
                 panic!("actual original pool capacity, not a fabricated local diagnostic");
             };
+            if occupy_after == 3 {
+                assert!(matches!(
+                    observed_allocation,
+                    AllocationRefusal::Capacity { requested_bytes, .. }
+                        if requested_bytes == std::mem::size_of::<iroha_crypto::HashOf<iroha_data_model::transaction::TransactionEntrypoint>>()
+                ));
+                assert!(matches!(
+                    &worker.live.as_ref().unwrap().phase,
+                    PublicationPhase::Certifying {
+                        hashes: None,
+                        parts: Some(_),
+                        ..
+                    }
+                ));
+            }
             let wait = release.clone();
             let mut context = Context::from_waker(Waker::noop());
             assert_eq!(registration.poll_wait(&wait, &mut context), Poll::Pending);

@@ -12,6 +12,8 @@
 //! roster or signer changes, loss of trusted state, or rekey. Keep only one
 //! current receiver per speaker. Listeners can still copy received content.
 
+use std::collections::BTreeSet;
+
 use norito::streaming::ContentKeyUpdate;
 use rand::rand_core::TryRng as _;
 
@@ -119,7 +121,7 @@ impl KaigiGroupPublisher {
         publisher: &KeyPair,
         mut channels: Vec<(PublicKey, KaigiMediaSession)>,
     ) -> Result<(Self, Vec<KaigiGroupDelivery>)> {
-        view.validate(view.roster.digest)?;
+        view.validate()?;
         if channels.is_empty() || channels.len() != view.roster.signers.len().saturating_sub(1) {
             return Err(KaigiMediaError::Membership);
         }

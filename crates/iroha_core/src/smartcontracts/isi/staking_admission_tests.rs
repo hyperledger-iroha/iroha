@@ -565,13 +565,17 @@ fn missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent() {
     use iroha_crypto::{HashOf, SignatureOf};
 
     let state = setup_state();
-    let mut block = state.block(block_header_with_height(21));
     let hashes = (1_u64..=20)
         .map(|height| HashOf::from_untyped_unchecked(Hash::new(height.to_le_bytes())))
         .collect::<Vec<_>>();
+    // The renewal reads the committed cancellation, not the execution
+    // overlay's single prepaid successor slot. Seed the parent journal first.
+    let mut history = state.block_hashes.block();
     for hash in &hashes {
-        block.block_hashes.push_for_tests(*hash);
+        history.push_for_tests(*hash);
     }
+    history.commit_for_tests();
+    let mut block = state.block(block_header_with_height(21));
     let mut stx = block.transaction_for_callback_testing();
     let network = *stx.network_id();
     let mut fixture = fixture_with_native_selection(4, network, hashes[8], [0x31; 32]);

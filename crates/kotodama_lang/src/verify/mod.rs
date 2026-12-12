@@ -30,11 +30,11 @@ use crate::{
 use exec::{Machine, Pending};
 use kotodama_verify::{
     Verdict,
-    kernel::Obligation,
+    kernel::{self, Certificate, Obligation},
     model::Model,
     prove,
     search::Limits,
-    term::{FormulaNode, MapNode, TermNode},
+    term::{Arena, FormulaNode, MapNode, TermNode},
 };
 use std::collections::BTreeSet;
 use value::Unsupported;
@@ -374,6 +374,38 @@ fn abstraction(machine: &Machine<'_>, pending: &Pending, model: &Model) -> Optio
     })
 }
 
+/// Export a stronger implication when the certificate does not use the whole
+/// path. Only conflict leaves read the scope of assumptions. Recheck the same
+/// certificate with the reduced context before using it, even for Lean replay.
+fn replay_obligation(arena: &mut Arena, original: Obligation, proof: &Certificate) -> Obligation {
+    let mut pending = vec![proof];
+    let mut used = BTreeSet::new();
+    while let Some(node) = pending.pop() {
+        match node {
+            Certificate::Split { yes, no, .. } => pending.extend([yes.as_ref(), no.as_ref()]),
+            Certificate::Use { then, .. } => pending.push(then),
+            Certificate::Conflict { formula } => {
+                used.insert(*formula);
+            }
+            Certificate::Farkas { .. } => {}
+        }
+    }
+    let reduced = Obligation {
+        assumptions: original
+            .assumptions
+            .iter()
+            .copied()
+            .filter(|id| used.contains(id))
+            .collect(),
+        goal: original.goal,
+    };
+    if reduced != original && kernel::check(arena, &reduced, proof).is_ok() {
+        reduced
+    } else {
+        original
+    }
+}
+
 fn discharge(
     program: &TypedProgram,
     machine: &mut Machine<'_>,
@@ -399,7 +431,7 @@ fn discharge(
         let lean = match (&verdict, options.emit_lean) {
             (Verdict::Proved(certificate), true) => Some((
                 format!("{}_{name}_{}", program.unit.name, unit.obligations.len()),
-                obligation.clone(),
+                replay_obligation(&mut machine.arena, obligation, certificate),
                 certificate.clone(),
             )),
             _ => None,

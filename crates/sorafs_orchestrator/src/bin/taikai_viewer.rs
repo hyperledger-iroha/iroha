@@ -91,6 +91,12 @@ fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
     for segment in &args.segments {
         let envelope = load_envelope(&segment.envelope)?;
         let manifest = args.playback.authenticate(segment, &envelope)?;
+        if manifest.is_some()
+            && let Some((event, stream)) = viewed_streams.first()
+            && (event != &envelope.event_id || stream != &envelope.stream_id)
+        {
+            return Err("a pinned Taikai opening must cover a single event and stream".into());
+        }
         let width = manifest
             .as_ref()
             .map(|m| m.chunk_size)
@@ -331,62 +337,172 @@ fn metric_stream_label(
         stream.1.to_string()
     }
 }
+struct OutputVersion {
+    metadata: FileMetadata,
+    digest: blake3::Hash,
+}
+
+fn changed_output(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "viewer output `{}` changed during publication",
+            path.display()
+        ),
+    )
+}
+
+fn require_output_version(path: &Path, file: &fs::File, expected: &FileMetadata) -> io::Result<()> {
+    for current in [
+        FileMetadata::of(file)?,
+        FileMetadata::symlink_metadata(path)?,
+    ] {
+        if !current.is_file()
+            || bounded_input_metadata_is_indirect(&current)
+            || current.links() != expected.links()
+            || !bounded_input_metadata_unchanged(expected, &current)
+        {
+            return Err(changed_output(path));
+        }
+    }
+    Ok(())
+}
+
+impl OutputVersion {
+    /// Reopen only during the operation, so long recordings do not exhaust descriptors.
+    fn verify(&self, path: &Path) -> io::Result<fs::File> {
+        let mut file = open_bounded_input(path)?;
+        require_output_version(path, &file, &self.metadata)?;
+        let mut digest = blake3::Hasher::new();
+        digest.update_reader(file.by_ref().take(self.metadata.len()))?;
+        if digest.count() != self.metadata.len() || digest.finalize() != self.digest {
+            return Err(changed_output(path));
+        }
+        require_output_version(path, &file, &self.metadata)?;
+        Ok(file)
+    }
+}
+
 struct StagedOutput {
     target_path: PathBuf,
     temporary_path: Option<PathBuf>,
     label: String,
+    version: OutputVersion,
 }
 impl StagedOutput {
     fn prepare(path: &Path, label: &str, bytes: &[u8]) -> io::Result<Self> {
         Self::from_reader(path, label, bytes)
     }
-    fn from_reader(path: &Path, label: &str, mut reader: impl Read) -> io::Result<Self> {
+    fn from_reader(path: &Path, label: &str, reader: impl Read) -> io::Result<Self> {
+        Self::stage(path, label, reader, None)
+    }
+    fn stage(
+        path: &Path,
+        label: &str,
+        mut reader: impl Read,
+        permissions: Option<fs::Permissions>,
+    ) -> io::Result<Self> {
+        use std::io::Write as _;
+
         validate_output_path(path)?;
         ensure_output_parent_dir(path)?;
         validate_output_path(path)?;
         let (temporary_path, mut file) = create_temporary_output(path, label)?;
-        if let Err(err) = io::copy(&mut reader, &mut file).and_then(|_| file.sync_all()) {
-            drop(file);
+        // Hash the incoming bytes, never a later read from the staging path.
+        // Files can be waiting on disk for the rest of a long recording.
+        let mut digest = blake3::Hasher::new();
+        let result = (|| {
+            let mut buffer = [0_u8; 16 * 1024];
+            loop {
+                let n = match reader.read(&mut buffer) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buffer[..n])?;
+                digest.update(&buffer[..n]);
+            }
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.sync_all()?;
+            FileMetadata::of(&file)
+        })();
+        drop(file);
+        let metadata = result.map_err(|err| {
             let _ = fs::remove_file(&temporary_path);
-            return Err(io::Error::new(
+            io::Error::new(
                 err.kind(),
                 format!("failed to write {label} `{}`: {err}", path.display()),
-            ));
-        }
-        drop(file);
+            )
+        })?;
         if let Err(err) = validate_output_path(path) {
             let _ = fs::remove_file(&temporary_path);
             return Err(err);
         }
-        Ok(Self {
+        let output = Self {
             target_path: path.to_path_buf(),
             temporary_path: Some(temporary_path),
             label: label.to_owned(),
-        })
+            version: OutputVersion {
+                metadata,
+                digest: digest.finalize(),
+            },
+        };
+        if output.version.metadata.len() != digest.count() || output.version.metadata.links() != 1 {
+            return Err(changed_output(path));
+        }
+        Ok(output)
     }
     fn validate_target(&self) -> io::Result<()> {
         validate_output_path(&self.target_path)
     }
-    fn publish(&mut self) -> io::Result<()> {
+    fn publish(&mut self, expected: Option<&OutputVersion>) -> io::Result<()> {
         self.validate_target()?;
-        let Some(temporary_path) = self.temporary_path.take() else {
+        let Some(temporary_path) = self.temporary_path.as_ref() else {
             return Err(io::Error::other(format!(
                 "{} `{}` has no staged temporary file",
                 self.label,
                 self.target_path.display()
             )));
         };
-        if let Err(err) = fs::rename(&temporary_path, &self.target_path) {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(io::Error::new(
+        let file = self.version.verify(temporary_path)?;
+        let result = if let Some(previous) = expected {
+            let destination = previous.verify(&self.target_path)?;
+            require_output_version(temporary_path, &file, &self.version.metadata)?;
+            require_output_version(&self.target_path, &destination, &previous.metadata)?;
+            fs::rename(temporary_path, &self.target_path)
+        } else {
+            // No previous destination was snapshotted. Never replace a late arrival.
+            tempfile::TempPath::try_from_path(temporary_path)?
+                .persist_noclobber(&self.target_path)
+                .map_err(|error| error.error)
+        };
+        result.map_err(|err| {
+            io::Error::new(
                 err.kind(),
                 format!(
                     "failed to atomically publish {} `{}`: {err}",
                     self.label,
                     self.target_path.display()
                 ),
-            ));
+            )
+        })?;
+        self.temporary_path = None;
+        // Renaming can update ctime. Identity, length and modification time
+        // must still match the staging handle, and the link must name it.
+        let published = FileMetadata::symlink_metadata(&self.target_path)?;
+        if published.identity() != self.version.metadata.identity()
+            || published.links() != 1
+            || published.len() != self.version.metadata.len()
+            || published.modified()? != self.version.metadata.modified()?
+        {
+            return Err(changed_output(&self.target_path));
         }
+        require_output_version(&self.target_path, &file, &published)?;
+        self.version.metadata = published;
         Ok(())
     }
 }
@@ -416,10 +532,12 @@ where
     }
 
     for index in 0..staged.len() {
-        let result =
-            before_publish(index, &mut staged[index]).and_then(|()| staged[index].publish());
+        let previous = backups[index].as_ref().map(|backup| &backup.original);
+        let result = before_publish(index, &mut staged[index])
+            .and_then(|()| staged[index].publish(previous));
         if let Err(err) = result {
-            let rollback_error = rollback_outputs(&staged, &mut backups, index);
+            let published = index + usize::from(staged[index].temporary_path.is_none());
+            let rollback_error = rollback_outputs(&staged, &mut backups, published);
             let mut message = format!(
                 "failed to publish output transaction at {} `{}`: {err}",
                 staged[index].label,
@@ -433,8 +551,20 @@ where
     }
     Ok(())
 }
-fn snapshot_output(output: &StagedOutput) -> io::Result<Option<StagedOutput>> {
-    let metadata = match fs::symlink_metadata(&output.target_path) {
+struct OutputSnapshot {
+    original: OutputVersion,
+    backup: StagedOutput,
+}
+
+fn snapshot_output(output: &StagedOutput) -> io::Result<Option<OutputSnapshot>> {
+    snapshot_output_with_hook(output, || Ok(()))
+}
+
+fn snapshot_output_with_hook(
+    output: &StagedOutput,
+    after_copy: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<OutputSnapshot>> {
+    let metadata = match FileMetadata::symlink_metadata(&output.target_path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -448,17 +578,14 @@ fn snapshot_output(output: &StagedOutput) -> io::Result<Option<StagedOutput>> {
             ));
         }
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if bounded_input_metadata_is_indirect(&metadata) || !metadata.is_file() {
         return Err(io::Error::other(format!(
             "{} `{}` must be a regular file and must not be a symlink",
             output.label,
             output.target_path.display()
         )));
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    set_no_follow_flag(&mut options);
-    let mut file = options.open(&output.target_path).map_err(|err| {
+    let mut file = open_bounded_input(&output.target_path).map_err(|err| {
         io::Error::new(
             err.kind(),
             format!(
@@ -468,40 +595,41 @@ fn snapshot_output(output: &StagedOutput) -> io::Result<Option<StagedOutput>> {
             ),
         )
     })?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other(format!(
-            "{} `{}` changed to a non-regular file while preparing output",
-            output.label,
-            output.target_path.display()
-        )));
-    }
+    require_output_version(&output.target_path, &file, &metadata)?;
     let snapshot_label = format!("{} rollback snapshot", output.label);
-    let snapshot = StagedOutput::from_reader(&output.target_path, &snapshot_label, &mut file)?;
-    if let Some(path) = snapshot.temporary_path.as_ref() {
-        fs::set_permissions(path, metadata.permissions()).map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!(
-                    "failed to preserve permissions for {} `{}`: {err}",
-                    output.label,
-                    output.target_path.display()
-                ),
-            )
-        })?;
+    let backup = StagedOutput::stage(
+        &output.target_path,
+        &snapshot_label,
+        file.by_ref().take(metadata.len()),
+        Some(metadata.permissions()),
+    )?;
+    after_copy()?;
+    require_output_version(&output.target_path, &file, &metadata)?;
+    if backup.version.metadata.len() != metadata.len() {
+        return Err(changed_output(&output.target_path));
     }
-    Ok(Some(snapshot))
+    Ok(Some(OutputSnapshot {
+        original: OutputVersion {
+            metadata,
+            digest: backup.version.digest,
+        },
+        backup,
+    }))
 }
 fn rollback_outputs(
     staged: &[StagedOutput],
-    backups: &mut [Option<StagedOutput>],
+    backups: &mut [Option<OutputSnapshot>],
     published: usize,
 ) -> io::Result<()> {
     let mut failures = Vec::new();
     for index in (0..published).rev() {
         let target = &staged[index].target_path;
+        let version = &staged[index].version;
         let result = match backups[index].as_mut() {
-            Some(backup) => backup.publish(),
-            None => fs::remove_file(target),
+            Some(snapshot) => snapshot.backup.publish(Some(version)),
+            None => version
+                .verify(target)
+                .and_then(|_file| fs::remove_file(target)),
         };
         if let Err(err) = result {
             failures.push(format!("`{}`: {err}", target.display()));
@@ -1512,6 +1640,15 @@ mod tests {
         }
     }
     fn signed_presentation(dir: &Path, tracks: &[&str]) -> ParsedArgs {
+        signed_presentation_for(dir, tracks, "soranet-demo", "primary")
+    }
+
+    fn signed_presentation_for(
+        dir: &Path,
+        tracks: &[&str],
+        event: &str,
+        channel: &str,
+    ) -> ParsedArgs {
         use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, SignatureOf};
         use iroha_data_model::{
             NetworkId,
@@ -1543,6 +1680,8 @@ mod tests {
             // One CAR section spans three fixed-width DA source chunks.
             let payload = vec![index as u8 + 1; 2049];
             let (bytes, mut source) = canonical_car_fixture(&payload);
+            source.event_id = TaikaiEventId::new(event.parse().unwrap());
+            source.stream_id = TaikaiStreamId::new(channel.parse().unwrap());
             source.rendition_id = TaikaiRenditionId::new(id.parse().unwrap());
             source.track = match id {
                 "audio" => {
@@ -1652,6 +1791,22 @@ mod tests {
                 .unwrap();
         }
         args
+    }
+
+    #[test]
+    fn signed_archive_rejects_different_channels_under_the_same_stream_pin() {
+        for (event, stream) in [("elsewhere", "primary"), ("soranet-demo", "secondary")] {
+            let (_temp, dir) = canonical_tempdir();
+            let mut args = signed_presentation(&dir, &["1080p"]);
+            let other = signed_presentation_for(&dir, &["720p"], event, stream);
+            args.playback.output = None;
+            args.playback.initializers.clear();
+            args.segments.extend(other.segments);
+            let error = run_with_args(args).expect_err("mixed signed stream identities");
+            assert!(error.to_string().contains("single event and stream"));
+            assert!(!dir.join("verified.json").exists());
+            assert!(!dir.join("verified.prom").exists());
+        }
     }
 
     #[test]
@@ -1842,6 +1997,128 @@ mod tests {
             "in-place truncation would corrupt every hard-link alias"
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn staged_media_replacement_aborts_and_restores_previous_presentation() {
+        use std::os::unix::fs::symlink;
+
+        for attack in ["overwrite", "replace", "link"] {
+            let (_temp, dir) = canonical_tempdir();
+            let first = dir.join("first.m4s");
+            let second = dir.join("second.m4s");
+            let master = dir.join("master.m3u8");
+            let substitute = dir.join("substitute.m4s");
+            fs::write(&substitute, b"tampered").unwrap();
+            for path in [&first, &second, &master] {
+                fs::write(path, b"previous").unwrap();
+            }
+            let staged = [&first, &second, &master]
+                .map(|path| StagedOutput::prepare(path, "HLS output", b"verified").unwrap());
+            publish_staged_outputs_with_hook(staged.into(), |index, output| {
+                if index == 1 {
+                    let path = output.temporary_path.as_ref().unwrap();
+                    match attack {
+                        "overwrite" => fs::write(path, b"tampered")?,
+                        "replace" => fs::rename(&substitute, path)?,
+                        _ => {
+                            fs::remove_file(path)?;
+                            symlink(&substitute, path)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .expect_err("must not publish a substituted stage");
+            for path in [&first, &second, &master] {
+                assert_eq!(fs::read(path).unwrap(), b"previous");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_rejects_growth_or_path_replacement_while_copying() {
+        for replace in [false, true] {
+            let (_temp, dir) = canonical_tempdir();
+            let target = dir.join("master.m3u8");
+            fs::write(&target, b"previous").unwrap();
+            let staged = StagedOutput::prepare(&target, "master playlist", b"verified").unwrap();
+            let snapshot = snapshot_output_with_hook(&staged, || {
+                if replace {
+                    fs::write(dir.join("other"), b"previous")?;
+                    fs::rename(dir.join("other"), &target)
+                } else {
+                    fs::write(&target, b"previous-plus-new-bytes")
+                }
+            });
+            assert!(matches!(snapshot, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+            drop(staged);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_preserves_changed_or_new_destination_after_snapshot() {
+        for action in ["create", "replace", "modify", "remove"] {
+            let (_temp, dir) = canonical_tempdir();
+            let target = dir.join("master.m3u8");
+            if action != "create" {
+                fs::write(&target, b"previous").unwrap();
+            }
+            let staged = StagedOutput::prepare(&target, "master playlist", b"verified").unwrap();
+            publish_staged_outputs_with_hook(vec![staged], |_, _| match action {
+                "remove" => fs::remove_file(&target),
+                "replace" => {
+                    fs::write(dir.join("other"), b"previous")?;
+                    fs::rename(dir.join("other"), &target)
+                }
+                _ => fs::write(&target, b"external"),
+            })
+            .expect_err("a destination changed after its snapshot");
+            match action {
+                "remove" => assert!(!target.exists()),
+                "replace" => assert_eq!(fs::read(target).unwrap(), b"previous"),
+                _ => assert_eq!(fs::read(target).unwrap(), b"external"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_never_deletes_or_overwrites_a_concurrent_edit() {
+        for target_existed in [false, true] {
+            for replace in [false, true] {
+                let (_temp, dir) = canonical_tempdir();
+                let target = dir.join("first.m4s");
+                if target_existed {
+                    fs::write(&target, b"previous").unwrap();
+                }
+                let staged = vec![
+                    StagedOutput::prepare(&target, "media", b"verified").unwrap(),
+                    StagedOutput::prepare(&dir.join("master.m3u8"), "master", b"new").unwrap(),
+                ];
+                let error = publish_staged_outputs_with_hook(staged, |index, _| {
+                    if index == 0 {
+                        return Ok(());
+                    }
+                    if replace {
+                        fs::write(dir.join("other"), b"verified")?;
+                        fs::rename(dir.join("other"), &target)?;
+                    } else {
+                        fs::write(&target, b"external")?;
+                    }
+                    Err(io::Error::other("injected publication failure"))
+                })
+                .expect_err("master publication was interrupted");
+                assert!(error.to_string().contains("rollback also failed"));
+                let expected = if replace { b"verified" } else { b"external" };
+                assert_eq!(fs::read(target).unwrap(), expected);
+                assert!(!dir.join("master.m3u8").exists());
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn publish_staged_outputs_rolls_back_after_second_rename_failure() {

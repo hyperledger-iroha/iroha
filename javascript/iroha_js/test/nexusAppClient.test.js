@@ -2727,15 +2727,21 @@ test("NexusAppClient keeps finalize overrides separate from delegated wait optio
 
 test("NexusAppClient isolates receipt bytes and status from delegated Torii callbacks", async () => {
   const status = authoritativeAppliedStatus();
+  const submission = {
+    hash: Buffer.from(fixtureSignedTransactionHashHex, "hex"),
+    payload: { entrypoint_hash: fixtureSignedTransactionHashHex },
+  };
   const client = new NexusAppClient({
     chainDiscriminant: fixtureChainDiscriminant,
     toriiClient: {
       async submitTransaction(bytes) {
         assert.deepEqual(bytes, fixtureSignedTransaction);
         bytes.fill(0);
-        return { hashHex: fixtureSignedTransactionHashHex };
+        return submission;
       },
       async waitForTransactionStatus() {
+        submission.hash.fill(0);
+        submission.payload.entrypoint_hash = "ab".repeat(32);
         return status;
       },
     },
@@ -2746,6 +2752,8 @@ test("NexusAppClient isolates receipt bytes and status from delegated Torii call
   status.status.block_height = 99;
   assert.deepEqual(receipt.signedTransaction, fixtureSignedTransaction);
   assert.equal(receipt.signedTransactionHashHex, fixtureSignedTransactionHashHex);
+  assert.deepEqual(receipt.submission.hash, Buffer.from(fixtureSignedTransactionHashHex, "hex"));
+  assert.equal(receipt.submission.payload.entrypoint_hash, fixtureSignedTransactionHashHex);
   assert.deepEqual(receipt.status, authoritativeAppliedStatus());
 });
 

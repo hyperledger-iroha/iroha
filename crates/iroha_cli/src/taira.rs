@@ -7569,6 +7569,11 @@ fn validate_soracloud_service(value: &Value, index: usize) -> Result<(), String>
         == Some("Inrou")
     {
         fields.push("inrou_readiness");
+        for field in ["inrou_placement", "inrou_requirements"] {
+            if value.get(field).is_some() {
+                fields.push(field);
+            }
+        }
     }
     let object = exact_soracloud_status_object(value, &context, &fields)?;
     soracloud_status_string(object, "service_name", &context)?;
@@ -11098,17 +11103,54 @@ mod tests {
         })
         .expect("serialize exact local Inrou runtime snapshot")
     }
-    fn exact_service_lease_snapshot(service_version: &str) -> Value {
+    fn exact_inrou_placement(
+        version: &str,
+    ) -> iroha::data_model::soracloud::SoraInrouServicePlacementRecordV1 {
+        use iroha::data_model::soracloud::{
+            SORA_INROU_SERVICE_PLACEMENT_RECORD_VERSION_V1, SoraInrouGuestIsaV1,
+            SoraInrouReplicaHostAvailabilityV1, SoraInrouReplicaPlacementV1,
+            SoraInrouServicePlacementRecordV1, SoraServiceLeaseClockV1,
+        };
+        SoraInrouServicePlacementRecordV1 {
+            schema_version: SORA_INROU_SERVICE_PLACEMENT_RECORD_VERSION_V1,
+            service_name: "taira_inrou_canary".parse().unwrap(),
+            service_version: version.to_owned(),
+            desired_replica_count: 4,
+            eligible_validator_count: 4,
+            reconciled_at_ms: 1,
+            last_error: None,
+            placements: (1_u16..=4)
+                .zip([0x90, 0x91, 0x92, 0x93])
+                .map(|(replica_slot, seed)| {
+                    let key = fixture_key_pair(seed);
+                    SoraInrouReplicaPlacementV1 {
+                        replica_slot,
+                        economic_clock: SoraServiceLeaseClockV1::CanonicalBlockHeight,
+                        lease_started_height: 1,
+                        placement_incarnation: if replica_slot == 2 {
+                            Hash::new(b"taira-test-placement")
+                        } else {
+                            Hash::new(replica_slot.to_be_bytes())
+                        },
+                        host_availability: SoraInrouReplicaHostAvailabilityV1::Available,
+                        validator_account_id: AccountId::new(key.public_key().clone()),
+                        peer_id: key.public_key().to_string(),
+                        selected_guest_isa: SoraInrouGuestIsaV1::Aarch64,
+                    }
+                })
+                .collect(),
+        }
+    }
+    fn exact_service_lease_snapshot(
+        placement: &iroha::data_model::soracloud::SoraInrouServicePlacementRecordV1,
+    ) -> Value {
         use iroha::data_model::soracloud::{
             SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1, SORA_SERVICE_LEASE_STATE_VERSION_V1,
-            SoraInrouGuestIsaV1, SoraInrouReplicaHostAvailabilityV1, SoraInrouReplicaPlacementV1,
             SoraServiceLeaseClockV1, SoraServiceLeaseEgressCheckpointV1,
             SoraServiceLeaseReporterAssignmentV1, SoraServiceLeaseStateV1,
             SoraServiceLeaseStatusV1,
         };
 
-        let validator_key_pair = fixture_key_pair(0x96);
-        let validator_account_id = AccountId::new(validator_key_pair.public_key().clone());
         let lease = SoraServiceLeaseStateV1 {
             schema_version: SORA_SERVICE_LEASE_STATE_VERSION_V1,
             economic_clock: SoraServiceLeaseClockV1::CanonicalBlockHeight,
@@ -11128,17 +11170,8 @@ mod tests {
                 reporting_epoch: 1,
                 assignment: SoraServiceLeaseReporterAssignmentV1 {
                     schema_version: SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
-                    service_version: service_version.to_owned(),
-                    placement: SoraInrouReplicaPlacementV1 {
-                        replica_slot: 2,
-                        economic_clock: SoraServiceLeaseClockV1::CanonicalBlockHeight,
-                        lease_started_height: 1,
-                        placement_incarnation: Hash::new(b"taira-status-lease-placement"),
-                        host_availability: SoraInrouReplicaHostAvailabilityV1::Available,
-                        validator_account_id,
-                        peer_id: validator_key_pair.public_key().to_string(),
-                        selected_guest_isa: SoraInrouGuestIsaV1::Aarch64,
-                    },
+                    service_version: placement.service_version.clone(),
+                    placement: placement.placements[1].clone(),
                     placement_reconciled_at_ms: 1,
                 },
                 accounted_egress_bytes: 256,
@@ -11160,6 +11193,7 @@ mod tests {
         })
     }
     fn exact_inrou_status(version: &str, action: &str, revision_count: u64) -> Value {
+        let placement = exact_inrou_placement(version);
         let observed_block_hash = Hash::new(b"taira-test-observed-block").to_string();
         let validator_signer = fixture_key_pair(0x96).public_key().to_string();
         let discovery = inrou_canary_deployment("deploy", version);
@@ -11269,7 +11303,8 @@ mod tests {
                     "secret_generation": 0,
                     "config_entry_count": 2,
                     "secret_entry_count": 0,
-                    "service_lease": (exact_service_lease_snapshot(version)),
+                    "service_lease": (exact_service_lease_snapshot(&placement)),
+                    "inrou_placement": (json::to_value(&placement).unwrap()),
                     "inrou_readiness": {
                         "service_version": version,
                         "container_manifest_hash": (Hash::new(b"taira-test-container-manifest")),
@@ -11766,6 +11801,14 @@ mod tests {
     fn doctor_soracloud_requires_exact_inrou_readiness() {
         let canonical = exact_inrou_status(&inrou_canary_artifact_version(0x34), "Deploy", 1);
         validate_soracloud_status(Some(&canonical)).unwrap();
+        let mut missing = canonical.clone();
+        missing
+            .pointer_mut("/control_plane/services/0/inrou_placement/placements")
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .pop();
+        let error = validate_soracloud_status(Some(&missing)).unwrap_err();
+        assert!(error.contains("available slots"), "{error}");
         let mut internal = canonical.clone();
         *internal
             .pointer_mut("/control_plane/services/0/latest_revision/route_visibility")
@@ -11844,6 +11887,7 @@ mod tests {
         )
         .unwrap();
         service.as_object_mut().unwrap().remove("inrou_readiness");
+        service.as_object_mut().unwrap().remove("inrou_placement");
         validate_soracloud_service(service, 0)
             .expect("the nested service_lease field is nullable for deterministic services");
 

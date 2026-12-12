@@ -37,6 +37,7 @@ function decodeBundle(source) {
   assert.equal(typeof source.chain_id, "string");
   assert(source.chain_id.length > 0);
   assert(source.signed_genesis_wire.length > 0, "retain the original signed genesis");
+  assert(!Object.hasOwn(source, "certificate"), "ambiguous certificate sequences");
   assert.equal(source.certificates.length, 3, "normal, rotation, successor certificates");
   const role = source.certificate_roles[1];
   assert(["heartbeat", "key_change"].includes(role), "a named native transition is required");
@@ -62,7 +63,8 @@ function decodeBundle(source) {
   assert.equal(rotation.generation, normal.generation, "the outgoing generation signs the rotation");
   assert.equal(rotation.nextCommitteeRoot, nextRoot, "the signed rotation binds the successor's ordered keys");
   assert.equal(successor.generation, rotation.generation + 1n);
-  assert(rotation.height > normal.height);
+  assert(normal.height >= BigInt(initial.start_height) && BigInt(initial.start_height) > 0n);
+  assert.equal(rotation.height, normal.height + 1n, "the native export includes the immediately preceding block");
   assert.equal(successor.height, rotation.height + 1n);
   assert(rotation.timestampMs > normal.timestampMs);
   assert(successor.timestampMs > rotation.timestampMs);
@@ -70,6 +72,39 @@ function decodeBundle(source) {
   const renewedDeadline = rotation.timestampMs + rotation.validityMs;
   const successorDeadline = renewedDeadline > m.U64_MAX ? m.U64_MAX : renewedDeadline;
   assert(successorDeadline > initialDeadline, "the actual rotation renews validity");
+  // The native producer checks the signed blocks. Cross-check the retained
+  // generation records against those exact headers before any local replay.
+  assert(Array.isArray(source.generations) && source.generations.length === 2, "ended and successor generations required");
+  const [ended, next] = source.generations;
+  assert.equal(ended.generation, initial.generation);
+  assert.equal(ended.start_height, initial.start_height);
+  assert.equal(ended.deadline_ms, initial.deadline_ms);
+  assert.deepEqual(ended.keys.map((key) => bytes(key, 48, "ended key")), keys);
+  assert.equal(bytes(ended.committee_root, 32, "ended root"), root);
+  assert.equal(BigInt(ended.end.end_height), rotation.height);
+  assert.equal(BigInt(ended.end.end_timestamp_ms), rotation.timestampMs);
+  assert.equal(BigInt(ended.end.successor_validity_ms), rotation.validityMs);
+  assert.equal(bytes(ended.end.next_committee_root, 32, "handoff root"), nextRoot);
+  assert.deepEqual(next.keys.map((key) => bytes(key, 48, "successor key")), nextKeys);
+  assert.equal(bytes(next.committee_root, 32, "successor root"), nextRoot);
+  assert.equal(BigInt(next.generation), successor.generation);
+  assert.equal(BigInt(next.start_height), successor.height);
+  assert.equal(BigInt(next.start_timestamp_ms), rotation.timestampMs);
+  assert.equal(BigInt(next.validity_ms), rotation.validityMs);
+  assert.equal(BigInt(next.deadline_ms), successorDeadline);
+  assert.equal(next.end, null);
+  if (role === "key_change") {
+    const transition = source.transition;
+    assert.equal(BigInt(transition.boundary_height), rotation.height);
+    assert.equal(BigInt(transition.successor_height), successor.height);
+    assert.deepEqual(transition.ordered_old_committee.map((key) => bytes(key, 48, "old key")), keys);
+    assert.deepEqual(transition.ordered_new_committee.map((key) => bytes(key, 48, "new key")), nextKeys);
+    assert(transition.original_boundary_wire.length > 0 && transition.original_successor_wire.length > 0);
+  } else {
+    assert(!Object.hasOwn(source, "transition"));
+    assert.equal(BigInt(source.heartbeat.height), rotation.height);
+    assert(source.heartbeat.signed_block_wire.length > 0);
+  }
   for (const [index, item] of certificates.entries()) {
     assert(((item.parsed.timestampMs + 999n) / 1000n) * 1000n <= (index < 2 ? initialDeadline : successorDeadline), "generation remains live at replay time");
   }
@@ -149,6 +184,21 @@ async function replayLatch(hardfork, bundle) {
   }
 }
 
+// One fresh certificate per transaction. Comparing the complete raw log list
+// also rejects interposed or unknown logs, which a per-event filter would hide.
+function verifyCheckpointLogs(logs, { parsed, encoded }, successorDeadline) {
+  const expected = [
+    m.eventLog("SccpCertificate", [parsed.height, parsed.generation, ...encoded.slice(0, 3)]),
+    m.eventLog("SccpCheckpointed", [parsed.height, m.checkpointId(encoded[1])]),
+  ];
+  if (parsed.rotation) {
+    expected.push(m.eventLog("SccpCommitteeRotated", [
+      parsed.generation + 1n, parsed.nextCommitteeRoot, successorDeadline, parsed.height + 1n,
+    ]));
+  }
+  assert.deepEqual(logs, expected, "receipt must match the ordered original handoff");
+}
+
 async function replay(file) {
   const raw = fs.readFileSync(file);
   const source = JSON.parse(raw.toString("utf8"));
@@ -179,23 +229,13 @@ async function replay(file) {
         assert.equal(await destination.view("checkpointHeader", [parsed.height]), m.ZERO32);
         const receipt = await destination.tx("submitCheckpoints", [[encoded]], { at });
         assert.equal(await destination.view("checkpointHeader", [parsed.height]), m.checkpointId(encoded[1]));
-        const published = destination.events(receipt, "SccpCertificate");
-        assert.equal(published.length, 1);
-        assert.deepEqual(Array.from(published[0].parsed.args), [parsed.height, parsed.generation, ...encoded.slice(0, 3)]);
-        const checkpointed = destination.events(receipt, "SccpCheckpointed");
-        assert.equal(checkpointed.length, 1);
-        assert.deepEqual(Array.from(checkpointed[0].parsed.args), [parsed.height, m.checkpointId(encoded[1])]);
+        verifyCheckpointLogs(destination.logs(receipt), item, successorDeadline);
         const [currentRoot, untilMs, start, high, generation] = await destination.view("committeeState");
         assert.equal(currentRoot, index === 0 ? root : nextRoot);
         assert.equal(high, parsed.height);
         assert.equal(generation, index === 0 ? normal.generation : successor.generation);
         assert.equal(start, index === 0 ? BigInt(initial.start_height) : successor.height);
         assert.equal(untilMs, index === 0 ? initialDeadline : successorDeadline);
-        const rotated = destination.events(receipt, "SccpCommitteeRotated");
-        assert.equal(rotated.length, index === 1 ? 1 : 0);
-        if (rotated.length > 0) {
-          assert.deepEqual(Array.from(rotated[0].parsed.args), [successor.generation, nextRoot, successorDeadline, successor.height]);
-        }
         const duplicateError = index === 1 ? "CommitteeNotAccepted" : "NothingToDo";
         await h.expectRevert(destination.tx("submitCheckpoints", [[encoded]], { at }), duplicateError);
         assert.equal(await destination.view("totalSupply"), 0n);
@@ -224,4 +264,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { certificate, decodeBundle, replayLatch, replay };
+module.exports = { certificate, decodeBundle, verifyCheckpointLogs, replayLatch, replay };

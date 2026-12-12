@@ -16,6 +16,30 @@ witness "iroha.instruction.v1::kaigi::JoinKaigi" := join_succeeds
 /-- The guest has joined. -/
 def joinedRec : Record := { callRec with participants := [guest] }
 
+-- One remaining slot can admit a guest and later hold that guest's ban.
+example : (join ctx guest ⟨callId, guest, noArtifacts⟩).succeeds
+    (withCall { callRec with noted := [host], hostOtherEntries := 4095 }) = true ∧
+    (leave ctx host ⟨callId, guest, noArtifacts⟩).succeeds
+    (withCall { joinedRec with noted := [host], hostOtherEntries := 4095 }) = true ∧
+    (join ctx guest ⟨callId, guest, noArtifacts⟩).succeeds
+    (withCall { callRec with noted := [host], hostOtherEntries := 4096 }) = false := by
+  decide +kernel
+
+example : ({ callRec with roster := [7], isPrivate := true, hostOtherEntries := 4096 }).admissionOk = false ∧
+    ({ joinedRec with authenticated := true, hostOtherEntries := 4096 }).admissionOk = true ∧
+    ({ joinedRec with ended := true, hostOtherEntries := 4096 }).admissionOk = true := by
+  decide +kernel
+
+-- 600 record bytes, 256 for closing, 63 for the host map and 91 - 60 for the ban.
+example : reservationOk ctx { kstate with metadataLimit := 950 } joinedRec = true ∧
+    reservationOk ctx { kstate with metadataLimit := 949 } joinedRec = false ∧
+    ({ joinedRec with admission := [relay1] }).evictionBytes pureOps = 31 := by
+  decide +kernel
+
+-- The smallest transparent seat or one private departure funds the first ban.
+example : evictionGrowth 250 [120, 60] = 281 ∧ evictionGrowth 250 [] = 85 := by
+  decide +kernel
+
 theorem leave_succeeds : (leave ctx guest ⟨callId, guest, noArtifacts⟩).succeeds (withCall joinedRec)
     = true := by decide +kernel
 witness "iroha.instruction.v1::kaigi::LeaveKaigi" := leave_succeeds

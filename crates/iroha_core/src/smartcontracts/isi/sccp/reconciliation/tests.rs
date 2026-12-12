@@ -63,6 +63,14 @@ fn forged_mint_requires_exact_registered_event_and_payload_binding() {
     );
 }
 
+fn source(source_height: u64) -> SccpLcPointV1 {
+    SccpLcPointV1 {
+        source_height,
+        block_hash: [3; 32],
+        source_time_ms: source_height,
+    }
+}
+
 /// Model the finalized source prefix on a synthetic ETH deployment.
 fn pin_source(
     stx: &mut StateTransaction<'_, '_>,
@@ -95,8 +103,8 @@ fn pin_source(
     let window = risk::get(&*stx.world, key).proof_window.unwrap();
     assert_eq!(window.source.source_height, 120);
     assert!(!is_reconciled(&*stx.world, ETH, 1));
-    check_cutoff(&*stx.world, key, 120, now, Some(window.source)).unwrap();
-    assert!(check_cutoff(&*stx.world, key, 121, now, Some(window.source)).is_err());
+    check_cutoff(&*stx.world, key, window.source, now, Some(window.source)).unwrap();
+    assert!(check_cutoff(&*stx.world, key, source(121), now, Some(window.source)).is_err());
     (record, window)
 }
 
@@ -112,12 +120,85 @@ pub(in crate::smartcontracts::isi::sccp) fn close_with_source(stx: &mut StateTra
         check_cutoff(
             &*stx.world,
             key,
-            120,
+            window.source,
             stx.block_unix_timestamp_ms(),
             Some(window.source)
         )
         .is_err()
     );
+}
+
+#[test]
+fn positioned_empty_close_reserves_exact_backing_or_rolls_back_the_due_item() {
+    use crate::{
+        governance::parliament_anonymous::{
+            pass::GovernancePassErrorV1, world_pass::GovernanceOwnerErrorV1,
+        },
+        smartcontracts::isi::sccp::{
+            governance_clock::SccpPassOwnerV1,
+            parliament_iface::{NoParliamentV1, run_governance_pass},
+            test_support::{
+                assert_escrow_invariant, authority, funded_xor_state, install_value_route,
+                xor_balance,
+            },
+        },
+        state::StateBlockStartError,
+    };
+
+    let key = (ETH, 1);
+    let payer = authority(1);
+    for stale_count in [false, true] {
+        let state = funded_xor_state(&payer, 100);
+        let mut block = state.block(header(500_000));
+        let mut tx = block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"empty-close"));
+        install_value_route(&mut tx, ETH, 1, SccpRouteActivationV1::InboundOnly, 100);
+        escrow::lock(&mut tx, ETH, &payer, 17, [7; 32]).unwrap();
+        let mut route = store::routes::get(&*tx.world, &ETH).unwrap().clone();
+        route.stranded = 2;
+        let revision = route.revisions.get_mut(&1).unwrap();
+        revision.liability = 15;
+        revision.quarantine = Some(SccpQuarantineV1 {
+            certificate_id: [1; 32],
+            since_height: 1,
+        });
+        store::routes::insert(&mut tx, ETH, route).unwrap();
+        open(&mut tx, ETH, 1, 1).unwrap();
+        let (due, window) = pin_source(&mut tx);
+        store::liability_clock::set(&mut tx, window.start_lc + window.window_ms);
+        records::put(&mut tx, key, due).unwrap();
+        if stale_count {
+            // No positive face remains. A stale count would silently skip the
+            // residual booking after publishing the rate and removing the due key.
+            store::set_pending_counts(&mut tx, key, (1, 0));
+        }
+        tx.apply();
+        let mut owner = SccpPassOwnerV1::<()>::default();
+        let result =
+            run_governance_pass(&mut block, None::<NoParliamentV1>, &mut owner, |_| Ok(()));
+        let route = store::routes::get(&block.world, &ETH).unwrap();
+        let liability = route.revisions[&1].liability;
+        assert_eq!(xor_balance(&block.world, &route.escrow), 17);
+        assert_escrow_invariant(&block.world, "positioned reconciliation close");
+        if stale_count {
+            assert!(matches!(
+                result,
+                Err(GovernancePassErrorV1::Owner(GovernanceOwnerErrorV1::Foreign(
+                    StateBlockStartError::Policy(reason)
+                ))) if reason.contains("incorrect reconciliation close booking")
+            ));
+            assert_eq!((liability, route.stranded), (15, 2));
+            assert_eq!(records::get(&block.world, &key), Some(&due));
+            assert_eq!(
+                records::earliest_due(&block.world, u64::MAX),
+                Some((due.closes_at_ms, ETH, 1))
+            );
+        } else {
+            assert_eq!(result.unwrap().processed, 1);
+            assert_eq!((liability, route.stranded), (0, 17));
+            assert!(is_reconciled(&block.world, ETH, 1));
+            assert_eq!(records::earliest_due(&block.world, u64::MAX), None);
+        }
+    }
 }
 
 #[test]
@@ -139,7 +220,7 @@ fn catch_up_preserves_proven_heights_without_moving_the_target_ahead_of_the_clie
     });
     store::routes::insert(&mut stx, ETH, route).unwrap();
     open(&mut stx, ETH, 1, 1).unwrap();
-    accept_proof(&mut stx, key, 120).unwrap();
+    accept_proof(&mut stx, key, source(120)).unwrap();
     let mut record = *records::get(&*stx.world, &key).unwrap();
     record.opened_at_ms = now - SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1;
     record.closes_at_ms = now;
@@ -170,11 +251,11 @@ fn catch_up_preserves_proven_heights_without_moving_the_target_ahead_of_the_clie
         None,
         "the installed client still lags an accepted proof"
     );
-    check_cutoff(&*stx.world, key, 121, now - 1, Some(point)).unwrap();
+    check_cutoff(&*stx.world, key, source(121), now - 1, Some(point)).unwrap();
     check_cutoff(
         &*stx.world,
         key,
-        121,
+        source(121),
         now,
         Some(SccpLcPointV1 {
             source_time_ms: now - 1,
@@ -182,9 +263,9 @@ fn catch_up_preserves_proven_heights_without_moving_the_target_ahead_of_the_clie
         }),
     )
     .unwrap();
-    accept_proof(&mut stx, key, 119).unwrap();
-    accept_proof(&mut stx, key, 120).unwrap();
-    let reason = accept_proof(&mut stx, key, 121).unwrap_err();
+    accept_proof(&mut stx, key, source(119)).unwrap();
+    accept_proof(&mut stx, key, source(120)).unwrap();
+    let reason = accept_proof(&mut stx, key, source(121)).unwrap_err();
     assert!(reason.to_string().contains("SccpAdvanceRequired"));
     assert_eq!(risk::get(&*stx.world, key).latest_verified_height, 120);
     close_with_source(&mut stx);
@@ -207,8 +288,27 @@ fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() 
     });
     store::routes::insert(&mut stx, ETH, route).unwrap();
     open(&mut stx, ETH, 1, 1).unwrap();
-    accept_proof(&mut stx, key, 120).unwrap();
+    accept_proof(&mut stx, key, source(120)).unwrap();
     let (record, window) = pin_source(&mut stx);
+    let conflict = SccpLcPointV1 {
+        block_hash: [4; 32],
+        ..window.source
+    };
+    let late = SccpLcPointV1 {
+        source_time_ms: window.source.source_time_ms + 1,
+        ..window.source
+    };
+    for invalid in [
+        conflict,
+        late,
+        SccpLcPointV1 {
+            source_height: 119,
+            ..late
+        },
+    ] {
+        assert!(accept_proof(&mut stx, key, invalid).is_err());
+    }
+    assert_eq!(risk::get(&*stx.world, key).proof_window, Some(window));
     let mut client = store::light_clients::get(&*stx.world, &ETH)
         .unwrap()
         .clone();
@@ -226,6 +326,26 @@ fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() 
         deadline
     );
     client.frozen = None;
+    for invalid in [
+        conflict,
+        SccpLcPointV1 {
+            source_height: 121,
+            source_time_ms: window.source.source_time_ms - 1,
+            ..window.source
+        },
+    ] {
+        client.head.latest_finalized = invalid;
+        store::light_clients::insert(&mut stx, ETH, client.clone()).unwrap();
+        assert!(accept_proof(&mut stx, key, window.source).is_err());
+        records::put(&mut stx, key, record).unwrap();
+        assert!(end_one(&mut stx, ETH, 1).unwrap());
+        assert!(!is_reconciled(&*stx.world, ETH, 1));
+        assert_eq!(
+            risk::get(&*stx.world, key).proof_window.unwrap().source,
+            window.source
+        );
+    }
+    client.head.latest_finalized = window.source;
     client.head.latest_finalized.source_height += 1;
     store::light_clients::insert(&mut stx, ETH, client).unwrap();
     store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(ETH), 1);
@@ -236,8 +356,10 @@ fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() 
     let resumed_window = risk::get(&*stx.world, key).proof_window.unwrap();
     assert_eq!(resumed_window.source, window.source);
     assert_eq!(resumed_window.start_lc, resumed);
-    assert!(accept_proof(&mut stx, key, 121).is_err());
-    accept_proof(&mut stx, key, 119).expect("still open at prior heights");
+    assert!(accept_proof(&mut stx, key, source(121)).is_err());
+    assert!(accept_proof(&mut stx, key, conflict).is_err());
+    accept_proof(&mut stx, key, window.source).expect("exact cut survives replacement");
+    accept_proof(&mut stx, key, source(119)).expect("still open at prior heights");
     store::liability_clock::set(&mut stx, resumed + window.window_ms);
     records::put(&mut stx, key, record).unwrap();
     assert!(end_one(&mut stx, ETH, 1).unwrap());

@@ -20,7 +20,7 @@ def prep : ExecutorPrepare.Inputs :=
   { pool := 1, origin := false, authority := .ok (instanceNat,kcfg), admittedKeys := true, verifiedQC := true
     applied := (1,17), parentHash := 17, execute := ⟨.ok (some value.result),some live,false⟩
     verifiedWitness := true, encoding := ⟨.ok [2],.ok [3],.ok [4]⟩
-    reserveError := none, certificateError := none
+    journalError := none, reserveError := none, certificateError := none
     attach := fun id c =>
       ⟨id,2,57,[1,6,7],some 1,true,some c,true,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩ }
 def store : Env :=
@@ -48,7 +48,7 @@ def session : Session :=
 theorem ready : Ready session job := by
   have fresh : ExecutorPrepare.Fresh prep session.initial body qc0 live cert :=
     ⟨⟨⟨rfl,rfl⟩,rfl,rfl,rfl,rfl,rfl,rfl,Or.inr ⟨rfl,rfl,rfl,rfl,rfl⟩,
-       rfl,rfl,rfl,rfl,rfl,rfl⟩,rfl,by decide,by decide,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+       rfl,rfl,rfl,rfl,rfl,rfl⟩,rfl,by decide,by decide,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
   have inputs : FrameInputs session job :=
     ⟨rfl,rfl,rfl,rfl,fun _ eq => congrArg some (Except.ok.inj eq),
       fun _ eq => congrArg some (Except.ok.inj eq),

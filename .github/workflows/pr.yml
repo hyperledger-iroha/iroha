@@ -238,7 +238,7 @@ jobs:
         run: cargo test --locked -p iroha_data_model --features privacy-exact12-conformance --test resource_contract_v1
       - name: Committed policy coherence, chain frame and sync bounds, complete maximum frames
         run: |
-          cargo test --locked -p iroha_data_model --lib -- parameter::system::resource_coherence parameter::system::tests::sumeragi_parameter_defaults_match_the_consensus_core
+          cargo test --locked -p iroha_data_model --lib -- parameter::system::resource_coherence parameter::system::tests::sumeragi_parameter_defaults_match_the_consensus_core nexus::private_settlement::tests::cleanup_envelope::
           cargo test --locked -p iroha_genesis --lib -- effective_resource_parameters effective_chain_parameters_fit_the_protocol_transport_limit
           cargo test --locked -p iroha_config --test iroha_config_integration -- fixtures::network_defaults_carry_maximal_sumeragi_frames
           cargo test --locked -p iroha_sumeragi --lib -- pacemaker:: machine::sync::tests:: message::tests::generic_maximum_frames_fit_every_admissible_transport message::tests::source_complete_maximum_certificate_and_header_fit_declared_frame_allowance
@@ -708,6 +708,11 @@ jobs:
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+      - name: Verify the signed proof policy boundary and restart all four validators
+        if: matrix.lane == 'integration'
+        run: |
+          cargo test --locked -p integration_tests --test core_api -- \
+            --ignored --exact resource_policy_network::four_validators_agree_on_resource_policy_bounds_and_coherence
       - name: Upload failed test-network artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

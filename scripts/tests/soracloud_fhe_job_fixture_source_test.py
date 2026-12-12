@@ -310,6 +310,8 @@ EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'service_upgrade_restores_admission_time_app_pin_and_invalidates_health'),
     (('#[test]',), 'upgrade_soracloud_service_starts_canary_rollout'),
     (('#[test]',), 'upgrade_inrou_service_rejects_partial_canary_before_revision_admission'),
+    (('#[test]',), 'inrou_revision_reporter_capacity_handles_partial_rollbacks_and_epoch_exhaustion'),
+    (('#[test]',), 'atomic_inrou_upgrade_refuses_insufficient_capacity_before_admission'),
     (('#[test]',), 'atomic_inrou_upgrade_preserves_the_exact_same_lease_placement'),
     (('#[test]',), 'advance_rollout_rejects_inrou_even_if_active_rollout_state_is_present'),
     (('#[test]',), 'build_rollout_state_rejects_out_of_range_canary_percent'),

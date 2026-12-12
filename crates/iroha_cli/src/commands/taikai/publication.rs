@@ -5,10 +5,10 @@
 //! pending bytes even if the original media file has already been rotated away.
 
 use super::*;
-use iroha_crypto::SignatureOf;
+use iroha_crypto::{PublicKey, SignatureOf};
 use iroha_data_model::{
     da::{
-        ingest::{DaIngestReceipt, DaIngestRequest, DaPinScopeProposalV1},
+        ingest::{DaIngestReceipt, DaIngestRequest, DaPinScopeProposalV1, DaPinScopeSignatureV1},
         manifest::DaManifestV1,
         types::{DaRentPolicyV1, MetadataEncryption, MetadataEntry, MetadataVisibility},
     },
@@ -26,16 +26,18 @@ use sorafs_car::{
     taikai_publication::prepare_publication,
 };
 use std::collections::BTreeMap;
+use url::Url;
 
 const CURSOR: &str = "cursor.norito";
 const LOCK: &str = "publication.lock";
 const MAX_STATE_BYTES: usize = 4 << 20;
+const MAX_MIRRORS: usize = 8;
 // The next DA sequence, all rendition heads and the exact pending request
 // share one durable rename. No recovery decision relies on a second file.
 const MAX_CURSOR_BYTES: usize = DA_UPLOAD_MAX_BYTES
     + 2 * DA_UPLOAD_REQUEST_MAX_BYTES
     + MAX_STATE_BYTES
-    + da::DA_INGEST_RESPONSE_MAX_BYTES_V1;
+    + (1 + MAX_MIRRORS) * da::DA_INGEST_RESPONSE_MAX_BYTES_V1;
 
 #[derive(Debug, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_cli::taikai::publication::RenditionHead")]
@@ -53,12 +55,17 @@ struct RenditionHead {
 #[norito_schema(name = "iroha_cli::taikai::publication::Pending")]
 struct Pending {
     source: String,
+    // Presentation only. The media bytes come from the signed request even
+    // if the encoder moved or deleted the original input directory.
+    source_directory: String,
     rendition: String,
     artifact_root: String,
     request: DaIngestRequest,
     rent: DaRentPolicyV1,
     summary: Option<SummaryPosition>,
-    published: Option<PublishedPin>,
+    // The request carries only the in-flight operator's pin witness. Retain
+    // completed proofs in order without duplicating the media in the cursor.
+    completed: Vec<CompletedPin>,
 }
 
 /// Lightweight restart information. The full request stays in the journal.
@@ -76,6 +83,30 @@ pub(super) struct PendingSource {
 pub(super) struct PublishedPin {
     receipt: DaIngestReceipt,
     scope: DaPinScopeProposalV1,
+}
+
+impl PublishedPin {
+    // Match Torii's source_quota::Reservation::new. Finalized time governs
+    // reclamation, so this deadline alone never asserts current availability.
+    fn source_deadline(&self, issued_at: u64) -> Result<u64> {
+        let policy = &self.receipt.retention_policy;
+        issued_at
+            .max(self.receipt.queued_at_unix)
+            .checked_add(
+                policy
+                    .hot_retention_secs
+                    .max(policy.cold_retention_secs)
+                    .max(1),
+            )
+            .ok_or_else(|| eyre!("Taikai source retention deadline overflow"))
+    }
+}
+
+#[derive(Debug, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_cli::taikai::publication::CompletedPin")]
+struct CompletedPin {
+    witness: DaPinScopeSignatureV1,
+    pin: PublishedPin,
 }
 
 pub(super) trait PublicationSink {
@@ -111,6 +142,20 @@ struct Cursor {
     pending: Option<Pending>,
 }
 
+impl Cursor {
+    fn pending(&self) -> Result<&Pending> {
+        self.pending
+            .as_ref()
+            .ok_or_else(|| eyre!("missing pending request"))
+    }
+
+    fn pending_mut(&mut self) -> Result<&mut Pending> {
+        self.pending
+            .as_mut()
+            .ok_or_else(|| eyre!("missing pending request"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_cli::taikai::publication::JournalScope")]
 struct JournalScope {
@@ -119,8 +164,8 @@ struct JournalScope {
     event: String,
     stream: String,
     transaction: Option<String>,
-    operator: Option<String>,
-    publish: bool,
+    // Bind the exact endpoint order without persisting URL credentials.
+    operators: Vec<(String, BlobDigest)>,
     checkpoint: Option<Checkpoint>,
 }
 
@@ -393,15 +438,80 @@ pub(super) struct PublisherJournal {
     dir: PrivateDirectory,
     scope: JournalScope,
     start: u64,
+    targets: Vec<(PublicKey, Url)>,
 }
 
 impl PublisherJournal {
+    fn targets(args: &IngestWatchArgs, config: &Config) -> Result<Vec<(PublicKey, Url)>> {
+        if !args.publish_da {
+            eyre::ensure!(args.mirror.is_empty(), "--mirror requires --publish-da");
+            return Ok(Vec::new());
+        }
+        eyre::ensure!(
+            args.mirror.len() <= MAX_MIRRORS,
+            "at most {MAX_MIRRORS} Torii mirrors are supported"
+        );
+        let primary = args
+            .operator_public_key
+            .clone()
+            .ok_or_else(|| eyre!("--publish-da requires --operator-public-key"))?;
+        let endpoint = match &args.da_endpoint {
+            Some(endpoint) => Url::parse(endpoint)?,
+            None => config.torii_api_url.join("v1/da/ingest")?,
+        };
+        let mut targets = vec![(primary, endpoint)];
+        for arg in &args.mirror {
+            let (key, origin) = arg
+                .split_once('=')
+                .ok_or_else(|| eyre!("expected --mirror PUBLIC_KEY=ORIGIN"))?;
+            let key = key.parse::<PublicKey>()?;
+            let origin = Url::parse(origin)?;
+            eyre::ensure!(
+                matches!(origin.scheme(), "http" | "https")
+                    && origin.has_host()
+                    && origin.username().is_empty()
+                    && origin.password().is_none()
+                    && origin.path() == "/"
+                    && origin.query().is_none()
+                    && origin.fragment().is_none(),
+                "--mirror requires an HTTP(S) origin without credentials, path, query or fragment"
+            );
+            eyre::ensure!(
+                targets
+                    .iter()
+                    .all(|(known, url)| known != &key && url.origin() != origin.origin()),
+                "each Torii publication target requires a distinct operator key and origin"
+            );
+            targets.push((key, origin.join("v1/da/ingest")?));
+        }
+        Ok(targets)
+    }
+
+    pub(super) fn publishers(&self, config: &Config) -> Result<Vec<DaPublisher>> {
+        let mut remote = config.clone();
+        remote.basic_auth = None;
+        remote.api_token = None;
+        self.targets
+            .iter()
+            .map(|(operator, endpoint)| {
+                // Never forward listener credentials to another origin.
+                let credentials = if endpoint.origin() == config.torii_api_url.origin() {
+                    config
+                } else {
+                    &remote
+                };
+                DaPublisher::new(credentials, Some(endpoint.as_str()), operator)
+            })
+            .collect()
+    }
+
     pub(super) fn open(
         options: &PublicationOptions<'_>,
         config: &Config,
         layout: &IngestOutputLayout,
     ) -> Result<Self> {
         let args = options.args;
+        let targets = Self::targets(args, config)?;
         let root = args.da_journal_dir.clone().unwrap_or_else(|| {
             if args.publish_da {
                 PathBuf::from("artifacts/taikai/da_journal")
@@ -448,14 +558,22 @@ impl PublisherJournal {
             event: options.event.to_string(),
             stream: options.stream.to_string(),
             transaction: args.stream_transaction_hash.map(|h| h.to_string()),
-            operator: args.operator_public_key.as_ref().map(ToString::to_string),
-            publish: args.publish_da,
+            operators: targets
+                .iter()
+                .map(|(key, url)| {
+                    (
+                        key.to_string(),
+                        BlobDigest::from_hash(blake3::hash(url.as_str().as_bytes())),
+                    )
+                })
+                .collect(),
             checkpoint: Checkpoint::from_args(args)?,
         };
         Ok(Self {
             dir,
             scope,
             start: options.da.sequence,
+            targets,
         })
     }
 
@@ -476,7 +594,7 @@ impl PublisherJournal {
         };
         eyre::ensure!(
             cursor.scope == self.scope,
-            "Taikai journal belongs to a different publisher, stream or publication mode"
+            "Taikai journal belongs to a different publisher, stream, publication mode or Torii target list"
         );
         Ok((lock, cursor))
     }
@@ -497,60 +615,126 @@ impl PublisherJournal {
     /// durable snapshot stores the original signature, the second stores the
     /// exact producer witness and the third stores a final acknowledgement.
     /// Failed local artifact writes can then complete without another upload.
-    fn finish_pin(
+    fn complete_next(
         &self,
         lock: &File,
         cursor: &mut Cursor,
         publisher: &dyn PublicationSink,
+        operator: &PublicKey,
         paths: &DaRequestPaths,
-        request_bytes: &[u8],
-        operator: &iroha_crypto::PublicKey,
     ) -> Result<()> {
-        let pending = cursor
-            .pending
-            .as_ref()
-            .ok_or_else(|| eyre!("missing pending request"))?;
-        let published = if let Some(pin) = &pending.published {
-            da::verify_da_pin_receipt(&pending.request, &pin.scope, &pin.receipt, operator)?;
-            pin
-        } else {
-            let pin = publisher.publish(request_bytes, &mut |authorized| {
-                let pending = cursor
-                    .pending
-                    .as_mut()
-                    .ok_or_else(|| eyre!("missing pending request"))?;
-                eyre::ensure!(
-                    pending.request.signing_digest() == authorized.signing_digest()
-                        && pending.request.signatures == authorized.signatures
-                        && pending.request.pin_scope_signatures.is_empty()
-                        && !authorized.pin_scope_signatures.is_empty(),
-                    "pin negotiation changed the original signed publication"
-                );
-                pending
-                    .request
-                    .pin_scope_signatures
-                    .clone_from(&authorized.pin_scope_signatures);
-                self.save(lock, cursor)?;
-                write_output(&paths.request, &norito::to_bytes(authorized)?)?;
-                write_output(&paths.request_json, &json::to_vec(authorized)?)
-            })?;
-            let pending = cursor
-                .pending
-                .as_mut()
-                .ok_or_else(|| eyre!("missing pending request"))?;
-            pending.published = Some(pin);
+        let bytes = norito::to_bytes(&cursor.pending()?.request)?;
+        let pin = publisher.publish(&bytes, &mut |authorized| {
+            let pending = cursor.pending_mut()?;
+            eyre::ensure!(
+                pending.request.signing_digest() == authorized.signing_digest()
+                    && pending.request.signatures == authorized.signatures
+                    && pending.request.pin_scope_signatures.is_empty()
+                    && authorized.pin_scope_signatures.len() == 1
+                    && authorized.pin_scope_signatures[0].signer
+                        == pending.request.signatures[0].signer,
+                "pin negotiation changed the original signed publication"
+            );
+            pending
+                .request
+                .pin_scope_signatures
+                .clone_from(&authorized.pin_scope_signatures);
+            let primary = pending.completed.is_empty();
             self.save(lock, cursor)?;
-            cursor
-                .pending
-                .as_ref()
-                .and_then(|state| state.published.as_ref())
-                .ok_or_else(|| eyre!("missing published pin"))?
-        };
-        write_output(&paths.receipt, &norito::to_bytes(&published.receipt)?)?;
-        write_output(
-            &paths.receipt_json,
-            json::to_json_pretty(&published.receipt)?.as_bytes(),
-        )
+            if primary {
+                write_request(paths, authorized)?;
+            }
+            Ok(())
+        })?;
+        let pending = cursor.pending_mut()?;
+        da::verify_da_pin_receipt(&pending.request, &pin.scope, &pin.receipt, operator)?;
+        let witness =
+            pending.request.pin_scope_signatures.pop().ok_or_else(|| {
+                eyre!("operator acknowledged a pin without a saved producer witness")
+            })?;
+        pending.completed.push(CompletedPin { witness, pin });
+        self.save(lock, cursor)
+    }
+
+    /// Recover each completed proof locally. Only the next outstanding
+    /// operator receives a request, with its own saved witness if present.
+    fn finish_pins(
+        &self,
+        lock: &File,
+        cursor: &mut Cursor,
+        publishers: &[&dyn PublicationSink],
+        paths: &DaRequestPaths,
+        slug: &str,
+        issued_at: u64,
+    ) -> Result<Vec<Value>> {
+        let pending = cursor.pending()?;
+        let active = &pending.request.pin_scope_signatures;
+        eyre::ensure!(
+            pending.completed.len() <= publishers.len()
+                && (active.is_empty()
+                    || (pending.completed.len() < publishers.len()
+                        && active.len() == 1
+                        && active[0].signer == pending.request.signatures[0].signer)),
+            "invalid pending Taikai pin progress"
+        );
+        let mut mirrors = Vec::new();
+        for (index, (publisher, (operator, _))) in publishers.iter().zip(&self.targets).enumerate()
+        {
+            let recovering = index < cursor.pending()?.completed.len();
+            if !recovering {
+                self.complete_next(lock, cursor, *publisher, operator, paths)?;
+            }
+            let pending = cursor.pending_mut()?;
+            let CompletedPin { witness, pin } = &pending.completed[index];
+            // Temporarily attach this target's witness to the shared payload.
+            // A later target may already have an in-flight witness on restart.
+            let request = &mut pending.request;
+            let active =
+                std::mem::replace(&mut request.pin_scope_signatures, vec![witness.clone()]);
+            if recovering {
+                eyre::ensure!(
+                    witness.signer == request.signatures[0].signer,
+                    "pin witness differs from publisher"
+                );
+                da::verify_da_pin_receipt(request, &pin.scope, &pin.receipt, operator)?;
+            }
+            if index == 0 {
+                if recovering {
+                    write_request(paths, request)?;
+                }
+                write_output(&paths.receipt, &norito::to_bytes(&pin.receipt)?)?;
+                write_output(
+                    &paths.receipt_json,
+                    json::to_json_pretty(&pin.receipt)?.as_bytes(),
+                )?;
+            } else {
+                let dir = policy_output_parent(&paths.receipt);
+                let receipt = dir.join(format!("{slug}.m{index}.receipt.norito"));
+                let authorization = dir.join(format!("{slug}.m{index}.pin.norito"));
+                write_output(&receipt, &norito::to_bytes(&pin.receipt)?)?;
+                write_output(
+                    &authorization,
+                    &norito::to_bytes(&request.pin_scope_authorization(pin.scope.scope()))?,
+                )?;
+                mirrors.push(Value::Object(Map::from_iter([
+                    (
+                        "operator_public_key".into(),
+                        Value::from(operator.to_string()),
+                    ),
+                    ("da_receipt".into(), Value::from(path_to_string(&receipt))),
+                    (
+                        "source_expires_at_unix".into(),
+                        Value::from(pin.source_deadline(issued_at)?),
+                    ),
+                    (
+                        "pin_authorization".into(),
+                        Value::from(path_to_string(&authorization)),
+                    ),
+                ])));
+            }
+            request.pin_scope_signatures = active;
+        }
+        Ok(mirrors)
     }
 
     /// Resume strictly after the last acknowledged filename, replaying the pending
@@ -586,7 +770,7 @@ impl PublisherJournal {
         layout: &IngestOutputLayout,
         options: &PublicationOptions<'_>,
         config: &Config,
-        publisher: Option<&dyn PublicationSink>,
+        publishers: &[&dyn PublicationSink],
         anchors: &DriftAnchors,
         summary_log: Option<&mut IngestSummaryLog>,
     ) -> Result<Option<IngestSummary>> {
@@ -597,7 +781,7 @@ impl PublisherJournal {
         let (lock, mut cursor) = self.locked_cursor()?;
         let args = options.args;
         eyre::ensure!(
-            args.publish_da == publisher.is_some(),
+            args.publish_da == !publishers.is_empty() && publishers.len() == self.targets.len(),
             "Taikai publisher mode mismatch"
         );
         let previous = cursor.heads.get(&args.rendition_id);
@@ -713,6 +897,7 @@ impl PublisherJournal {
                 options.prepare(config, payload, &cursor, &media)?;
             cursor.pending = Some(Pending {
                 source: filename.to_owned(),
+                source_directory: source.parent().map(path_to_string).unwrap_or_default(),
                 rendition: args.rendition_id.clone(),
                 artifact_root: layout
                     .root
@@ -723,7 +908,7 @@ impl PublisherJournal {
                 request,
                 rent: options.rent.clone(),
                 summary: summary_log.as_ref().map(|log| log.position()).transpose()?,
-                published: None,
+                completed: Vec::new(),
             });
             self.save(&lock, &cursor)?;
             (manifest, envelope)
@@ -774,7 +959,6 @@ impl PublisherJournal {
         ] {
             sync_output(path)?;
         }
-        let request_bytes = norito::to_bytes(request)?;
         write_output(
             &paths.manifest,
             request
@@ -800,28 +984,23 @@ impl PublisherJournal {
         if let Some(trm) = trm {
             write_output(&paths.trm, &trm.value)?;
         }
-        write_output(&paths.request, &request_bytes)?;
-        write_output(&paths.request_json, &json::to_vec(request)?)?;
-        let has_trm = trm.is_some();
-        if let Some(publisher) = publisher {
-            self.finish_pin(
-                &lock,
-                &mut cursor,
-                publisher,
-                &paths,
-                &request_bytes,
-                args.operator_public_key
-                    .as_ref()
-                    .ok_or_else(|| eyre!("missing receipt public key"))?,
-            )?;
+        if cursor.pending()?.completed.is_empty() {
+            write_request(&paths, request)?;
         }
-        let pending = cursor
-            .pending
-            .as_ref()
-            .ok_or_else(|| eyre!("missing pending request"))?;
+        let has_trm = trm.is_some();
+        let mirrors = self.finish_pins(
+            &lock,
+            &mut cursor,
+            publishers,
+            &paths,
+            &outputs.slug,
+            manifest.issued_at_unix,
+        )?;
+        let pending = cursor.pending()?;
         let request = &pending.request;
         let drift = instrument.live_edge_drift_ms.unwrap_or_default();
         let summary = IngestSummary {
+            payload_path: Path::new(&pending.source_directory).join(&pending.source),
             bundle: summary,
             drift_ms: i128::from(drift),
             live_edge_drift_ms: drift,
@@ -832,7 +1011,13 @@ impl PublisherJournal {
             manifest_json_path: paths.manifest_json,
             ssm_path: args.stream_transaction_hash.map(|_| paths.ssm),
             trm_path: has_trm.then_some(paths.trm),
-            da_receipt_path: publisher.map(|_| paths.receipt),
+            da_receipt_path: args.publish_da.then_some(paths.receipt),
+            source_expires_at_unix: pending
+                .completed
+                .first()
+                .map(|proof| proof.pin.source_deadline(manifest.issued_at_unix))
+                .transpose()?,
+            mirrors,
             slug: outputs.slug,
             manifest_hash: envelope.ingest.manifest_hash,
             storage_ticket: envelope.ingest.storage_ticket,
@@ -844,8 +1029,9 @@ impl PublisherJournal {
             ingest_node_id: instrument.ingest_node_id.clone(),
         };
         if let (Some(log), Some(position)) = (summary_log, &pending.summary) {
-            log.write_entry(source, &summary, position)?;
+            log.write_entry(&summary, position)?;
         }
+        let availability = request.retention_policy.storage_class.into();
         cursor.next_da_sequence = next_da;
         cursor.heads.insert(
             args.rendition_id.clone(),
@@ -855,7 +1041,7 @@ impl PublisherJournal {
                 pts: next_pts,
                 last_manifest: envelope.ingest.manifest_hash,
                 last_car: envelope.ingest.car.clone(),
-                availability: request.retention_policy.storage_class.into(),
+                availability,
             },
         );
         cursor.pending = None;
@@ -880,6 +1066,11 @@ fn sync_output(path: &Path) -> Result<()> {
     iroha_fs::sync_file_ordered(&file)?;
     parent.sync()?;
     Ok(())
+}
+
+fn write_request(paths: &DaRequestPaths, request: &DaIngestRequest) -> Result<()> {
+    write_output(&paths.request, &norito::to_bytes(request)?)?;
+    write_output(&paths.request_json, &json::to_vec(request)?)
 }
 
 fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {

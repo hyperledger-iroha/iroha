@@ -824,3 +824,244 @@ fn paid_root_fee_identity_updates_are_rejected_without_replacing_committed_custo
         assert_eq!(balance(&replay, principal(), recipient()), Quantity::zero());
     }
 }
+
+#[test]
+fn direct_payment_returns_require_the_receiver_exact_carrier_and_unambiguous_link() {
+    use iroha_crypto::{Hash, HashOf};
+    use iroha_data_model::isi::{NativePaymentPartialReturnLink, NativePaymentReturnLink};
+    use iroha_primitives::json::Json;
+
+    let mut chain = CertifiedTestChain::start(config()).unwrap();
+    let original = intent(&chain, "authorized-reverse");
+    let carrier = signed(&chain, vec![original.clone().into()], 1_001);
+    let link = NativePaymentReturnLink {
+        network: chain.network_id(),
+        original_settlement_id: original.settlement_id.clone(),
+        original_transaction: carrier.hash(),
+        original_intent_hash: original.intent_hash().unwrap(),
+    };
+    assert_eq!(chain.commit(vec![carrier]), vec![true]);
+    let key = NativePaymentReturnLink::allowance_path(link.original_intent_hash);
+    let read = |chain: &CertifiedTestChain| {
+        let state = chain.state().view();
+        let bytes = state.world().smart_contract_state().get(&key).unwrap();
+        norito::decode_canonical::<(HashOf<SignedTransaction>, Quantity)>(bytes).unwrap()
+    };
+    let limit = (link.original_transaction, Quantity::from(250_000_u32));
+    assert_eq!(read(&chain), limit);
+
+    let receiver = KeyPair::from_seed(vec![0x79; 32], Algorithm::Ed25519);
+    let reverse = |reference: NativePaymentReturnLink| {
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            "native_payment_partial_return".parse().unwrap(),
+            Json::new(NativePaymentPartialReturnLink {
+                original: reference.clone(),
+                part: NonZeroU64::MIN,
+            }),
+        );
+        SettleAtomic::new(
+            link.network,
+            reference
+                .settlement_id(recipient(), Some(NonZeroU64::MIN))
+                .unwrap(),
+            AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
+                source: AssetId::of(principal(), recipient()),
+                recipient: account(),
+                quantity: 10_000_u32.into(),
+            }])
+            .unwrap(),
+            AtomicSettlementEscrows::empty(),
+            NonZeroU64::new(10).unwrap(),
+            metadata,
+        )
+    };
+    let valid = reverse(link.clone());
+    let forged = reverse(NativePaymentReturnLink {
+        original_transaction: HashOf::from_untyped_unchecked(Hash::new(b"rejected retry")),
+        ..link.clone()
+    });
+    let wrong_terms = reverse(NativePaymentReturnLink {
+        original_intent_hash: Hash::new(b"different terms"),
+        ..link.clone()
+    });
+    let mut wrong_id = valid.clone();
+    wrong_id.settlement_id = link.settlement_id(recipient(), NonZeroU64::new(2)).unwrap();
+    let mut ambiguous = valid.clone();
+    ambiguous.metadata.insert(
+        "native_payment_full_return".parse().unwrap(),
+        Json::new(link.clone()),
+    );
+    let mut malformed = valid.clone();
+    malformed.metadata.insert(
+        "native_payment_partial_return".parse().unwrap(),
+        Json::new(false),
+    );
+    let mut wrong_bucket = valid.clone();
+    wrong_bucket.movements = AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
+        source: AssetId::of(fee_asset(), recipient()),
+        recipient: account(),
+        quantity: Quantity::one(),
+    }])
+    .unwrap();
+
+    let mut failed = vec![
+        signed(&chain, vec![valid.clone().into()], 1_002),
+        signed_by(
+            &chain,
+            &receiver,
+            vec![valid.clone().into(), original.into()],
+            1_003,
+        ),
+    ];
+    for (n, forged) in [
+        forged,
+        wrong_terms,
+        wrong_id,
+        ambiguous,
+        malformed,
+        wrong_bucket,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        failed.push(signed_by(
+            &chain,
+            &receiver,
+            vec![forged.into()],
+            1_004 + n as u64,
+        ));
+    }
+    assert_eq!(chain.commit(failed), vec![false; 8]);
+    assert_eq!(chain.state().view().world().settlement_receipts().len(), 1);
+    assert_eq!(read(&chain), limit);
+    assert_eq!(balance(&chain, principal(), account()), 750_000_u32.into());
+    assert_eq!(
+        balance(&chain, principal(), recipient()),
+        250_000_u32.into()
+    );
+    assert_eq!(balance(&chain, fee_asset(), account()), 98_u32.into());
+    assert_eq!(balance(&chain, fee_asset(), recipient()), 93_u32.into());
+
+    let direct = signed_by(&chain, &receiver, vec![valid.clone().into()], 1_010);
+    assert_eq!(chain.commit(vec![direct]), vec![true]);
+    let mut restored = CertifiedTestChain::start(config()).unwrap();
+    restored.replay_from(&chain).unwrap();
+    for cut in [&chain, &restored] {
+        assert_eq!(cut.height(), 4);
+        assert_eq!(read(cut), (link.original_transaction, 240_000_u32.into()));
+        assert_eq!(balance(cut, principal(), account()), 760_000_u32.into());
+        assert_eq!(balance(cut, principal(), recipient()), 240_000_u32.into());
+        assert_eq!(balance(cut, fee_asset(), account()), 98_u32.into());
+        assert_eq!(balance(cut, fee_asset(), recipient()), 92_u32.into());
+        assert_eq!(cut.state().view().world().settlement_receipts().len(), 2);
+        for id in [&valid.settlement_id, &link.original_settlement_id] {
+            assert_eq!(
+                cut.state().view().world().settlement_receipts().get(id),
+                chain.state().view().world().settlement_receipts().get(id)
+            );
+        }
+    }
+}
+
+#[test]
+fn payment_controller_rotation_cannot_retarget_a_debit_or_rewrite_its_receipt() {
+    use iroha_data_model::isi::{Grant, ReplaceAccountController};
+    use iroha_executor_data_model::permission::account::CanReplaceAccountController;
+
+    let configured = || {
+        let mut configuration = config();
+        configuration.genesis_instructions.push(
+            Grant::account_permission(
+                CanReplaceAccountController { account: account() },
+                recipient(),
+            )
+            .into(),
+        );
+        configuration
+    };
+    let mut chain = CertifiedTestChain::start(configured()).unwrap();
+    let mut old = intent(&chain, "rotation-payment");
+    old.expires_at_height = NonZeroU64::new(3).unwrap();
+    let new_key = KeyPair::from_seed(vec![0x7a; 32], Algorithm::Ed25519);
+    let new_payer = AccountId::new(new_key.public_key().clone());
+    let manager = KeyPair::from_seed(vec![0x79; 32], Algorithm::Ed25519);
+    let rotate = signed_by(
+        &chain,
+        &manager,
+        vec![
+            ReplaceAccountController {
+                account: account(),
+                new_controller: new_payer.controller().clone(),
+            }
+            .into(),
+        ],
+        1_001,
+    );
+    assert_eq!(chain.commit(vec![rotate]), vec![true]);
+    assert_eq!(balance(&chain, principal(), account()), Quantity::zero());
+    assert_eq!(
+        balance(&chain, principal(), new_payer.clone()),
+        1_000_000_u32.into()
+    );
+
+    let wrong = signed_by(&chain, &new_key, vec![old.clone().into()], 1_002);
+    let mut current = old.clone();
+    current.settlement_id =
+        SettlementId::new(new_payer.clone(), "rotation-payment".parse().unwrap());
+    current.movements = AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
+        source: AssetId::of(principal(), new_payer.clone()),
+        recipient: recipient(),
+        quantity: 250_000_u32.into(),
+    }])
+    .unwrap();
+    let paid = signed_by(&chain, &new_key, vec![current.clone().into()], 1_003);
+    let replay = signed_by(&chain, &new_key, vec![current.clone().into()], 1_004);
+    assert_eq!(
+        chain.commit(vec![wrong, paid, replay]),
+        vec![false, true, false]
+    );
+    let next = KeyPair::from_seed(vec![0x7b; 32], Algorithm::Ed25519);
+    let refused = signed_by(
+        &chain,
+        &new_key,
+        vec![
+            ReplaceAccountController {
+                account: new_payer.clone(),
+                new_controller: AccountId::new(next.public_key().clone())
+                    .controller()
+                    .clone(),
+            }
+            .into(),
+        ],
+        1_005,
+    );
+    assert_eq!(chain.commit(vec![refused]), vec![false]);
+    let block = chain.committed(4);
+    assert!(matches!(
+        block.block().network_output_at(0).unwrap().1.result.as_ref(),
+        Err(TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+            iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(message),
+        ))) if message.contains("immutable committed settlement receipt")
+    ));
+    let mut restored = CertifiedTestChain::start(configured()).unwrap();
+    restored.replay_from(&chain).unwrap();
+    for cut in [&chain, &restored] {
+        assert_eq!(cut.height(), 4);
+        assert_eq!(
+            balance(cut, principal(), new_payer.clone()),
+            750_000_u32.into()
+        );
+        assert_eq!(balance(cut, principal(), recipient()), 250_000_u32.into());
+        assert_eq!(balance(cut, fee_asset(), new_payer.clone()), 97_u32.into());
+        assert_eq!(balance(cut, fee_asset(), recipient()), 99_u32.into());
+        let view = cut.state().view();
+        let receipts = view.world().settlement_receipts();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts.get(&old.settlement_id).is_none());
+        assert_eq!(
+            receipts.get(&current.settlement_id).unwrap().authority,
+            new_payer
+        );
+    }
+}

@@ -43,7 +43,7 @@ use iroha_data_model::{
     privacy::*,
     sumeragi_finality::{SumeragiFinalityProof, test_fixtures::NativeFinalityFixture},
     transaction::{
-        Executable, SignedTransaction, TransactionResult,
+        Executable, SignedTransaction, TransactionEntrypoint, TransactionResult,
         error::{TransactionLimitError, TransactionRejectionReason},
     },
 };
@@ -216,7 +216,8 @@ struct Ledger {
     reject_register: bool,
     committees: committee::Committees,
     queries: Vec<String>,
-    // The terminal receipt of an applied Finalize; `None` answers Pending.
+    // Public locator for a Finalize or an externally submitted Abort. Local Abort
+    // tests deliberately leave this Pending to exercise exact identity recovery.
     receipt: Option<PrivateSettlementBundleReceiptResponseV1>,
 }
 struct Transport(Mutex<Ledger>);
@@ -235,6 +236,48 @@ fn json<T: norito::json::JsonSerialize>(value: &T) -> eyre::Result<http::Respons
 }
 
 impl Ledger {
+    // Another coordinator can obtain the complete manifest from the registered carrier.
+    // It has the sponsor's signing authority but no access to the first wallet or journal.
+    fn include_external_abort(&mut self, sponsor: &Client) {
+        let tip = self
+            .chain
+            .verifier()
+            .verify_retained_decision(self.chain.latest())
+            .unwrap();
+        let Some(TransactionEntrypoint::External(transaction)) =
+            tip.block().network_entrypoint_at(0)
+        else {
+            panic!("expected the sponsor's Register")
+        };
+        let Executable::Instructions(instructions) = transaction.instructions() else {
+            panic!("expected a direct Register")
+        };
+        let register = instructions[0]
+            .as_any()
+            .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
+            .unwrap();
+        let manifest = &register.barrier.manifest;
+        let reason = PrivateSettlementAbortReasonV1::ParticipantRejected;
+        let request = sponsor
+            .build_private_settlement_abort_request_v1(
+                manifest,
+                reason,
+                PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+            )
+            .unwrap();
+        self.include(request.transaction).unwrap();
+        self.receipt = Some(PrivateSettlementBundleReceiptResponseV1::Aborted(
+            PrivateSettlementAbortReceiptV1 {
+                version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+                network_id: manifest.network_id,
+                bundle_id: manifest.bundle_id,
+                manifest_digest: manifest.manifest_digest().unwrap(),
+                finalized_height: self.chain.latest().height(),
+                reason,
+            },
+        ));
+    }
+
     fn include(&mut self, transaction: SignedTransaction) -> eyre::Result<()> {
         let Executable::Instructions(instructions) = transaction.instructions() else {
             panic!("direct carrier")
@@ -436,7 +479,7 @@ impl HttpTransport for Transport {
 }
 
 fn assert_reserved(wallet: &FilePrivateSettlementWallet) {
-    let rows = wallet.load().unwrap().0.reservations;
+    let rows = wallet.load().unwrap().0.inputs.reservations;
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.completion.is_none()
         && row.pending.is_some()
@@ -462,7 +505,7 @@ fn assert_no_settlement(ledger: &Ledger) {
 }
 
 fn assert_released(wallet: &FilePrivateSettlementWallet) {
-    let rows = wallet.load().unwrap().0.reservations;
+    let rows = wallet.load().unwrap().0.inputs.reservations;
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()
@@ -487,11 +530,17 @@ async fn native_rejected_register_preserves_reservations_until_verified_expired_
     native_close_out(Scenario::RejectedRegister).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn native_restart_after_register_requires_proof_of_external_abort_before_wallet_release() {
+    native_close_out(Scenario::ExternalAbort).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Registered,
     DelayedOrdinary,
     RejectedRegister,
+    ExternalAbort,
 }
 
 async fn native_close_out(scenario: Scenario) {
@@ -572,7 +621,40 @@ async fn native_close_out(scenario: Scenario) {
             ledger.advance_to(EXPIRY);
         }
     }
-    let expected = if scenario == Scenario::RejectedRegister {
+    let expected = if scenario == Scenario::ExternalAbort {
+        drop(op);
+        drop(prepared);
+        let (height, proof, hash) = {
+            let mut ledger = transport.0.lock().unwrap();
+            ledger.include_external_abort(&client);
+            ledger.queries.clear();
+            let height = ledger.chain.latest().height();
+            let proof = ledger.proofs.remove(&height).unwrap();
+            (height, proof, ledger.carriers[1].hash.clone())
+        };
+        // A real signed Abort has committed, but the receipt alone conveys no authority.
+        let state = path.path().join("wallet").join(STATE_NAME);
+        let reserved = std::fs::read(&state).unwrap();
+        assert!(matches!(
+            open().recover(&options).await,
+            Err(crate::OneCallPrivateSettlementError::Settlement(
+                iroha::client::PrivateSettlementError::Protocol(_)
+            ))
+        ));
+        assert_reserved(&open_wallet(path.path()));
+        assert_eq!(std::fs::read(&state).unwrap(), reserved);
+        transport.0.lock().unwrap().proofs.insert(height, proof);
+        // The preceding call durably authenticated Register. Only the missing tip
+        // may be fetched after another reopen, and no proof may be fetched on replay.
+        options.max_finality_proof_reads = 1;
+        let outcome = open().recover(&options).await.unwrap().outcome.unwrap();
+        let receipt = outcome.abort_receipt().unwrap();
+        assert_eq!(receipt.transaction_hash().to_string(), hash);
+        assert_eq!(receipt.receipt().finalized_height, height);
+        assert!(transport.0.lock().unwrap().queries.is_empty());
+        options.max_finality_proof_reads = 0;
+        (ParticipantRejected, 2)
+    } else if scenario == Scenario::RejectedRegister {
         assert!(op.abort(ParticipantRejected, &options).await.is_err());
         assert!(op.abort(Expired, &options).await.is_err());
         assert_reserved(&wallet);

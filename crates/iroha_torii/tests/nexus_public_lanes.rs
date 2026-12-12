@@ -118,6 +118,22 @@ async fn nexus_public_lane_endpoints_list_records() {
     .unwrap();
     let shares = read_json(resp.into_body()).await;
     assert_eq!(shares["total"], Value::from(2));
+    let mut starts = shares["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|share| {
+            let lots = share["lots"].as_array().unwrap();
+            assert_eq!(lots.len(), 1);
+            assert_eq!(lots[0]["amount"], share["bonded"]);
+            (
+                lots[0]["liability_start_height"].as_u64().unwrap(),
+                lots[0]["amount"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    starts.sort_unstable();
+    assert_eq!(starts, [(1, "1000"), (3, "250")]);
     let resp = fixtures::request(
         &router,
         with_loopback_connect_info(fixtures::get_request(&format!(

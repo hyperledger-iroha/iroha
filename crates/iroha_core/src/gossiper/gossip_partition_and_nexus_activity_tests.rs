@@ -656,7 +656,7 @@ fn disabled_nexus_gossip_activity_contains_only_canonical_single_lane() {
 
     let nexus = state.nexus_snapshot();
     assert_eq!(
-        active_gossip_lane_ids(&state, &nexus),
+        active_gossip_lane_ids(&nexus, |lane| state.is_lane_active_for_authority(lane)),
         BTreeSet::from([LaneId::SINGLE])
     );
 }

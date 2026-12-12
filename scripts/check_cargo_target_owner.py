@@ -176,6 +176,10 @@ def check_resolved_target_owner(working_directory: Path, target: Path, source_ro
         candidate_manifest = candidate / "Cargo.toml"
         if not candidate_manifest.is_file():
             continue
+        # Cargo already resolved this physical workspace. Still ask Cargo about
+        # any nearer manifest, including members and nested workspaces.
+        if candidate == source_root:
+            return
         owner = workspace_root(candidate_manifest, working_directory, cargo_prefix)
         if owner != source_root:
             raise ValueError(

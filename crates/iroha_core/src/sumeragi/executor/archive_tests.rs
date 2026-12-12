@@ -343,7 +343,7 @@ fn assert_pending_archive_owner(
     events: &mut tokio::sync::broadcast::Receiver<EventBox>,
 ) -> usize {
     let pending = worker.pending_commit.as_ref().unwrap();
-    let event_count = pending.events.len();
+    let event_count = pending.event_count();
     assert!(event_count > 0);
     assert_eq!(
         pending.native_contexts.canonical_bytes().as_ptr() as usize,
@@ -626,6 +626,13 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     worker.queue = Some(Clone::clone(&queue));
     assert!(queue.contains_entrypoint_hash(entry_hash));
     let original_contexts = prepare_and_append(&mut worker, &block, &qc);
+    let live = worker.live.as_ref().unwrap();
+    let PublicationPhase::Prepared { hashes, .. } = &live.phase else {
+        panic!("the queued input must have an admitted publication journal");
+    };
+    assert!(hashes.belongs_to(&worker.state.ivm_execution_budget()));
+    let original_hashes = hashes.as_slice().as_ptr();
+    let original_events = live.events.as_ptr();
     let staged = context.staging.get(&qc.block_hash).unwrap();
     assert!(
         staged
@@ -663,7 +670,11 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
             .contains("reputation archive capture failed"),
         "{error}"
     );
-    let retained_events = worker.pending_commit.as_ref().unwrap().events.len();
+    let pending = worker.pending_commit.as_ref().unwrap();
+    let retained_events = pending.event_count();
+    assert_eq!(pending.events.as_ptr(), original_events);
+    assert_eq!(pending.hashes.as_slice().as_ptr(), original_hashes);
+    assert!(Arc::ptr_eq(pending.queue.as_ref().unwrap(), &queue));
     assert!(retained_events > 0);
     assert_eq!(
         worker
@@ -685,7 +696,7 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     assert_eq!(worker.applied.0, 1);
     assert_eq!(worker.state.view().height(), 2);
     assert_eq!(worker.state.view().latest_block_hash(), Some(hash));
-    assert_eq!(worker.pending_commit.as_ref().unwrap().hashes, input_hashes);
+    assert_eq!(pending.hashes.as_slice(), input_hashes);
     assert!(
         queue.contains_entrypoint_hash(entry_hash),
         "archive failure cannot clean committed queue work"
@@ -708,6 +719,8 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     #[cfg(windows)]
     unavailable.restore();
     assert_eq!(reputation.health_generation().unwrap(), reputation_before);
+    // A new attachment cannot take over the old Queue's committed cleanup.
+    worker.queue = None;
     let completed = worker.commit(&block, &qc).unwrap();
     assert_eq!(worker.applied, (2, qc.block_hash));
     assert!(worker.pending_commit.is_none());

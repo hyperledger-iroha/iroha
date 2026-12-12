@@ -9,6 +9,8 @@ use iroha_data_model::sumeragi_amx::AmxOutcomeV1;
 mod harness;
 #[path = "native_amx_network/read_roles.rs"]
 mod read_roles;
+#[path = "native_amx_network/refusal.rs"]
+mod refusal;
 use harness::*;
 #[test]
 #[ignore = "12 validators across 3 roots; set IROHA_TEST_NETWORK_PARALLELISM=3 and use isolated permits with --test-threads=1"]
@@ -38,8 +40,8 @@ fn autonomous_two_bank_paid_pvp_survives_all_root_restart_without_successor_traf
     }
     let recovered = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Commit, [true; 2])?;
     ensure!(
-        first.deliveries == recovered.deliveries,
-        "restart must reverify the exact original successful settlement carriers"
+        first == recovered,
+        "restart must reverify the exact original successful Prepare and Settle carriers"
     );
     exchange.audit_fees(heights)?;
     exchange.assert_no_background_blocks(heights)
@@ -59,7 +61,7 @@ fn autonomous_final_silent_bank_aborts_after_relay_restart_and_releases_original
 fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
     let (transaction, approvals) = exchange.begin(120, 0xA2, true)?;
     exchange.wait_for_first_escrow(&transaction, &approvals[0])?;
-    exchange.global_progress(&transaction, false)?;
+    let yes = exchange.global_progress(&transaction, GlobalProgress::FirstYes)?;
     ensure!(
         now_ms()? < transaction.expires_at_ms,
         "setup exhausted signed expiry before restart"
@@ -73,8 +75,8 @@ fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
         ))?
         .blocks;
     ensure!(
-        before < transaction.deadline,
-        "height timeout cannot decide this final idle payment"
+        before == yes.height() && before < transaction.deadline,
+        "the certified first Yes must be the idle pre-expiry tip"
     );
     // The only Global relay is stopped and resumed from its durable State/archive/workflow
     // owners. No test thread submits Expire, Prepared, Settle, Log or an empty block.
@@ -84,7 +86,11 @@ fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
     // Its stalled transport must not block the Global expiry or bank A's refund.
     // Restarting B supplies no ledger work; the same service delivers the original decision.
     let abort = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Abort, [true, false])?;
-    let expiry = exchange.global_progress(&transaction, true)?;
+    let expiry = exchange.global_progress(&transaction, GlobalProgress::Expiry)?;
+    ensure!(
+        expiry.height() == before + 1 && expiry.block().network_entrypoints().count() == 1,
+        "Expire must be the only Global input in the next block after the first Yes"
+    );
     let certificate = expiry
         .block()
         .commit_certificate()
@@ -96,7 +102,14 @@ fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
         "the original certified Abort must be produced by the exact successful autonomous Expire carrier"
     );
     exchange.resume_second_bank()?;
-    exchange.observe(&transaction, &approvals, AmxOutcomeV1::Abort, [true; 2])?;
+    let resumed = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Abort, [true; 2])?;
+    ensure!(resumed.deliveries[0] == abort.deliveries[0]);
+    ensure!(
+        resumed
+            .decisions
+            .iter()
+            .all(|source| source.as_ref() == Some(original_abort))
+    );
     let after = exchange.quiescent_fee_heights()?;
     ensure!(
         after[0] < transaction.deadline,

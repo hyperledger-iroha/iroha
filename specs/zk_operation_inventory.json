@@ -1342,7 +1342,11 @@
    "relation": "soracloud.input_admission",
    "refusal": {"path": "crates/iroha_data_model/src/soracloud/schema.rs", "symbol": "Self::FheCiphertext => Err(SoracloudManifestError::FheUnavailable),"},
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "symbol": "require_soracloud_permission"},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
+     "symbol": "require_service_operation",
+     "what": "Require management authority or, when the selected runtime enables service permissions, the signer's inherent State permission for this service."
+    },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
      "symbol": "verify_state_mutation_provenance",
@@ -3430,6 +3434,96 @@
    "native_bridges": []
   },
   {
+   "id": "private_settlement::ActivatePaddedPrivateSettlementPoolV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_settlement::ActivatePaddedPrivateSettlementPoolV1",
+    "wire_id": "iroha.private_settlement.activate_padded_pool.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_settlement/padding.rs", "symbol": "pub struct ActivatePaddedPrivateSettlementPoolV1"}
+   },
+   "handler": {
+    "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+    "symbol": "impl Execute for ActivatePaddedPrivateSettlementPoolV1"
+   },
+   "authority": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "ensure_privacy_governance"}
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/private_settlement/sidecar_store/admission_padding_mask_tests.rs",
+     "test": "private_settlement_padding_activation_at_boundary_and_exact_retry"
+    }
+   ],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Requires a governed selection with the new table and both replacement bindings. Six-family operation delivery, canonical fixtures, validator execution and cold restart remain unqualified."
+   },
+   "owner_tasks": ["P.20"],
+   "native_bridges": [],
+   "note": "The governed padding addition binds a class to the initial pool revision and closes the digest-only activation interface."
+  },
+  {
+   "id": "private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1",
+   "product": "atomic_settlement",
+   "role": "administrative",
+   "isi": {
+    "type": "private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1",
+    "wire_id": "iroha.private_settlement.rotate_padded_pool_policy.v1",
+    "defined_in": {"path": "crates/iroha_data_model/src/isi/private_settlement/padding.rs", "symbol": "pub struct RotatePaddedPrivateSettlementPoolPolicyV1"}
+   },
+   "handler": {
+    "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
+    "symbol": "impl Execute for RotatePaddedPrivateSettlementPoolPolicyV1"
+   },
+   "authority": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "ensure_privacy_governance"}
+   ],
+   "kotodama": {"binding": "none"},
+   "routes": [],
+   "sdk": {
+    "rust": [],
+    "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
+    ],
+    "swift": [],
+    "javascript": [],
+    "python": [],
+    "csharp": []
+   },
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/private_settlement/sidecar_store/admission_padding_mask_tests.rs",
+     "test": "private_settlement_padding_rotation_keeps_archive_and_refusals_are_atomic"
+    }
+   ],
+   "status": {
+    "presence": "registered",
+    "verification": "not_applicable",
+    "state_effects": "gated",
+    "delivery": "not_delivered",
+    "missing": "Requires a governed selection with the new table and both replacement bindings. Six-family operation delivery, canonical fixtures, validator execution and cold restart remain unqualified."
+   },
+   "owner_tasks": ["P.20"],
+   "native_bridges": [],
+   "note": "Rotation checks the expected predecessor and appends the replacement class. The original class remains available for historical policy checks."
+  },
+  {
    "id": "private_settlement::RegisterAtomicPrivateSettlementPrepareV1",
    "product": "atomic_settlement",
    "role": "effect",
@@ -3971,14 +4065,24 @@
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
-     "symbol": "process_join",
-     "what": "Delegate: only the host may invite another account; a private session authorizes the join by proof."
+     "symbol": "authorization.signed_account() != &",
+     "what": "A signature for a different account requests an invitation. Only the participant can sign the join."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "invite",
+     "what": "The host can grant admission or lift a public room revocation without adding the participant to the roster."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "process_join",
+     "what": "After admission checks the room policy, a private join also requires the participant's proof."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs",
      "symbol": "return Err(unauthorized(\"only the host may invite other accounts\"));",
      "scope": "file",
-     "what": "Inside `process_join`: a signer that adds another account must be the host."
+     "what": "The invitation signer must share the host's active account lineage."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
@@ -4067,8 +4171,18 @@
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "authority != &",
+     "what": "A host revocation must target another account."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "accounts_share_active_lineage",
+     "what": "Only a signer in the host's active account lineage can cancel an invitation or revoke participation."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "process_leave",
-     "what": "Delegate: only the host or the participant may remove a participant."
+     "what": "The participant's private departure requires a proof. Host revocation follows the separate admission path."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
@@ -4162,24 +4276,30 @@
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "accounts_share_active_lineage",
-     "what": "Only the host of the call, or its active account-id rekey successor, may do this."
+     "what": "Before expiry, only the host or its active account rekey successor may end the call."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "apply_with_record_authorized",
-     "what": "Delegate: the signer must be the host or a participant of the call (\"account is not associated with the Kaigi\"), unless the instruction admits an unassociated joiner or a privacy proof authorizes it."
+     "what": "The association check admits an expiry grant after the handler verifies the signer and the block time."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "return Err(unauthorized(\"only the host may end a Kaigi\"));",
      "scope": "file",
-     "what": "Inside the `ExecuteKaigiAuthorized` impl: only the host may end the call."
+     "what": "The handler rejects a non-host signature before expiry."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
+     "symbol": "return Ok(AccessGrant::Expired);",
+     "scope": "file",
+     "what": "At or after expiry any existing account can finalize using only the call ID. The record uses the scheduled expiry time."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
-     "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+     "what": "The association check rejects unassociated signers without a privacy or expiry grant."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4221,7 +4341,7 @@
     "missing": "Final authorization and usage delivery with retained participation and relay recovery (P.7); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.7"],
-   "note": "In a private (ZK roster) session the handler verifies a host authorization proof with `privacy::verify_authorization` before the effect; a transparent session carries none.",
+   "note": "Before expiry a private call requires a host authorization proof. A transparent call and expiry finalization carry no proof.",
    "tests": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
@@ -13454,7 +13574,11 @@
     {"pattern": "kaigi", "product": "kaigi"},
     {"pattern": "(?<![a-z])zk_asset", "product": "confidential_assets"},
     {"pattern": "ram_lfe|identifier", "product": "ram_lfe"},
-    {"pattern": "(?<![a-z])fhe(?![a-z])|decrypt", "product": "soracloud_fhe"},
+    {
+     "pattern": "(?<![a-z])fhe(?![a-z])|decrypt",
+     "product": "soracloud_fhe",
+     "note": "The name scan also records ordinary media and Connect decrypt helpers. Their presence gives no evidence of FHE support."
+    },
     {"pattern": "private_settlement", "product": "atomic_settlement"},
     {"pattern": "parliament|ballot|(?<![a-z])election", "product": "voting"},
     {"pattern": "zk_ace", "product": "zk_ace"},
@@ -13660,6 +13784,7 @@
     "product": "atomic_settlement",
     "symbols": ["get_private_settlement_context_async"]
    },
+   {"family": "rust", "path": "crates/iroha/src/kaigi.rs", "product": "soracloud_fhe", "symbols": ["decrypt"]},
    {
     "family": "rust",
     "path": "crates/iroha_cli/src/commands/kaigi.rs",

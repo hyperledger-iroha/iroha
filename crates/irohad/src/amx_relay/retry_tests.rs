@@ -2,10 +2,12 @@
 
 use super::*;
 use iroha::workflow::{
-    BuiltStepPayload, DriverIdentityV1, FileWorkflowStorage, SignedStepTransaction, StepContext,
-    StepDescriptorV1, StepFailure, WorkflowAccount, WorkflowBindingV1, WorkflowClock,
-    WorkflowDriver, WorkflowEngine, WorkflowErrorCode, WorkflowKindV1, WorkflowPlanV1,
-    WorkflowRunOptions,
+    BuiltStepPayload, Digest32, DriverIdentityV1, FileWorkflowStorage, SignedStepTransaction,
+    StepContext, StepDescriptorV1, StepFailure, TransactionStateV1, WorkflowAccount,
+    WorkflowBindingV1, WorkflowClock, WorkflowDriver, WorkflowEngine, WorkflowErrorCode,
+    WorkflowId, WorkflowJournalV1, WorkflowKindV1, WorkflowPlanV1, WorkflowRunOptions,
+    WorkflowRunnerLease, WorkflowStorage, WorkflowStorageDurability, WorkflowStorageError,
+    WorkflowStorageErrorKind,
 };
 use iroha_data_model::{
     executor::ValidationFail, sumeragi_finality::test_fixtures::NativeFinalityFixture,
@@ -150,7 +152,7 @@ impl WorkflowClock for Clock {
     }
 }
 
-async fn replacement_case(rejections: &[bool]) {
+fn retry_fixture(rejections: &[bool]) -> (RelayLedger, Arc<Account>, Hash) {
     let mut fixture = NativeFinalityFixture::start("relay-funded-replacement");
     let verifier = fixture.verifier();
     let mut proofs: BTreeMap<_, _> = [(1, fixture.genesis_proof().clone())].into();
@@ -187,7 +189,7 @@ async fn replacement_case(rejections: &[bool]) {
         panic!("native fixture")
     };
     let digest = instruction_digest(&instructions[0]).unwrap();
-    let ledger = Arc::new(RelayLedger {
+    let ledger = RelayLedger {
         source: Arc::new(RetrySource {
             proofs,
             identities,
@@ -206,7 +208,13 @@ async fn replacement_case(rejections: &[bool]) {
         test_lease: Mutex::new(None).into(),
         max_reads: 8,
         reads: AtomicUsize::new(0).into(),
-    });
+    };
+    (ledger, account, digest)
+}
+
+async fn replacement_case(rejections: &[bool]) {
+    let (ledger, account, digest) = retry_fixture(rejections);
+    let ledger = Arc::new(ledger);
     let directory = tempfile::tempdir().unwrap();
     let storage =
         Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("relay")).unwrap());
@@ -271,4 +279,137 @@ async fn relay_authenticated_rejection_allows_funded_fresh_source_retry() {
 #[tokio::test]
 async fn relay_replacement_bound_exhaustion_never_claims_delivery() {
     replacement_case(&[true, true, true]).await;
+}
+
+// Stop the real workflow immediately before or after a named file publication.
+// A reopened engine sees only the last durable file and native pending custody.
+struct InterruptedStore {
+    files: FileWorkflowStorage,
+    cut: TransactionStateV1,
+    after: bool,
+}
+
+impl WorkflowStorage for InterruptedStore {
+    fn durability(&self) -> WorkflowStorageDurability {
+        self.files.durability()
+    }
+
+    fn load(&self, id: &WorkflowId) -> Result<Option<Vec<u8>>, WorkflowStorageError> {
+        self.files.load(id)
+    }
+
+    fn acquire_runner(
+        &self,
+        id: &WorkflowId,
+    ) -> Result<Box<dyn WorkflowRunnerLease>, WorkflowStorageError> {
+        self.files.acquire_runner(id)
+    }
+
+    fn compare_and_store(
+        &self,
+        id: &WorkflowId,
+        expected: Option<&Digest32>,
+        record: &[u8],
+    ) -> Result<(), WorkflowStorageError> {
+        let journal = WorkflowJournalV1::decode_record(record).unwrap();
+        let stop = journal.steps[0].transaction.as_ref().unwrap().state == self.cut;
+        if !stop || self.after {
+            self.files.compare_and_store(id, expected, record)?;
+        }
+        if stop {
+            return Err(WorkflowStorageError::new(
+                WorkflowStorageErrorKind::WriteUncertain,
+                "interrupted relay publication",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn relay_reopens_each_durable_workflow_boundary_with_one_exact_effect() {
+    use TransactionStateV1 as S;
+    for (cut, after) in [
+        (S::Planned, true),
+        (S::Prepared, true),
+        (S::Proving, true),
+        (S::ReadyToSign, true),
+        (S::Signed, true),
+        (S::Submitting, true), // intent durable, no transport yet
+        (S::Pending, false),   // transport succeeded, acknowledgment lost
+        (S::Pending, true),
+        (S::Finalized, false), // native checkpoint durable, journal still pending
+        (S::Finalized, true),
+    ] {
+        let (mut ledger, account, digest) = retry_fixture(&[false]);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("relay");
+        let plan = WorkflowPlanV1 {
+            kind: WorkflowKindV1::AmxRelay,
+            instance: "interrupted_source".into(),
+            driver: super::super::driver_identity(),
+            request_context_digest: *digest.as_ref(),
+            steps: vec![StepDescriptorV1::transaction("relay", *digest.as_ref())],
+        };
+        let options = WorkflowRunOptions {
+            observation_timeout: Duration::from_millis(2),
+            poll_interval: Duration::from_millis(1),
+            retransmit_identical_bytes: true,
+            retry_rejected_step: true,
+        };
+        for restart in [false, true] {
+            let files = FileWorkflowStorage::open_or_create(&path).unwrap();
+            let storage: Arc<dyn WorkflowStorage> = if restart {
+                ledger.test_lease.lock().unwrap().take();
+                ledger.custody = ledger.custody.reopen_for_test();
+                Arc::new(files)
+            } else {
+                Arc::new(InterruptedStore { files, cut, after })
+            };
+            assert_eq!(storage.durability(), WorkflowStorageDurability::Durable);
+            ledger.begin_test_observation(digest, None).unwrap();
+            let current = Arc::new(ledger.clone());
+            let engine = WorkflowEngine::new(
+                storage,
+                Arc::new(RelayAccount {
+                    account: account.clone(),
+                    ledger: current.clone(),
+                }),
+                current,
+                Arc::new(Clock::default()),
+            );
+            let driver = ReauthenticatedDriver {
+                payload: Mutex::new(Some(
+                    norito::encode_canonical(account.transactions[0].payload()).unwrap(),
+                )),
+                ordinal: 1,
+            };
+            let result = engine
+                .workflow(plan.clone())
+                .unwrap()
+                .run(&driver, &options)
+                .await;
+            if !restart {
+                assert_eq!(
+                    result.unwrap_err().detail,
+                    "interrupted relay publication",
+                    "{cut:?} {after}"
+                );
+                continue;
+            }
+            let progress = result.unwrap();
+            assert_eq!(progress.partial_completion.confirmed_steps, [0]);
+            let attempts = &progress.steps[0].identities;
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].identity, Some(account.identities[0]));
+            assert_eq!(
+                ledger.committed_outcome(&account.identities[0]).await,
+                CommittedOutcome::Applied {
+                    block_height: Some(2)
+                },
+            );
+            assert_eq!(account.signs.load(Ordering::Relaxed), 1, "{cut:?} {after}");
+            assert_eq!(account.sent.load(Ordering::Relaxed), 1, "{cut:?} {after}");
+        }
+    }
 }

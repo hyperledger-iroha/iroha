@@ -274,6 +274,10 @@ impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509CrlV1);
 impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyProofV1);
 impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyZkX509CertificateV1);
 impl_direct_instruction_box!(crate::isi::private_settlement::ActivatePrivateSettlementPoolV1);
+impl_direct_instruction_box!(
+    crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1,
+    crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1,
+);
 impl_direct_instruction_box!(crate::isi::private_settlement::RotatePrivateSettlementPoolPolicyV1);
 impl_direct_instruction_box!(
     crate::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1

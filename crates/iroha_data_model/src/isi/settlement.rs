@@ -3,9 +3,11 @@ pub use self::model::SettlementId;
 mod atomic;
 mod id;
 mod payment_projection;
+mod payment_return;
 pub use payment_projection::{
     AtomicPaymentProjectionError, project_atomic_payment_receipt_unverified,
 };
+pub use payment_return::{NativePaymentPartialReturnLink, NativePaymentReturnLink};
 #[cfg(test)]
 mod id_tests;
 use super::*;

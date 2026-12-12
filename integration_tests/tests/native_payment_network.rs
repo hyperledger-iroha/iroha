@@ -38,6 +38,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::status_poll;
 
+#[path = "native_payment_network/allowance.rs"]
+mod allowance;
 #[path = "native_payment_network/concurrent_gateways.rs"]
 mod concurrent_gateways;
 #[path = "native_payment_network/full_return.rs"]
@@ -331,6 +333,14 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         ensure!(fee.fee_asset_id == fee_asset());
         rt.block_on(network.ensure_blocks(final_height))?;
         rt.block_on(wait_for_applied_height(&network, final_height))?;
+        let live_context = rt.block_on(allowance::audit(
+            &network,
+            &settled.receipt,
+            2,
+            250_000,
+            false,
+        ))?;
+        ensure!(live_context == settled.receipt.context_id());
         let original_hash = settled.receipt.transaction_hash();
         let original_settlement = settled.receipt.settlement().clone();
         let destination = AssetId::of(principal(), recipient.clone());
@@ -383,6 +393,11 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         ensure!(
             recovered.transaction_hash() == original_hash
                 && recovered.settlement() == &original_settlement
+                && recovered.context_id() == live_context
+        );
+        ensure!(
+            live_context
+                == rt.block_on(allowance::audit(&network, &recovered, 2, 250_000, false))?
         );
         let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
             root.join("bank"),

@@ -9,15 +9,18 @@
 //! this release offers on an `NPoS` network and checks that nothing schedules without Parliament:
 //! each node refuses to attest and the selection never moves. The complete path,
 //! `four_validators_activate_the_anonymous_ballot_family_through_parliament`, stays ignored
-//! because Parliament cannot enact a runtime change set on this release (the harness's
-//! `ParliamentApprovalUnavailable`).
+//! because this baseline has no binding ballot that can approve its own replacement.
+//! A deployment with an activated, authenticated Parliament bootstrap has separate authority.
 
 use std::{collections::BTreeMap, time::Duration};
 
 use eyre::{Result, ensure, eyre};
 use integration_tests::sandbox;
-use iroha_data_model::governance::types::{
-    GovernanceAttemptStatusV1, GovernanceStageV1, ParliamentBody,
+use iroha_data_model::governance::{
+    anonymous_ballot::{
+        RUNTIME_ENACTMENT_RESULT_SERVICE_CLOSURE_V1, RUNTIME_ENACTMENT_RESULT_SERVICE_V1,
+    },
+    types::{GovernanceAttemptStatusV1, GovernanceStageV1, ParliamentBody},
 };
 use iroha_data_model::ivm_c10::{RegisterSmartContractCodeC10V1, RegisterTriggerC10V1};
 use iroha_test_network::NetworkBuilder;
@@ -174,6 +177,41 @@ fn governed_activation_reaches_parliament_and_schedules_nothing_without_it() -> 
         effective_height,
         [0x52; 32],
     )?;
+    // The agreed draft must provide the G3 service and all of its World tables. Neither
+    // the proposal nor opening its baseline attempt gives the nodes this successor.
+    let parliament = drafted
+        .change_set
+        .apply(&catalog.baseline, &published)?
+        .selection;
+    let closure = iroha_crypto::Hash::new(RUNTIME_ENACTMENT_RESULT_SERVICE_CLOSURE_V1).into();
+    ensure!(
+        founded.selection_id_hex == catalog.baseline_id.to_string()
+            && !catalog.service_enabled(
+                catalog.baseline.services_profile,
+                RUNTIME_ENACTMENT_RESULT_SERVICE_V1,
+                closure,
+            )?
+            && catalog.service_enabled(
+                parliament.services_profile,
+                RUNTIME_ENACTMENT_RESULT_SERVICE_V1,
+                closure,
+            )?,
+        "only the drafted Parliament successor should select the G3 result service"
+    );
+    for member in [
+        "world.parliament_anonymous_attempts",
+        "world.parliament_anonymous_registrations",
+        "world.parliament_anonymous_boards",
+        "world.parliament_anonymous_due",
+        "world.parliament_anonymous_runtime_enactments",
+    ] {
+        let table = catalog.world_storage[member];
+        ensure!(
+            !catalog.baseline.installed_storage.contains(&table)
+                && parliament.installed_storage.contains(&table),
+            "the Parliament draft must install {member} from the dormant baseline"
+        );
+    }
     let proposed = harness::propose(&network, &client, drafted)?;
     let attempt = harness::open_parliament_attempt(&network, &client, proposed)?;
     let read = client.client().get_parliament_attempt(attempt.attempt_id)?;
@@ -194,7 +232,7 @@ fn governed_activation_reaches_parliament_and_schedules_nothing_without_it() -> 
     );
     let blocked = harness::await_parliament_schedule(&network, &attempt)
         .err()
-        .ok_or_else(|| eyre!("this release cannot schedule a change set"))?;
+        .ok_or_else(|| eyre!("baseline attempt scheduled a change set without approval"))?;
     ensure!(
         blocked
             .downcast_ref::<harness::ParliamentApprovalUnavailable>()
@@ -243,7 +281,7 @@ fn governed_activation_reaches_parliament_and_schedules_nothing_without_it() -> 
 }
 
 #[test]
-#[ignore = "Parliament cannot enact a runtime change set on this release: the baseline Policy Jury ballot is the retired timed-OVN ballot and the anonymous ballot family enacts nothing (support/governed_activation.rs, ParliamentApprovalUnavailable)"]
+#[ignore = "the baseline Policy Jury ballot is retired and this fixture lacks authority to bootstrap the anonymous ballot family"]
 fn four_validators_activate_the_anonymous_ballot_family_through_parliament() -> Result<()> {
     let context = "governed_activation_anonymous_family";
     let (network, runtime) = sandbox::start_network_blocking_or_skip(

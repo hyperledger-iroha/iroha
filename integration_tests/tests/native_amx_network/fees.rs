@@ -6,8 +6,9 @@ use iroha::client::{
     canonical_request_signature_header_value,
 };
 use iroha_data_model::{
-    asset::AssetValue, block::consensus::NexusFeeSettlementV1, nexus::FeeDebitSource,
-    query::asset::FindAssetDefinitionById,
+    asset::AssetValue, block::consensus::NexusFeeSettlementV1, isi::sumeragi_amx::PrepareAmxV1,
+    nexus::FeeDebitSource, query::asset::FindAssetDefinitionById, sumeragi_amx::AmxRecordV1,
+    transaction::Executable,
 };
 use iroha_torii_shared::resource_names_state::{
     NATIVE_RESOURCE_NAMES_STATE_MAX_BYTES_V1, NATIVE_RESOURCE_NAMES_STATE_ROUTE_PREFIX_V1,
@@ -68,6 +69,8 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
         };
         let mut burned = Quantity::zero();
         let mut tip = None;
+        let mut prepared = None;
+        let mut settled = None;
         for next in verifier.authenticated_height().unwrap_or(0) + 1..=observed {
             let proof = if next == observed {
                 cut.attestation.body.finality_proof.clone()
@@ -77,6 +80,8 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
             };
             let block = verifier.verify(&proof)?;
             if next > 1 {
+                ensure!(block.block().network_entrypoints().next().is_some(),
+                    "unexpected empty block in the paid exchange");
                 for (index, input) in block.block().network_entrypoints().enumerate() {
                     let TransactionEntrypoint::External(signed) = input else {
                         return Err(eyre!(
@@ -89,6 +94,25 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
                     );
                     let original = proofs::evidence(block.block(), index.try_into()?)?;
                     block.verify_transaction_execution(&root.network.network_id(), &original)?;
+                    // A late carrier may arrive between the first observed settlement
+                    // and this final cut. Count only executed phases, but charge every
+                    // carrier's fee below, including any rejected retry.
+                    if root.index != 0 && original.output.result().is_ok()
+                        && let Executable::Instructions(instructions) = signed.instructions()
+                    {
+                        for instruction in instructions {
+                            if let Some(prepare) = instruction.as_any().downcast_ref::<PrepareAmxV1>() {
+                                ensure!(prepared.is_none(), "duplicate successful bank Prepare");
+                                prepared = Some(prepare.transaction.id()?);
+                            } else if let Some(settle) = instruction.as_any().downcast_ref::<SettleAmxV1>() {
+                                ensure!(settled.is_none(), "duplicate successful bank Settle");
+                                let AmxRecordV1::Decision(decision) = &settle.decision.record else {
+                                    return Err(eyre!("bank settlement has no Decision"));
+                                };
+                                settled = Some((decision.tx, decision.outcome));
+                            }
+                        }
+                    }
                     let fee = original
                         .output
                         .result()
@@ -102,6 +126,8 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
                         fee.fee_asset_id == fee_asset()
                             && fee.dataspace_id == root.scope.dataspace_id()
                             && fee.settlement == NexusFeeSettlementV1::Burn
+                            && !fee.fee_amount.is_zero()
+                            && fee.debit_source == FeeDebitSource::Account(signed.authority().clone())
                     );
                     let FeeDebitSource::Account(owner) = &fee.debit_source else {
                         return Err(eyre!("fixture unexpectedly charged a sponsor vault"));
@@ -142,6 +168,7 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
         } else {
             AssetBalanceScope::Dataspace(DATASPACES[root.index - 1])
         };
+        let mut accounts = Vec::new();
         for (owner, amount) in balances {
             let asset = AssetId::with_scope(fee_asset(), owner, scope);
             if amount.is_zero() {
@@ -149,7 +176,34 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
             } else {
                 world.verify_table_value("world.assets", &asset, &AssetValue::new(amount))?;
             }
+            accounts.push(asset);
         }
+        if let Some(bank) = root.index.checked_sub(1) {
+            let principal = root.client(&genesis_key(root.index)).account_client()
+                .query_single(FindAssetDefinitionById::new(currency(bank))).await?;
+            world.verify_table_value("world.asset_definitions", &currency(bank), &principal)?;
+            ensure!(principal.total_quantity() == &Quantity::from(PRINCIPAL),
+                "bank principal supply changed during settlement");
+            // A silent participant can hold Abort before Prepare. The read-role
+            // fixture has neither phase. Commit always needs its exact Prepare.
+            let moved = match (prepared, settled) {
+                (None, None) => 0,
+                (p, Some((tx, AmxOutcomeV1::Abort))) if p.is_none_or(|id| id == tx) => 0,
+                (Some(id), Some((tx, AmxOutcomeV1::Commit))) if id == tx => LEG_AMOUNTS[bank],
+                _ => return Err(eyre!("bank phases do not close the same obligation")),
+            };
+            for (owner, units) in [(payer(bank), PRINCIPAL - moved), (payer(1 - bank), moved)] {
+                let asset = AssetId::with_scope(currency(bank), account(&owner), scope);
+                if units == 0 {
+                    world.verify_asset_absent(&asset)?;
+                } else {
+                    world.verify_table_value("world.assets", &asset, &AssetValue::new(Quantity::from(units)))?;
+                }
+                accounts.push(asset);
+            }
+        }
+        // No residual custody or extra holder may accompany the authenticated balances.
+        world.verify_table_keys_within("world.assets", &accounts)?;
         Ok(FeeCut::Exact)
     }))
     .await

@@ -4,9 +4,9 @@ use crate::private_settlement::global_state::PrivateSettlementPoolKeyExtV1 as _;
 /// Original finite allocation pool passed from startup into State and restore.
 pub use iroha_allocation::AllocationBudget;
 use iroha_data_model::nexus::{
-    PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1,
-    PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolKeyV1,
-    PrivateSettlementPoolStateV1,
+    PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1, PrivateSettlementPaddingKeyV1,
+    PrivateSettlementPaddingRevisionV1, PrivateSettlementPoolGovernanceProjectionV1,
+    PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1,
 };
 /// Read-only access to the original storage views exposed by [`WorldReadOnly`].
 pub use mv::storage::StorageReadOnly;
@@ -376,6 +376,7 @@ pub(crate) mod parliament_registration;
 mod parliament_runtime;
 pub use parliament_registration::{CredentialHistoryErrorV1, resolve_credential_registration_v1};
 mod privacy_transaction_intent;
+mod private_settlement_padding;
 pub(crate) mod private_swap_execution;
 mod sccp_forgery_entrypoint;
 pub(crate) mod sccp_pause_entrypoint;
@@ -1294,6 +1295,7 @@ macro_rules! with_world_overlay_fields {
             sccp_release_at,
             priced_settlement_bundles,
             private_swap_head_locks,
+            private_settlement_padding,
             private_swap_transitions,
             runtime_obligations,
             runtime_deferred_consents,
@@ -4412,6 +4414,9 @@ pub struct WorldData {
     /// The live priced registration that holds each swap pool; the exclusion key an LP update
     /// and a registration compare against.
     pub(crate) private_swap_head_locks: Storage<SwapPoolIdV1, SwapHeadLockV1>,
+    /// Class-bound pool revisions installed by the governed padding addition.
+    pub(crate) private_settlement_padding:
+        Storage<PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1>,
     /// Every swap-pool transition, keyed by the pool and the epoch it left.
     pub(crate) private_swap_transitions: Storage<SwapTransitionKeyV1, SwapTransitionRecordV1>,
     /// Obligations registered through the kernel, each with its captured completion closure
@@ -5550,6 +5555,9 @@ pub struct WorldBlockFields<'world> {
         StorageField<'world, PricedBundleIdV1, PricedBundleStateV1>,
     /// The live priced registration that holds each swap pool.
     pub(crate) private_swap_head_locks: StorageField<'world, SwapPoolIdV1, SwapHeadLockV1>,
+    /// Class-bound pool revisions installed by the governed padding addition.
+    pub(crate) private_settlement_padding:
+        StorageField<'world, PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1>,
     /// Every swap-pool transition.
     pub(crate) private_swap_transitions:
         StorageField<'world, SwapTransitionKeyV1, SwapTransitionRecordV1>,
@@ -6911,6 +6919,7 @@ impl WorldBlock<'_> {
             sccp_release_at,
             priced_settlement_bundles,
             private_swap_head_locks,
+            private_settlement_padding,
             private_swap_transitions,
             runtime_obligations,
             runtime_deferred_consents,
@@ -7505,6 +7514,12 @@ pub struct WorldTransaction<'block, 'world> {
         StorageTransaction<'block, PricedBundleIdV1, PricedBundleStateV1>,
     /// The live priced registration that holds each swap pool.
     pub(crate) private_swap_head_locks: StorageTransaction<'block, SwapPoolIdV1, SwapHeadLockV1>,
+    /// Class-bound pool revisions installed by the governed padding addition.
+    pub(crate) private_settlement_padding: StorageTransaction<
+        'block,
+        PrivateSettlementPaddingKeyV1,
+        PrivateSettlementPaddingRevisionV1,
+    >,
     /// Every swap-pool transition.
     pub(crate) private_swap_transitions:
         StorageTransaction<'block, SwapTransitionKeyV1, SwapTransitionRecordV1>,
@@ -9920,6 +9935,9 @@ pub struct WorldView<'world> {
         StorageView<'world, PricedBundleIdV1, PricedBundleStateV1>,
     /// The live priced registration that holds each swap pool.
     pub(crate) private_swap_head_locks: StorageView<'world, SwapPoolIdV1, SwapHeadLockV1>,
+    /// Class-bound pool revisions installed by the governed padding addition.
+    pub(crate) private_settlement_padding:
+        StorageView<'world, PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1>,
     /// Every swap-pool transition.
     pub(crate) private_swap_transitions:
         StorageView<'world, SwapTransitionKeyV1, SwapTransitionRecordV1>,
@@ -15500,6 +15518,8 @@ pub struct StateTransaction<'block, 'state> {
     direct_parliament_runtime: Option<parliament_runtime::DirectRuntimeCapture>,
     /// Canonical hash of the current signed transaction, when executing a transaction.
     pub current_tx_hash: Option<HashOf<SignedTransaction>>,
+    /// Sole payer-signed native payment in the original external carrier, never a callback.
+    pub(crate) direct_payment_id: Option<SettlementId>,
     /// One-shot binding to the exact standalone ballot in the signed payload.
     governance_ballot_entrypoint_binding: Option<GovernanceBallotEntrypointBindingV1>,
     /// Immutable Load instructions from the exact external signed transaction.
@@ -20192,53 +20212,8 @@ impl World {
                     validator.stake_account
                 )).into());
             }
-            if validator.activation_height == 0 {
-                return Err((format!(
-                    "lane {lane_id} validator {validator_id} activation height must be positive"
-                ))
-                .into());
-            }
-            if validator
-                .deactivation_height
-                .is_some_and(|height| height < validator.activation_height)
-            {
-                return Err((format!(
-                    "lane {lane_id} validator {validator_id} deactivation height precedes activation height {}",
-                    validator.activation_height
-                )).into());
-            }
-            match validator.status {
-                PublicLaneValidatorStatus::PendingActivation(height) => {
-                    if height != validator.activation_height {
-                        return Err((format!(
-                            "lane {lane_id} validator {validator_id} pending height {height} does not match activation height {}",
-                            validator.activation_height
-                        )).into());
-                    }
-                    if validator.deactivation_height.is_some() {
-                        return Err((format!(
-                            "lane {lane_id} validator {validator_id} pending tenure already has a deactivation height"
-                        )).into());
-                    }
-                }
-                PublicLaneValidatorStatus::Active
-                | PublicLaneValidatorStatus::AwaitingReadiness(_) => {
-                    if validator.deactivation_height.is_some() {
-                        return Err((format!(
-                            "lane {lane_id} validator {validator_id} active tenure already has a deactivation height"
-                        )).into());
-                    }
-                }
-                PublicLaneValidatorStatus::Exiting(_)
-                | PublicLaneValidatorStatus::Exited
-                | PublicLaneValidatorStatus::Slashed(_) => {
-                    if validator.deactivation_height.is_none() {
-                        return Err((format!(
-                            "lane {lane_id} validator {validator_id} terminal tenure has no deactivation height"
-                        )).into());
-                    }
-                }
-            }
+            stake_reserves::validate_validator_tenure(validator)
+                .map_err(|message| format!("lane {lane_id} validator {validator_id} {message}"))?;
             bonded_totals.insert(
                 (*lane_id, validator_id.clone()),
                 (Quantity::zero(), Quantity::zero()),
@@ -22938,6 +22913,10 @@ macro_rules! world_ro_accessors {
             cell_ref soradns_history_len: u64;
             /// Authoritative singleton privacy policy (read-only).
             cell_ref privacy_consensus_policy: iroha_data_model::privacy::PrivacyConsensusPolicyV1;
+            /// Public governance projections, including all predecessor revisions.
+            storage private_settlement_governance: PrivateSettlementPoolKeyV1 => PrivateSettlementPoolGovernanceProjectionV1;
+            /// Public class and governance commitments of each padded revision.
+            storage private_settlement_padding: PrivateSettlementPaddingKeyV1 => PrivateSettlementPaddingRevisionV1;
             /// Outstanding original native private-settlement custody in this exact World cut.
             storage private_settlement_staged_locks:
                 crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1 =>
@@ -26513,6 +26492,7 @@ impl WorldTransaction<'_, '_> {
             sccp_release_at: _,
             priced_settlement_bundles: _,
             private_swap_head_locks: _,
+            private_settlement_padding: _,
             private_swap_transitions: _,
             runtime_obligations: _,
             runtime_deferred_consents: _,
@@ -27004,6 +26984,7 @@ impl WorldTransaction<'_, '_> {
         self.sccp_release_at.apply();
         self.priced_settlement_bundles.apply();
         self.private_swap_head_locks.apply();
+        self.private_settlement_padding.apply();
         self.private_swap_transitions.apply();
         self.runtime_obligations.apply();
         self.runtime_deferred_consents.apply();
@@ -41293,6 +41274,7 @@ impl<'state> StateBlock<'state> {
             direct_parliament_registration: None,
             direct_parliament_runtime: None,
             current_tx_hash: None,
+            direct_payment_id: None,
             governance_ballot_entrypoint_binding: None,
             kagemusha_load_entrypoint_binding: None,
             sccp_forgery_entrypoint_binding: None,
@@ -43994,9 +43976,33 @@ impl StateTransaction<'_, '_> {
         PrivateSettlementGlobalStateOutcomeV1,
         PrivateSettlementGlobalStateErrorV1,
     > {
+        self.bootstrap_padded_private_settlement_pool_v1(governance, initial_commitments, None)
+    }
+
+    /// Shared planner for the original binding and the class-bound governance addition.
+    pub(crate) fn bootstrap_padded_private_settlement_pool_v1(
+        &mut self,
+        governance: PrivateSettlementPoolGovernanceProjectionV1,
+        initial_commitments: &[iroha_data_model::privacy::PrivacyCommitmentV1],
+        padding: Option<iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1>,
+    ) -> core::result::Result<
+        PrivateSettlementGlobalStateOutcomeV1,
+        PrivateSettlementGlobalStateErrorV1,
+    > {
         let current_height = self.block_height();
         self.ensure_private_settlement_admitted_v1()?;
         self.ensure_private_settlement_route_active_v1(governance.route)?;
+        if crate::runtime::private_settlement_padding_enabled(self.world.runtime_selection.get())
+            .map_err(|_| PrivateSettlementGlobalStateErrorV1::Capability)?
+            != padding.is_some()
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Capability);
+        }
+        let incoming = governance.current_public_revision();
+        let pool_key = PrivateSettlementPoolKeyV1 {
+            route: governance.route,
+            pool_id: governance.pool_id,
+        };
         let plan = plan_private_settlement_pool_bootstrap_v1(
             &self.world.private_settlement_governance,
             &self.world.private_settlement_pools,
@@ -44006,8 +44012,19 @@ impl StateTransaction<'_, '_> {
             current_height,
         )?;
         let Some(plan) = plan else {
+            if let Some(class) = padding {
+                self.check_private_settlement_padding_retry_v1(pool_key, incoming, class)?;
+            }
             return Ok(PrivateSettlementGlobalStateOutcomeV1::Idempotent);
         };
+        if let Some(class) = padding {
+            let (key, row) = self.ensure_private_settlement_padding_allowed_v1(
+                plan.key,
+                &plan.governance,
+                class,
+            )?;
+            self.world.private_settlement_padding.insert(key, row);
+        }
         self.world
             .private_settlement_governance
             .insert(plan.key, plan.governance);
@@ -44028,6 +44045,23 @@ impl StateTransaction<'_, '_> {
         PrivateSettlementGlobalStateOutcomeV1,
         PrivateSettlementGlobalStateErrorV1,
     > {
+        self.rotate_padded_private_settlement_pool_policy_v1(
+            expected_governance_digest,
+            replacement,
+            None,
+        )
+    }
+
+    /// Shared planner for the original binding and the class-bound governance addition.
+    pub(crate) fn rotate_padded_private_settlement_pool_policy_v1(
+        &mut self,
+        expected_governance_digest: Hash,
+        replacement: PrivateSettlementPoolGovernanceProjectionV1,
+        padding: Option<iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1>,
+    ) -> core::result::Result<
+        PrivateSettlementGlobalStateOutcomeV1,
+        PrivateSettlementGlobalStateErrorV1,
+    > {
         let current_height = self.block_height();
         self.ensure_private_settlement_admitted_v1()?;
         self.ensure_private_settlement_route_active_v1(replacement.route)?;
@@ -44044,6 +44078,17 @@ impl StateTransaction<'_, '_> {
         {
             return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
         }
+        if crate::runtime::private_settlement_padding_enabled(self.world.runtime_selection.get())
+            .map_err(|_| PrivateSettlementGlobalStateErrorV1::Capability)?
+            != padding.is_some()
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Capability);
+        }
+        let incoming = replacement.current_public_revision();
+        let pool_key = PrivateSettlementPoolKeyV1 {
+            route: replacement.route,
+            pool_id: replacement.pool_id,
+        };
         let plan = plan_private_settlement_pool_rotation_v1(
             &self.world.private_settlement_governance,
             &self.world.private_settlement_pools,
@@ -44053,6 +44098,9 @@ impl StateTransaction<'_, '_> {
             current_height,
         )?;
         let Some(plan) = plan else {
+            if let Some(class) = padding {
+                self.check_private_settlement_padding_retry_v1(pool_key, incoming, class)?;
+            }
             return Ok(PrivateSettlementGlobalStateOutcomeV1::Idempotent);
         };
         // A priced completion at this height releases its note-pool head lock; as after an
@@ -44066,6 +44114,14 @@ impl StateTransaction<'_, '_> {
             current_height,
         ) {
             return Err(PrivateSettlementGlobalStateErrorV1::Governance);
+        }
+        if let Some(class) = padding {
+            let (key, row) = self.ensure_private_settlement_padding_allowed_v1(
+                plan.key,
+                &plan.governance,
+                class,
+            )?;
+            self.world.private_settlement_padding.insert(key, row);
         }
         self.world
             .private_settlement_governance

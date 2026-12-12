@@ -3541,22 +3541,37 @@ fn initial_executor_committee_publication_preserves_owner_proofs_and_parameter_a
         let mut foreign_context = context;
         foreign_context.authority_generation = number;
         foreign_context.authority_id = foreign_generation.generation_id().unwrap();
-        // This is a genuine adaptive share proof for a different complete challenge.
-        // It is not authority for the immutable generation selected on this chain.
-        let foreign_proof = prove_global_threshold_beacon_seat_readiness_v1(
-            &target.signers[0],
-            &target.session,
-            &foreign_generation,
-            &foreign_context,
-        )
-        .unwrap();
-        verify_global_threshold_beacon_seat_readiness_v1(
-            &target.session,
-            &foreign_generation,
-            &foreign_context,
-            &foreign_proof,
-        )
-        .unwrap();
+        assert!(
+            prove_global_threshold_beacon_seat_readiness_v1(
+                &target.signers[0],
+                &target.session,
+                &foreign_generation,
+                &foreign_context,
+            )
+            .is_err()
+        );
+        // The fixture operator still holds the raw share. Produce a genuine proof
+        // for the foreign generation independently of the refusing typed provider.
+        use crate::beacon::GlobalThresholdBeaconPartialSignerV1 as _;
+        let digest = foreign_context
+            .signing_digest(&foreign_generation.validators[0])
+            .unwrap();
+        let challenge = Hash::new_from_chunks(&[
+            b"iroha.global-threshold-beacon.prepared-seat-readiness.v1\0",
+            &digest,
+        ]);
+        let foreign_proof = target.signers[0]
+            .sign_partial(&target.session, challenge.as_ref())
+            .unwrap();
+        assert!(
+            verify_global_threshold_beacon_seat_readiness_v1(
+                &target.session,
+                &foreign_generation,
+                &foreign_context,
+                &foreign_proof,
+            )
+            .is_err()
+        );
         assert!(
             verify_global_threshold_beacon_seat_readiness_v1(
                 &target.session,

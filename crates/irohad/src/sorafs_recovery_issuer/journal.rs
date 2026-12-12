@@ -16,7 +16,7 @@ use iroha_version::codec::DecodeVersioned as _;
 use norito::json::{JsonDeserialize, JsonSerialize};
 use sorafs_manifest::repair::RepairTicketId;
 
-use super::{Attempt, Scope};
+use super::{Attempt, RepairFinalizedCursorV1, Scope};
 
 // The planner caps the order at 64 KiB. Allow room for its transaction, fee and signature.
 const MAX_WIRE: usize = 128 * 1024;
@@ -288,8 +288,15 @@ impl Slot {
         Ok(first)
     }
 
-    pub(super) fn applied(&self, attempt: &Attempt) -> Result<bool> {
-        Ok(self.exact(attempt)?.progress.applied.is_some())
+    pub(super) fn application(&self, attempt: &Attempt) -> Result<Option<RepairFinalizedCursorV1>> {
+        Ok(self
+            .exact(attempt)?
+            .progress
+            .applied
+            .map(|receipt| RepairFinalizedCursorV1 {
+                height: receipt.height,
+                block_hash: receipt.block_hash,
+            }))
     }
 
     pub(super) fn mark_applied(

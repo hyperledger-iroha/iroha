@@ -66,7 +66,7 @@ async fn gossip_accepts_restricted_route_match() {
     let now = Instant::now();
     let mut gossiper = TransactionGossiper {
         gossip_period: Duration::from_millis(50),
-        gossip_size: NonZeroU32::new(1).expect("nonzero size"),
+        gossip_size: NonZeroU32::new(2).expect("nonzero size"),
         gossip_resend_ticks: defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS,
         gossip_tick: 0,
         gossip_deferred: vec![
@@ -123,6 +123,50 @@ async fn gossip_accepts_restricted_route_match() {
         2,
         "owned and shared native deliveries are admitted"
     );
+    // One valid first transaction would enter Queue under per-entry validation.
+    // Keep it identical across the refusals and the final complete delivery.
+    let sibling = GossipRoute {
+        lane_id: LaneId::new(2),
+        ..route
+    };
+    let foreign = GossipRoute {
+        dataspace_id: DataSpaceId::new(8),
+        ..route
+    };
+    let (first, _) = build_transaction("restricted-batch-first");
+    let (second, _) = build_transaction("restricted-batch-second");
+    let pair = |routes, plans| {
+        Arc::new(decode_gossip_message(&TransactionGossip {
+            txs: vec![first.clone().into(), second.clone().into()],
+            routes,
+            plans,
+            plane: GossipPlane::Restricted,
+        }))
+    };
+    let plan = plan_for_route(route);
+    for (routes, plans) in [
+        (
+            vec![route, sibling],
+            vec![plan.clone(), plan_for_route(sibling)],
+        ),
+        (
+            vec![route, foreign],
+            vec![plan.clone(), plan_for_route(foreign)],
+        ),
+        (
+            vec![route, route],
+            vec![plan.clone(), plan_for_route(sibling)],
+        ),
+        (vec![route], vec![plan.clone(); 2]),
+        (vec![route; 2], vec![plan.clone()]),
+    ] {
+        gossiper.handle_transaction_gossip(pair(routes, plans));
+        assert_eq!(
+            queue.queued_len(),
+            2,
+            "restricted batches must reject a foreign or incomplete route before admitting any prefix"
+        );
+    }
     // A restricted route cannot bypass recipient admission by declaring itself public.
     let (signed, _) = build_transaction("restricted-body-public-plane");
     gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
@@ -154,4 +198,44 @@ async fn gossip_accepts_restricted_route_match() {
         2,
         "unrelated identities cannot ingest restricted gossip"
     );
+    gossiper.self_peer_id = native[0].peer.clone();
+    let original = pair(vec![route; 2], vec![plan; 2]);
+    let successors = super::restricted::tests::install_members(&state.world, 41, true);
+    let mut world = state.world.block();
+    let record = world
+        .sumeragi_lanes
+        .get_mut()
+        .lane_mut(restricted_lane)
+        .unwrap();
+    record.incarnation = [42; 32];
+    record.committee = successors.clone();
+    world.commit();
+    gossiper.handle_transaction_gossip(Arc::clone(&original));
+    assert_eq!(queue.queued_len(), 2, "retired membership grants no access");
+    gossiper.self_peer_id = successors[0].peer.clone();
+    gossiper.handle_transaction_gossip(original);
+    assert_eq!(queue.queued_len(), 4);
+    for tx in [first, second] {
+        assert!(queue.contains_entrypoint_hash(tx.hash_as_entrypoint()));
+    }
+    // Disconnected recipients leave both sampled originals on the retry ring.
+    // No readmission or replacement of the Queue frames is necessary.
+    let queued = queue.gossip_batch_with_state(4, &state);
+    assert_eq!(queued.len(), 4);
+    queue.requeue_gossip_hashes(queued.iter().take(2).map(|entry| entry.hash));
+    gossiper.last_drop_count = u64::MAX; // Ignore process-wide drops from parallel tests.
+    let slot = gossiper.deferred_index();
+    gossiper.gossip_transactions();
+    assert_eq!(gossiper.gossip_deferred[slot].len(), 2);
+    assert!(gossiper.peer_recently_sent.is_empty());
+    gossiper.gossip_tick = u64::from(gossiper.gossip_resend_ticks.get());
+    gossiper.release_deferred_gossip();
+    let retry = queue.gossip_batch_with_state(2, &state);
+    assert_eq!(retry.len(), 2);
+    for entry in retry {
+        assert!(queued[..2].iter().any(|original| {
+            original.hash == entry.hash && Arc::ptr_eq(&original.payload, &entry.payload)
+        }));
+    }
+    assert_eq!(queue.queued_len(), 4);
 }

@@ -2,6 +2,63 @@
 
 use super::*;
 
+impl<T> CanonicalField<'_, BTreeSet<T>>
+where
+    T: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
+{
+    /// Decode a canonical set directly into strictly ordered original-pool storage.
+    ///
+    /// Preserve the owning set's logical tree and span charges, including their order.
+    /// The destination retains each element and its backing together. The enclosing
+    /// record must still authenticate the complete frame by streaming comparison.
+    ///
+    /// # Errors
+    /// Returns malformed framing, duplicate or reordered elements, original element
+    /// errors and original allocation refusals without constructing a temporary tree.
+    pub fn decode_ordered_set<V, E>(
+        self,
+        budget: &iroha_allocation::AllocationBudget,
+        mut decode: impl FnMut(CanonicalField<'_, T>) -> Result<V, DecodeIntoError<E>>,
+    ) -> Result<iroha_allocation::ChargedBuffer<V>, DecodeIntoError<E>>
+    where
+        V: std::borrow::Borrow<T>,
+        E: From<iroha_allocation::ChargedBufferError>,
+    {
+        self.with_payload(|bytes| {
+            let (count, _) = inspect_seq_len_slice(bytes)?;
+            validate_current_sequence_reservation(bytes, count)?;
+            reserve_decode_btree_allocation::<T, ()>(count)?;
+            let spans = ChargedElementSequence::try_from_payload(bytes, budget).map_err(
+                |error| match error {
+                    SequenceAdmissionError::Codec(error) => DecodeIntoError::Codec(error),
+                    SequenceAdmissionError::Allocation(error) => {
+                        DecodeIntoError::Destination(error.into())
+                    }
+                },
+            )?;
+            let mut values = iroha_allocation::ChargedBuffer::<V>::new(count, budget)
+                .map_err(|error| DecodeIntoError::Destination(error.into()))?;
+            for span in spans.spans.as_slice() {
+                let element = span.get(bytes)?;
+                record_slice_access(element, span.len());
+                let value = decode(field_destination::canonical_field_from_slice(element))?;
+                if values
+                    .as_slice()
+                    .last()
+                    .is_some_and(|last| last.borrow() >= value.borrow())
+                {
+                    return Err(Error::LengthMismatch.into());
+                }
+                values.push_reserved(value);
+            }
+            if spans.used != bytes.len() {
+                return Err(Error::LengthMismatch.into());
+            }
+            Ok(values)
+        })
+    }
+}
+
 /// Original byte failure or an unchanged caller-owned scratch planning mismatch.
 #[derive(Debug, thiserror::Error)]
 pub enum SequenceDestinationError {
@@ -431,4 +488,47 @@ pub fn decode_raw_byte_sequence_into(
     reserve_decode_sequence_storage::<u8>(source.len())?;
     destination[..source.len()].copy_from_slice(source);
     Ok((source.len(), used))
+}
+
+#[cfg(test)]
+#[test]
+fn sccp_uid_ordered_set_preserves_tree_work_and_rejects_duplicate_or_reordered_members() {
+    use iroha_allocation::{AllocationBudget, ChargedBufferError};
+    let limits = DecodeLimits::new(1 << 20, 1 << 20, 1 << 20, 1 << 20, 64);
+    let pool = AllocationBudget::new(1 << 20);
+    for flags in [0, header_flags::COMPACT_LEN] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        for items in [[1_u16, 2, 3], [1, 3, 2], [1, 1, 2]] {
+            let mut bytes = Vec::new();
+            write_element_sequence::<u16, _>(&mut Encoder::for_buffer(&mut bytes), items.iter())
+                .unwrap();
+            let field = || field_destination::canonical_field_from_slice::<BTreeSet<u16>>(&bytes);
+            let (value, work) = with_decode_limits_measured(limits, || {
+                field().decode_ordered_set::<u16, ChargedBufferError>(&pool, |item| {
+                    Ok(item.decode_owned()?)
+                })
+            });
+            if items == [1, 2, 3] {
+                let (owned, ordinary) = with_decode_limits_measured(limits, || {
+                    BTreeSet::<u16>::decode_from_slice(&bytes)
+                });
+                assert_eq!(work, ordinary);
+                assert!(
+                    owned
+                        .unwrap()
+                        .0
+                        .iter()
+                        .eq(value.as_ref().unwrap().as_slice().iter())
+                );
+                assert!(value.as_ref().unwrap().belongs_to(&pool));
+            } else {
+                assert!(matches!(
+                    value,
+                    Err(DecodeIntoError::Codec(Error::LengthMismatch))
+                ));
+            }
+            drop(value);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
 }

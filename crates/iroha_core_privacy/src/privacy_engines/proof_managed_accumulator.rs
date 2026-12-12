@@ -200,6 +200,38 @@ pub struct PrivateSettlementFundingPathV1 {
     leaf: NoteTreeNodeV1,
 }
 
+fn path_root(mut node: NoteTreeNodeV1, position: u32, path: &[[u8; 32]]) -> NoteTreeNodeV1 {
+    for (height, sibling) in path.iter().enumerate() {
+        let sibling = NoteTreeNodeV1(*sibling);
+        let level = Level::from(u8::try_from(height).expect("depth-32 level fits u8"));
+        node = if position & (1 << height) == 0 {
+            NoteTreeNodeV1::combine(level, &node, &sibling)
+        } else {
+            NoteTreeNodeV1::combine(level, &sibling, &node)
+        };
+    }
+    node
+}
+
+/// Rehash an owned path before spending or advancing a wallet checkpoint.
+pub(crate) fn verify_proof_managed_path_v1(
+    namespace: PrivacyRuntimeNamespaceV1,
+    commitment: PrivacyCommitmentV1,
+    position: u32,
+    path: &[[u8; 32]; TREE_DEPTH_V1 as usize],
+    tree_size: u64,
+    root: PrivacyRootV1,
+) -> Result<(), ProofManagedAccumulatorErrorV1> {
+    if u64::from(position) >= tree_size || tree_size > (1_u64 << TREE_DEPTH_V1) {
+        return Err(ProofManagedAccumulatorErrorV1::FrontierShape);
+    }
+    let leaf = commitment_leaf_v1(namespace, commitment, position as usize)?;
+    if PrivacyRootV1::new(path_root(leaf, position, path).0) != root {
+        return Err(ProofManagedAccumulatorErrorV1::RootMismatch);
+    }
+    Ok(())
+}
+
 impl PrivateSettlementFundingPathV1 {
     /// Update an existing owner's membership path for this single append.
     /// At the highest bit on which the two positions differ, that earlier
@@ -216,17 +248,7 @@ impl PrivateSettlementFundingPathV1 {
             return Err(ProofManagedAccumulatorErrorV1::FrontierShape);
         }
         let level = (self.position ^ position).ilog2() as usize;
-        let mut node = self.leaf.clone();
-        for (height, sibling) in self.path[..level].iter().enumerate() {
-            let sibling = NoteTreeNodeV1(*sibling);
-            let level = Level::from(height as u8);
-            node = if self.position & (1 << height) == 0 {
-                NoteTreeNodeV1::combine(level, &node, &sibling)
-            } else {
-                NoteTreeNodeV1::combine(level, &sibling, &node)
-            };
-        }
-        path[level] = node.0;
+        path[level] = path_root(self.leaf, self.position, &self.path[..level]).0;
         Ok(())
     }
 }

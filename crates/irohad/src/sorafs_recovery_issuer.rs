@@ -70,12 +70,15 @@ enum Outcome {
     Waiting,
     Submitted,
     Applied,
+    ReplicaCompleted([u8; 32]),
+    ReplicaOverdue([u8; 32]),
 }
 
 struct Worker {
     policy: Policy,
     root: PrivateDirectory,
     cursor: Option<[u8; 32]>,
+    notices: std::collections::BTreeMap<([u8; 32], [u8; 32]), Outcome>,
     state: Arc<State>,
     queue: Arc<Queue>,
     shutdown: ShutdownSignal,
@@ -214,6 +217,7 @@ pub(super) fn start(
         root: PrivateDirectory::open(&policy.journal_dir)?,
         policy,
         cursor: None,
+        notices: Default::default(),
         state,
         queue,
         shutdown: shutdown.clone(),
@@ -245,6 +249,12 @@ pub(super) fn start(
                 }
                 Ok(Outcome::Applied) => {
                     iroha_logger::info!("SoraFS recovery order execution certified")
+                }
+                Ok(Outcome::ReplicaCompleted(id)) => {
+                    iroha_logger::info!(order = %hex::encode(id), "SoraFS replacement provider completion certified")
+                }
+                Ok(Outcome::ReplicaOverdue(id)) => {
+                    iroha_logger::warn!(order = %hex::encode(id), "SoraFS replacement lacks a certified completion past its deadline, inspect the provider and reconcile manually")
                 }
                 Err(_) => iroha_logger::warn!(
                     "SoraFS recovery check failed closed, inspect the issuer journal and certified ledger"
@@ -329,8 +339,16 @@ impl Worker {
         let slot = Slot::open_under(&self.root, &scope)?;
         let attempt = match slot.read()? {
             Some(attempt) => {
-                if attempt.ticket_id != task.ticket_id || slot.applied(&attempt)? {
+                if attempt.ticket_id != task.ticket_id {
                     return Ok(Outcome::Idle);
+                }
+                if let Some(application) = slot.application(&attempt)? {
+                    return self.observe_replacement(
+                        &scope,
+                        &attempt,
+                        application,
+                        wall_ms()? / 1000,
+                    );
                 }
                 if slot.dispatched(&attempt)? {
                     return self.reconcile(&scope, &slot, &attempt);

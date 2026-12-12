@@ -1527,3 +1527,71 @@ def test_capabilities_reject_retired_kagemusha_proposal_kinds(
         ToriiClient(
             "https://node.test", session=session
         ).get_governance_capabilities_v1(canonical_auth=_auth())
+
+
+@pytest.fixture(params=["attempts", "transitions", "credentials"])
+def public_anonymous_draft(request):
+    import base64
+
+    path = Path(__file__).resolve().parents[3] / "fixtures/governance/anonymous_ballot_http_v1/drafts.json"
+    kind = request.param
+    fixture = json.loads(path.read_text())[kind]
+    instruction = fixture["request"]
+    if kind == "credentials":
+        proof = bytes([fixture["proof_byte"]]) * fixture["proof_bytes"]
+        instruction["registration"]["proof"] = base64.b64encode(proof).decode("ascii")
+        frame = bytes.fromhex(fixture["payload_prefix_hex"]) + proof
+    else:
+        frame = bytes.fromhex(fixture["payload_hex"])
+    response = {"wire_id": fixture["wire_id"], "payload_hex": frame.hex()}
+    return kind, fixture["path"], instruction, frame, response, fixture["refused_fields"]
+
+
+def test_anonymous_draft_checks_every_local_frame_and_exact_response(public_anonymous_draft) -> None:
+    from unittest.mock import patch
+
+    kind, path, instruction, frame, response, refused = public_anonymous_draft
+    client = ToriiClient("https://node.test", session=RecordingSession())
+    auth = _auth()
+    with patch.object(client, "_parliament_json", return_value=response) as post:
+        result = client.draft_anonymous_parliament_instruction_v1(
+            kind, instruction, expected_frame=frame, canonical_auth=auth
+        )
+        assert result.wire_id == response["wire_id"]
+        assert result.payload_hex == response["payload_hex"]
+        post.assert_called_once_with(
+            "POST", path, context="anonymous Parliament draft", canonical_auth=auth,
+            maximum_response_bytes=2 * len(frame) + 4096, body_payload=instruction,
+        )
+        for bad in ({"wire_id": "wrong"}, {"payload_hex": frame[:-1].hex()}, {"extra": 1}):
+            post.return_value = {**response, **bad}
+            with pytest.raises((ValueError, TypeError)):
+                client.draft_anonymous_parliament_instruction_v1(
+                    kind, instruction, expected_frame=frame, canonical_auth=auth
+                )
+        post.reset_mock()
+        for fields in [*refused, {"private_key": "forbidden"}, {"ballot": {}}]:
+            with pytest.raises((ValueError, TypeError)):
+                client.draft_anonymous_parliament_instruction_v1(
+                    kind, {**instruction, **fields}, expected_frame=frame, canonical_auth=auth
+                )
+        with pytest.raises(ValueError):
+            client.draft_anonymous_parliament_instruction_v1(
+                kind, instruction, expected_frame=frame[:-1], canonical_auth=auth
+            )
+        post.assert_not_called()
+
+
+def test_anonymous_draft_has_normal_account_authentication(public_anonymous_draft) -> None:
+    kind, path, instruction, frame, response, _ = public_anonymous_draft
+    session = RecordingSession()
+    session.queue(_json_response(response))
+    result = ToriiClient("https://node.test", session=session).draft_anonymous_parliament_instruction_v1(
+        kind, instruction, expected_frame=frame, canonical_auth=_auth()
+    )
+    assert result.payload_hex == response["payload_hex"]
+    call, = session.calls
+    assert call["url"] == "https://node.test" + path
+    assert call["method"] == "POST" and not call["allow_redirects"]
+    assert json.loads(call["data"]) == instruction
+    assert call["headers"]["X-Iroha-Signature"]

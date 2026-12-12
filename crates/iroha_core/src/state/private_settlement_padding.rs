@@ -1,0 +1,144 @@
+//! The capsule-padding addition appends a second public projection at each
+//! successful governance write. No mask is applied on replay or historical reads.
+
+use super::{
+    PrivateSettlementGlobalStateErrorV1 as Error, PrivateSettlementPaddingKeyV1 as Key,
+    PrivateSettlementPaddingRevisionV1 as Row, PrivateSettlementPoolGovernanceProjectionV1 as Pool,
+    PrivateSettlementPoolKeyV1 as PoolKey, StateTransaction, StorageReadOnly, WorldReadOnly,
+    WorldView,
+};
+use iroha_data_model::{
+    nexus::{
+        PrivateSettlementCapsulePaddingV1 as Padding,
+        PrivateSettlementPoolGovernanceRevisionV1 as Revision,
+    },
+    runtime::definition::RootSelectionV1,
+};
+
+/// Require one immutable row for every projected revision, with no orphan rows.
+pub(super) fn valid_padding_cut(
+    selection: &RootSelectionV1,
+    governance: &impl StorageReadOnly<PoolKey, Pool>,
+    rows: &impl StorageReadOnly<Key, Row>,
+) -> bool {
+    match crate::runtime::private_settlement_padding_enabled(selection) {
+        Err(_) => return false,
+        Ok(false) => return rows.is_empty(),
+        Ok(true) => {}
+    }
+    let mut remaining = rows.len();
+    for (pool, projection) in governance.iter() {
+        if projection.validate_public_lineage().is_err() {
+            return false;
+        }
+        for revision in projection
+            .prior_revisions
+            .iter()
+            .copied()
+            .chain(std::iter::once(projection.current_public_revision()))
+        {
+            let key = Key {
+                pool: *pool,
+                revision: revision.lifecycle.governance_revision,
+            };
+            if rows.get(&key).map(|row| row.governance) != Some(revision) {
+                return false;
+            }
+            let Some(next) = remaining.checked_sub(1) else {
+                return false;
+            };
+            remaining = next;
+        }
+    }
+    remaining == 0
+}
+
+impl WorldView<'_> {
+    /// Match the authenticated policy's class at its original revision, never the current mask.
+    pub(crate) fn private_settlement_padding_matches(
+        &self,
+        pool: PoolKey,
+        governance: Revision,
+        capsule_padding: Padding,
+    ) -> bool {
+        let key = Key {
+            pool,
+            revision: governance.lifecycle.governance_revision,
+        };
+        let row = self.private_settlement_padding.get(&key);
+        match crate::runtime::private_settlement_padding_enabled(self.runtime_selection()) {
+            Ok(false) => row.is_none(),
+            Ok(true) => {
+                row == Some(&Row {
+                    governance,
+                    capsule_padding,
+                })
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl StateTransaction<'_, '_> {
+    /// The planner found an exact retry. The original class still has to match.
+    pub(super) fn check_private_settlement_padding_retry_v1(
+        &self,
+        pool: PoolKey,
+        governance: Revision,
+        capsule_padding: Padding,
+    ) -> Result<(), Error> {
+        let key = Key {
+            pool,
+            revision: governance.lifecycle.governance_revision,
+        };
+        if self.world.private_settlement_padding.get(&key)
+            != Some(&Row {
+                governance,
+                capsule_padding,
+            })
+        {
+            return Err(Error::Substitution);
+        }
+        Ok(())
+    }
+
+    /// Finish every fallible check before the first mutation, including at a due block start.
+    pub(super) fn ensure_private_settlement_padding_allowed_v1(
+        &self,
+        pool: PoolKey,
+        projection: &Pool,
+        capsule_padding: Padding,
+    ) -> Result<(Key, Row), Error> {
+        let rows = &self.world.private_settlement_padding;
+        for previous in &projection.prior_revisions {
+            let key = Key {
+                pool,
+                revision: previous.lifecycle.governance_revision,
+            };
+            if rows.get(&key).map(|row| &row.governance) != Some(previous) {
+                return Err(Error::Substitution);
+            }
+        }
+        let key = Key {
+            pool,
+            revision: projection.lifecycle.governance_revision,
+        };
+        if rows.get(&key).is_some() {
+            return Err(Error::Substitution);
+        }
+        if !self
+            .private_settlement_policy_v1()?
+            .current_limits
+            .permits_padding(capsule_padding)
+        {
+            return Err(Error::Governance);
+        }
+        Ok((
+            key,
+            Row {
+                governance: projection.current_public_revision(),
+                capsule_padding,
+            },
+        ))
+    }
+}

@@ -10,7 +10,10 @@ mod policy_history_tests;
 mod history_tests;
 
 use super::*;
-use crate::{smartcontracts::Execute as _, sumeragi::test_chain::CertifiedTestChain};
+use crate::{
+    smartcontracts::{Execute as _, isi::staking::tests::delegation_fixture_terms},
+    sumeragi::test_chain::CertifiedTestChain,
+};
 use iroha_data_model::{
     isi::{Mint, staking::ClaimPublicLaneRewards},
     nexus::{
@@ -194,7 +197,7 @@ fn prepare_scheduled_reward_fixture(
                     stake_account: validator.clone(),
                     total_stake: Quantity::from(100_u32),
                     self_stake: stakes[validator].clone(),
-                    metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
+                    metadata: delegation_fixture_terms(),
                     status: PublicLaneValidatorStatus::Active,
                     activation_height: 1,
                     election_exit_height: None,
@@ -211,7 +214,7 @@ fn prepare_scheduled_reward_fixture(
                         lots: [(1, bonded.clone())].into(),
                         bonded: bonded.clone(),
                         pending_unbonds: BTreeMap::new(),
-                        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
+                        metadata: delegation_fixture_terms(),
                     },
                 );
             }
@@ -1128,6 +1131,8 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
             view.world.smart_contract_state.get(&cursor).is_none(),
             "each funded page credits exactly once"
         );
+        crate::state::validate_public_lane_stake_reserves_for_restore(&view.world)
+            .expect("the final hot entitlement still authenticates its compacted funding");
     }
     for &(seed, expected) in &expected_claims {
         let claimant = account(seed);

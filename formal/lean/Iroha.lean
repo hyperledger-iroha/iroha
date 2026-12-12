@@ -521,6 +521,7 @@ import Iroha.Isi.Privacy.SettlementBarrier
 import Iroha.Isi.Privacy.SettlementCarriers
 import Iroha.Isi.Privacy.SettlementFinalize
 import Iroha.Isi.Privacy.SettlementGovernance
+import Iroha.Isi.Privacy.SettlementPadding
 import Iroha.Isi.Privacy.SettlementPrepare
 import Iroha.Isi.Privacy.SettlementReachable
 import Iroha.Isi.Privacy.SettlementRetry
@@ -996,6 +997,7 @@ import Iroha.Isi.Witness.PrivacyPgcPayment
 import Iroha.Isi.Witness.PrivacyPolicy
 import Iroha.Isi.Witness.PrivacySettlement
 import Iroha.Isi.Witness.PrivacySettlementBundle
+import Iroha.Isi.Witness.PrivacySettlementPadding
 import Iroha.Isi.Witness.PrivacySpartan
 import Iroha.Isi.Witness.PrivacySpartanMove
 import Iroha.Isi.Witness.PrivacySubmissionBase

@@ -19,13 +19,28 @@ def exState : State :=
   { network := 0, height := 10, nowMs := 100, panel := some ⟨[1], [2], 1, 1, 1000, 1000000⟩,
     active := [5], bindings := [⟨9, 4, 5⟩], restrictions := fun _ => none,
     definitions := fun d => if d = 5 then some .implementation else none,
-    runningMigration := fun _ => false, installed := true, orderbooks := 0, records := fun _ => none }
+    runningMigration := fun _ => false, installed := true, orderbooks := 0,
+    sccpCompletions := some [], records := fun _ => none }
 
 def world (s : State) : World State :=
   ⟨⟨fun _ => none, fun _ => none, fun _ => 0, fun _ => true⟩, ⟨fun _ => [], fun _ => [], fun _ => none⟩, s⟩
 
 def first : Request := ⟨0, true, 1, [5], .admissionClosed, 150⟩
 def second : Request := ⟨0, true, 2, [5], .completionOnly, 400⟩
+
+/-- With live SCCP work on wire 9, closing its implementation would strand completion. -/
+def exSccp : State := { exState with active := [4, 5], sccpCompletions := some [9] }
+
+example : (contain exCrypto [1, 2] ⟨7⟩ first [⟨1, 1, 100, 0⟩]).run (world exSccp) =
+    .error .policy := by rfl
+
+example :
+    sccpAvailable exSccp (fun _ => some ⟨.deprecated, 1⟩) = true ∧
+    sccpAvailable exSccp (fun d => if d = 4 then some ⟨.disabled, u64Max⟩ else none) = false ∧
+    sccpAvailable exSccp (fun d => if d = 5 then some ⟨.completionOnly, 11⟩ else none) = false ∧
+    sccpAvailable { exSccp with bindings := [] } exSccp.restrictions = false ∧
+    sccpAvailable { exSccp with active := [5] } exSccp.restrictions = false ∧
+    sccpAvailable { exSccp with sccpCompletions := none } exSccp.restrictions = false := by decide
 
 def s1 : State := freshAfter exCrypto first exState
 def s1' : State := { s1 with height := 11, nowMs := 120 }
@@ -101,12 +116,17 @@ isi "iroha.runtime.contain.v1" where
     "crates/iroha_core/src/runtime/containment.rs::pub fn expire_due(",
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_endorsements(",
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn renewal_opens_ms(",
-    "crates/iroha_core/src/runtime/native_escrow_capture.rs::pub(crate) fn orderbook_admission_gap("]
+    "crates/iroha_core/src/runtime/native_escrow_capture.rs::pub(crate) fn orderbook_admission_gap(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(crate) fn preserves_obligations(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn required(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn supports(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn executable(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn preserves("]
   model := contain
   characterization := [contain_ok]
   effects := [contain_within]
   authority := [contain_authority]
-  invariant := [contain_once, contain_sound, contain_strengthens, contain_started]
+  invariant := [contain_once, contain_sound, contain_strengthens, contain_started, contain_sccp]
   property := [contain_targets, contain_overlap_counterexample]
 
 end Iroha.Isi.Runtime.Containment

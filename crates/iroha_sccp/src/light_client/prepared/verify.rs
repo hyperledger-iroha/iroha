@@ -13,7 +13,7 @@ use crate::light_client::{
 };
 use iroha_data_model::bridge::SccpNetworkV1;
 use iroha_data_model::sccp::light_client::{
-    SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcFreezeReasonV1, SccpLcInitExpectationV1,
+    SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcFreezeReasonV1, SccpLcInitExpectationV1, SccpLcPointV1,
     SccpLightClientParamsV1, SccpLightClientV1,
 };
 
@@ -412,9 +412,9 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
 /// Verified fixed event fields and originally admitted proof checkpoints.
 #[derive(Debug)]
 pub struct SccpAdmittedProofV1 {
-    /// Authenticated height comparable with the light-client head. For TON this
-    /// is the registering masterchain block, even for a shard event.
-    pub finality_height: u64,
+    /// Authenticated event block, comparable with the light-client head. For TON
+    /// use the registering masterchain block, never a shard or fresh backlink tip.
+    pub finality: SccpLcPointV1,
     /// Authenticated source event; payload data never escapes its original proof owner.
     pub event: SccpNativeEventV1,
     /// Borrow-only checkpoint output with original allocation custody.
@@ -472,12 +472,8 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
             &self.budget,
         )?;
         let memory = LcMemory::admitted(&self.budget, self.maximum);
-        let evm = |event: SccpNativeEventV1| {
-            let height = event.locator().source_height;
-            (event, height)
-        };
-        let (event, finality_height) = match &self.value {
-            SccpSourceProofV1::Ethereum(value) => evm(ethereum::verify_proof_native(
+        let (event, finality) = match &self.value {
+            SccpSourceProofV1::Ethereum(value) => ethereum::verify_proof_native(
                 &profiles.ethereum,
                 view,
                 &lc,
@@ -485,8 +481,8 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
                 now,
                 &memory,
                 &mut output,
-            )?),
-            SccpSourceProofV1::Bsc(value) => evm(bsc::verify_proof_native(
+            )?,
+            SccpSourceProofV1::Bsc(value) => bsc::verify_proof_native(
                 &profiles.bsc,
                 view,
                 &lc,
@@ -494,7 +490,7 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
                 now,
                 &memory,
                 &mut output,
-            )?),
+            )?,
             SccpSourceProofV1::Ton(value) | SccpSourceProofV1::TonTestnet(value) => {
                 ton::verify_proof_native(
                     profiles
@@ -508,7 +504,7 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
             }
         };
         Ok(SccpAdmittedProofV1 {
-            finality_height,
+            finality,
             event,
             checkpoints: output.finish(None),
         })

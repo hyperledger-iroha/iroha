@@ -1,6 +1,6 @@
 //! Client paths of the anonymous Parliament family (`specs/parliament_private_ballot_design.md`
-//! sections 6 and 12.3, slice 5): account- and session-free ballot submission and the two
-//! public whole-record reads.
+//! sections 6 and 12.3, slice 5). Use a dedicated connection for the two public whole-record
+//! reads and ballot submission, separate from the account-authenticated instruction drafts.
 //!
 //! A ballot is submitted with **none** of this client's configured headers: no API token, no
 //! canonical account authentication, no witness and no caller correlation header. The client
@@ -9,12 +9,19 @@
 //! transport, which this path does not provide (design section 6).
 //!
 //! The wallet that proves and stamps a ballot is `iroha_parliament_ballot::wallet`; this
-//! module only transports its canonical envelope and reads the public records it needs.
+//! module never receives the credential secret or the proving tape.
 
-use iroha_data_model::governance::{
-    anonymous_ballot::{BallotScopeV1, CanonicalAnonymousBallotEnvelopeV1},
-    types::GovernanceAttemptId,
+use iroha_data_model::{
+    governance::{
+        anonymous_ballot::{
+            BallotScopeV1, CanonicalAnonymousBallotEnvelopeV1, CreateAnonymousParliamentAttemptV1,
+            RegisterParliamentCredentialV1, SubmitAnonymousParliamentTransitionV1,
+        },
+        types::GovernanceAttemptId,
+    },
+    isi::{InstructionBox, framed_instruction_payload},
 };
+use iroha_torii_shared::route_catalog::runtime_governance as routes;
 
 use super::*;
 
@@ -42,6 +49,99 @@ fn lower_hex(bytes: &[u8]) -> String {
 }
 
 impl Client {
+    /// Authenticate a proposal draft and return the exact local instruction for signing.
+    ///
+    /// # Errors
+    /// Fails on transport, encoding, HTTP or response-binding errors.
+    pub fn post_anonymous_parliament_attempt_draft(
+        &self,
+        request: &CreateAnonymousParliamentAttemptV1,
+    ) -> Result<InstructionBox> {
+        if matches!(
+            &request.proposal,
+            iroha_data_model::governance::types::ProposalKind::RuntimeUpgrade(_)
+        ) {
+            return Err(eyre!(
+                "runtime proposals require their original signed runtime creator"
+            ));
+        }
+        self.anonymous_parliament_draft(
+            routes::GOV_ANONYMOUS_PARLIAMENT_ATTEMPT_DRAFT.path(),
+            request,
+        )
+    }
+
+    /// Authenticate a fact or intent draft and return the exact local instruction for signing.
+    ///
+    /// # Errors
+    /// Fails on transport, encoding, HTTP or response-binding errors.
+    pub fn post_anonymous_parliament_transition_draft(
+        &self,
+        request: &SubmitAnonymousParliamentTransitionV1,
+    ) -> Result<InstructionBox> {
+        self.anonymous_parliament_draft(
+            routes::GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT.path(),
+            request,
+        )
+    }
+
+    /// Authenticate the public credential proof draft for a seat. This request identifies the
+    /// registering account. Use the returned instruction alone in a direct signed transaction.
+    ///
+    /// # Errors
+    /// Fails on transport, encoding, HTTP or response-binding errors.
+    pub fn post_parliament_credential_draft(
+        &self,
+        request: &RegisterParliamentCredentialV1,
+    ) -> Result<InstructionBox> {
+        self.anonymous_parliament_draft(
+            routes::GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT.path(),
+            request,
+        )
+    }
+
+    fn anonymous_parliament_draft<T>(&self, path: &str, request: &T) -> Result<InstructionBox>
+    where
+        T: norito::json::JsonSerialize + Clone + Into<InstructionBox>,
+    {
+        let instruction = request.clone().into();
+        let (wire_id, payload) = framed_instruction_payload(&instruction)
+            .ok_or_else(|| eyre!("unregistered Parliament instruction"))?;
+        let limit = payload
+            .len()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(4096))
+            .ok_or_else(|| eyre!("Parliament draft size overflow"))?;
+        let url = join_torii_url(&self.torii_url, path);
+        let response = self.send_builder(
+            self.account_signed_request(HttpMethod::POST, url, norito::json::to_vec(request)?)?
+                .replace_header("Content-Type", APPLICATION_JSON)
+                .replace_header("Accept", APPLICATION_JSON)
+                .max_response_bytes(limit),
+        )?;
+        if response.status() != StatusCode::OK {
+            return Err(eyre!(
+                "Parliament draft returned HTTP {}",
+                response.status()
+            ));
+        }
+        let draft: ParliamentInstructionDraftV1 = norito::json::from_slice(response.body())?;
+        if draft.wire_id != wire_id || draft.payload_hex != hex::encode(payload) {
+            return Err(eyre!("Parliament draft differs from the local instruction"));
+        }
+        Ok(instruction)
+    }
+
+    fn public_ballot_request(&self, method: HttpMethod, url: Url) -> DefaultRequestBuilder {
+        let builder =
+            DefaultRequestBuilder::new(method, url).with_transport(self.http_transport.clone());
+        if self.torii_request_timeout.is_zero() {
+            builder
+        } else {
+            builder.timeout(self.torii_request_timeout)
+        }
+    }
+
     /// The submission request: the envelope frame and its media type, and none of this client's
     /// configured headers.
     pub(crate) fn anonymous_ballot_submission_request(
@@ -49,14 +149,10 @@ impl Client {
         envelope: &CanonicalAnonymousBallotEnvelopeV1,
     ) -> DefaultRequestBuilder {
         let url = join_torii_url(&self.torii_url, ANONYMOUS_BALLOT_SUBMIT_PATH);
-        let mut builder = DefaultRequestBuilder::new(HttpMethod::POST, url)
-            .with_transport(self.http_transport.clone())
+        self.public_ballot_request(HttpMethod::POST, url)
             .header("Content-Type", APPLICATION_NORITO)
-            .body(envelope.as_bytes().to_vec());
-        if self.torii_request_timeout != Duration::ZERO {
-            builder = builder.timeout(self.torii_request_timeout);
-        }
-        builder
+            .max_response_bytes(4096)
+            .body(envelope.as_bytes().to_vec())
     }
 
     /// POST `/v1/gov/anonymous-ballots`: submit one canonical signerless ballot envelope.
@@ -67,24 +163,30 @@ impl Client {
     /// peers until it is there (design section 6).
     ///
     /// # Errors
-    /// Transport failure, or any response other than `202`: a stable rejection code (`400`),
+    /// Wrong network, transport failure, or any response other than an empty `202`:
+    /// a stable rejection code (`400`),
     /// a body above the node's limit (`413`), local back-pressure or deferral (`429`) and an
-    /// unavailable node (`503`). The error carries the node's stable code, never a reason that
-    /// identifies the ballot.
+    /// unavailable node (`503`). Only the status is reported. An untrusted peer's response
+    /// body can contain identifying material.
     pub fn submit_anonymous_ballot(
         &self,
         envelope: &CanonicalAnonymousBallotEnvelopeV1,
     ) -> Result<()> {
+        if &envelope.envelope()?.network_id != self.network_id() {
+            return Err(eyre!("anonymous ballot belongs to another network"));
+        }
         let response = self
             .anonymous_ballot_submission_request(envelope)
             .build()?
             .send_blocking()?;
         if response.status() != StatusCode::ACCEPTED {
-            return Err(
-                ResponseReport::with_msg("Anonymous ballot was not handled", &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
+            return Err(eyre!(
+                "anonymous ballot returned HTTP {}",
+                response.status()
+            ));
+        }
+        if !response.body().is_empty() {
+            return Err(eyre!("unexpected anonymous ballot acknowledgement body"));
         }
         Ok(())
     }
@@ -132,16 +234,12 @@ impl Client {
 
     fn anonymous_family_read(&self, url: Url, max_bytes: usize, what: &str) -> Result<Vec<u8>> {
         let response = self.send_builder(
-            self.default_request(HttpMethod::GET, url)
+            self.public_ballot_request(HttpMethod::GET, url)
                 .header("Accept", APPLICATION_NORITO)
                 .max_response_bytes(max_bytes),
         )?;
         if response.status() != StatusCode::OK {
-            return Err(
-                ResponseReport::with_msg(format!("Failed to read the {what}"), &response)
-                    .unwrap_or_else(core::convert::identity)
-                    .into(),
-            );
+            return Err(eyre!("failed to read {what}, HTTP {}", response.status()));
         }
         Ok(response.into_body())
     }
@@ -150,7 +248,240 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::evidence_http_tests::{base_url, client_with_base_url};
+    use crate::client::{
+        evidence_http_tests::{
+            base_url, capture_request, capture_requests, client_with_base_url, empty_response,
+            json_response,
+        },
+        tests::assert_canonical_account_signed_json_request,
+    };
+
+    #[test]
+    fn public_records_and_acknowledgements_never_use_account_headers() {
+        let mut client = client_with_base_url(base_url());
+        for name in [
+            "Authorization",
+            "Cookie",
+            "X-API-Token",
+            HEADER_ACCOUNT,
+            "X-Request-Id",
+        ] {
+            client.headers.insert(name.into(), "configured".into());
+        }
+        let ballot = envelope(*client.network_id());
+        let scope = BallotScopeV1::new([7; 64]);
+        let attempt = GovernanceAttemptId::new([2; 32]);
+        let (_, reads) = capture_requests(empty_response(StatusCode::OK), |transport| {
+            let c = client.clone().with_test_http_transport(transport);
+            c.anonymous_ballot_board(&scope).unwrap();
+            c.anonymous_parliament_attempt(&attempt).unwrap();
+        });
+        assert_eq!(reads.len(), 2);
+        for (read, limit) in reads.iter().zip([
+            ANONYMOUS_BALLOT_BOARD_MAX_BYTES,
+            ANONYMOUS_PARLIAMENT_ATTEMPT_MAX_BYTES,
+        ]) {
+            assert_eq!(read.method, HttpMethod::GET);
+            assert_eq!(
+                read.headers,
+                vec![("accept".to_owned(), APPLICATION_NORITO.to_owned())]
+            );
+            assert_eq!(read.max_response_bytes, limit);
+            assert!(read.body.is_empty());
+        }
+        for (response, success) in [
+            (empty_response(StatusCode::ACCEPTED), true),
+            (json_response(StatusCode::ACCEPTED, "{}"), false),
+            (empty_response(StatusCode::OK), false),
+        ] {
+            let (result, snapshot) = capture_request(response, |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .submit_anonymous_ballot(&ballot)
+            });
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(snapshot.max_response_bytes, 4096);
+            assert_eq!(snapshot.body, ballot.as_bytes());
+        }
+        let mut other = ballot.envelope().unwrap();
+        other.network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+            b"another-genesis",
+        )));
+        let foreign = CanonicalAnonymousBallotEnvelopeV1::from_envelope(&other).unwrap();
+        let (result, sent) = capture_requests(empty_response(StatusCode::ACCEPTED), |transport| {
+            client
+                .with_test_http_transport(transport)
+                .submit_anonymous_ballot(&foreign)
+        });
+        assert!(result.is_err());
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn untrusted_error_bodies_are_not_returned_to_the_wallet() {
+        let client = client_with_base_url(base_url());
+        let ballot = envelope(*client.network_id());
+        let (_, sent) = capture_requests(
+            json_response(StatusCode::BAD_REQUEST, r#"{"message":"peer-identifier"}"#),
+            |transport| {
+                let c = client.with_test_http_transport(transport);
+                for error in [
+                    c.submit_anonymous_ballot(&ballot).unwrap_err(),
+                    c.anonymous_ballot_board(&BallotScopeV1::new([7; 64]))
+                        .unwrap_err(),
+                ] {
+                    assert!(error.to_string().contains("400"));
+                    assert!(!format!("{error:?}").contains("peer-identifier"));
+                }
+            },
+        );
+        assert_eq!(sent.len(), 2);
+    }
+
+    #[test]
+    fn a_generic_draft_cannot_supply_runtime_notice_or_proposal_time() {
+        use iroha_data_model::{
+            governance::types::{ProposalKind, RuntimeUpgradeProposal},
+            runtime::lifecycle::{ChangeSetId, RuntimeNoticeV1, RuntimeUpgradeActionV1},
+        };
+        let client = client_with_base_url(base_url());
+        let request = CreateAnonymousParliamentAttemptV1 {
+            proposal: ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
+                proposal_operator: client.account.clone(),
+                action: RuntimeUpgradeActionV1::Cancel(ChangeSetId([9; 32])),
+                notice: RuntimeNoticeV1 {
+                    blocks: 0,
+                    ms: 0,
+                    approval_cushion_ms: 0,
+                },
+                proposed_ms: 0,
+            }),
+            attempt_sequence: 0,
+        };
+        let (result, sent) = capture_requests(empty_response(StatusCode::OK), |transport| {
+            client
+                .with_test_http_transport(transport)
+                .post_anonymous_parliament_attempt_draft(&request)
+        });
+        assert!(result.is_err());
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn drafts_authenticate_the_exact_json_and_reject_substituted_frames() {
+        use iroha_data_model::governance::{
+            anonymous_ballot::{
+                AnonymousParliamentTransitionV1, CredentialCommitmentV1, CredentialRegistrationV1,
+                RegistrationAuthorizationV1, RegistrationProofBytesV1,
+            },
+            types::{
+                AbiVersion, BodyElectionAttemptId, ContractAbiHash, ContractCodeHash,
+                DeployContractProposal, ProposalKind,
+            },
+        };
+        let mut client = client_with_base_url(base_url());
+        for name in [
+            HEADER_ACCOUNT,
+            HEADER_PUBLIC_KEY,
+            HEADER_WITNESS,
+            HEADER_NONCE,
+            HEADER_SIGNATURE,
+            "Content-Type",
+            "Accept",
+        ] {
+            client.headers.insert(name.into(), "configured".into());
+        }
+        let attempt = CreateAnonymousParliamentAttemptV1 {
+            proposal: ProposalKind::DeployContract(DeployContractProposal {
+                proposal_operator: client.account.clone(),
+                contract_address: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
+                    .parse()
+                    .unwrap(),
+                code_hash: ContractCodeHash::new([1; 32]),
+                abi_hash: ContractAbiHash::new([2; 32]),
+                abi_version: AbiVersion::new(1),
+                manifest_provenance: None,
+            }),
+            attempt_sequence: 0,
+        };
+        let governance_attempt_id = attempt.governance_attempt_id();
+        let transition = SubmitAnonymousParliamentTransitionV1 {
+            governance_attempt_id,
+            transition: AnonymousParliamentTransitionV1::RegisterInitialSortition,
+        };
+        let registration = RegisterParliamentCredentialV1 {
+            governance_attempt_id,
+            election_attempt_id: BodyElectionAttemptId::new([3; 32]),
+            registration: CredentialRegistrationV1 {
+                commitment: CredentialCommitmentV1::new([4; 128]),
+                authorization: RegistrationAuthorizationV1::new([5; 64]),
+                proof: RegistrationProofBytesV1::new(vec![6; RegistrationProofBytesV1::LENGTH])
+                    .unwrap(),
+            },
+        };
+        let check = |path: &str,
+                     body: Vec<u8>,
+                     expected: InstructionBox,
+                     call: &dyn Fn(&Client) -> Result<InstructionBox>| {
+            let (wire_id, payload) = framed_instruction_payload(&expected).unwrap();
+            let exact = ParliamentInstructionDraftV1 {
+                wire_id: wire_id.into(),
+                payload_hex: hex::encode(&payload),
+            };
+            for (draft, valid) in [
+                (exact.clone(), true),
+                (
+                    ParliamentInstructionDraftV1 {
+                        wire_id: "another.instruction".into(),
+                        ..exact.clone()
+                    },
+                    false,
+                ),
+                (
+                    ParliamentInstructionDraftV1 {
+                        payload_hex: "01abef".into(),
+                        ..exact
+                    },
+                    false,
+                ),
+            ] {
+                let response =
+                    json_response(StatusCode::OK, &norito::json::to_json(&draft).unwrap());
+                let (result, sent) = capture_request(response, |transport| {
+                    call(&client.clone().with_test_http_transport(transport))
+                });
+                assert_eq!(sent.url.path(), path);
+                assert_eq!(sent.method, HttpMethod::POST);
+                assert_eq!(sent.body, body);
+                assert_eq!(sent.max_response_bytes, 2 * payload.len() + 4096);
+                assert_canonical_account_signed_json_request(&client, &sent);
+                if valid {
+                    assert_eq!(result.unwrap(), expected);
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        };
+        check(
+            "/v1/gov/anonymous-parliament/attempts/draft",
+            norito::json::to_vec(&attempt).unwrap(),
+            attempt.clone().into(),
+            &|c| c.post_anonymous_parliament_attempt_draft(&attempt),
+        );
+        check(
+            "/v1/gov/anonymous-parliament/transitions/draft",
+            norito::json::to_vec(&transition).unwrap(),
+            transition.clone().into(),
+            &|c| c.post_anonymous_parliament_transition_draft(&transition),
+        );
+        check(
+            "/v1/gov/anonymous-parliament/credentials/draft",
+            norito::json::to_vec(&registration).unwrap(),
+            registration.clone().into(),
+            &|c| c.post_parliament_credential_draft(&registration),
+        );
+    }
 
     /// A canonical envelope frame on `network`: structural bytes only, no valid proof.
     fn envelope(network_id: iroha_data_model::NetworkId) -> CanonicalAnonymousBallotEnvelopeV1 {

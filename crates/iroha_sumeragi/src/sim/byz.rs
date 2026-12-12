@@ -195,9 +195,12 @@ pub struct Adversary {
     old_pqcs: BTreeMap<(usize, u64), Qc>,
     /// Votes seen by short-certificate forgers.
     short: BTreeMap<ShortKey, BTreeMap<u32, Signature>>,
-    /// Attested Commit votes seen by over-aggregators, and the values already over-aggregated.
-    over: BTreeMap<ShortKey, BTreeMap<u32, Signature>>,
+    /// Each aggregator needs q votes other than its own before adding its own signature.
+    over: BTreeMap<(usize, ShortKey), BTreeMap<u32, Signature>>,
     over_sent: BTreeSet<ShortKey>,
+    /// The first superset handled by a still-voting honest replica at the attacked height.
+    #[cfg(test)]
+    pub(super) over_received: Option<Qc>,
     requests: VecDeque<(usize, PublicKey, WireMessage)>,
     relayed: BTreeSet<(usize, u64, u64)>,
     /// Each malicious replica injects one unsolicited corrupt copy per exact row identity.
@@ -538,6 +541,19 @@ impl World {
                 match (strategy, &msg) {
                     (Strategy::WithholdVotes, WireMessage::Vote(v))
                         if Some(v.signer) == own_index =>
+                    {
+                        keep = false;
+                    }
+                    // A normal first proxy immediately commits with its own and q−1 other
+                    // votes. Withhold that exact certificate, including replies to retries,
+                    // so set B joins and supplies the additional genuine vote for F37.
+                    (Strategy::OverAggregate, WireMessage::Qc(q))
+                        if q.kind == VoteKind::Commit && q.height == 1 =>
+                    {
+                        keep = false;
+                    }
+                    (Strategy::OverAggregate, WireMessage::Status(s))
+                        if s.committed_qc.as_ref().is_some_and(|q| q.height == 1) =>
                     {
                         keep = false;
                     }
@@ -1063,7 +1079,7 @@ impl World {
         if !genuine || self.adv.over_sent.contains(&key) {
             return;
         }
-        let pool = self.adv.over.entry(key).or_default();
+        let pool = self.adv.over.entry((r, key)).or_default();
         pool.insert(v.signer, v.sig);
         if pool.len() < committee.q() {
             while self.adv.over.len() > 256 {
@@ -1071,7 +1087,11 @@ impl World {
             }
             return;
         }
-        let mut votes = self.adv.over.remove(&key).unwrap_or_default();
+        let mut votes = self
+            .adv
+            .over
+            .remove(&(r, key))
+            .expect("just collected q votes");
         self.adv.over_sent.insert(key);
         let msg = preimage::vote_preimage(
             VoteKind::Commit,

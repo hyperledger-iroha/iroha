@@ -7,10 +7,11 @@ first-release contract before it is exposed.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Literal, Mapping, Optional, Sequence, Tuple
 
 from ._account_id import decode_canonical_i105_account_id
 from .governance_proposals import GovernanceProposalKind
@@ -41,6 +42,11 @@ _PARLIAMENT_INSTRUCTION_TYPE_NAME_BY_WIRE_ID_V1 = {
         "iroha_data_model::isi::governance::parliament::"
         "SubmitParliamentLifecycleTransitionV1"
     ),
+}
+_ANONYMOUS_DRAFTS = {
+    "attempts": ("anonymous.attempt.create", "CreateAnonymousParliamentAttemptV1"),
+    "transitions": ("anonymous.transition.submit", "SubmitAnonymousParliamentTransitionV1"),
+    "credentials": ("credential.register", "RegisterParliamentCredentialV1"),
 }
 
 PARLIAMENT_ATTEMPT_STATE_MAX_BYTES_V1 = 16 * 1024 * 1024
@@ -746,6 +752,68 @@ def _normalize_transition(
     if tag == "EndorsePublicFinding":
         _bytes(payload["result_root"], 32, "result_root", nonzero=True)
     return dict(transition), tag
+
+
+def _anonymous_instruction(kind: str, value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Admit only public instruction fields. A ballot is never an authenticated request."""
+    if kind == "attempts":
+        request = _exact(value, {"proposal", "attempt_sequence"}, "attempt")
+        _uint(request["attempt_sequence"], "attempt_sequence", PARLIAMENT_GOVERNANCE_ATTEMPT_SEQUENCE_MAX_V1)
+        proposal = _exact(request["proposal"], {"kind", "payload"}, "proposal")
+        if proposal["kind"] == "RuntimeUpgrade":
+            raise ValueError("runtime proposals require their original signed runtime creator")
+        GovernanceProposalKind.from_payload(proposal)
+    elif kind == "transitions":
+        request = _exact(value, {"governance_attempt_id", "transition"}, "transition")
+        attempt = _id(request["governance_attempt_id"], "governance_attempt_id")
+        action = _exact(request["transition"], {"transition", "payload"}, "transition")
+        tag = _text(action["transition"], "transition")
+        if tag in ("CloseQualificationEarly", "RegisterInitialSortition", "RegisterSortitionRetry"):
+            if action["payload"] is not None:
+                raise ValueError("unit transition requires null payload")
+        elif tag in ("RecordAttemptAbsence", "EndorsePublicFinding"):
+            _normalize_transition(action, attempt)
+        elif tag in ("ClosePhaseEarly", "EscalateRisk", "RecordInvitationResponse"):
+            fields = {
+                "ClosePhaseEarly": {"body_instance_id", "phase"},
+                "EscalateRisk": {"target"},
+                "RecordInvitationResponse": {"election_attempt_id", "body", "decision"},
+            }[tag]
+            payload = _exact(action["payload"], fields, "payload")
+            for field in fields:
+                if field.endswith("_id"):
+                    _id(payload[field], field)
+            key, label, allowed = {
+                "ClosePhaseEarly": ("phase", "phase", _DELIBERATION_PHASES - {"Reflection", "Vote"}),
+                "EscalateRisk": ("target", "tier", _RISK_TIERS),
+                "RecordInvitationResponse": ("decision", "decision", {"Accept", "Decline"}),
+            }[tag]
+            unit = _exact(payload[key], {label, "details"}, key)
+            if unit["details"] is not None or _text(unit[label], label) not in allowed:
+                raise ValueError("invalid anonymous Parliament transition payload")
+            if tag == "RecordInvitationResponse":
+                body = _text(payload["body"], "body")
+                if body not in _BODY_ORDER or (
+                    body in ("policy-jury", "confirmation-jury") and unit[label] == "Accept"
+                ):
+                    raise ValueError("invalid invitation response for this body")
+        else:
+            raise ValueError("unknown or consensus-owned anonymous Parliament transition")
+    else:
+        request = _exact(value, {"governance_attempt_id", "election_attempt_id", "registration"}, "credential")
+        _id(request["governance_attempt_id"], "governance_attempt_id")
+        _id(request["election_attempt_id"], "election_attempt_id")
+        registration = _exact(request["registration"], {"commitment", "authorization", "proof"}, "registration")
+        for field, width in (("commitment", 128), ("authorization", 64)):
+            if len(_lower_hex(registration[field], field)) != width * 2:
+                raise ValueError(f"wrong registration {field} length")
+        proof = registration["proof"]
+        if not isinstance(proof, str) or len(proof) != 213_532:
+            raise ValueError("wrong registration proof length")
+        decoded = base64.b64decode(proof, validate=True)
+        if len(decoded) != 160_148 or base64.b64encode(decoded).decode("ascii") != proof:
+            raise ValueError("invalid registration proof encoding")
+    return request
 
 
 def _parse_attempt_draft(
@@ -1519,6 +1587,43 @@ class ParliamentApiV1Mixin:
             context="governance capabilities",
         )
         return _parse_capabilities(payload, canonical_auth.network_id)
+
+    def draft_anonymous_parliament_instruction_v1(
+        self,
+        kind: Literal["attempts", "transitions", "credentials"],
+        instruction: Mapping[str, Any],
+        *,
+        expected_frame: bytes,
+        canonical_auth: Any,
+    ) -> ParliamentInstructionDraftV1:
+        """Check an authenticated draft against the trusted local instruction frame.
+
+        Supply only the public instruction and the corresponding compact Norito frame
+        from the wallet (for enrollment, registration.nrt). Never submit a vote here.
+        """
+        if kind not in _ANONYMOUS_DRAFTS:
+            raise ValueError("unknown anonymous Parliament draft")
+        suffix, schema = _ANONYMOUS_DRAFTS[kind]
+        context = "anonymous Parliament draft"
+        bound = 164 * 1024 if kind == "credentials" else PARLIAMENT_ATTEMPT_STATE_MAX_BYTES_V1
+        if type(expected_frame) is not bytes or len(expected_frame) > bound:
+            raise ValueError("expected a bounded local instruction frame")
+        validate_norito_frame(
+            expected_frame, context=context,
+            expected_type_name="iroha_data_model::governance::anonymous_ballot::" + schema,
+            expected_flags=2, expected_padding_length=0,
+        )
+        body = _anonymous_instruction(kind, _json_clone(instruction, context))
+        response = self._parliament_json(
+            "POST", f"/v1/gov/anonymous-parliament/{kind}/draft",
+            canonical_auth=canonical_auth, context=context,
+            maximum_response_bytes=2 * len(expected_frame) + 4096, body_payload=body,
+        )
+        _exact(response, {"wire_id", "payload_hex"}, context)
+        wire_id = f"iroha.governance.parliament.{suffix}.v1"
+        if response["wire_id"] != wire_id or response["payload_hex"] != expected_frame.hex():
+            raise ValueError("anonymous Parliament draft differs from local instruction")
+        return ParliamentInstructionDraftV1(wire_id, response["payload_hex"])
 
     def draft_parliament_attempt_v1(
         self,

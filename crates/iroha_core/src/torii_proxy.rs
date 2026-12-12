@@ -687,8 +687,8 @@ pub struct ToriiHostedHttpProxyRequestV1 {
     pub method: String,
     /// Raw query string without the leading `?`.
     pub query_string: Option<String>,
-    /// End-to-end application headers preserved after ingress removes platform and hop-by-hop
-    /// metadata.
+    /// Sanitized application headers and Torii's own `x-iroha-inrou-target-v1` commitment.
+    /// The receiving peer verifies and removes the commitment before guest dispatch.
     pub headers: Vec<ToriiProxyHeaderV1>,
     /// Raw request body bytes.
     pub body: Vec<u8>,

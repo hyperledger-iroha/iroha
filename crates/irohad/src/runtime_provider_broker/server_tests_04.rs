@@ -3429,14 +3429,16 @@ fn prepared_beacon_readiness_round_trips_over_its_typed_broker_domain() {
         )
         .is_err()
     );
-    let other_attempt = prove_global_threshold_beacon_seat_readiness_v1(
-        signer.as_ref(),
-        &fixture.session,
-        &authority,
-        &replay,
-    )
-    .unwrap();
-    assert_ne!(proof.signature_share, other_attempt.signature_share);
+    assert!(
+        prove_global_threshold_beacon_seat_readiness_v1(
+            signer.as_ref(),
+            &fixture.session,
+            &authority,
+            &replay,
+        )
+        .is_err(),
+        "the provider must refuse a challenge for another DKG attempt"
+    );
     let mut wrong_seat = context;
     wrong_seat.validator_index = 1;
     assert!(

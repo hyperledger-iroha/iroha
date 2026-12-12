@@ -4363,6 +4363,18 @@ fn atomic_private_settlement_n3_cold_one_call() -> Result<()> {
     }
 }
 
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+#[test]
+#[ignore = "sixteen real validators, five settlements, fresh and restored recipient processes"]
+fn atomic_private_settlement_n3_wallet_pool_reuse() -> Result<()> {
+    thread::Builder::new()
+        .name("atomic-private-settlement-pool-reuse".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(atomic_private_settlement_onecall::pool_reuse::run)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 // Measurement entry points for the BCK26 component results. They are ignored
 // test-only harnesses: each prints machine-readable lines whose format is fixed
 // by the `*_SCHEMA_V1` prefixes below and asserts nothing weaker than the

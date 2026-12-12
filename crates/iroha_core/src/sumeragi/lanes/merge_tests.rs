@@ -171,6 +171,60 @@ fn policy() -> SumeragiLanePolicy {
     }
 }
 
+/// Two nodes apply the same signed lane input. The follower obtains the immutable
+/// certified frame before replay and never submits the transaction.
+pub(in crate::sumeragi::lanes) fn retirement_fixture() -> (
+    CertifiedTestChain,
+    CertifiedTestChain,
+    Arc<super::super::registry::LaneStores>,
+    KeyPair,
+    SignedTransaction,
+) {
+    let mut key = None;
+    let mut start = || {
+        Fixture::start_with_policy_and_configure(policy(), |config| {
+            key = Some(config.genesis_key.clone());
+            config.world.account_permissions.insert(
+                AccountId::new(config.genesis_key.public_key().clone()),
+                BTreeSet::from([iroha_data_model::Permission::from(
+                    iroha_executor_data_model::permission::parameter::CanSetParameters,
+                )]),
+            );
+        })
+    };
+    let mut source = start();
+    let mut recovery = start();
+    source.chain.commit(Vec::new());
+    source.chain.commit(Vec::new());
+    recovery.chain.replay_from(&source.chain).unwrap();
+    let transaction = source.log(&lane_user(), "original before closure", GENESIS_MS - 1);
+    source.certify(1, 3, vec![transaction.clone()]);
+    source.chain.commit(Vec::new());
+    assert_eq!(
+        source.chain.committed(4).block().merged_entrypoint_count(),
+        1
+    );
+    let instance = source.stores.instance(LANE, &source.record().incarnation);
+    let name = super::super::store::frame_name(1);
+    let relative = hex::encode(instance.0);
+    let bytes = std::fs::read(source.stores.root().join(&relative).join(&name)).unwrap();
+    let directory =
+        iroha_fs::OwnerDirectory::open_or_create(recovery.stores.root().join(relative)).unwrap();
+    directory
+        .write_private_atomic(&name, &bytes, iroha_fs::PublishMode::CreateNew)
+        .unwrap();
+    recovery.chain.replay_from(&source.chain).unwrap();
+    assert!(recovery.committed(&transaction));
+    drop(source.publication.take());
+    (
+        source.chain,
+        recovery.chain,
+        recovery.stores,
+        key.unwrap(),
+        transaction,
+    )
+}
+
 struct NoTransactions;
 impl LaneTransactions for NoTransactions {
     type Lease = ();
@@ -208,7 +262,6 @@ struct Fixture {
     keys: Vec<KeyPair>,
     stores: Arc<super::super::registry::LaneStores>,
     crypto: SharedCrypto,
-    _dir: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -220,7 +273,6 @@ impl Fixture {
         policy: SumeragiLanePolicy,
         configure: impl FnOnce(&mut TestChainConfig),
     ) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
         let mut world = World::default();
         for key in [lane_user(), other_user()] {
             let id = AccountId::new(key.public_key().clone());
@@ -240,7 +292,7 @@ impl Fixture {
         let bls = Arc::new(BlsCrypto::new());
         let crypto: SharedCrypto = bls.clone();
         let stores = Arc::new(super::super::registry::LaneStores::new(
-            dir.path().to_path_buf(),
+            chain.kura().store_root().join("lanes"),
             chain.network_id(),
             chain.state().view().chain_id().to_string(),
             Arc::clone(&crypto),
@@ -257,7 +309,6 @@ impl Fixture {
             stores,
             crypto,
             publication: OnceLock::new(),
-            _dir: dir,
         }
     }
 
@@ -556,7 +607,12 @@ fn native_lane_queue_splits_at_global_input_capacity_and_merges_both_frames() {
     assert_eq!(block_capacity(&state.world_view()), 11);
     let (_, clock) = TimeSource::new_mock(Duration::from_millis(GENESIS_MS + 3_000));
     let queue = Arc::new(Queue::test(Default::default(), &clock));
-    let lane = QueueLaneTransactions::new(LANE, Arc::clone(&queue), Arc::clone(&state), clock);
+    let lane = QueueLaneTransactions::new(
+        &fixture.record(),
+        Arc::clone(&queue),
+        Arc::clone(&state),
+        clock,
+    );
     let budget = state.ivm_execution_budget();
     let expected: Vec<_> = (0..12)
         .map(|i| fixture.log(&lane_user(), &format!("lane input {i}"), GENESIS_MS - 1))

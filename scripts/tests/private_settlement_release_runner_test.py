@@ -1637,6 +1637,28 @@ class CanonicalHashLiteralTests(unittest.TestCase):
 class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
     """Exercise deterministic planning and fail-closed response materialization."""
 
+    def test_state_response_rejects_type_substitution_after_rehash(self) -> None:
+        original = _state_observation(3, 0, label="nonfinalized", finalized=False, full_locks=True)
+        for field, substitute in (
+            ("peer_index", False),
+            ("format_version", True),
+            ("height", float(original["height"])),
+            ("staged_pool_heads", False),
+            ("replicated_staged_locks", 28.0),
+        ):
+            with self.subTest(field=field):
+                row = copy.deepcopy(original)
+                if field == "peer_index":
+                    row[field] = substitute
+                elif field in row["counts"]:
+                    _rewrite_state_observation(row, counts={**original["counts"], field: substitute})
+                    row["counts"] = original["counts"]
+                else:
+                    _rewrite_state_observation(row, **{field: substitute})
+                    row["height"] = original["height"]
+                with self.assertRaises(MODULE.RunnerError):
+                    MODULE._validate_fault_state_response(row, label="registered", expected_peer_index=0)
+
     def test_smoke_prerequisite_binds_gate_and_execution_source(self) -> None:
         import private_settlement_smoke_campaign as smoke
 

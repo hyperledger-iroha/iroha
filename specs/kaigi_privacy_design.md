@@ -131,7 +131,12 @@ The host cancels a pending grant or removes a participant with an artifact-free
 advances its sequence and removes its commitment. No participant proof or
 nullifier is attributed to the host. In a public room eviction also blocks the
 lineage until the ban is lifted. The host's participant metadata holds at most
-4,096 decisions. Each key consists of `kaigi_admission_v1_` and the lowercase
+4,096 entries. In an active public room each occupied seat reserves one of
+those slots. Eviction exchanges the seat for a ban, voluntary departure frees
+its slot, and lifting a ban frees the decision slot. A public join that would
+leave too few slots is rejected. Lifting a ban requires a registered current
+target, so bans on unregistered accounts can reduce the remaining admission capacity.
+Each decision key consists of `kaigi_admission_v1_` and the lowercase
 hex canonical account digest, with JSON value `true`. The signer, target and
 decision remain visible on the ledger. For an invitation with no retained
 private seat, a change of account ID requires a fresh invitation.
@@ -220,11 +225,22 @@ full". History is never evicted to permit proof replay.
 
 Private admission reserves one nullifier for every live departure and one for
 host end. Every active record reserves 256 JSON bytes for end and an additional
-256 per active private participant. All record updates preserve those reservations; departure or end
-releases its reservation. The budget covers the bounded scalar nullifier,
-sequence growth and end timestamp/status. Usage duration, billed gas and segment
-totals use checked arithmetic. Governance must consider retained active state
-when changing storage limits.
+256 per active private participant. All record updates preserve those reservations.
+Departure or end releases its reservation. The budget covers the bounded scalar
+nullifier, sequence growth and end timestamp/status.
+
+Active public rooms also reserve space for all potential ban entries. A compact
+entry costs at most 91 bytes including its separator. Removing a transparent seat
+frees its quoted I105 account literal. A private eviction frees the 256-byte
+departure reservation, writes no nullifier and removes a commitment. If the host
+has no metadata map, the first ban also needs the quoted host key and three bytes
+for the colon and braces. The first entry's unused separator covers a possible
+outer map comma. The reserve sums each seat's uncovered cost and the part of the
+first map insertion that even the smallest released seat cannot cover. A large
+account still in the room cannot subsidize removal of a smaller account.
+
+Usage duration, billed gas and segment totals use checked arithmetic. Governance
+must consider retained active state when changing storage limits.
 
 Each host report increments cumulative duration by at least one millisecond.
 The total cannot exceed the time from creation to the executing block. The

@@ -29,7 +29,7 @@ use std::{
     },
 };
 
-const CHILD_INPUT_MAX: u64 = 32 * 1024 * 1024;
+pub(super) const CHILD_INPUT_MAX: u64 = 32 * 1024 * 1024;
 pub(super) const CHILD_REPORT_MAX: usize = 512 * 1024;
 pub(super) const CHILD_LOG_MAX: usize = 1024 * 1024;
 const ARTIFACT_FILE_MAX: usize = 32 * 1024 * 1024 + 28;
@@ -567,17 +567,31 @@ fn journal_effect_digest(journal: &WorkflowJournalV1) -> Result<Hash> {
 }
 
 fn client(input: &ChildInput) -> Result<iroha::client::AccountClient> {
+    configured_client(
+        &input.pins,
+        &input.intent,
+        input.account_chain_discriminant,
+        &input.endpoint,
+    )
+}
+
+pub(super) fn configured_client(
+    pins: &Pins,
+    intent: &PrivateSettlementProofIntentV1,
+    account_chain_discriminant: u16,
+    endpoint: &str,
+) -> Result<iroha::client::AccountClient> {
     use iroha_config_base::{
         read::ConfigReader,
         toml::{TomlSource, Writer as TomlWriter},
     };
     let mut table = toml::Table::new();
     TomlWriter::new(&mut table)
-        .write("chain", input.pins.chain.clone())
-        .write("network_id", input.intent.network_id.to_string())
+        .write("chain", pins.chain.clone())
+        .write("network_id", intent.network_id.to_string())
         .write(
             ["account", "chain_discriminant"],
-            i64::from(input.account_chain_discriminant),
+            i64::from(account_chain_discriminant),
         )
         .write(
             ["account", "public_key"],
@@ -587,7 +601,7 @@ fn client(input: &ChildInput) -> Result<iroha::client::AccountClient> {
             ["account", "private_key"],
             iroha_crypto::ExposedPrivateKey(ALICE_KEYPAIR.private_key().clone()).to_string(),
         )
-        .write("torii_url", input.endpoint.clone())
+        .write("torii_url", endpoint.to_owned())
         .write("torii_request_timeout_ms", 300_000_i64)
         .write(["transaction", "status_timeout_ms"], 300_000_i64)
         .write(["transaction", "time_to_live_ms"], 600_000_i64);
@@ -601,12 +615,20 @@ fn client(input: &ChildInput) -> Result<iroha::client::AccountClient> {
     Ok(SdkClient::builder(config).build()?.account_client()?)
 }
 pub(super) fn verifier(input: &ChildInput) -> Result<SumeragiFinalityVerifier> {
+    pinned_verifier(&input.pins, &input.intent, &input.original_genesis)
+}
+
+pub(super) fn pinned_verifier(
+    pins: &Pins,
+    intent: &PrivateSettlementProofIntentV1,
+    genesis: &[u8],
+) -> Result<SumeragiFinalityVerifier> {
     ensure!(
-        input.intent.network_id == input.pins.network,
+        intent.network_id == pins.network,
         "caller intent substituted original network pin"
     );
-    let pins = input.pins.selected();
-    let authenticated = authenticate_signed_genesis_v1(&input.original_genesis, &pins)?;
+    let pins = pins.selected();
+    let authenticated = authenticate_signed_genesis_v1(genesis, &pins)?;
     Ok(SumeragiFinalityVerifier::new(
         authenticated.block(),
         &pins.chain_id,
@@ -908,9 +930,9 @@ async fn read_log(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> 
     );
     Ok(bytes)
 }
-fn require_exact_terminal(stdout: &[u8]) -> Result<()> {
+fn require_exact_terminal(stdout: &[u8], filter: &str) -> Result<()> {
     let text = std::str::from_utf8(stdout)?;
-    let expected = format!("test {} ... ok", test_filter()?);
+    let expected = format!("test {filter} ... ok");
     ensure!(
         text.lines()
             .filter(|line| *line == "running 1 test")
@@ -926,27 +948,19 @@ fn require_exact_terminal(stdout: &[u8]) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn spawn(
+// Only the exact ignored test selected by its module may report success.
+pub(super) fn run_child(
     runtime: &tokio::runtime::Runtime,
-    input: &ChildInput,
+    filter: &str,
+    original: &[u8],
     deadline: Instant,
-) -> Result<CompletedChild> {
-    input.mode.validate()?;
-    remaining(input)?;
-    let original = zeroize::Zeroizing::new(norito::encode_canonical(input)?);
-    ensure!(original.len() as u64 <= CHILD_INPUT_MAX);
-    let root = iroha_fs::PrivateDirectory::open_exact(&input.custody_path)?;
-    let report_name = input.report_name();
-    ensure!(
-        root.read_optional(&report_name, CHILD_REPORT_MAX)?
-            .is_none(),
-        "stale child report already exists"
-    );
-    let (pid, stdout, stderr) = runtime.block_on(async {
+) -> Result<(u32, Vec<u8>, Vec<u8>)> {
+    ensure!(!original.is_empty() && original.len() as u64 <= CHILD_INPUT_MAX);
+    runtime.block_on(async {
         use tokio::io::AsyncWriteExt as _;
         let mut command = iroha_fs::ProcessCommand::new(std::env::current_exe()?)?;
         command
-            .arg(test_filter()?)
+            .arg(filter)
             .arg("--exact")
             .arg("--ignored")
             .arg("--test-threads=1")
@@ -974,7 +988,7 @@ pub(super) fn spawn(
                 .take()
                 .ok_or_else(|| eyre!("child stdin unavailable"))?;
             let send_and_wait = async {
-                stdin.write_all(&original).await?;
+                stdin.write_all(original).await?;
                 stdin.shutdown().await?;
                 drop(stdin);
                 let status = child.wait().await?;
@@ -995,9 +1009,27 @@ pub(super) fn spawn(
                 .wrap_err("cold child cleanup did not reap original process")??;
         }
         let (stdout, stderr) = outcome.wrap_err("original cold SDK deadline elapsed")??;
-        require_exact_terminal(&stdout)?;
+        require_exact_terminal(&stdout, filter)?;
         Ok::<_, eyre::Report>((pid, stdout, stderr))
-    })?;
+    })
+}
+pub(super) fn spawn(
+    runtime: &tokio::runtime::Runtime,
+    input: &ChildInput,
+    deadline: Instant,
+) -> Result<CompletedChild> {
+    input.mode.validate()?;
+    remaining(input)?;
+    let original = zeroize::Zeroizing::new(norito::encode_canonical(input)?);
+    ensure!(original.len() as u64 <= CHILD_INPUT_MAX);
+    let root = iroha_fs::PrivateDirectory::open_exact(&input.custody_path)?;
+    let report_name = input.report_name();
+    ensure!(
+        root.read_optional(&report_name, CHILD_REPORT_MAX)?
+            .is_none(),
+        "stale child report already exists"
+    );
+    let (pid, stdout, stderr) = run_child(runtime, &test_filter()?, &original, deadline)?;
     ensure!(
         Instant::now() < deadline,
         "child report missed original deadline"
@@ -1208,9 +1240,21 @@ fn cold_child_terminal_and_logs_are_exact_and_bounded() {
         "running 1 test\ntest {} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 5 filtered out; finished in 0.01s\n",
         test_filter().unwrap()
     );
-    assert!(require_exact_terminal(terminal.as_bytes()).is_ok());
-    assert!(require_exact_terminal(b"running 0 tests\ntest result: ok. 0 passed;").is_err());
-    assert!(require_exact_terminal(format!("{terminal}{terminal}").as_bytes()).is_err());
+    assert!(require_exact_terminal(terminal.as_bytes(), &test_filter().unwrap()).is_ok());
+    assert!(
+        require_exact_terminal(
+            b"running 0 tests\ntest result: ok. 0 passed;",
+            &test_filter().unwrap()
+        )
+        .is_err()
+    );
+    assert!(
+        require_exact_terminal(
+            format!("{terminal}{terminal}").as_bytes(),
+            &test_filter().unwrap()
+        )
+        .is_err()
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -20,7 +20,10 @@ from .address import (
 )
 from .crypto import NetworkId, _require_network_id, hash_blake2b_32
 from .numeric_v1 import NumericV1Codec
-from .torii_client_pipeline_status import _validate_transaction_wait_options
+from .torii_client_pipeline_status import (
+    _transaction_receipt_hash_hex,
+    _validate_transaction_wait_options,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .tx import QuantityLike
@@ -693,78 +696,13 @@ def _require_account_algorithm(algorithm: Any, expected: str) -> str:
     return algorithm
 
 
-_RETIRED_SUBMISSION_HASH_FIELDS = frozenset(
-    {
-        "hash_hex",
-        "hashHex",
-        "transaction_hash_hex",
-        "transactionHashHex",
-        "entrypoint_hash_hex",
-        "entrypointHashHex",
-        "transaction_hash",
-        "transactionHash",
-        "signed_transaction_hash_hex",
-        "signedTransactionHashHex",
-        "signedTransactionHash",
-        "entrypointHash",
-        "hash",
-        "tx_hash",
-        "txHash",
-    }
-)
-
-
 def _submission_hash_hex(submission: Any) -> Optional[str]:
     if submission is None:
         return None
-    if not isinstance(submission, Mapping):
-        raise NexusAppError(
-            "invalid_transaction_hash",
-            "Torii submission response must be an exact mapping",
-        )
-    retired_root = sorted(
-        set(submission)
-        & (
-            _RETIRED_SUBMISSION_HASH_FIELDS
-            | {
-                "entrypoint_hash",
-                "signed_transaction_hash",
-                "signedTransactionHash",
-            }
-        )
-    )
-    if retired_root:
-        raise NexusAppError(
-            "invalid_transaction_hash",
-            f"Torii submission response contains noncanonical root hash field {retired_root[0]}",
-        )
-    payload = submission.get("payload")
-    if payload is None:
-        return None
-    if not isinstance(payload, Mapping):
-        raise NexusAppError(
-            "invalid_transaction_hash",
-            "Torii submission response.payload must be an exact mapping",
-        )
-    retired_payload = sorted(set(payload) & _RETIRED_SUBMISSION_HASH_FIELDS)
-    if retired_payload:
-        raise NexusAppError(
-            "invalid_transaction_hash",
-            f"Torii submission response.payload contains retired hash field {retired_payload[0]}",
-        )
-    signed_transaction_hash = payload.get("signed_transaction_hash")
-    if signed_transaction_hash is not None:
-        _exact_transaction_hash_hex(
-            signed_transaction_hash,
-            "submission.payload.signed_transaction_hash",
-        )
-    entrypoint_hash = payload.get("entrypoint_hash")
-    if entrypoint_hash is None:
-        return None
-    return _exact_transaction_hash_hex(
-        entrypoint_hash,
-        "submission.payload.entrypoint_hash",
-    )
+    try:
+        return _transaction_receipt_hash_hex(submission)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise NexusAppError("invalid_transaction_hash", str(exc)) from exc
 
 
 def _normalize_signature(value: Union[NexusWalletSignature, Mapping[str, Any], BytesLike], expected: str) -> NexusWalletSignature:
@@ -1394,9 +1332,9 @@ class NexusAppClient:
         """Finalize, submit, and optionally wait for status.
 
         Custom codecs must return a mapping containing the signed transaction and its exact
-        canonical 32-byte transaction hash matching ``[0-9a-f]{63}[13579bdf]``; the final odd
-        nibble is the Iroha ``HashOf`` marker. The SDK cannot infer the hash domain from opaque bare
-        or versioned signed bytes and therefore fails closed when the hash is absent.
+        canonical 32-byte transaction hash matching ``[0-9a-f]{63}[13579bdf]``. The final odd
+        nibble is the Iroha ``HashOf`` marker. ToriiClient binds that assertion to the
+        authenticated wire before dispatch, even for an empty acknowledgment.
         """
 
         options = _transaction_wait_options(wait_options)
@@ -1450,8 +1388,15 @@ class NexusAppClient:
         submission = None
         status = None
         if self.torii_client is not None:
+            from .client import ToriiClient
+
             try:
-                submission = self.torii_client.submit_transaction(signed_transaction)
+                if isinstance(self.torii_client, ToriiClient):
+                    submission = self.torii_client._submit_signed_transaction(
+                        signed_transaction, hash_hex
+                    )
+                else:
+                    submission = self.torii_client.submit_transaction(signed_transaction)
             except Exception as exc:  # pragma: no cover - transport dependent
                 raise NexusAppError("submit_failed", str(exc)) from exc
             submitted_hash_hex = _submission_hash_hex(submission)

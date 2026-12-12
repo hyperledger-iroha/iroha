@@ -204,6 +204,110 @@ fn zero_self_bond_retires_and_operator_can_only_return_matured_principal_to_its_
 }
 
 #[test]
+fn matured_nomination_returns_while_signed_incumbent_self_stake_remains_held() {
+    let lane = LaneId::SINGLE;
+    let (chain, _, escrow) = signed_incumbent_custody(delegation_fixture_terms());
+    let state = chain.state();
+    let owner = escrow.account().clone();
+    let staker = ALICE_ID.clone();
+    let source = AssetId::new(escrow.definition().clone(), staker.clone());
+    let key = (lane, owner.clone());
+    let request_id = Hash::new("each owner schedules the same amount");
+    let amount = Quantity::from(100_u64);
+    let pending = |tx: &StateTransaction<'_, '_>, who: &AccountId| {
+        tx.world
+            .public_lane_stake_shares
+            .get(&stake_key(lane, &owner, who))
+            .unwrap()
+            .pending_unbonds[&request_id]
+            .clone()
+    };
+    let original = {
+        let mut block = state.block(original_staking_header(state));
+        let mut tx = block.transaction_for_callback_testing();
+        Mint::asset_quantity(100_u64, source.clone())
+            .execute(&staker, &mut tx)
+            .unwrap();
+        BondPublicLaneStake {
+            lane_id: lane,
+            validator: owner.clone(),
+            staker: staker.clone(),
+            amount: amount.clone(),
+            monetary_plan: fixture_bond_plan(&tx, lane, &owner, &staker, &amount),
+            metadata: delegation_fixture_terms(),
+        }
+        .execute(&staker, &mut tx)
+        .unwrap();
+        for who in [&owner, &staker] {
+            SchedulePublicLaneUnbond {
+                lane_id: lane,
+                validator: owner.clone(),
+                staker: who.clone(),
+                amount: amount.clone(),
+                request_id,
+                release_at_ms: tx.block_unix_timestamp_ms(),
+            }
+            .execute(who, &mut tx)
+            .unwrap();
+        }
+        let original = pending(&tx, &staker);
+        assert_eq!(original.lots, [(3, amount.clone())].into());
+        assert_eq!(
+            pending(&tx, &owner).liability_release_height,
+            original.liability_release_height
+        );
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+        original
+    };
+    // Exercise the application guard on both sides of the actual computed
+    // release. Committee-certificate application has its own renewal test.
+    let release = original.liability_release_height;
+    for height in [release - 1, release] {
+        let mut block = state.block(
+            new_block_with_height_and_time(height, original.release_at_ms)
+                .as_ref()
+                .header(),
+        );
+        let mut tx = block.transaction_for_callback_testing();
+        let record = tx.world.public_lane_validators.get(&key).unwrap();
+        assert!(has_global_committee_obligation(&tx, record));
+        let withdrawal =
+            |tx: &StateTransaction<'_, '_>, who: &AccountId| FinalizePublicLaneUnbond {
+                lane_id: lane,
+                validator: owner.clone(),
+                staker: who.clone(),
+                request_id,
+                monetary_plan: fixture_unbond_plan(tx, lane, &owner, who, request_id),
+            };
+        let request = withdrawal(&tx, &staker);
+        if height < release {
+            assert!(request.execute(&staker, &mut tx).is_err());
+            assert_eq!(pending(&tx, &staker), original);
+            continue;
+        }
+        let err = withdrawal(&tx, &owner)
+            .execute(&owner, &mut tx)
+            .unwrap_err();
+        assert!(err.to_string().contains("committee obligations"), "{err}");
+        request.clone().execute(&staker, &mut tx).unwrap();
+        assert!(request.execute(&staker, &mut tx).is_err());
+        assert_eq!(tx.world.assets.get(&source).unwrap().as_ref(), &amount);
+        assert_eq!(
+            tx.world.public_lane_stake_reserves.get(&escrow),
+            Some(&Quantity::from(10_000_u64))
+        );
+        assert_eq!(pending(&tx, &owner).amount, amount);
+        assert!(
+            tx.world
+                .public_lane_stake_shares
+                .get(&stake_key(lane, &owner, &staker))
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn pending_parameter_reduction_cannot_admit_a_subminimum_nomination() {
     let state = setup_state();
     let mut policy = staking_fixture_npos_policy(3);

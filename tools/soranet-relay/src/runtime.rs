@@ -765,19 +765,10 @@ fn spawn_strict_constant_rate_transport(
             tick_duration,
             receive_deadline,
         );
-        tokio::pin!(send);
-        tokio::pin!(receive);
-        let error = tokio::select! {
-            result = &mut send => result.err(),
-            result = &mut receive => result.err(),
-        };
-        if let Some(error) = error {
+        if let Err(error) = supervise_strict_datagrams(&supervisor_connection, send, receive).await
+        {
             warn!(%error, "strict constant-rate transport failed closed");
         }
-        supervisor_connection.close(
-            VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
-            b"strict constant-rate transport failure",
-        );
     });
     Ok((
         task,
@@ -789,51 +780,108 @@ fn spawn_strict_constant_rate_transport(
     ))
 }
 
+async fn supervise_strict_datagrams(
+    connection: &Connection,
+    send: impl std::future::Future<Output = Result<(), StrictConstantRateRuntimeError>>,
+    receive: impl std::future::Future<Output = Result<(), StrictConstantRateRuntimeError>>,
+) -> Result<(), StrictConstantRateRuntimeError> {
+    let result = tokio::select! {
+        result = send => result,
+        result = receive => result,
+    };
+    connection.close(
+        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+        b"strict constant-rate transport failure",
+    );
+    result
+}
+
+struct StrictDatagramSender {
+    tick_duration: Duration,
+    scheduler: AuthenticatedFixedRateScheduler,
+    sealer: ConstantRateSealer,
+    cover_sent: u64,
+    total_sent: u64,
+}
+
+impl StrictDatagramSender {
+    fn new(spec: ConstantRateProfileSpec, sealer: ConstantRateSealer) -> Self {
+        let lanes = usize::from(spec.lane_cap.max(1));
+        Self {
+            tick_duration: milliseconds_to_duration(spec.tick_millis),
+            scheduler: AuthenticatedFixedRateScheduler::new(lanes.saturating_mul(4), lanes),
+            sealer,
+            cover_sent: 0,
+            total_sent: 0,
+        }
+    }
+
+    fn check_slot(
+        &self,
+        scheduled: TokioInstant,
+        now: TokioInstant,
+    ) -> Result<(), StrictConstantRateRuntimeError> {
+        let lateness = now.saturating_duration_since(scheduled);
+        if lateness >= self.tick_duration {
+            return Err(StrictConstantRateRuntimeError::TickMissed { lateness });
+        }
+        Ok(())
+    }
+
+    fn send_slot(
+        &mut self,
+        connection: &Connection,
+        metrics: &Metrics,
+        scheduled: TokioInstant,
+        mut now: impl FnMut() -> TokioInstant,
+    ) -> Result<TickKind, StrictConstantRateRuntimeError> {
+        self.check_slot(scheduled, now())?;
+        ensure_strict_datagram_available(connection)?;
+        if connection.datagram_send_buffer_space() < CONSTANT_RATE_CELL_BYTES {
+            return Err(StrictConstantRateRuntimeError::DatagramUnavailable);
+        }
+        let depths = self.scheduler.queue_depths();
+        let (cell, kind) = self.sealer.seal_tick(|| self.scheduler.next_frame())?;
+        let bytes = Bytes::copy_from_slice(&cell.encode());
+        // Sealing or descheduling may consume the remainder of this slot.
+        // A missed slot terminates the session. Never retry its spent nonce.
+        self.check_slot(scheduled, now())?;
+        connection.send_datagram(bytes)?;
+        self.total_sent = self.total_sent.saturating_add(1);
+        if kind == TickKind::Cover {
+            self.cover_sent = self.cover_sent.saturating_add(1);
+        }
+        record_authenticated_constant_rate_metrics(
+            metrics,
+            depths,
+            self.cover_sent,
+            self.total_sent,
+        );
+        Ok(kind)
+    }
+}
+
 async fn run_strict_constant_rate_sender(
     connection: Connection,
     spec: ConstantRateProfileSpec,
     metrics: Arc<Metrics>,
-    mut sealer: ConstantRateSealer,
+    sealer: ConstantRateSealer,
     mut outbound: mpsc::Receiver<MuxFrame>,
 ) -> Result<(), StrictConstantRateRuntimeError> {
-    let tick_duration = milliseconds_to_duration(spec.tick_millis);
-    let queue_capacity = usize::from(spec.lane_cap.max(1)).saturating_mul(4);
-    let mut scheduler =
-        AuthenticatedFixedRateScheduler::new(queue_capacity, usize::from(spec.lane_cap.max(1)));
-    let mut ticker = interval(tick_duration);
+    let mut sender = StrictDatagramSender::new(spec, sealer);
+    let mut ticker = interval(sender.tick_duration);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut cover_sent = 0_u64;
-    let mut total_sent = 0_u64;
     loop {
         tokio::select! {
             biased;
             scheduled = ticker.tick() => {
-                let lateness = TokioInstant::now().saturating_duration_since(scheduled);
-                if lateness >= tick_duration {
-                    return Err(StrictConstantRateRuntimeError::TickMissed { lateness });
-                }
-                if connection.datagram_send_buffer_space() < CONSTANT_RATE_CELL_BYTES {
-                    return Err(StrictConstantRateRuntimeError::DatagramUnavailable);
-                }
-                let depths = scheduler.queue_depths();
-                let (cell, kind) = sealer.seal_tick(|| scheduler.next_frame())?;
-                connection.send_datagram(Bytes::copy_from_slice(&cell.encode()))?;
-                total_sent = total_sent.saturating_add(1);
-                if kind == TickKind::Cover {
-                    cover_sent = cover_sent.saturating_add(1);
-                }
-                record_authenticated_constant_rate_metrics(
-                    metrics.as_ref(),
-                    depths,
-                    cover_sent,
-                    total_sent,
-                );
+                sender.send_slot(&connection, &metrics, scheduled, TokioInstant::now)?;
             }
             frame = outbound.recv() => {
                 let Some(frame) = frame else {
                     return Err(StrictConstantRateRuntimeError::OutgoingQueueClosed);
                 };
-                scheduler.enqueue(frame)?;
+                sender.scheduler.enqueue(frame)?;
             }
         }
     }

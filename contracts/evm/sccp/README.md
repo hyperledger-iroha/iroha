@@ -204,6 +204,17 @@ expired generation. It keeps supply and operation count at zero: route activatio
 a genuine monetary corridor still require the Parliament launch gate. Monetary component
 qualification remains in the separate fixture and behaviour suites.
 
+For the heartbeat and four-to-seven key change exports, run
+`node contracts/evm/sccp/test/sccp_live_heartbeat.js <export>` and
+`python3 scripts/sccp_ton_live_replay.py <export> --output target/<new-directory>` for the equivalent Acton
+replay. Both consumers check the outgoing generation's end and the successor's
+start, keys and validity against the three consecutive certified headers.
+The native producer authenticates the original signed blocks. The destination
+replays check the full event sequence, including the installing checkpoint
+immediately before rotation. Cached handoffs repeat that checkpoint without
+republishing a certificate, as checked separately by the contract suites.
+Installation alone leaves the review of prior effects and pending mints open.
+
 The toolchain policy (native arm64/x86-64 compiler, no Rosetta or Docker,
 cancun legacy pipeline without metadata hash or CBOR) is described in
 [`scripts/contract_tooling/README.md`](../../../scripts/contract_tooling/README.md).

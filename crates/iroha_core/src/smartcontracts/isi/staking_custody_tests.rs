@@ -173,8 +173,15 @@ fn staking_reserve_checks_aggregate_batch_debits() {
     );
 }
 
-#[test]
-fn staking_same_account_bond_cannot_reuse_held_custody() {
+/// One real incumbent holds its own escrow. The signed registration determines
+/// whether other accounts can contribute to that same reserve.
+fn signed_incumbent_custody(
+    metadata: Metadata,
+) -> (
+    crate::sumeragi::test_chain::CertifiedTestChain,
+    KeyPair,
+    AssetId,
+) {
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
     use iroha_data_model::{
         nexus::PublicLaneMonetaryPlanV1, parameter::system::SumeragiConsensusMode,
@@ -218,6 +225,15 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
     config.validator_keys = Some(validators);
     config.consensus_mode = SumeragiConsensusMode::Npos;
     config.nexus = Some(nexus.clone());
+    let mut fees = nexus.fees.clone();
+    fees.fee_asset_id = asset.definition().clone();
+    fees.base_fee = Quantity::one();
+    fees.per_byte_fee = Quantity::zero();
+    fees.per_instruction_fee = Quantity::zero();
+    fees.per_gas_unit_fee = Quantity::zero();
+    config
+        .genesis_parameters
+        .push(Parameter::Custom(fees.into_custom_parameter().unwrap()));
     config.genesis_parameters.push(Parameter::Custom(
         SumeragiNposParameters::default().into_custom_parameter(),
     ));
@@ -228,7 +244,7 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             peer,
             validator.clone(),
             Quantity::from(10_000_u64),
-            Metadata::default(),
+            metadata,
             PublicLaneMonetaryPlanV1::genesis_registration(
                 asset.clone(),
                 asset.clone(),
@@ -238,6 +254,17 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
         .into(),
     );
     let chain = CertifiedTestChain::start(config).expect("original signed custody registration");
+    (chain, validator_key, asset)
+}
+
+#[test]
+fn staking_same_account_bond_cannot_reuse_held_custody() {
+    use iroha_data_model::transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder};
+
+    let (chain, validator_key, asset) = signed_incumbent_custody(Metadata::default());
+    let validator = asset.account().clone();
+    let lane = LaneId::SINGLE;
+    let nexus = iroha_config::parameters::actual::Nexus::default();
     let state = chain.state();
     let (before, share_before) = {
         let view = state.view();
@@ -327,12 +354,39 @@ fn staking_same_account_bond_cannot_reuse_held_custody() {
             );
             assert_eq!(stx.pending_transfer_transcript_count_for_testing(), 0);
 
+            // A signature covering one XOR does not make held principal available
+            // for the fee. The same signature is admissible with one free XOR.
+            let signed = TransactionBuilder::new(
+                *stx.network_id(),
+                validator.clone(),
+                FeePaymentIntent::authority(
+                    vec![FeeChargeLimit::new(
+                        FeeChargeKind::Nexus,
+                        asset.definition().clone(),
+                        Quantity::one(),
+                    )],
+                    None,
+                ),
+            )
+            .with_instructions([instruction.clone()])
+            .sign(validator_key.private_key());
+            let require_free_fee = |stx: &mut StateTransaction<'_, '_>| {
+                assert!(matches!(
+                    crate::executor::validate_transaction_fee_admission(stx, &signed),
+                    Err(iroha_data_model::executor::ValidationFail::NotPermitted(reason))
+                        if reason.contains("is insufficient")
+                ));
+            };
+            require_free_fee(&mut stx);
             Mint::asset_quantity(1_u64, asset.clone())
                 .execute(&ALICE_ID, &mut stx)
                 .unwrap();
+            crate::executor::validate_transaction_fee_admission(&mut stx, &signed)
+                .expect("independent fee funding meets the exact signed limit");
             instruction
                 .execute(&validator, &mut stx)
                 .expect("same-account bonding may reserve newly supplied free funds");
+            require_free_fee(&mut stx);
             let after = stx.world.public_lane_validators.get(&key).unwrap();
             assert_eq!(after.total_stake, Quantity::from(10_001_u64));
             assert_eq!(after.self_stake, Quantity::from(10_001_u64));

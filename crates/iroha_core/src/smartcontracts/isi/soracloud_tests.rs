@@ -20367,6 +20367,8 @@ fn lease_volume_mutation_fails_before_revision_admission() -> Result<(), eyre::R
 }
 #[path = "soracloud_service_lease_usage_tests.rs"]
 mod service_lease_usage_tests;
+#[path = "soracloud_service_lease_rollover_tests.rs"]
+mod service_lease_rollover_tests;
 #[test]
 fn service_lease_usage_is_reporter_scoped_exact_and_replay_safe() -> Result<(), eyre::Report> {
     let fixture = service_lease_usage_tests::prepare_service_lease_usage()?;
@@ -20879,6 +20881,192 @@ fn upgrade_inrou_service_rejects_partial_canary_before_revision_admission()
 }
 
 #[test]
+fn inrou_revision_reporter_capacity_handles_partial_rollbacks_and_epoch_exhaustion()
+-> Result<(), eyre::Report> {
+    use crate::soracloud_runtime::validate_inrou_revision_reporter_capacity as check;
+
+    permissioned_soracloud_transaction!(kura, state, state_block, stx);
+    let name = "inrou_reporter_capacity";
+    let (bundle, _) = seed_active_inrou_replica_runtime_fixture(&mut stx, name, "1.0.0")?;
+    let mut lease = stx.world.soracloud_service_deployments
+        .get(&bundle.service.service_name).unwrap().service_lease.clone().unwrap();
+    let mut record = stx.world.soracloud_inrou_service_placements
+        .get(&(name.to_owned(), "1.0.0".to_owned())).unwrap().clone();
+    let mut second = record.placements[0].clone();
+    second.replica_slot = 2;
+    second.validator_account_id = BOB_ID.clone();
+    second.peer_id = sample_inrou_placement_target(BOB_ID.clone()).peer_id;
+    second.placement_incarnation = Hash::new(b"second retained disk");
+    record.placements.push(second.clone());
+    record.desired_replica_count = 2;
+    record.eligible_validator_count = 2;
+    record.validate()?;
+    lease.replica_count = std::num::NonZeroU16::new(2).unwrap();
+    let limit = SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+    let mut first = lease.egress_reporter_checkpoints[0].clone();
+    first.finalize_reporter = true;
+    lease.egress_reporter_checkpoints = (0..limit).map(|index| {
+        let mut old = first.clone();
+        old.assignment.service_version = format!("history-{index:04}");
+        old
+    }).collect();
+    lease.egress_reporter_checkpoints[0] = first.clone();
+    assert!(check(&lease, "1.0.0", &record).is_err(), "partial return cannot strand slot two");
+    lease.egress_reporter_checkpoints.pop();
+    check(&lease, "1.0.0", &record).expect("one reusable counter and one free entry");
+    check(&lease, "2.0.0", &record).expect("fresh revision can roll over after settlement");
+    first.assignment.placement = second;
+    lease.egress_reporter_checkpoints.push(first);
+    check(&lease, "1.0.0", &record).expect("both counters can reopen in a full epoch");
+    lease.reporting_epoch = u64::MAX;
+    assert!(check(&lease, "2.0.0", &record).is_err(), "no successor epoch exists");
+    Ok(())
+}
+
+#[test]
+fn atomic_inrou_upgrade_refuses_insufficient_capacity_before_admission() -> Result<(), eyre::Report>
+{
+    permissioned_soracloud_transaction!(kura, state, state_block, stx);
+    let name = "inrou_capacity_guard";
+    let (baseline, runtime) = seed_active_inrou_replica_runtime_fixture(&mut stx, name, "1.0.0")?;
+    isi::SetSoracloudInrouReplicaRuntimeState {
+        state: runtime.clone(),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    let service = &baseline.service.service_name;
+    let old_key = (name.to_owned(), "1.0.0".to_owned());
+    let new_key = (name.to_owned(), "2.0.0".to_owned());
+    let prior = stx
+        .world
+        .soracloud_service_deployments
+        .get(service)
+        .unwrap()
+        .clone();
+    let placement = stx
+        .world
+        .soracloud_inrou_service_placements
+        .get(&old_key)
+        .unwrap()
+        .clone();
+    let events = stx.world.soracloud_service_audit_events.iter().count();
+    let mut candidate = baseline.clone();
+    candidate.service.service_version.clone_from(&new_key.1);
+    candidate.service.rollout.max_unavailable_replicas = 1;
+    candidate.container.resources.memory_bytes = NonZeroU64::new(512 * 1024 * 1024).unwrap();
+    candidate.service.container.manifest_hash = candidate.container_manifest_hash();
+    let needed = candidate
+        .container
+        .resources
+        .checked_inrou_host_memory_bytes()
+        .unwrap();
+    let precondition = exact_service_revision_precondition(&baseline, 1);
+    let storage = prior.accounted_storage_bytes()?;
+    let mut depleted = project_http_service_lease_state(
+        &candidate,
+        Some((prior.service_lease.as_ref().unwrap(), storage)),
+        stx.block_height(),
+        true,
+    )?.unwrap();
+    assert_eq!(
+        Some(depleted.clone()),
+        build_http_service_lease_state(&candidate, Some(&prior), stx.block_height(), true)?
+    );
+    let quota = depleted.egress_window_for_slot(1, storage, u64::MAX)?;
+    assert!(quota > 0);
+    depleted.egress_reporter_checkpoints[0].accounted_egress_bytes = quota;
+    depleted.accounted_egress_bytes = u128::from(quota);
+    let err = require_inrou_revision_capacity(&stx, &prior, &candidate, Some(&depleted))
+        .expect_err("an active flag alone cannot restore a depleted slot");
+    assert_invalid_parameter_contains(&err, "no egress quota");
+    let upgrade = || isi::UpgradeSoracloudService {
+        bundle: candidate.clone(),
+        initial_service_configs: BTreeMap::new(),
+        initial_service_secrets: BTreeMap::new(),
+        precondition: precondition.clone(),
+        provenance: bundle_provenance_with_precondition(&candidate, &precondition),
+    };
+    let host = stx
+        .world
+        .soracloud_inrou_host_capabilities
+        .get(&ALICE_ID)
+        .unwrap()
+        .clone();
+    let mut too_small = host.clone();
+    too_small.max_memory_bytes = needed - 1;
+    too_small.validate()?;
+    stx.world
+        .soracloud_inrou_host_capabilities
+        .insert(ALICE_ID.clone(), too_small);
+    let err = upgrade()
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("fixed VMM overhead must fit");
+    assert_invalid_parameter_contains(&err, "reserved host");
+    stx.world
+        .soracloud_inrou_host_capabilities
+        .remove(ALICE_ID.clone());
+    let err = upgrade()
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("withdrawn host");
+    assert_invalid_parameter_contains(&err, "reserved host");
+    stx.world
+        .soracloud_inrou_service_placements
+        .remove(old_key.clone());
+    let err = upgrade()
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("unplaced revision");
+    assert_invalid_parameter_contains(&err, "reserved replica slots");
+    stx.world
+        .soracloud_inrou_service_placements
+        .insert(old_key.clone(), placement.clone());
+    assert_eq!(
+        stx.world.soracloud_service_deployments.get(service),
+        Some(&prior)
+    );
+    assert_eq!(
+        stx.world.soracloud_service_audit_events.iter().count(),
+        events
+    );
+    assert!(
+        stx.world
+            .soracloud_service_revisions
+            .get(&new_key)
+            .is_none()
+    );
+    assert!(
+        stx.world
+            .soracloud_inrou_service_placements
+            .get(&new_key)
+            .is_none()
+    );
+    assert_eq!(
+        stx.world
+            .soracloud_inrou_replica_runtime
+            .get(&inrou_replica_runtime_key(
+                service,
+                &old_key.1,
+                runtime.replica_slot
+            )),
+        Some(&runtime)
+    );
+
+    let mut exact = host;
+    exact.max_memory_bytes = needed;
+    stx.world
+        .soracloud_inrou_host_capabilities
+        .insert(ALICE_ID.clone(), exact);
+    upgrade().execute(&ALICE_ID, &mut stx)?;
+    assert_eq!(
+        stx.world
+            .soracloud_inrou_service_placements
+            .get(&new_key)
+            .unwrap()
+            .placements,
+        placement.placements
+    );
+    Ok(())
+}
+
+#[test]
 fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(), eyre::Report> {
     permissioned_soracloud_transaction!(kura, state, state_block, stx);
     let service_name = "atomic_inrou_upgrade";
@@ -20983,12 +21171,39 @@ fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(),
     );
     publish_healthy_service(&mut stx, &candidate_bundle)?;
     let service = baseline_bundle.service.service_name.clone();
-    isi::RollbackSoracloudService {
+    let rollback = || isi::RollbackSoracloudService {
         service_name: service.clone(),
         target_version: baseline_version.to_owned(),
         provenance: rollback_provenance(&service, baseline_version),
-    }
-    .execute(&ALICE_ID, &mut stx)?;
+    };
+    let host = stx
+        .world
+        .soracloud_inrou_host_capabilities
+        .get(&ALICE_ID)
+        .unwrap()
+        .clone();
+    let mut untrusted = host.clone();
+    untrusted.trusted_guest_artifact.manifest_digest_hex = "32".repeat(32);
+    stx.world
+        .soracloud_inrou_host_capabilities
+        .insert(ALICE_ID.clone(), untrusted);
+    let error = rollback()
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("rollback must check the pinned guest");
+    assert_invalid_parameter_contains(&error, "reserved host");
+    assert!(stx.world.soracloud_service_runtime.get(&service).is_some());
+    assert_eq!(
+        stx.world
+            .soracloud_service_deployments
+            .get(&service)
+            .unwrap()
+            .current_service_version,
+        candidate_version
+    );
+    stx.world
+        .soracloud_inrou_host_capabilities
+        .insert(ALICE_ID.clone(), host);
+    rollback().execute(&ALICE_ID, &mut stx)?;
     assert!(stx.world.soracloud_service_runtime.get(&service).is_none());
     assert!(
         stx.world

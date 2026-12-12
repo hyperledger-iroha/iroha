@@ -102,36 +102,42 @@ impl MainQuotientStripeV1 {
         {
             return Err(ZkX509StarkErrorV1::ProfileMismatch);
         }
+        // The first traversal overwrites every covered lane, even for a dirty
+        // destination. Only the public uncovered tail needs a zero fill.
+        let (initial, wraps) = coefficients.split_at(coefficients.len().min(self.rows));
+        let fold_tile = |first: usize, tile: &mut [F]| {
+            let written = initial.len().saturating_sub(first).min(tile.len());
+            tile[written..].fill(F::ZERO);
+            if written == 0 {
+                return;
+            }
+            let mut power = self.shift.pow(first as u128);
+            for (target, coefficient) in tile.iter_mut().zip(&initial[first..]) {
+                *target = coefficient.mul(power);
+                power = power.mul(self.shift);
+            }
+            // Keep every masked suffix in coefficient order, without a
+            // reduction across workers or a second output allocation.
+            for (wrap, chunk) in wraps.chunks(self.rows).enumerate() {
+                if first >= chunk.len() {
+                    break;
+                }
+                if tile.len() != self.rows {
+                    power = self.shift.pow(((wrap + 1) * self.rows + first) as u128);
+                }
+                for (target, coefficient) in tile.iter_mut().zip(&chunk[first..]) {
+                    *target = target.add(coefficient.mul(power));
+                    power = power.mul(self.shift);
+                }
+            }
+        };
         if parallel {
-            // A tile owns disjoint output lanes. Every wrap visits those lanes
-            // in the original coefficient order, including the masked suffix.
-            // Only public shift powers are recomputed; no matrix or private
-            // reduction scratch is allocated by this partition.
             values
                 .par_chunks_mut(TILE_ROWS_V1)
                 .enumerate()
-                .for_each(|(tile, values)| {
-                    values.fill(F::ZERO);
-                    let first = tile * TILE_ROWS_V1;
-                    for (wrap, coefficients) in coefficients.chunks(self.rows).enumerate() {
-                        if first >= coefficients.len() {
-                            break;
-                        }
-                        let mut power = self.shift.pow((wrap * self.rows + first) as u128);
-                        for (target, coefficient) in values.iter_mut().zip(&coefficients[first..]) {
-                            *target = target.add(coefficient.mul(power));
-                            power = power.mul(self.shift);
-                        }
-                    }
-                });
-            return Ok(());
-        }
-        values.fill(F::ZERO);
-        let mut shift_power = F::ONE;
-        for (index, coefficient) in coefficients.iter().enumerate() {
-            let lane = index % self.rows;
-            values[lane] = values[lane].add(coefficient.mul(shift_power));
-            shift_power = shift_power.mul(self.shift);
+                .for_each(|(tile, values)| fold_tile(tile * TILE_ROWS_V1, values));
+        } else {
+            fold_tile(0, values);
         }
         Ok(())
     }
@@ -170,7 +176,17 @@ mod tests {
                     // Explicit public stripes also exercise more than two wraps
                     // and a partial last tile; production masked tails wrap once.
                     let stripe = MainQuotientStripeV1 { rows, ..stripe };
-                    for length in [0, 1, rows - 1, rows, rows + 1816, 3 * rows + 71] {
+                    for length in [
+                        0,
+                        1,
+                        (1 << 14) - 1,
+                        1 << 14,
+                        (1 << 14) + 1,
+                        rows - 1,
+                        rows,
+                        rows + 1816,
+                        3 * rows + 71,
+                    ] {
                         let coefficients = (0..length)
                             .map(|i| F(GOLDILOCKS_MODULUS_V1 - 1 - (i as u64 % 7919)))
                             .collect::<Vec<_>>();

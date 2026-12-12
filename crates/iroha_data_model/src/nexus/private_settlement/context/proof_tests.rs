@@ -159,6 +159,67 @@ fn private_pool_cut_rejects_network_schema_key_value_and_genesis_substitution() 
 }
 
 #[test]
+fn private_pool_cut_authenticates_whole_receipt_across_policy_rotation() {
+    use super::super::super::tests::measured_receipt_at;
+
+    let mut native = NativeFinalityFixture::new();
+    let receipt = measured_receipt_at(2, native.network_id(), 1, 2);
+    let delta = &receipt.legs[0].delta;
+    let key = PrivateSettlementPoolKeyV1 {
+        route: delta.route,
+        pool_id: delta.pool_id,
+    };
+    let (_, mut proof) = fixture();
+    let governance = &mut proof.governance;
+    governance.route = key.route;
+    governance.pool_id = key.pool_id;
+    governance.asset_binding_commitment = delta.asset_binding_commitment;
+    governance.audit_policy_digest = delta.audit_policy_digest;
+    governance.audit_key_epoch = delta.audit_key_epoch;
+    let prior = governance.current_public_revision();
+    governance.prior_revisions.push(prior);
+    governance.audit_policy_digest = Hash::new(b"rotated policy");
+    governance.governance_digest = Hash::new(b"rotated governance");
+    governance.audit_key_epoch += 1;
+    governance.lifecycle.activation_height = 3;
+    governance.lifecycle.governance_revision += 1;
+    proof.pool.route = key.route;
+    proof.pool.pool_id = key.pool_id;
+    proof.pool.epoch = delta.new_epoch;
+    proof.pool.root = delta.new_root;
+    proof.pool.restricted_pool_policy_digest = governance.governance_digest;
+    proof.world.entries = vec![
+        row("world.private_settlement_governance", &key, governance),
+        row("world.private_settlement_pools", &key, &proof.pool),
+        row(
+            "world.private_settlement_receipts",
+            &receipt.manifest.bundle_id,
+            &receipt,
+        ),
+    ];
+    let block = certify(&mut native, &proof);
+    let cut = proof
+        .verify(native.network_id(), proof.world.schema_hash, key, &block)
+        .unwrap();
+    assert_eq!(cut.verify_receipt(&receipt).unwrap(), delta);
+
+    // A shape-valid signature substitution on a different leg cannot authenticate.
+    let mut substituted = receipt.clone();
+    substituted.legs[1].commit.aggregate_signature[0] ^= 1;
+    substituted.validate_shape().unwrap();
+    assert!(cut.verify_receipt(&substituted).is_err());
+    let mut future = receipt.clone();
+    future.finalized_height = cut.height() + 1;
+    assert!(cut.verify_receipt(&future).is_err());
+    proof.world.entries.pop();
+    let block = certify(&mut native, &proof);
+    let missing = proof
+        .verify(native.network_id(), proof.world.schema_hash, key, &block)
+        .unwrap();
+    assert!(missing.verify_receipt(&receipt).is_err());
+}
+
+#[test]
 fn private_pool_cut_absence_is_exact_and_cannot_ignore_existing_typed_keys() {
     let (key, mut proof) = fixture();
     let nullifier = PrivacyNullifierV1::new([36; 32]);

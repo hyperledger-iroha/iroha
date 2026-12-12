@@ -147,6 +147,15 @@ pub(super) fn validate_journals(
         .ok_or_else(|| fail("invalid reward history scope"))?;
     let cursor: Option<settlement::RewardAllocationCursor> =
         read_from_world(world, &state_key(binding, "AllocationCursor")?)?;
+    // Compaction runs before accrual. The last page consumes the cursor, but
+    // its hot entitlement still needs the original allocation for verification
+    // until the next block compacts that entitlement. No older funding can be
+    // in use, since only one conversion can be unfinished at a time.
+    let last_compacted = checkpoint.next_allocation.checked_sub(1);
+    let mut needs_funding = cursor
+        .as_ref()
+        .is_some_and(|cursor| Some(cursor.allocation_sequence) == last_compacted);
+    let mut keeps_funding = false;
     let mut expected = BTreeMap::new();
     let mut actual = BTreeMap::new();
     let scope: StatePath = prefix
@@ -194,17 +203,20 @@ pub(super) fn validate_journals(
         let (height, canonical, retained_allocation) = if suffix.starts_with("Allocation/") {
             let value: ValidationFeeRewardAllocation = read_from_world(world, key)?
                 .ok_or_else(|| fail("reward allocation disappeared"))?;
+            let retained = Some(value.sequence) == last_compacted;
+            if value.sequence < checkpoint.next_allocation && !retained {
+                return Err(fail("superseded reward allocation remains hot").into());
+            }
+            keeps_funding |= retained;
             (
                 value.converted_at_height,
                 state_key(binding, &format!("Allocation/{}", value.sequence))?,
-                value.sequence < checkpoint.next_allocation
-                    && cursor
-                        .as_ref()
-                        .is_some_and(|cursor| cursor.allocation_sequence == value.sequence),
+                retained,
             )
         } else if suffix.starts_with("Entitlement/") {
             let value: ValidationFeeRewardEntitlement = read_from_world(world, key)?
                 .ok_or_else(|| fail("reward entitlement disappeared"))?;
+            needs_funding |= Some(value.allocation_sequence) == last_compacted;
             (
                 value.recorded_at_height,
                 iroha_data_model::validation_fee_rewards::validation_fee_entitlement_key(
@@ -283,6 +295,9 @@ pub(super) fn validate_journals(
         {
             return Err(fail("reward journal source exceeds its bounded hot suffix").into());
         }
+    }
+    if keeps_funding != needs_funding {
+        return Err(fail("retained reward allocation differs from outstanding pages").into());
     }
     if expected != actual {
         return Err(fail("reward retirement journal does not exactly cover hot receipts").into());

@@ -215,10 +215,39 @@ impl Case {
                     data,
                     funding,
                     account_leg,
+                    None,
                 )?,
             )?;
             terms.push(business);
         }
+        Self::from_staged_wallet(
+            network,
+            sponsor,
+            committees,
+            manifest,
+            account_plan,
+            wallet,
+            terms,
+            custody,
+        )
+    }
+
+    // One proof, audit and finality path for the benchmark and the fresh-process wallet.
+    // Neither the controller signing callback nor an input witness crosses this boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_staged_wallet(
+        network: &Network,
+        sponsor: &Client,
+        committees: &[CommitteeEndpoints],
+        manifest: &AtomicPrivateSettlementV1,
+        account_plan: Option<&account_payment::Payment>,
+        wallet: FilePrivateSettlementWallet,
+        terms: Vec<PrivateSettlementBusinessTerms>,
+        custody: tempfile::TempDir,
+    ) -> Result<Self> {
+        let intent = manifest.proof_intent();
+        let path = custody.path();
+        let key = zeroize::Zeroizing::new(rand::random::<[u8; 32]>());
         let genesis = network.genesis().0;
         let wire = genesis.encode_wire()?;
         let mut roster: Vec<_> = network.validators().iter().map(|p| p.id()).collect();

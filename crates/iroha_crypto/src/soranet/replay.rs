@@ -3,8 +3,8 @@
 //! Replay records are security state rather than cache entries. Active records are never evicted to
 //! make room, and every credential-consumption decision or explicit prune durably advances a
 //! monotonic wall-clock high-water mark before it returns. A process-lifetime sidecar lock prevents
-//! concurrent writers from forking ledger history. The named lock is rechecked before and
-//! after snapshot publication. Losing custody invalidates the handle until the ledger is reopened.
+//! concurrent writers from forking ledger history. The writer retains its last snapshot and
+//! checks both names before and after publication. Losing custody invalidates the handle.
 //! Snapshots use canonical, checksum-protected Norito frames.
 //! Loading admits only a stable direct regular file under capacity-derived byte and
 //! decoder-allocation limits.
@@ -202,8 +202,9 @@ impl PersistentReplayLedger {
     }
     /// Load or create a durable replay ledger at `path`.
     ///
-    /// Missing ledgers are materialized immediately, proving that replay state is writable before
-    /// the caller begins accepting credentials. Existing ledgers are bound to `namespace`; a file
+    /// A fresh ledger is materialized immediately, proving that replay state is writable before
+    /// the caller begins accepting credentials. A surviving enrollment marker in the sidecar
+    /// forbids recreating a missing snapshot. Existing ledgers are bound to `namespace`; a file
     /// copied from another credential class is rejected. `path` must be absolute and its parent
     /// chain must be custodied by the process owner or root; snapshots and sidecar locks are
     /// owner-private. Persistent custody is currently supported only on Unix.
@@ -295,7 +296,7 @@ impl PersistentReplayLedger {
     ///
     /// Returns [`ReplayLedgerError`] when custody fails or the durable snapshot
     /// cannot be updated. An ordinary failed write retains the in-memory record.
-    /// Losing the named lock permanently disables consumption on this handle.
+    /// Losing the named lock or snapshot permanently disables consumption on this handle.
     pub fn insert(
         &mut self,
         id: [u8; 32],
@@ -347,7 +348,7 @@ impl PersistentReplayLedger {
     /// This is intended for callers that install their own bounded pending set
     /// before expensive work and later call [`Self::insert`] only at the
     /// durable commit point. `Accepted` means eligible, not consumed. This check
-    /// performs no I/O. Only [`Self::insert`] revalidates the sidecar on disk.
+    /// performs no I/O. [`Self::insert`] revalidates both retained files on disk.
     #[must_use]
     pub fn preflight(&self, id: &[u8; 32], expires_at_ms: u64, now_ms: u64) -> ReplayInsertStatus {
         if self
@@ -738,6 +739,8 @@ mod tests {
         );
         fs::remove_file(&path).unwrap();
         assert!(resume().is_err());
+        assert!(create().is_err());
+        assert!(PersistentReplayLedger::load(&path, NAMESPACE, limits(4), 20).is_err());
         assert!(!path.exists());
     }
     #[test]
@@ -839,13 +842,13 @@ mod tests {
         let ledger_limits = limits(4);
         let mut ledger =
             PersistentReplayLedger::load(&path, NAMESPACE, ledger_limits, 100).expect("load");
-        fs::remove_file(&path).expect("remove initial snapshot");
-        fs::create_dir(&path).expect("block snapshot destination");
+        let blocker = fs::File::open(&path).expect("open original snapshot");
+        blocker.try_lock().expect("block publication before rename");
         let error = ledger
             .insert([0xA5; 32], 500, 100)
             .expect_err("the first snapshot write must fail");
         assert!(matches!(error, ReplayLedgerError::Io(_)));
-        fs::remove_dir(&path).expect("remove snapshot blocker");
+        drop(blocker);
 
         assert_eq!(
             ledger
@@ -971,6 +974,49 @@ mod tests {
         drop(first);
         PersistentReplayLedger::load(&path, NAMESPACE, limits(4), 10)
             .expect("lock released on drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sleeping_writer_cannot_erase_consumption_after_sidecar_round_trip() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("tickets.nrt");
+        let sidecar = directory.path().join("tickets.nrt.lock");
+        let saved = directory.path().join("saved.lock");
+        let mut sleeping =
+            PersistentReplayLedger::create_new(&path, NAMESPACE, limits(4), 10).unwrap();
+        fs::rename(&sidecar, &saved).unwrap();
+        let mut current =
+            PersistentReplayLedger::open_existing(&path, NAMESPACE, limits(4), 10).unwrap();
+        let spent = [7; 32];
+        assert_eq!(
+            current.insert(spent, 500, 10).unwrap(),
+            ReplayInsertStatus::Accepted
+        );
+        drop(current);
+        let committed = fs::read(&path).unwrap();
+        fs::rename(saved, sidecar).unwrap();
+
+        // The sleeping owner never observed the sidecar change. The retained
+        // predecessor must independently block a second spend before mutation.
+        assert!(matches!(
+            sleeping.insert(spent, 500, 10),
+            Err(ReplayLedgerError::Io(_))
+        ));
+        assert!(sleeping.records.is_empty());
+        assert_eq!(
+            sleeping.preflight(&spent, 500, 10),
+            ReplayInsertStatus::Capacity
+        );
+        assert!(sleeping.purge_expired(600).is_err());
+        assert_eq!(fs::read(&path).unwrap(), committed);
+        drop(sleeping);
+        let mut recovered =
+            PersistentReplayLedger::open_existing(&path, NAMESPACE, limits(4), 10).unwrap();
+        assert_eq!(
+            recovered.insert(spent, 500, 10).unwrap(),
+            ReplayInsertStatus::Duplicate
+        );
     }
 
     #[cfg(unix)]

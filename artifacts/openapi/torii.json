@@ -38208,6 +38208,26 @@
         ],
         "type": "object"
       },
+      "PublicLaneStakeLot": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "description": "Positive principal in exact decimal XOR.",
+            "type": "string"
+          },
+          "liability_start_height": {
+            "description": "Inclusive first root height backed by this principal.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "liability_start_height",
+          "amount"
+        ],
+        "type": "object"
+      },
       "PublicLaneStakeShare": {
         "additionalProperties": false,
         "properties": {
@@ -38219,6 +38239,14 @@
             "description": "Lane serviced by the stake entry.",
             "format": "uint64",
             "type": "integer"
+          },
+          "lots": {
+            "description": "Historical principal ordered by increasing liability start height.",
+            "items": {
+              "$ref": "#/components/schemas/PublicLaneStakeLot"
+            },
+            "maxItems": 64,
+            "type": "array"
           },
           "metadata": {
             "description": "Optional metadata captured alongside the stake share.",
@@ -38245,6 +38273,7 @@
           "validator",
           "staker",
           "bonded",
+          "lots",
           "metadata",
           "pending_unbonds"
         ],
@@ -38281,6 +38310,15 @@
             "format": "uint64",
             "type": "integer"
           },
+          "lots": {
+            "description": "Historical principal ordered by increasing liability start height.",
+            "items": {
+              "$ref": "#/components/schemas/PublicLaneStakeLot"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "minItems": 1
+          },
           "release_at_ms": {
             "description": "Release timestamp (ms).",
             "format": "uint64",
@@ -38299,6 +38337,7 @@
         "required": [
           "request_id",
           "amount",
+          "lots",
           "release_at_ms",
           "slashable_through_height",
           "liability_release_height"

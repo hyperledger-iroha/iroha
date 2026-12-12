@@ -426,7 +426,20 @@ payload, and rejected replacement is disabled regardless of the options supplied
 A retained never-dispatched signed carrier may be submitted unchanged; an unknown
 carrier must be reconciled before the existing exact-byte retransmission rules
 apply. A known rejected identity remains rejected. `recover` remains read-only.
-The full-return wrapper uses the same explicit submission/resume boundary.
+The original payer binding also applies on restart. A replacement controller's
+key cannot sign as that payer, and its own account cannot reopen the original
+operation. A signed carrier's elapsed TTL never authorizes a fresh debit or
+invalidates a successful execution authenticated at its original height.
+
+Full and partial returns use the same explicit submission and resume boundary.
+Each return has independent finality custody and binds a directly authorized
+original Global payment. The receiver assigns a nonzero part number to each
+partial return before signing. Retain the same number across gateways and
+restarts. Its identity excludes the amount so a second amount under that
+number conflicts with the first successful return. The exact signed intent
+and reverse receipt still bind the amount. Core enforces the remaining
+principal when it executes each return. See the
+[settlement contract](native_atomic_settlement.md) for execution rules.
 
 Journal integrity does not grant signing or dispatch authority. Before either
 effect, the native-payment adapter decodes the exact canonical carrier and checks
@@ -483,6 +496,16 @@ successful block carries its own native certificate, so neither verification nor
 recovery requires subsequent unrelated traffic. The `payment_` SDK tests exercise
 real QCs with synthetic execution outputs; Core-to-SDK execution coverage remains
 owned by `integration_tests/tests/native_payment_receipt.rs`.
+
+The Rust SDK owns [shared payment vectors](../fixtures/sdk/native_payment_v1.json).
+Regenerate them with `cargo test --locked -p iroha --lib write_native_payment_sdk_vectors -- --ignored`.
+The same authenticated 250,000-unit original starts two alternative histories.
+One returns the entire principal, the other returns 150,000 and 100,000 units
+under distinct part numbers. Each carrier burns one unit in the fixture.
+The vectors retain canonical Norito intent, receipt, fee and identity frames
+for SDK parity. Run `node --test javascript/iroha_js/test/nativePaymentVectors.test.js`
+to check them against the JavaScript SDK. The synthetic execution outputs
+establish fixture parity only.
 
 ## Prepared private settlement
 

@@ -815,6 +815,59 @@ fn private_context_openings_enforce_the_authenticated_auditor_floor() {
         &key,
         &proof.pool.pool,
     ));
+    use crate::nexus::{
+        PrivateSettlementCapsulePaddingV1, PrivateSettlementPaddingKeyV1,
+        PrivateSettlementPaddingRevisionV1,
+    };
+    let padding_key = PrivateSettlementPaddingKeyV1 {
+        pool: key,
+        revision: 1,
+    };
+    let mut padding = PrivateSettlementPaddingRevisionV1 {
+        governance: proof.pool.governance.current_public_revision(),
+        capsule_padding: policy.body.capsule_padding,
+    };
+    for (mismatched, wrong_pool) in [(false, false), (false, true), (true, false)] {
+        let mut padded = proof.clone();
+        let mut supplied_key = padding_key;
+        if wrong_pool {
+            supplied_key.pool.pool_id = crate::privacy::PrivacyPoolIdV1::new([0xB3; 32]);
+            assert_ne!(supplied_key, padding_key);
+        }
+        if mismatched {
+            padding.capsule_padding =
+                if padding.capsule_padding == PrivateSettlementCapsulePaddingV1::KiB4 {
+                    PrivateSettlementCapsulePaddingV1::KiB64
+                } else {
+                    PrivateSettlementCapsulePaddingV1::KiB4
+                };
+        }
+        padded.pool.world.entries.push(entry(
+            "world.private_settlement_padding",
+            &supplied_key,
+            &padding,
+        ));
+        refresh(&mut padded);
+        let (network, block) = certify(&padded);
+        let selected = padded
+            .verify(network, padded.pool.world.schema_hash, key, &block)
+            .unwrap();
+        assert_eq!(
+            selected
+                .verify_openings(&governance, &policy, &asset, salt, 9)
+                .is_ok(),
+            !mismatched && !wrong_pool
+        );
+        let cut = selected.pool_cut();
+        assert_eq!(
+            cut.verify_padding_revision(cut.height(), &padding).is_ok(),
+            !wrong_pool
+        );
+        assert!(
+            cut.verify_padding_revision(cut.height() + 1, &padding)
+                .is_err()
+        );
+    }
     for floor in [1, 2] {
         let mut private = PrivateSettlementPolicyV1::from_parameters(&proof.parameters).unwrap();
         private.current_limits.min_auditor_approvals = floor;

@@ -179,6 +179,10 @@ fn staged_sccp_snapshot_preserves_single_envelope_with_current_and_predecessor()
             .sccp_pending_refund_amount
             .try_insert_admitted(key, pending.checked_add(amount).unwrap())
             .unwrap();
+        // Each call accompanies the equally sized inbound population.
+        world
+            .sccp_pending_counts
+            .insert(key, (u64::from(seed), u64::from(seed)));
         world.sccp_outbound_messages.insert(
             [seed | 0x80; 32],
             SccpOutboundMessageRecordV1 {

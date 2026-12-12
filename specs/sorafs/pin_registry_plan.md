@@ -175,7 +175,15 @@ admissions and the actual bytes during transfer.
 The optional [daemon recovery issuer](sorafs_node_storage.md#automatic-replacement-issuance)
 uses the same planner on certified state. It requires a failed or escalated
 ticket for a completed original replica, a surviving eligible source and an
-independent spare with capacity through retention. A separate account with
+independent spare with capacity through retention. Both the source report and
+its ledger submission must fall in a later second than the lost provider's
+original receipt. Ties require manual review. Before signing and again before
+dispatch, the issuer verifies current native admission for the selected spare
+and at least one surviving source. Local time must have reached issuance.
+Either local or certified time can establish expiry. The scan skips missing,
+revoked or provably inactive candidates. Unverifiable evidence stops the scan.
+
+A separate account with
 `CanIssueSorafsReplicationOrder` signs the ordinary instruction and pays its
 transaction fee. Enabling the worker changes no consensus rules and creates
 no new provider payout. Issuance reserves capacity. The spare still needs

@@ -1570,6 +1570,44 @@ fn musubi_local_stored_without_verifier_receipt_is_never_checkpointed() {
     assert!(ingress.events.lock().unwrap().is_empty());
 }
 #[tokio::test]
+async fn recovery_sources_rotate_across_durable_claims_without_hiding_invalid_tails() {
+    let row = fixture_row(0x35);
+    let (runtime, _, _, _) = test_runtime(
+        row.clone(),
+        false,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+        .unwrap()
+        .authorization;
+    let peers = vec![[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
+    let mut malformed = peers.clone();
+    malformed.push(LOCAL_PROVIDER);
+    assert!(ProviderIngestSourceRequestV1::new(authorization.clone(), malformed, None).is_err());
+    runtime.outbox.enqueue(authorization.clone()).unwrap();
+    let owner = ProviderIngestClaimOwnerV1::new([0xDD; 32]).unwrap();
+    let mut now = 10_000;
+    for page in [&peers[..2], &peers[2..4], &peers[4..], &peers[..2]] {
+        let claim = runtime
+            .outbox
+            .claim_source(authorization.job_id(), owner, now, cursor(8))
+            .unwrap();
+        let mut request =
+            ProviderIngestSourceRequestV1::new(authorization.clone(), peers.clone(), None).unwrap();
+        request.select_recovery_page(2, claim.generation());
+        assert_eq!(request.source_provider_ids(), page);
+        runtime
+            .outbox
+            .defer_source_unavailable(&claim, now + 1, cursor(8))
+            .unwrap();
+        now += 30_001;
+    }
+}
+
+#[tokio::test]
 async fn supplemental_assignment_uses_completed_peer_after_local_miss() {
     let mut row = fixture_row(0x35);
     row.pin.manifest.policy.min_replicas = 2;

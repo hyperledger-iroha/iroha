@@ -31,6 +31,7 @@ export {
   PARLIAMENT_ATTEMPT_STATE_MAX_BYTES_V1,
   PARLIAMENT_TRANSITION_DRAFT_PATH_V1,
   buildParliamentAttemptDraftRequestV1,
+  checkAnonymousParliamentDraft,
   buildParliamentTransitionDraftRequestV1,
   normalizeParliamentAttemptDraftResponseV1,
   normalizeParliamentAttemptReadResponseV1,

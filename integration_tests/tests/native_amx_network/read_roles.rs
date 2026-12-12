@@ -59,15 +59,15 @@ async fn assert_disclosure_denied(mut response: reqwest::Response) -> Result<()>
     Ok(())
 }
 
-fn verify_preserved_debit(
+pub(super) fn verify_preserved_debit(
     root: &Root,
     approval: &AmxDebitApprovalV1,
     expected: &VerifiedSumeragiBlock,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<()> {
     runtime.block_on(async {
-        // The separately authorized bank audit reader authenticates the exact
-        // direct permission row after the service's disclosure right is removed.
+        // A separately authorized bank reader authenticates the entire direct
+        // permission row, including absence of any earlier debit approval.
         let cut = fees::world_cut(root).await?;
         let height = cut
             .attestation

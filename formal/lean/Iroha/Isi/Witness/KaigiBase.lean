@@ -18,7 +18,8 @@ def newId : CallId := ⟨1, 2⟩
 
 def pureOps : Pure where
   rosterRoot := fun _ => 0
-  size := fun _ => 10
+  size := fun _ => 600
+  literalBytes := fun _ => 60
   relaySize := fun _ _ => 10
   feedbackSize := fun _ _ => 10
   keyOk := fun _ => true
@@ -61,6 +62,7 @@ def callRec : Record where
   rest := 0
   authenticated := false
   admission := []
+  hostOtherEntries := 0
   rate := 36000
 
 def relayRec : Relay := ⟨7, 5, relayLeaseMs⟩

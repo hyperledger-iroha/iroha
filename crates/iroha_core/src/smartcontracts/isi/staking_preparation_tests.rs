@@ -138,7 +138,9 @@ fn global_staking_preparation_rejects_a_zero_validity_window() {
     let block = new_block();
     let mut state_block = state.block(block.as_ref().header());
     let mut stx = state_block.transaction_for_callback_testing();
-    let (_, recipient, _, _) = configure_reward_fixture(&mut stx, LaneId::SINGLE, 100);
+    // Fund the global registration at its signed self-bond floor, so this
+    // reaches the preparation-window checks with an eligible recipient.
+    let (_, recipient, _, _) = configure_reward_fixture(&mut stx, LaneId::SINGLE, 1_000);
     let error = validator_eligibility_height(&stx, LaneId::SINGLE, 2, 2).unwrap_err();
     assert!(matches!(
         error,

@@ -189,7 +189,19 @@ temporary-directory pruning from touching another test's files.
 
 The healthy case restarts all twelve validators and the relay journals at the
 final quiescent tips, rechecks the exact settlement carriers and requires no
-successor blocks. The silent-bank case stops all four bank B validators after
+successor blocks. Observers compare the complete signed wire digest as well as
+the transaction identifier and reject a second successful Prepare or Settle.
+The fee audit authenticates principal supply and checks the full inventory of
+asset keys for residual escrow or an unexpected holder.
+
+The refusal case gives bank B an approved debit larger than its balance. It
+interrupts the resulting signed No while only two Global voters are available.
+Bank A replaces its grant with changed terms after Yes. Its escrow survives
+the lost quorum, the local permission change and a restart with delivery of
+the certified Abort withheld. The test compares the recovered No to its
+original journal bytes, then checks the bank refund, fees and final tips.
+
+The silent-bank case stops all four bank B validators after
 owner consent while leaving its delivery route configured. It verifies bank A's Yes on Global before
 expiry, restarts the Global service before the signed time boundary, and requires
 the original Abort to come from its actual paid Expire carrier below the height
@@ -614,8 +626,13 @@ at `k − 1`, every other stripe at `k`, and the same acquisition pending throug
 duplicate deliveries. The source releases only the first parity coordinate of that
 stripe, so the observer must reconstruct the missing systematic row. Recovery must produce signed body custody,
 application of the original certified result, and the target account in local
-State. Production workload and committee-size qualification are tracked in
-`specs/sumeragi_goals.md`.
+State. For each larger size, select
+`rs16_last_row::production_committee_recovers_on_the_last_required_signed_row`
+with the same committee variable and ignored-test flags as voter loss. Allow
+one extra daemon for the observer. The nightly `ci/sumeragi_last_row.sh committees`
+step checks all sizes with the executables pinned by the four-validator run.
+Each case verifies the actual signing committee and counts every clean process
+exit, including the observer restart or all returning voters.
 
 The separately selected macOS
 `rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits` measures
@@ -675,6 +692,9 @@ cargo nextest run --locked -p integration_tests --test sumeragi --run-ignored on
 IROHA_RS16_QUALIFICATION_COMMITTEE=7 cargo nextest run --locked -p integration_tests \
   --test sumeragi --run-ignored only --no-tests=fail --test-threads=1 \
   -E 'test(/^rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality$/)'
+IROHA_RS16_QUALIFICATION_COMMITTEE=7 cargo nextest run --locked -p integration_tests \
+  --test sumeragi --run-ignored only --no-tests=fail --test-threads=1 --success-output immediate \
+  -E 'test(/^rs16_last_row::production_committee_recovers_on_the_last_required_signed_row$/)'
 ```
 
 Repeat the last command independently for each larger committee.
@@ -953,11 +973,10 @@ settings fail immediately rather than hanging on the second root. The separate
 four-validator fixture needs one permit and logs the SHA-256 of its exact compiled
 and deployed artifact for comparison with the component benchmark.
 
-The test is ignored until both roots can activate game partitions through governance.
-The draft route refuses `iroha.game_partition.v1` on its own; the only draftable route,
-`iroha.runtime.native_game_capture.v1`, refuses the unreserved export and import this
-scenario and the daemon's delivery worker use, and Parliament cannot yet enact any runtime
-change set (next section).
+The independent-root test stays ignored until both roots can activate game partitions
+through governance and the scenario and daemon delivery worker use certified reservations.
+The draft route refuses `iroha.game_partition.v1` on its own. The draftable
+`iroha.runtime.native_game_capture.v1` rejects the unreserved export and import used here.
 
 ### Governed runtime activation
 
@@ -973,13 +992,19 @@ signed carriers reach the effective height, where every peer must report the act
 successor selection and a release that executes it. There is no configuration toggle, no
 injected certificate or record, and no fixture activation.
 
-On this release the path stops at Parliament approval: a runtime-upgrade attempt ends in the
-Policy Jury's hidden ballot, the baseline's is the retired timed-OVN ballot, and the anonymous
-ballot family is itself an inactive addition that enacts nothing
-(`ParliamentApprovalUnavailable`). `governed_activation_reaches_parliament_and_schedules_nothing_without_it`
-runs every earlier step on four `NPoS` validators and checks that no node attests and no
-selection moves past the effective height;
-`four_validators_activate_the_anonymous_ballot_family_through_parliament` is the complete
-path and stays ignored until Parliament can enact the change set. Run the first with
-`cargo test -p integration_tests --test core_api governed_activation:: -- --nocapture --test-threads=1`
-against a same-source `iroha3d`.
+This fixture stops at Parliament approval (`ParliamentApprovalUnavailable`). The baseline
+requires the Policy Jury's retired timed-OVN ballot and has no authority to bootstrap the
+anonymous family. Its draft includes the G3 result service and all five World tables.
+The four-validator control checks the draft and verifies that no node attests or changes
+selection without approval. The positive baseline activation test stays ignored. Run the
+control against a same-source `iroha3d` with
+`IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api governed_activation::governed_activation_reaches_parliament_and_schedules_nothing_without_it -- --exact`.
+
+The [deployment-specific bootstrap](../specs/runtime/taira_parliament_bootstrap_v1.md)
+binds a proposer and enables runtime proposals only after activation. The Core
+`universal_g3_` tests use a local bootstrap certificate and compact ballot records for
+three separate additions (multisig registration, C10 and runtime lifecycle). Each test
+restores the same enacted G3 schedule twice to check lapse with three statements and
+activation with all four. Run `cargo test --locked -p iroha_core --lib universal_g3_`
+for World snapshot and block-start coverage. Real-peer enactment and ballot qualification
+remain separate.

@@ -467,6 +467,15 @@ deployment has passed the independent audit or production qualification gates.
 
 ## SORA Parliament V1
 
+For anonymous Parliament, use
+`client.draft_anonymous_parliament_instruction_v1(kind, instruction, expected_frame=frame, canonical_auth=auth)`
+with `attempts`, `transitions` or `credentials`. Send only the public instruction
+JSON. The wire ID and compact Norito bytes must match the wallet's independently
+derived instruction (for enrollment, `registration.nrt`). Runtime upgrades use
+their own signed creator. Keep voter secrets local and submit a wallet-produced
+ballot only with `AnonymousBallotClientV1`. The choice and tally are public.
+Signerless submission does not conceal the network origin.
+
 The account-authenticated Parliament surface is available through strict V1
 methods for readiness, attempt drafting and reading, and lifecycle transition
 drafting. Draft callers supply the independently derived IDs or transition

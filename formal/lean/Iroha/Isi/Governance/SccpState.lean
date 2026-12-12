@@ -112,6 +112,29 @@ structure Params where
   ttl : Nat
   selfClaimFee : Nat
 
+/-- Light-client subject revision, installed status (`none` when absent), and first
+height of the newest recorded profile (zero for the genesis profile). -/
+structure ProgressClient where
+  revision : Nat
+  frozen : Option Bool
+  activationHeight : Nat
+
+/-- `light_clients::progress_revision`. The subject advances at enactment, but the
+old verifier cannot establish progress for the new profile until activation. -/
+def ProgressClient.progressRevision (c : ProgressClient) (height : Nat) : Option Nat :=
+  if c.frozen = some false ∧ c.activationHeight ≤ height ∧ 0 < c.revision then
+    some c.revision
+  else none
+
+theorem ProgressClient.current {c : ProgressClient} {height revision : Nat}
+    (h : c.progressRevision height = some revision) :
+    c.frozen = some false ∧ c.activationHeight ≤ height ∧ 0 < c.revision ∧ revision = c.revision := by
+  unfold progressRevision at h
+  split at h
+  · rename_i ready
+    exact ⟨ready.1, ready.2.1, ready.2.2, (Option.some.inj h).symm⟩
+  · contradiction
+
 structure State (P : Type) where
   height : Nat
   now : Nat
@@ -132,7 +155,8 @@ structure State (P : Type) where
   /-- Admissible source height from the finalized cut or the two-clock catch-up check. -/
   cutoff : Nat × Nat → Option Nat
   proofHeight : (network proof : Nat) → Nat
-  /-- `risk::check_new_exposure` includes verifier support through the horizon and collateral. -/
+  /-- `risk::check_new_exposure` projects executable completion paths, verifier support
+  through the horizon and self-bond net of prior pending penalties. -/
   exposure : Nat × Nat → Bool
   latestDeadline : Nat × Nat → Nat
   /-- Liability clock, grace, enrollment and total released over this day and the last. -/
@@ -141,7 +165,7 @@ structure State (P : Type) where
   unlock : Nat → Option Nat
   released : Nat × Nat → Nat
   pendingFace : Nat × Nat → Nat
-  clientRevision : Nat → Nat
+  client : Nat → ProgressClient
   frozenAt : Nat × Nat → Nat
   recon : Nat × Nat → Option Recon
   forgedMints : Nat × Nat × Nat → Bool

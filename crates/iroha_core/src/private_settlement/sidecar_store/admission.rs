@@ -409,8 +409,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
 /// other paths.
 ///
 /// The padding class of the upload's audit policy must be one the network
-/// mask in force at this view permits. Pool governance commits only the
-/// policy digest, so the class is judged after `validate_against_policy_at`
+/// mask in force at this view permits. Check any selected public class
+/// alongside the policy digest after `validate_against_policy_at`
 /// has matched the material's policy body to the committed digest, which
 /// covers the class. The material's own check, run first, makes the capsule's
 /// class equal to the policy's. Governance may install a revision whose class
@@ -445,6 +445,11 @@ fn committed_state_entitles_upload_v1(
         || governance
             .validate_against_policy_at(&material.audit_policy, manifest.authority_context_height)
             .is_err()
+        || !world.private_settlement_padding_matches(
+            pool_key,
+            governance.current_public_revision(),
+            material.audit_policy.body.capsule_padding,
+        )
         || !PrivateSettlementPolicyV1::from_parameters(world.parameters.get()).is_ok_and(|policy| {
             policy
                 .current_limits

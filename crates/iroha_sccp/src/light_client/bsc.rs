@@ -1638,7 +1638,7 @@ pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     taira_now_ms: u64,
 ) -> Result<SccpVerifiedProofV1, SccpLcError> {
     let mut out = SccpLcDeltaV1::default();
-    let event = verify_proof_native(
+    let (event, _) = verify_proof_native(
         profile,
         view,
         light_client,
@@ -1663,7 +1663,7 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized, D: DeltaWriter>(
     taira_now_ms: u64,
     memory: &LcMemory<'_>,
     out: &mut D,
-) -> Result<SccpNativeEventV1, SccpLcAttemptErrorV1>
+) -> Result<(SccpNativeEventV1, SccpLcPointV1), SccpLcAttemptErrorV1>
 where
     D::Error: Into<SccpLcAttemptErrorV1>,
 {
@@ -1721,13 +1721,14 @@ where
     };
     // Solidity's block.timestamp is the integer seconds field. Parlia's extra
     // milliseconds in mixHash belong to source finality, outside the EVM clock.
+    let finality = event.point();
     let block_time_ms = event.time_ms - event.time_ms % 1_000;
     let event = ethereum::select_event(&receipt, proof.event, locator, block_time_ms)
         .map_err(receipt_error)?;
     for checkpoint in recorder.into_records() {
         out.checkpoint(checkpoint).map_err(Into::into)?;
     }
-    Ok(event)
+    Ok((event, finality))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2691,8 +2692,14 @@ mod tests {
         assert_eq!(input.headers[0].as_ptr(), original);
         drop(partial);
         assert_eq!(pool.reserved_bytes(), owned);
-        let event = verify_proof_native(chain.profile(), &view, &lc, input, now, &memory, &mut out)
-            .unwrap();
+        let (event, finality) =
+            verify_proof_native(chain.profile(), &view, &lc, input, now, &memory, &mut out)
+                .unwrap();
+        assert_eq!(
+            finality.source_height,
+            expected.event.locator().source_height
+        );
+        assert_eq!(finality.block_hash, expected.event.locator().block_hash);
         assert_eq!(event.into_detached(), expected.event);
         assert_eq!(out.checkpoints(), expected.checkpoints);
         assert_eq!(input.headers[0].as_ptr(), original);

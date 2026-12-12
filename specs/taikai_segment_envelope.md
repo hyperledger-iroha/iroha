@@ -648,6 +648,15 @@ describes storage cost. It creates no extra stream opening fee. Generic DA
 keeps its own rent and producer admission rules. Live media never enters the
 generic block proposal queue through this endpoint.
 
+The same opening authorizes the same producer to present identical signed
+fragments to multiple Torii operators. Before signing a pin, the producer
+checks the trusted receipt key and reproduces the payload commitments. The
+ticket, stripe layout, rent and retention in the receipt must agree with the
+canonical manifest in the signed request. Each operator's signature enters
+its commitment digest, so each pin requires its own producer witness. A
+mirror receipt acknowledges local custody at that endpoint. It does not
+prove external provider replication.
+
 Torii stamps additional DA metadata during ingest so downstream DA and proof
 pipelines can react deterministically:
 
@@ -666,4 +675,9 @@ envelope, signature and CAR, including any supplied replacement CAR, before
 publishing HLS output. Callers separately pin the init segments.
 The offline verifier cannot establish payment, finality or independent
 replication. A live presentation may resume at an aligned discontinuity.
-Archive verification requires contiguous coverage.
+Archive verification requires contiguous coverage. Every pinned segment must
+identify the same event and stream, including when no HLS output is requested.
+The viewer checks staged bytes and file identity before publication. A failed
+batch restores earlier outputs only while they still match the published
+files. Use a dedicated output directory with a single writer. Checking the
+path and replacing an existing file are separate filesystem operations.

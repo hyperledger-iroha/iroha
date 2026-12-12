@@ -6,20 +6,20 @@
   "checked_by": "crates/iroha_core/src/state/state_table_inventory_tests.rs",
   "regenerate": "cargo test -p iroha_core --lib regenerate_state_table_inventory -- --ignored",
   "summary": {
-    "fields": 442,
+    "fields": 443,
     "owners": 4,
-    "canonical_tables": 245,
+    "canonical_tables": 246,
     "canonical_cells": 59,
-    "certified_by_world_state_root": 278,
+    "certified_by_world_state_root": 279,
     "canonical_without_certified_root": 26,
     "carried_by_a_witness_family": 51,
     "derived": 91,
     "history": 3,
     "local": 40,
-    "table_catalog_readers": 245,
+    "table_catalog_readers": 246,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1372,
+    "classified_domain_literals": 1378,
     "construction_users": 55,
     "state_hash_functions": 275,
     "protocol_carriers": 12,
@@ -717,7 +717,7 @@
       {"literal":"iroha.governance.proposal.validation_fee_policy.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.subject.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.ironwood.identity-cutover.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/ironwood.rs":1}},
-      {"literal":"iroha.ironwood.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog.rs":1,"crates/iroha_core/src/runtime/catalog/deferred_consent.rs":1,"crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs":1,"crates/iroha_core/src/runtime/catalog/native_amx_capture.rs":1,"crates/iroha_core/src/runtime/catalog/native_escrow_capture.rs":1,"crates/iroha_core/src/runtime/catalog/native_game_capture.rs":1,"crates/iroha_core/src/runtime/catalog/sccp.rs":1,"crates/iroha_core/src/runtime/catalog/service_addition.rs":1,"crates/iroha_core/src/runtime/ironwood.rs":1,"crates/iroha_core/src/runtime/multisig_registration.rs":1,"crates/iroha_core/src/runtime/sorafs_reliability.rs":1}},
+      {"literal":"iroha.ironwood.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog.rs":1,"crates/iroha_core/src/runtime/catalog/deferred_consent.rs":1,"crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs":1,"crates/iroha_core/src/runtime/catalog/native_amx_capture.rs":1,"crates/iroha_core/src/runtime/catalog/native_escrow_capture.rs":1,"crates/iroha_core/src/runtime/catalog/native_game_capture.rs":1,"crates/iroha_core/src/runtime/catalog/private_settlement_padding.rs":1,"crates/iroha_core/src/runtime/catalog/sccp.rs":1,"crates/iroha_core/src/runtime/catalog/service_addition.rs":1,"crates/iroha_core/src/runtime/ironwood.rs":1,"crates/iroha_core/src/runtime/multisig_registration.rs":1,"crates/iroha_core/src/runtime/sorafs_reliability.rs":1}},
       {"literal":"iroha.ivm-proved.transaction-intent-digest.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/transaction/signed/ivm_proved_intent.rs":1}},
       {"literal":"iroha.ivm.execution-statement.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/proof/ivm_execution_statement.rs":1}},
       {"literal":"iroha.kagemusha.eligibility.authority.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/kagemusha/enrollment_eligibility_v1.rs":1}},
@@ -903,9 +903,12 @@
       {"literal":"iroha.private_dataspace.anchor.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_dataspace.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_dataspace.register.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_dataspace.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_settlement.abort_atomic_bundle.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.private_settlement.activate_padded_pool.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement/padding.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_settlement.activate_pool.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_settlement.finalize_atomic_bundle.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.private_settlement.padding.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_core/src/state/deserialize_world.rs":1}},
       {"literal":"iroha.private_settlement.register_atomic_prepare.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.private_settlement.rotate_padded_pool_policy.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement/padding.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_settlement.rotate_pool_policy.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_swap.record_priced_commit.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/private_swap.rs":2,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_swap.register_pool.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_data_model/src/isi/private_swap.rs":2,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
@@ -1271,6 +1274,8 @@
       {"literal":"iroha:native-commitment:frame:v1\\0","owner":"use:test","sources":{"crates/iroha_data_model/src/kaigi/authorization.rs":1}},
       {"literal":"iroha:native-config:v1","owner":"use:record","sources":{"crates/iroha_data_model/src/sumeragi_finality.rs":2}},
       {"literal":"iroha:native-consensus-evidence:v1\\0","owner":"use:record","sources":{"crates/iroha_core/src/sumeragi/evidence.rs":1}},
+      {"literal":"iroha:native-payment:full-return-id:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/isi/settlement/payment_return.rs":1}},
+      {"literal":"iroha:native-payment:partial-return-id:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/isi/settlement/payment_return.rs":1}},
       {"literal":"iroha:native-permissioned-leader:v1","owner":"use:seed","sources":{"crates/iroha_data_model/src/sumeragi_finality/genesis.rs":1}},
       {"literal":"iroha:native-validator-epoch:v1","owner":"root:consensus_authority_binding","sources":{"crates/iroha_data_model/src/sumeragi/epoch.rs":1}},
       {"literal":"iroha:nexus:configured-lane-catalog:v1\\0","owner":"use:record","sources":{"crates/iroha_core/src/state/authority_registry/nexus_policy.rs":1}},
@@ -1645,6 +1650,7 @@
       {"literal":"sc/contract/sorafs_reserve_state_v1","owner":"use:name","sources":{"crates/iroha_data_model/src/sorafs/reserve/history.rs":1}},
       {"literal":"sc/native/asset_escrow_scope_v1/","owner":"use:name","sources":{"crates/iroha_data_model/src/escrow/scoped.rs":1}},
       {"literal":"sc/native/asset_fi_transfer_receipt_v1/","owner":"use:name","sources":{"crates/iroha_core/src/state/asset_fi.rs":1}},
+      {"literal":"sc/native/payment_return_v1/","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/settlement/payment_return.rs":1}},
       {"literal":"sccp/anchor-leaf/v1","owner":"application_accumulator:sccp_anchor_accumulator","sources":{"crates/iroha_data_model/src/sccp/generation.rs":1}},
       {"literal":"sccp/anchor-node/v1","owner":"application_accumulator:sccp_anchor_accumulator","sources":{"crates/iroha_data_model/src/sccp/generation.rs":1}},
       {"literal":"sccp/pause-endorsements/v1","owner":"use:record","sources":{"crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/certification.rs":1}},
@@ -1773,9 +1779,9 @@
       {"literal":"stark/fri/sha256_goldilocks.v1","owner":"use:name","sources":{"crates/iroha_core/src/smartcontracts/isi/world.rs":1,"crates/iroha_data_model/src/zk.rs":2}},
       {"literal":"stark/unknown-native-v1","owner":"use:name","sources":{"crates/iroha_core/src/smartcontracts/isi/world.rs":2}},
       {"literal":"sumeragi:npos-committee-seat:v1\\0","owner":"use:seed","sources":{"crates/iroha_core/src/state.rs":1}},
-      {"literal":"table-migration.v1/original-refusal/fixed-original-scratch/source-point","owner":"use:name","sources":{"crates/iroha_core/src/runtime/migration/storage.rs":1}},
-      {"literal":"table-migration.v1/original-refusal/fixed-original-scratch/source-point-and-scan","owner":"use:name","sources":{"crates/iroha_core/src/runtime/migration/storage.rs":1}},
-      {"literal":"table-migration.v1/original-refusal/fixed-original-scratch/source-scan","owner":"use:name","sources":{"crates/iroha_core/src/runtime/migration/storage.rs":1}},
+      {"literal":"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point","owner":"use:name","sources":{"crates/iroha_core/src/runtime/migration/storage.rs":1}},
+      {"literal":"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point-and-scan","owner":"use:name","sources":{"crates/iroha_core/src/runtime/migration/storage.rs":1}},
+      {"literal":"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-scan","owner":"use:name","sources":{"crates/iroha_core/src/runtime/migration/storage.rs":1}},
       {"literal":"taira-privacy-release-evidence-v1","owner":"use:name","sources":{"crates/iroha_core/src/privacy_release_evidence.rs":1}},
       {"literal":"tally-v1","owner":"use:name","sources":{"crates/iroha_core/src/pipeline/access.rs":1,"crates/iroha_core/src/smartcontracts/isi/world.rs":3}},
       {"literal":"test.strict.governance.v1","owner":"use:test","sources":{"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
@@ -1840,10 +1846,10 @@
       {"use":"local_artifact","reason":"Pins the reviewed offline inventory of implementation source units and their owners for a retirement candidate.","literals":[
         "iroha:runtime:reviewed-source-ownership:v1\\0"
       ]},
-      {"use":"name","reason":"Source-access contract bytes of the sealed point lookup and ordered scan capabilities included in a migration adapter identity.","literals":[
-        "table-migration.v1/original-refusal/fixed-original-scratch/source-point",
-        "table-migration.v1/original-refusal/fixed-original-scratch/source-point-and-scan",
-        "table-migration.v1/original-refusal/fixed-original-scratch/source-scan"
+      {"use":"name","reason":"Sealed migration adapter identity binding source access, bounded row effects and the full barrier after copy completion.","literals":[
+        "table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point",
+        "table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point-and-scan",
+        "table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-scan"
       ]},
       {"use":"test","reason":"Unknown semantic projection name passed to the storage-layout refusal test.","literals":[
         "iroha:state:unowned-test-projection:v1"
@@ -1994,7 +2000,7 @@
       {"use":"block_content","reason":"Digest of the complete canonical proof-free X.509 request statement, with its derived transaction intent still zero, bound into the original signed action's public inputs. It reads no State and proves no table membership; current trust-anchor, policy, CRL, proof and nullifier checks remain separate execution obligations","literals":[
         "iroha.privacy.zk-x509-request-public-inputs.v1"
       ]},
-      {"use":"name","reason":"Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root","literals":[
+      {"use":"name","reason":"Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root","literals":[
         "asset_fi_link_attestation_v1/",
         "asset_fi_link_v1/",
         "asset_fi_v1/",
@@ -2006,7 +2012,8 @@
         "asset_uid_system_v1/",
         "asset_uid_usage_v1/",
         "sc/native/asset_escrow_scope_v1/",
-        "sc/native/asset_fi_transfer_receipt_v1/"
+        "sc/native/asset_fi_transfer_receipt_v1/",
+        "sc/native/payment_return_v1/"
       ]},
       {"use":"name","reason":"Exact wire identity of the native off-chain signing key instruction, including its built-in dispatch entry. It selects the instruction layout; neither the identifier nor its registration computes a digest or grants the instruction authority","literals":[
         "iroha.account.signing_key.set.v1"
@@ -2550,9 +2557,11 @@
         "iroha.private_dataspace.anchor.v1",
         "iroha.private_dataspace.register.v1",
         "iroha.private_settlement.abort_atomic_bundle.v1",
+        "iroha.private_settlement.activate_padded_pool.v1",
         "iroha.private_settlement.activate_pool.v1",
         "iroha.private_settlement.finalize_atomic_bundle.v1",
         "iroha.private_settlement.register_atomic_prepare.v1",
+        "iroha.private_settlement.rotate_padded_pool_policy.v1",
         "iroha.private_settlement.rotate_pool_policy.v1",
         "iroha.streaming.snapshot.v1",
         "iroha.sumeragi.amx.begin.v1",
@@ -2784,6 +2793,8 @@
         "iroha:ivm:queued-call-hash:v1|",
         "iroha:jurisdiction:attestation:v1\\x00",
         "iroha:jurisdiction:sdn:commitment:v1\\x00",
+        "iroha:native-payment:full-return-id:v1\\0",
+        "iroha:native-payment:partial-return-id:v1\\0",
         "iroha:nft-market:v1:owner-reservation:exact-terms:atomic-payment:immutable-content:height-expiry:one-shot",
         "iroha:nft:custody:v1",
         "iroha:nft:exact-price-offer:v1\\0",
@@ -3245,6 +3256,7 @@
         "iroha.parameter.content_and_router_policy.v1",
         "iroha.parameters.v1",
         "iroha.permission.content_publish.v1",
+        "iroha.private_settlement.padding.v1",
         "iroha.private_swap.v1",
         "iroha.runtime.deferred_consent.v1",
         "iroha.runtime.endorsed_change_set_proposal.v1",
@@ -3474,6 +3486,7 @@
     {"id":"world.sccp_release_at","role":"canonical","keyed_profile_if_installed":true,"shape":"table","key":"norito:alloc::string::String@0.0.2","value":"norito:u64@0.0.2","table_reader":true,"current_root":"world_state_root","witness_families":["sccp_state_delta"],"commitment":"certified"},
     {"id":"world.priced_settlement_bundles","role":"canonical","keyed_profile_if_installed":true,"shape":"table","key":"norito:iroha_data_model::nexus::private_swap::PricedBundleIdV1@0.0.2","value":"norito:iroha_data_model::nexus::private_swap::PricedBundleStateV1@0.0.2","table_reader":true,"current_root":"world_state_root","commitment":"certified"},
     {"id":"world.private_swap_head_locks","role":"canonical","keyed_profile_if_installed":true,"shape":"table","key":"norito:iroha_data_model::nexus::private_swap::SwapPoolIdV1@0.0.2","value":"norito:iroha_data_model::nexus::private_swap::SwapHeadLockV1@0.0.2","table_reader":true,"current_root":"world_state_root","commitment":"certified"},
+    {"id":"world.private_settlement_padding","role":"canonical","keyed_profile_if_installed":true,"shape":"table","key":"norito:iroha_data_model::nexus::PrivateSettlementPaddingKeyV1@0.0.2","value":"norito:iroha_data_model::nexus::PrivateSettlementPaddingRevisionV1@0.0.2","table_reader":true,"current_root":"world_state_root","commitment":"certified"},
     {"id":"world.private_swap_transitions","role":"canonical","keyed_profile_if_installed":true,"shape":"table","key":"norito:iroha_data_model::nexus::private_swap::SwapTransitionKeyV1@0.0.2","value":"norito:iroha_data_model::nexus::private_swap::SwapTransitionRecordV1@0.0.2","table_reader":true,"current_root":"world_state_root","commitment":"certified"},
     {"id":"world.runtime_obligations","role":"canonical","keyed_profile_if_installed":true,"shape":"table","key":"norito:iroha_data_model::runtime::obligation::ObligationId@0.0.2","value":"norito:iroha_data_model::runtime::obligation::ObligationRecordV1@0.0.2","table_reader":true,"current_root":"world_state_root","commitment":"certified"},
     {"id":"world.runtime_deferred_consents","role":"canonical","keyed_profile_if_installed":true,"shape":"table","key":"norito:iroha_data_model::runtime::deferred::DeferredConsentKeyV1@0.0.2","value":"norito:iroha_data_model::runtime::deferred::DeferredConsentRecordV1@0.0.2","table_reader":true,"current_root":"world_state_root","commitment":"certified"},

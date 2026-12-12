@@ -593,6 +593,13 @@ async fn approval_h70_floor_survives_cold_old_h2_carrier_replay() {
     ledger
         .begin_test_observation(digest, Some(approval))
         .unwrap();
+    assert!(
+        ledger
+            .select_carrier_identity(&custody.identity())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let old = ledger.carrier_block(&custody.identity(), 2).await.unwrap();
     assert!(ledger.carrier_evidence(&old, &custody.identity()).is_err());
     ledger = restart_ledger(&ledger, &trust);

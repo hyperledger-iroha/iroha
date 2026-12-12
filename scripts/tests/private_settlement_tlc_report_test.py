@@ -998,13 +998,16 @@ Finished in 00s at (2026-09-07 11:35:01)
             set(count_modes) | set(indexed_mutations),
             {name for name, outcome, _ in MODULE.CONFIGURATIONS if outcome != "pass"},
         )
+        # The priced settlement model shares this directory and has its own
+        # matrix. Include every APS configuration, even an unregistered row.
         self.assertEqual(
             sorted(names),
-            sorted(path.name for path in formal_dir.glob("*.cfg")),
+            sorted(path.name for path in formal_dir.glob(f"{MODULE.PROTOCOL}*.cfg")),
         )
         for name, outcome, model in MODULE.CONFIGURATIONS:
             config = (formal_dir / name).read_text(encoding="utf-8")
             with self.subTest(config=name):
+                self.assertTrue(name.startswith(f"{Path(model).stem}_"))
                 gating = "FALSE" if name in barrier else "TRUE"
                 self.assertIn(f"PerLegAuditGating = {gating}\n", config)
                 if outcome == "pass":

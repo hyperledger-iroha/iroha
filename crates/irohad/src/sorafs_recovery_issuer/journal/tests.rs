@@ -103,14 +103,20 @@ fn sole_dispatch_survives_restart_before_queue_and_before_receipt() {
     let slot = Slot::open(root.path(), &scope).unwrap();
     assert!(slot.dispatched(&attempt).unwrap());
     assert!(!slot.mark_dispatch(&attempt).unwrap());
-    assert!(!slot.applied(&attempt).unwrap());
+    assert!(slot.application(&attempt).unwrap().is_none());
     assert!(slot.mark_applied(&attempt, 17, [4; 32]).is_err());
     assert!(slot.mark_applied(&attempt, 18, [0; 32]).is_err());
     slot.mark_applied(&attempt, 18, [4; 32]).unwrap();
     drop(slot);
 
     let slot = Slot::open(root.path(), &scope).unwrap();
-    assert!(slot.applied(&attempt).unwrap());
+    assert_eq!(
+        slot.application(&attempt).unwrap(),
+        Some(RepairFinalizedCursorV1 {
+            height: 18,
+            block_hash: [4; 32]
+        })
+    );
     slot.mark_applied(&attempt, 18, [4; 32]).unwrap();
     assert!(slot.mark_applied(&attempt, 18, [5; 32]).is_err());
     assert!(!slot.mark_dispatch(&attempt).unwrap());
@@ -138,7 +144,7 @@ fn attempts_cannot_rotate_ticket_or_planning_cut_within_one_replica_slot() {
     ] {
         assert!(slot.store(&different).is_err());
         assert!(slot.mark_dispatch(&different).is_err());
-        assert!(slot.applied(&different).is_err());
+        assert!(slot.application(&different).is_err());
     }
     assert_eq!(slot.read().unwrap(), Some(attempt.clone()));
     assert!(slot.mark_dispatch(&attempt).unwrap());
@@ -224,7 +230,7 @@ fn displaced_root_blocks_held_slot_and_fresh_dispatch_until_original_returns() {
     assert!(slot.mark_applied(&attempt, 18, [4; 32]).is_err());
     std::fs::rename(&displaced, root.path()).unwrap();
     assert!(!slot.mark_dispatch(&attempt).unwrap());
-    assert!(!slot.applied(&attempt).unwrap());
+    assert!(slot.application(&attempt).unwrap().is_none());
 }
 
 #[cfg(windows)]

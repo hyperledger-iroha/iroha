@@ -1,7 +1,8 @@
 //! Bounded assignment-authorized native source fallback; one verified chunk is buffered at a time.
 use super::*;
 use iroha_core::query::provider_ingest_source::{
-    PublisherSourceBindingV1, authorize_provider_source_v1, recovery_source_candidates_v1,
+    PublisherSourceBindingV1, authorize_provider_source_v1, authorize_provider_stream_v1,
+    recovery_source_candidates_v1,
 };
 use iroha_crypto::Signature;
 use iroha_data_model::sorafs::publication::SorafsAssignedSourceRequestV1;
@@ -167,7 +168,7 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                         order.assignment_revision
                     };
                     let floor = authorization.admission_finalized_cursor();
-                    let mut wire = SorafsAssignedSourceRequestV1 {
+                    let wire = SorafsAssignedSourceRequestV1 {
                         target_provider: authorization.provider_id(),
                         source_provider: [0; 32],
                         order_id: authorization.order_id(),
@@ -193,75 +194,68 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                         .connect_timeout(Duration::from_secs(5))
                         .build()
                         .map_err(|_| rejected())?;
-                    for (provider, endpoint) in &candidates {
-                        wire.source_provider = *provider;
-                        let Ok(response) =
-                            fetch_response(&resolver, &client, endpoint, &wire, deadline)
-                        else {
-                            continue;
-                        };
-                        let ProviderSourceResponseV1::Metadata(header) = response else {
-                            continue;
-                        };
-                        let (manifest, plan) = header.verify().map_err(|_| rejected())?;
-                        if manifest.digest().map_err(|_| rejected())?.as_bytes()
-                            != &authorization.manifest_digest()
-                            || manifest.root_cid != authorization.manifest_cid()
-                            || manifest.content_length != authorization.content_length()
-                            || manifest.chunk_digest_sha3_256
-                                != authorization.chunk_digest_sha3_256()
-                            || manifest.por_root != authorization.por_root()
-                            || format!(
-                                "{}.{}@{}",
-                                manifest.chunking.namespace,
-                                manifest.chunking.name,
-                                manifest.chunking.semver
-                            ) != authorization.chunker_handle()
-                            || plan.chunk_profile
-                                != sorafs_manifest::validate_registered_chunker_profile(
-                                    &manifest.chunking,
-                                )
-                                .map_err(|_| rejected())?
-                                .profile
-                        {
-                            continue;
-                        }
-                        let read_resolver = Arc::clone(&resolver);
-                        let read_request = wire;
-                        let reader = AssignedChunkReaderV1 {
-                            resolver,
-                            client,
-                            candidates,
-                            wire,
-                            header,
-                            deadline,
-                            index: 0,
-                            chunk: io::Cursor::new(Vec::new()),
-                            busy_retry_delay: SOURCE_BUSY_RETRY_INITIAL_V1,
-                        };
-                        // Every read rechecks native authority and its chunk digest. Ordinary storage
-                        // ingest validates the whole CAR, payload, PoR and PDP before admitting the pin.
-                        return Ok(VerifiedProviderIngestPayloadV1::new(
-                            manifest,
-                            plan,
-                            Box::new(AuthorizedReaderV1 {
-                                inner: reader,
-                                deadline,
-                                failed: false,
-                                authorize: move || {
-                                    let state = read_resolver.state().map_err(|_| rejected())?;
-                                    authorize_provider_source_v1(
-                                        &state.view(),
-                                        &read_resolver.completion_signer,
-                                        &read_request,
-                                        now()? / 1000,
+                    let read_resolver = Arc::clone(&resolver);
+                    let mut peers = SourcePeers {
+                        candidates,
+                        deadline,
+                        fetch: move |origin: &Url,
+                                     request: &SorafsAssignedSourceRequestV1,
+                                     until: Instant| {
+                            fetch_response(&resolver, &client, origin, request, until)
+                        },
+                    };
+                    let (metadata_request, (header, manifest, plan)) =
+                        peers.verified(wire, |response| {
+                            let ProviderSourceResponseV1::Metadata(header) = response else {
+                                return None;
+                            };
+                            let (manifest, plan) = header.verify().ok()?;
+                            if manifest.digest().ok()?.as_bytes()
+                                != &authorization.manifest_digest()
+                                || manifest.root_cid != authorization.manifest_cid()
+                                || manifest.content_length != authorization.content_length()
+                                || manifest.chunk_digest_sha3_256
+                                    != authorization.chunk_digest_sha3_256()
+                                || manifest.por_root != authorization.por_root()
+                                || format!(
+                                    "{}.{}@{}",
+                                    manifest.chunking.namespace,
+                                    manifest.chunking.name,
+                                    manifest.chunking.semver
+                                ) != authorization.chunker_handle()
+                                || plan.chunk_profile
+                                    != sorafs_manifest::validate_registered_chunker_profile(
+                                        &manifest.chunking,
                                     )
-                                    .map_err(|_| rejected())
-                                },
-                            }),
-                        ));
-                    }
-                    Err(ProviderIngestSourceFetchErrorV1::Unavailable)
+                                    .ok()?
+                                    .profile
+                            {
+                                return None;
+                            }
+                            Some((header, manifest, plan))
+                        })?;
+                    // Storage additionally checks the complete CAR, payload, PoR and PDP before pinning.
+                    let reader = AssignedChunkReaderV1::new(
+                        peers,
+                        metadata_request,
+                        header,
+                        move |metadata, contributors| {
+                            let state = read_resolver.state().map_err(|_| rejected())?;
+                            authorize_provider_stream_v1(
+                                &state.view(),
+                                &read_resolver.completion_signer,
+                                metadata,
+                                contributors,
+                                now()? / 1000,
+                            )
+                            .map_err(|_| rejected())
+                        },
+                    );
+                    Ok(VerifiedProviderIngestPayloadV1::new(
+                        manifest,
+                        plan,
+                        Box::new(reader),
+                    ))
                 }),
             )
             .await
@@ -277,6 +271,9 @@ fn fetch_response(
     request: &SorafsAssignedSourceRequestV1,
     deadline: Instant,
 ) -> std::result::Result<ProviderSourceResponseV1, ProviderIngestSourceFetchErrorV1> {
+    if Instant::now() >= deadline {
+        return Err(rejected());
+    }
     let state = resolver.state().map_err(|_| rejected())?;
     authorize_provider_source_v1(
         &state.view(),
@@ -285,6 +282,9 @@ fn fetch_response(
         now()? / 1000,
     )
     .map_err(|_| rejected())?;
+    if Instant::now() >= deadline {
+        return Err(rejected());
+    }
     let url = endpoint
         .join("v1/sorafs/provider/source")
         .map_err(|_| rejected())?;
@@ -415,108 +415,184 @@ fn response_matches_request(
     }
 }
 
-// A payload may be consumed long after its HTTP response arrived. Guard buffered reads and EOF,
-// and latch failures so a later authority change cannot revive an interrupted ingest stream.
-struct AuthorizedReaderV1<R, F> {
-    inner: R,
-    deadline: Instant,
-    failed: bool,
-    authorize: F,
-}
-impl<R: Read, F: FnMut() -> std::result::Result<(), ProviderIngestSourceFetchErrorV1>> Read
-    for AuthorizedReaderV1<R, F>
-{
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        if self.failed || Instant::now() >= self.deadline || (self.authorize)().is_err() {
-            self.failed = true;
-            return Err(io::Error::other(
-                "native assigned source authority unavailable",
-            ));
-        }
-        match self.inner.read(output) {
-            Ok(count) => {
-                if Instant::now() >= self.deadline || (self.authorize)().is_err() {
-                    self.failed = true;
-                    Err(io::Error::other(
-                        "native assigned source authority unavailable",
-                    ))
-                } else {
-                    Ok(count)
-                }
-            }
-            Err(error) => {
-                self.failed = true;
-                Err(error)
-            }
-        }
-    }
+// Divide the remaining deadline among untried peers. Fast refusals leave
+// unused time for the next peer and all subsequent chunks.
+fn peer_deadline(now: Instant, deadline: Instant, remaining: usize) -> Option<Instant> {
+    let share = deadline
+        .checked_duration_since(now)?
+        .checked_div(u32::try_from(remaining).ok()?)?;
+    (!share.is_zero()).then(|| now + share)
 }
 
-struct AssignedChunkReaderV1 {
-    resolver: Arc<NativeResolverV1>,
-    client: reqwest::blocking::Client,
+type SourceResult<T> = std::result::Result<T, ProviderIngestSourceFetchErrorV1>;
+
+struct SourcePeers<F> {
     candidates: Vec<([u8; 32], Url)>,
-    wire: SorafsAssignedSourceRequestV1,
-    header: PublisherSourceHeaderV1,
     deadline: Instant,
-    index: usize,
-    chunk: io::Cursor<Vec<u8>>,
-    busy_retry_delay: Duration,
+    fetch: F,
 }
-impl Read for AssignedChunkReaderV1 {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
+
+impl<F> SourcePeers<F>
+where
+    F: FnMut(
+        &Url,
+        &SorafsAssignedSourceRequestV1,
+        Instant,
+    ) -> SourceResult<ProviderSourceResponseV1>,
+{
+    fn verified<T>(
+        &mut self,
+        mut request: SorafsAssignedSourceRequestV1,
+        accept: impl Fn(ProviderSourceResponseV1) -> Option<T>,
+    ) -> SourceResult<(SorafsAssignedSourceRequestV1, T)> {
+        let mut delay = SOURCE_BUSY_RETRY_INITIAL_V1;
         loop {
-            let count = self.chunk.read(output)?;
-            if count != 0 {
-                return Ok(count);
-            }
-            if self.index == self.header.chunks.len() {
-                return Ok(0);
-            }
-            self.wire.chunk_index = Some(
-                u32::try_from(self.index)
-                    .map_err(|_| io::Error::other("native source index rejected"))?,
-            );
-            let mut verified = None;
             let mut busy = false;
-            for (provider, endpoint) in &self.candidates {
-                self.wire.source_provider = *provider;
-                match fetch_response(
-                    &self.resolver,
-                    &self.client,
-                    endpoint,
-                    &self.wire,
-                    self.deadline,
-                ) {
-                    Ok(ProviderSourceResponseV1::Chunk(upload))
-                        if verified_chunk(&self.header, self.index, &upload) =>
+            for index in 0..self.candidates.len() {
+                let Some(until) =
+                    peer_deadline(Instant::now(), self.deadline, self.candidates.len() - index)
+                else {
+                    break;
+                };
+                let (provider, origin) = &self.candidates[index];
+                request.source_provider = *provider;
+                match (self.fetch)(origin, &request, until) {
+                    Ok(response)
+                        if Instant::now() < until
+                            && response_matches_request(&response, &request) =>
                     {
-                        verified = Some(upload.bytes);
-                        break;
+                        if let Some(value) = accept(response)
+                            && Instant::now() < self.deadline
+                        {
+                            // Try the last healthy source first for the next chunk.
+                            self.candidates.swap(0, index);
+                            return Ok((request, value));
+                        }
                     }
                     Err(ProviderIngestSourceFetchErrorV1::Unavailable) => busy = true,
                     _ => {}
                 }
             }
-            let Some(bytes) = verified else {
-                // A busy source can serve this chunk shortly. Wait inside this attempt's deadline
-                // instead of failing the attempt, which discards every staged chunk and spends a
-                // bounded retry.
-                if busy && wait_for_busy_source(&mut self.busy_retry_delay, self.deadline) {
-                    continue;
-                }
-                return Err(io::Error::other("native assigned source unavailable"));
-            };
-            self.busy_retry_delay = SOURCE_BUSY_RETRY_INITIAL_V1;
+            // Preserve staged chunks on transient backpressure. A metadata
+            // miss can be deferred without discarding a partial transfer.
+            if !busy
+                || request.chunk_index.is_none()
+                || !wait_for_busy_source(&mut delay, self.deadline)
+            {
+                return Err(ProviderIngestSourceFetchErrorV1::Unavailable);
+            }
+        }
+    }
+}
+
+// Track the contributors to this stream. Failed requests and corrupt
+// responses do not add a dependency on a peer.
+struct AssignedChunkReaderV1<F, A> {
+    peers: SourcePeers<F>,
+    metadata_request: SorafsAssignedSourceRequestV1,
+    header: PublisherSourceHeaderV1,
+    contributors: Vec<[u8; 32]>,
+    index: usize,
+    chunk: io::Cursor<Vec<u8>>,
+    authorize: A,
+    failed: bool,
+}
+
+impl<F, A> AssignedChunkReaderV1<F, A>
+where
+    F: FnMut(
+        &Url,
+        &SorafsAssignedSourceRequestV1,
+        Instant,
+    ) -> SourceResult<ProviderSourceResponseV1>,
+    A: FnMut(&SorafsAssignedSourceRequestV1, &[[u8; 32]]) -> SourceResult<()>,
+{
+    fn new(
+        peers: SourcePeers<F>,
+        metadata_request: SorafsAssignedSourceRequestV1,
+        header: PublisherSourceHeaderV1,
+        authorize: A,
+    ) -> Self {
+        Self {
+            peers,
+            metadata_request,
+            header,
+            contributors: vec![metadata_request.source_provider],
+            index: 0,
+            chunk: io::Cursor::new(Vec::new()),
+            authorize,
+            failed: false,
+        }
+    }
+
+    fn check(&mut self) -> io::Result<()> {
+        if Instant::now() >= self.peers.deadline
+            || (self.authorize)(&self.metadata_request, &self.contributors).is_err()
+            || Instant::now() >= self.peers.deadline
+        {
+            return Err(io::Error::other(
+                "native assigned source authority unavailable",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_current(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        if self.chunk.position() == self.chunk.get_ref().len() as u64
+            && self.index < self.header.chunks.len()
+        {
+            self.chunk = io::Cursor::new(Vec::new());
+            let mut request = self.metadata_request;
+            request.chunk_index = Some(
+                u32::try_from(self.index)
+                    .map_err(|_| io::Error::other("native source index rejected"))?,
+            );
+            let (source, bytes) = self
+                .peers
+                .verified(request, |response| match response {
+                    ProviderSourceResponseV1::Chunk(upload)
+                        if verified_chunk(&self.header, self.index, &upload) =>
+                    {
+                        Some(upload.bytes)
+                    }
+                    _ => None,
+                })
+                .map_err(|_| io::Error::other("native assigned source unavailable"))?;
+            if let Err(index) = self.contributors.binary_search(&source.source_provider) {
+                self.contributors.insert(index, source.source_provider);
+            }
             self.chunk = io::Cursor::new(bytes);
             self.index += 1;
         }
+        let count = self.chunk.read(output)?;
+        if let Err(error) = self.check() {
+            output[..count].fill(0);
+            return Err(error);
+        }
+        Ok(count)
+    }
+}
+
+impl<F, A> Read for AssignedChunkReaderV1<F, A>
+where
+    F: FnMut(
+        &Url,
+        &SorafsAssignedSourceRequestV1,
+        Instant,
+    ) -> SourceResult<ProviderSourceResponseV1>,
+    A: FnMut(&SorafsAssignedSourceRequestV1, &[[u8; 32]]) -> SourceResult<()>,
+{
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if self.failed {
+            return Err(io::Error::other("native assigned source already failed"));
+        }
+        let result = self.read_current(output);
+        self.failed = result.is_err();
+        result
     }
 }
 
@@ -696,32 +772,8 @@ mod tests {
             assert!(origin(source).is_err());
         }
     }
-    #[test]
-    fn native_buffered_reads_and_eof_recheck_authority_with_sticky_failure() {
-        let permitted = std::cell::Cell::new(true);
-        let mut reader = AuthorizedReaderV1 {
-            inner: io::Cursor::new(b"payload"),
-            deadline: Instant::now() + Duration::from_secs(30),
-            failed: false,
-            authorize: || {
-                if permitted.get() {
-                    Ok(())
-                } else {
-                    Err(rejected())
-                }
-            },
-        };
-        assert_eq!(reader.read(&mut [0; 2]).unwrap(), 2);
-        permitted.set(false);
-        assert!(reader.read(&mut [0; 2]).is_err());
-        permitted.set(true);
-        assert!(reader.read(&mut [0; 2]).is_err());
-        let mut eof = AuthorizedReaderV1 {
-            inner: io::empty(),
-            deadline: Instant::now(),
-            failed: false,
-            authorize: || Ok(()),
-        };
-        assert!(eof.read(&mut [0; 1]).is_err());
-    }
 }
+
+#[cfg(test)]
+#[path = "native_source/transfer_tests.rs"]
+mod transfer_tests;

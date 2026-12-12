@@ -186,9 +186,15 @@ require `Available`, the exact placement incarnation and host identity, and
 authoritative `Healthy` state and at least one byte left in the slot's share.
 
 An upgrade within the same economic lease cannot change the replica count,
-placement-target allowlist, or guest-platform manifest. Admission rekeys the
-existing placements to the new revision without selecting a different host,
-peer, ISA, or placement incarnation.
+placement-target allowlist, or guest-platform manifest. Both upgrade and
+rollback require a complete, unexpired reservation for that lease, an active
+projected lease, and a positive remaining egress allowance on every slot.
+Each pinned peer must currently support its exact guest and the proposed CPU,
+memory and disk reservation, counting VMM overhead once. Admission checks
+these conditions before recording a revision or clearing health. It rekeys
+the placements without changing host, peer, ISA, or placement incarnation.
+An initial deployment may await advertisements. Neither a reservation nor
+a successful switch certifies a running worker.
 
 ## Agent-apartment runtime status
 

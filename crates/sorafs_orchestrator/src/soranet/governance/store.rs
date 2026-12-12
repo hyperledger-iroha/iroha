@@ -1,32 +1,131 @@
 //! Durable continuity for an owner-private client profile.
 use super::*;
-use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_fs::{CustodyEntryKind, FileIdentity, PrivateDirectory, PublishMode};
 use std::{fs::File, io, path::Path};
 
 const LOCK: &str = "directory.lock";
 const STATE: &str = "directory.nrt";
 const MAX_BYTES: usize = 4096;
 
-impl Checkpoint {
-    fn encode(&self) -> Result<Vec<u8>, DirectoryError> {
-        norito::encode_canonical(self).map_err(|_| DirectoryError::Continuity)
+/// Local custody only. Native identities never enter the governed commitment.
+#[derive(NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_orchestrator::soranet::DirectoryProfileV1")]
+struct StoredCheckpoint {
+    owner: [u8; 32],
+    checkpoint: Checkpoint,
+}
+
+struct Profile {
+    root: PrivateDirectory,
+    lock: File,
+    owner: [u8; 32],
+}
+
+impl Profile {
+    fn acquire(root: PrivateDirectory, lock: File) -> Result<Self, DirectoryError> {
+        lock.try_lock().map_err(io::Error::from)?;
+        root.require_same_lock(LOCK, &lock)?;
+        let mut hash = blake3::Hasher::new_derive_key("iroha.soranet.directory.profile.v1");
+        for identity in [root.identity()?, FileIdentity::of(&lock)?] {
+            let (host, volume, object) = identity.local_parts();
+            hash.update(&[host])
+                .update(&volume.to_le_bytes())
+                .update(&object);
+        }
+        Ok(Self {
+            root,
+            lock,
+            owner: *hash.finalize().as_bytes(),
+        })
     }
-    fn decode(bytes: &[u8]) -> Result<Self, DirectoryError> {
-        // Canonical Norito validates the frame, schema and checksum. Rollback
-        // resistance still requires owner custody and an independent fresh tip.
-        norito::decode_canonical_with_limits(
-            bytes,
+
+    fn enroll(root: PrivateDirectory, checkpoint: &Checkpoint) -> Result<Self, DirectoryError> {
+        // Refuse a surviving state *before* creating a missing lock. An unsuccessful
+        // enrollment must not grant another process ownership of an existing profile.
+        if root.read_optional(STATE, MAX_BYTES)?.is_some() {
+            return Err(DirectoryError::Continuity);
+        }
+        let lock = root.create_lock(LOCK)?;
+        let profile = Self::acquire(root, lock)?;
+        profile.persist(None, checkpoint)?;
+        Ok(profile)
+    }
+
+    fn reopen(root: PrivateDirectory) -> Result<(Self, Checkpoint), DirectoryError> {
+        // An enrolling writer may have created the lock but not yet acquired it.
+        // Never contend for an incomplete profile. Trust only the post-lock read.
+        if root.custody_entry_kind(STATE)? != CustodyEntryKind::File {
+            return Err(DirectoryError::Continuity);
+        }
+        let lock = root.open_existing_lock(LOCK)?;
+        let profile = Self::acquire(root, lock)?;
+        let stored: StoredCheckpoint = norito::decode_canonical_with_limits(
+            &profile.root.read(STATE, MAX_BYTES)?,
             DecodeLimits::new(128, MAX_BYTES, 4096, 8192, 16),
         )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()).into())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        // A canonical but impossible predecessor could otherwise turn a first
+        // publication into a successor of an uninitialized epoch zero.
+        if stored.owner != profile.owner
+            || stored.checkpoint.epoch == 0
+            || stored.checkpoint.height == 0
+            || stored.checkpoint.network == [0; 32]
+            || stored.checkpoint.published < 0
+        {
+            return Err(DirectoryError::Continuity);
+        }
+        profile.root.require_same_lock(LOCK, &profile.lock)?;
+        Ok((profile, stored.checkpoint))
+    }
+
+    fn encode(&self, checkpoint: &Checkpoint) -> Result<Vec<u8>, DirectoryError> {
+        norito::encode_canonical(&StoredCheckpoint {
+            owner: self.owner,
+            checkpoint: checkpoint.clone(),
+        })
+        .map_err(|_| DirectoryError::Continuity)
+    }
+
+    fn require_bytes(&self, bytes: &[u8]) -> Result<(), DirectoryError> {
+        if self.root.read(STATE, MAX_BYTES)?.as_slice() != bytes {
+            return Err(DirectoryError::Continuity);
+        }
+        self.root.require_same_lock(LOCK, &self.lock)?;
+        Ok(())
+    }
+
+    fn persist(
+        &self,
+        prior: Option<&Checkpoint>,
+        current: &Checkpoint,
+    ) -> Result<(), DirectoryError> {
+        self.root.require_same_lock(LOCK, &self.lock)?;
+        let bytes = self.encode(current)?;
+        if let Some(prior) = prior {
+            self.require_bytes(&self.encode(prior)?)?;
+            if current == prior {
+                // Reopen can observe a previous rename whose durability was uncertain.
+                // Reestablish both fences even when the verified tip has not advanced.
+                self.root.sync_custody_file(STATE)?;
+                self.root.sync()?;
+            } else {
+                self.root
+                    .write_atomic(STATE, &bytes, PublishMode::Replace)?;
+            }
+        } else {
+            self.root
+                .write_atomic(STATE, &bytes, PublishMode::CreateNew)?;
+        }
+        self.require_bytes(&bytes)
     }
 }
 
-/// Exclusive directory checkpoint for one client profile. Only global publication
-/// metadata is persisted. Every opening reauthenticates the actual snapshot.
+/// Exclusive checkpoint for one private client profile. Stores only global publication
+/// metadata and a local binding to the profile directory and its lock. Keep both
+/// original filesystem objects across restarts. Every opening reauthenticates the
+/// actual snapshot. Independent tip freshness and trusted local custody remain required.
 pub struct DirectoryStore {
-    root: PrivateDirectory,
-    lock: File,
+    profile: Profile,
     current: DirectoryChain,
 }
 
@@ -43,17 +142,9 @@ impl DirectoryStore {
         now: i64,
     ) -> Result<Self, DirectoryError> {
         let current = DirectoryChain::from_finalized(proof, head, bytes, now)?;
-        let root = PrivateDirectory::open_or_create(path)?;
-        let lock = root.create_lock(LOCK)?;
-        lock.try_lock().map_err(io::Error::from)?;
-        root.require_same_lock(LOCK, &lock)?;
-        root.write_atomic(STATE, &current.checkpoint.encode()?, PublishMode::CreateNew)?;
-        root.require_same_lock(LOCK, &lock)?;
-        Ok(Self {
-            root,
-            lock,
-            current,
-        })
+        let profile =
+            Profile::enroll(PrivateDirectory::open_or_create(path)?, &current.checkpoint)?;
+        Ok(Self { profile, current })
     }
 
     /// Reopen at the same publication or its immediate successor. The old snapshot
@@ -87,11 +178,7 @@ impl DirectoryStore {
         bytes: &[u8],
         now: i64,
     ) -> Result<Self, DirectoryError> {
-        let root = PrivateDirectory::open(path)?;
-        let lock = root.open_existing_lock(LOCK)?;
-        lock.try_lock().map_err(io::Error::from)?;
-        root.require_same_lock(LOCK, &lock)?;
-        let prior = Checkpoint::decode(&root.read(STATE, MAX_BYTES)?)?;
+        let (profile, prior) = Profile::reopen(PrivateDirectory::open(path)?)?;
         let previous = head.previous;
         let current = DirectoryChain::from_finalized(proof, head, bytes, now)?;
         let mut cursor = prior.clone();
@@ -110,13 +197,8 @@ impl DirectoryStore {
             cursor = historical.checkpoint;
         }
         cursor.verify_next(&current.checkpoint, previous, true)?;
-        let store = Self {
-            root,
-            lock,
-            current,
-        };
-        store.persist(&prior)?;
-        Ok(store)
+        profile.persist(Some(&prior), &current.checkpoint)?;
+        Ok(Self { profile, current })
     }
 
     /// Install a fresh proof of the same head or the next finalized publication.
@@ -136,25 +218,10 @@ impl DirectoryStore {
         self.current
             .checkpoint
             .verify_next(&next.checkpoint, previous, true)?;
-        let prior = std::mem::replace(&mut self.current, next);
-        self.persist(&prior.checkpoint)?;
+        self.profile
+            .persist(Some(&self.current.checkpoint), &next.checkpoint)?;
+        self.current = next;
         Ok(self)
-    }
-
-    fn persist(&self, prior: &Checkpoint) -> Result<(), DirectoryError> {
-        self.root.require_same_lock(LOCK, &self.lock)?;
-        if self.root.read(STATE, MAX_BYTES)?.as_slice() != prior.encode()? {
-            return Err(DirectoryError::Continuity);
-        }
-        if prior != &self.current.checkpoint {
-            self.root.write_atomic(
-                STATE,
-                &self.current.checkpoint.encode()?,
-                PublishMode::Replace,
-            )?;
-        }
-        self.root.require_same_lock(LOCK, &self.lock)?;
-        Ok(())
     }
 
     /// Borrow the authenticated publication while retaining exclusive ownership.
@@ -162,3 +229,6 @@ impl DirectoryStore {
         &self.current
     }
 }
+
+#[cfg(test)]
+mod tests;

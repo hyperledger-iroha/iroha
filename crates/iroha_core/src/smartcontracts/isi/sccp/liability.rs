@@ -12,10 +12,101 @@ use crate::state::{
 use iroha_allocation::AllocationBudget;
 use iroha_crypto::Hash;
 use iroha_data_model::{
+    account::AccountId,
     block::consensus::{EvidencePenaltyStatus, EvidenceScope, RecordedEvidenceV1},
     nexus::{PublicLaneUnbonding, PublicLaneValidatorRecord},
+    sccp::generation::SccpGenerationMemberV1,
 };
+use iroha_model_base::topology::LaneId;
+use iroha_primitives::{cmpext::MinMaxExt, impl_as_dyn_key};
 use mv::storage::StorageReadOnly as _;
+
+/// Borrowed prefix for a single generation in the permanent offence index.
+/// Its ordering on real keys is exactly the canonical (generation, lane, account).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OffenceOrder<'a>(u64, MinMaxExt<(LaneId, &'a AccountId)>);
+
+impl AsOffenceOrder for OffenceKey {
+    fn as_key(&self) -> OffenceOrder<'_> {
+        OffenceOrder(self.generation(), MinMaxExt::Value((self.1, &self.2)))
+    }
+}
+impl_as_dyn_key! {
+    target: OffenceKey,
+    key: OffenceOrder<'_>,
+    trait: AsOffenceOrder
+}
+
+/// Seek only the at most 31 permanent entries for one generation. Neither the
+/// retained account graph nor the original offence key needs to be cloned.
+pub(super) fn generation_offences(
+    world: &(impl WorldReadOnly + ?Sized),
+    generation: u64,
+) -> impl Iterator<Item = (&OffenceKey, &[u8; 32])> {
+    use std::ops::Bound::Excluded;
+    let lo = OffenceOrder(generation, MinMaxExt::Min);
+    let hi = OffenceOrder(generation, MinMaxExt::Max);
+    world.sccp_forgery_offences().range::<dyn AsOffenceOrder>((
+        Excluded(&lo as &dyn AsOffenceOrder),
+        Excluded(&hi as &dyn AsOffenceOrder),
+    ))
+}
+
+/// Exclude lots which a prior recorded SCCP penalty can still spend. The union
+/// of such prefixes ends at the latest pending cut for that exact registration.
+/// Only retained generations can have a pending penalty, even after their
+/// liability window ends or all deployments have moved above their generation.
+/// Keep one slot per priced member, irrespective of the number of past offenders.
+pub(super) fn prior_pending_cuts<E>(
+    world: &(impl WorldReadOnly + ?Sized),
+    generation: u64,
+    members: &[Option<SccpGenerationMemberV1>],
+    mut check: impl FnMut() -> Result<(), E>,
+    unavailable: impl Fn() -> E,
+) -> Result<[u64; 31], E> {
+    let mut cuts = [0; 31];
+    let Some(last) = store::forgery_max_generation(world) else {
+        return Ok(cuts);
+    };
+    let last = last.min(generation.saturating_sub(1));
+    for (id, prior) in store::committee_generations::range(world, ..=last) {
+        check()?;
+        if *id != prior.generation || prior.members.len() > cuts.len() {
+            return Err(unavailable());
+        }
+        for (n, (key, evidence_id)) in generation_offences(world, *id).enumerate() {
+            if n >= prior.members.len() {
+                return Err(unavailable());
+            }
+            let original = prior
+                .members
+                .iter()
+                .flatten()
+                .find(|member| member.lane_id == key.1 && member.validator == key.2)
+                .ok_or_else(&unavailable)?;
+            let Some(index) = members
+                .iter()
+                .position(|member| member.as_ref() == Some(original))
+            else {
+                continue;
+            };
+            if offence_pending(
+                world,
+                prior,
+                original.lane_id,
+                &original.validator,
+                original.activation_height,
+                evidence_id,
+            )
+            .map_err(|_| unavailable())?
+            {
+                let cut = cuts.get_mut(index).ok_or_else(&unavailable)?;
+                *cut = (*cut).max(prior.start_height);
+            }
+        }
+    }
+    Ok(cuts)
+}
 
 /// Deterministic reasons L3 retains the original validator registration or its stake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +251,24 @@ fn member_has_pending_penalty(
     let Some(evidence_id) = store::forgery_offences::get(current, &key) else {
         return Ok(false);
     };
+    offence_pending(
+        current,
+        record,
+        lane_id,
+        validator,
+        activation_height,
+        evidence_id,
+    )
+}
+
+fn offence_pending(
+    current: &(impl WorldReadOnly + ?Sized),
+    record: &super::generation_record::RetainedSccpGeneration,
+    lane_id: LaneId,
+    validator: &AccountId,
+    activation_height: u64,
+    evidence_id: &[u8; 32],
+) -> Result<bool, ForgeryStorageError> {
     let retained = current
         .consensus_evidence()
         .get(&Hash::prehashed(*evidence_id))
@@ -197,4 +306,4 @@ fn member_has_pending_penalty(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

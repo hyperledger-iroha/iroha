@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Native CPython installs python.exe on Windows. Git Bash can otherwise
+# resolve python3 to the Windows Store launcher.
+case "$OSTYPE" in
+  msys*|cygwin*) package_python=python.exe ;;
+  *) package_python=python3 ;;
+esac
+
 usage() {
   cat <<'USAGE'
 package_iroha_cli_release.sh --target <triple> --version <label> \
@@ -242,7 +249,7 @@ if [[ "$source_commit" != "$actual_commit" ]]; then
   exit 1
 fi
 source_date_epoch="$(
-  python3 - "${workspace}/scripts" "$source_date_epoch_arg" <<'EPOCH_PY'
+  "$package_python" - "${workspace}/scripts" "$source_date_epoch_arg" <<'EPOCH_PY'
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -313,23 +320,23 @@ for generated_path in \
 done
 mkdir -m 0755 "$stage_dir"
 mkdir -m 0755 "$stage_dir/include"
-python3 "${workspace}/scripts/copy_release_file.py" \
+"$package_python" "${workspace}/scripts/copy_release_file.py" \
   --source "$binary_path" \
   --output "${stage_dir}/${packaged_binary_name}" \
   --mode 0755 \
   --require-executable
-python3 "${workspace}/scripts/copy_release_file.py" \
+"$package_python" "${workspace}/scripts/copy_release_file.py" \
   --source "$header_path" \
   --output "${stage_dir}/include/sorafs_reference.h" \
   --mode 0644
 
-python3 "${workspace}/scripts/capture_release_command.py" \
+"$package_python" "${workspace}/scripts/capture_release_command.py" \
   --output "${stage_dir}/HELP.txt" \
   --executable-root "$stage_dir" \
   --executable-relative "$packaged_binary_name" \
   -- app sorafs toolkit --help
 
-python3 "${workspace}/scripts/capture_release_command.py" \
+"$package_python" "${workspace}/scripts/capture_release_command.py" \
   --output "${stage_dir}/smoke.advert.json" \
   --executable-root "$stage_dir" \
   --executable-relative "$packaged_binary_name" \
@@ -343,7 +350,7 @@ python3 "${workspace}/scripts/capture_release_command.py" \
     --now 120 \
     --generated-at 123 \
     --format json
-python3 "${workspace}/scripts/capture_release_command.py" \
+"$package_python" "${workspace}/scripts/capture_release_command.py" \
   --output "${stage_dir}/smoke.bundle.json" \
   --executable-root "$stage_dir" \
   --executable-relative "$packaged_binary_name" \
@@ -367,7 +374,7 @@ stage_inventory=(
   "$packaged_binary_name"
 )
 archive_command=(
-  python3 "${workspace}/scripts/build_release_tar_gz.py"
+  "$package_python" "${workspace}/scripts/build_release_tar_gz.py"
   --stage-root "$stage_dir"
   --output "$archive_path"
   --prefix "$package_name"
@@ -379,7 +386,7 @@ for relative_path in "${stage_inventory[@]}"; do
 done
 stage_inventory_json="$("${archive_command[@]}")"
 binary_sha="$(
-  python3 - "$stage_inventory_json" "$packaged_binary_name" <<'PY'
+  "$package_python" - "$stage_inventory_json" "$packaged_binary_name" <<'PY'
 import json
 import re
 import sys
@@ -391,12 +398,12 @@ if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
 print(digest)
 PY
 )"
-python3 "${workspace}/scripts/write_release_checksum.py" \
+"$package_python" "${workspace}/scripts/write_release_checksum.py" \
   --digest "$binary_sha" \
   --output "$binary_sha_path" \
   --listed-name "$packaged_binary_name" >/dev/null
 archive_sha="$(
-  python3 "${workspace}/scripts/write_release_checksum.py" \
+  "$package_python" "${workspace}/scripts/write_release_checksum.py" \
     --artifact "$archive_path" \
     --output "$archive_sha_path" \
     --listed-name "$(basename "$archive_path")"
@@ -412,7 +419,7 @@ export IROHA_CLI_PACKAGE_ARCHIVE_SHA="$archive_sha"
 export IROHA_CLI_PACKAGE_BINARY="$packaged_binary_name"
 export IROHA_CLI_PACKAGE_STAGE_INVENTORY="$stage_inventory_json"
 export IROHA_CLI_PACKAGE_SOURCE_DATE_EPOCH="$source_date_epoch"
-python3 - "${workspace}/scripts" "$manifest_path" <<'PY'
+"$package_python" - "${workspace}/scripts" "$manifest_path" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -473,7 +480,7 @@ exclusive_write_bytes(
     mode=0o644,
 )
 PY
-python3 "${workspace}/scripts/write_release_checksum.py" \
+"$package_python" "${workspace}/scripts/write_release_checksum.py" \
   --artifact "$manifest_path" \
   --output "$manifest_sha_path" \
   --listed-name "$(basename "$manifest_path")" >/dev/null

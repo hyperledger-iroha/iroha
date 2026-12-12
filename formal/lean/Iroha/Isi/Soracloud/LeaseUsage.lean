@@ -299,6 +299,30 @@ theorem conserved {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
   exact l.aggregate_bound budget (totals.max ne) totals (hm ▸ hall k hk) size
     (fun _ hv => List.le_max_of_mem hv)
 
+/-- The first accepted opening for a revision in the current reporting epoch
+leaves enough table entries for every other replica in the revision. -/
+theorem first_reporter_capacity {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
+    {d : Deployment} (hd : w.fam.deployment x.service = some d)
+    {l : Lease} (hl : d.lease = some l) (he : x.epoch = l.epoch)
+    (fresh : l.checkpoints.any (·.version == x.version) = false) :
+    l.checkpoints.length + l.replicas ≤ maxCheckpoints := by
+  obtain ⟨_, d₀, hd₀, l₀, hl₀, _, _, _, _, e, _, _, hq, _⟩ := (ok ..).1 h
+  rw [hd] at hd₀; cases hd₀
+  rw [hl] at hl₀; cases hl₀
+  apply first_open_fits fresh
+  cases hf : l.checkpoints.find? (x.owns a) with
+  | some c =>
+    have hc := List.find?_some hf
+    simp only [Report.owns, Bool.and_eq_true] at hc
+    have ht : l.checkpoints.any (·.version == x.version) = true :=
+      List.any_eq_true.2 ⟨c, List.mem_of_find?_eq_some hf, hc.1.1.1.2⟩
+    rw [fresh] at ht
+    cases ht
+  | none =>
+    cases hr : l.needsRollover x.version with
+    | false => rfl
+    | true => cases e <;> simp [Usage.apply, he, hf, hr] at hq
+
 isi "soracloud::ReportSoracloudServiceLeaseUsage" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ReportSoracloudServiceLeaseUsage {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
@@ -317,6 +341,6 @@ isi "soracloud::ReportSoracloudServiceLeaseUsage" where
   authority := [authority, active_open]
   invariant := [accounting, shares]
   conservation := [conserved]
-  property := [terminal_charge, terminal_health]
+  property := [terminal_charge, terminal_health, first_reporter_capacity]
 
 end Iroha.Isi.Soracloud.LeaseUsage

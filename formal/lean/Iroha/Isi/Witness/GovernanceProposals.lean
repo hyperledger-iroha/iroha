@@ -138,4 +138,28 @@ theorem sccp_citizen_closed :
     (ProposeSccpRouteGovernance.exec pauseEnv alice pauseRoute).run operatorWorld =
       .error .closed := rfl
 
+/-- Both table kernels succeed individually. The two distinct subjects are
+the light client of network `n` and the forgery hold of network 2. -/
+def progressEnv : ProposeSccpRouteGovernance.Env :=
+  { pauseEnv with
+    validPayload := fun _ => true
+    subject := fun
+      | .changeClient n _ => n
+      | .attestProgress n _ => 10 + n
+      | _ => 0
+    tableAction := fun _ _ tables _ => some (tables + 1) }
+
+def progressBatch (n : Nat) : ProposeSccpRouteGovernance.Input :=
+  ⟨1, [(n, 0), (12, 0)], [.changeClient n 1, .attestProgress 2 7]⟩
+
+example :
+    let p := progressBatch 2
+    (ProposeSccpRouteGovernance.exec progressEnv bob p).run operatorWorld = .error .policy ∧
+    (ProposeSccpRouteGovernance.exec progressEnv bob
+      { p with actions := p.actions.reverse }).run operatorWorld = .error .policy := by
+  exact ⟨rfl, rfl⟩
+
+example : (ProposeSccpRouteGovernance.exec progressEnv bob (progressBatch 3)).succeeds
+    operatorWorld = true := by decide +kernel
+
 end Iroha.Isi.Witness.GovernanceProposals

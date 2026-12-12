@@ -139,6 +139,71 @@ async fn relay_authenticates_last_payment_without_successor_and_after_restart() 
 }
 
 #[tokio::test]
+async fn relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch() {
+    for (rejected, hint) in [(false, 2), (true, 2), (false, 3), (true, 3)] {
+        let (mut ledger, identity, _) = fixture(rejected);
+        assert!(
+            ledger
+                .select_carrier_identity(&identity)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Crash after publishing the destination checkpoint, before reporting the
+        // outcome to the workflow. No status index or online proof survives.
+        ledger.reads.store(2, Ordering::Relaxed);
+        let block = ledger
+            .carrier_block(&identity, hint)
+            .await
+            .expect("an inflated locator must not skip the original certified carrier");
+        assert_eq!(block.height(), 2);
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+        let wire = block
+            .block()
+            .external_transactions()
+            .next()
+            .unwrap()
+            .encode_wire_v1()
+            .unwrap();
+        drop(block);
+        ledger.test_lease.lock().unwrap().take();
+        ledger.custody = ledger.custody.reopen_for_test();
+        ledger.source = Arc::new(FixtureSource {
+            proofs: BTreeMap::new(),
+            height: None,
+            absent: true,
+        });
+        let instruction = ledger.instruction.lock().unwrap().unwrap();
+        ledger.begin_test_observation(instruction, None).unwrap();
+        let outcome = ledger.committed_outcome(&identity).await;
+        if rejected {
+            assert!(matches!(outcome, CommittedOutcome::Rejected { .. }));
+        } else {
+            assert_eq!(
+                outcome,
+                CommittedOutcome::Applied {
+                    block_height: Some(2)
+                },
+                "pruned status must not override the authenticated carrier checkpoint"
+            );
+        }
+        // A stale journal's dispatch intent cannot send an already executed input.
+        assert_eq!(
+            ledger.dispatch(&wire, &identity).await,
+            DispatchOutcome::AlreadyKnown
+        );
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), ledger.max_reads);
+        let mut wrong = identity;
+        wrong.entrypoint_hash[0] ^= 1;
+        assert!(matches!(
+            ledger.committed_outcome(&wrong).await,
+            CommittedOutcome::ReadFailed { .. }
+        ));
+        assert_eq!(ledger.committed_outcome(&identity).await, outcome);
+    }
+}
+
+#[tokio::test]
 async fn relay_membership_does_not_turn_rejected_execution_into_delivery() {
     let (ledger, identity, _) = fixture(true);
     assert!(matches!(
@@ -256,7 +321,13 @@ async fn cold_journal_reset_cannot_resign_a_retained_unknown_or_applied_identity
             .next()
             .unwrap()
             .clone();
-        original.select_carrier_identity(&identity).await.unwrap();
+        assert!(
+            original
+                .select_carrier_identity(&identity)
+                .await
+                .unwrap()
+                .is_none()
+        );
         if state != "unknown" {
             let outcome = original.committed_outcome(&identity).await;
             assert!(matches!(

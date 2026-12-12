@@ -5,6 +5,7 @@ use super::{
     store,
 };
 use crate::{
+    smartcontracts::isi::sccp::liability,
     smartcontracts::isi::staking::{
         ensure_canonical_pending_unbond, validator_tenure_contains_height,
     },
@@ -108,6 +109,13 @@ pub(super) fn floor(
     if records[..count].iter().any(Option::is_none) {
         return Err(unavailable());
     }
+    let prior_cuts = liability::prior_pending_cuts(
+        world,
+        current,
+        &generation.members,
+        || super::native::deadline_check(control),
+        unavailable,
+    )?;
     // Current bonded and self-bonded totals for reconciliation, then the original
     // generation's exposure across both bonded and pending principal.
     let mut sums = [[QuantityAccumulator::zero(); 4]; MAX];
@@ -126,32 +134,39 @@ pub(super) fn floor(
         if key.2 == records[index].ok_or_else(unavailable)?.stake_account {
             add(&mut sums[index][1], &share.bonded)?;
         }
-        for (_, lot) in share.lots.range(..=generation.start_height) {
-            add(&mut sums[index][2], lot)?;
+        for (start, lot) in share.lots.range(..=generation.start_height) {
+            if *start > prior_cuts[index] {
+                add(&mut sums[index][2], lot)?;
+            }
         }
         for (request, pending) in &share.pending_unbonds {
             super::native::deadline_check(control)?;
             ensure_canonical_pending_unbond(request, pending).map_err(|_| unavailable())?;
             if pending.slashable_through_height >= generation.start_height {
-                for (_, lot) in pending.lots.range(..=generation.start_height) {
-                    add(&mut sums[index][3], lot)?;
+                for (start, lot) in pending.lots.range(..=generation.start_height) {
+                    if *start > prior_cuts[index] {
+                        add(&mut sums[index][3], lot)?;
+                    }
                 }
             }
         }
     }
     let mut consumed = [false; MAX];
-    for (key, _) in world.sccp_forgery_offences().iter() {
+    for (n, (key, _)) in liability::generation_offences(world, current).enumerate() {
         super::native::deadline_check(control)?;
-        if key.generation() != current {
-            continue;
+        if n >= count {
+            return Err(unavailable());
         }
-        if let Some(index) = generation.members.iter().position(|member| {
-            member
-                .as_ref()
-                .is_some_and(|member| member.lane_id == key.1 && member.validator == key.2)
-        }) {
-            consumed[index] = true;
-        }
+        let index = generation
+            .members
+            .iter()
+            .position(|member| {
+                member
+                    .as_ref()
+                    .is_some_and(|member| member.lane_id == key.1 && member.validator == key.2)
+            })
+            .ok_or_else(unavailable)?;
+        consumed[index] = true;
     }
     let mut seizable = [QuantityAccumulator::zero(); MAX];
     for index in 0..count {
@@ -573,6 +588,52 @@ mod tests {
         )
         .unwrap();
         store::committee_generations::insert(&mut stx, 2, retained).unwrap();
+        assert!(matches!(
+            floor(&stx, control(&AtomicBool::new(false))),
+            Err(SccpNativeReadError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn earlier_pending_penalty_excludes_only_overlapping_original_lots() {
+        use crate::smartcontracts::isi::sccp::test_support::install_generation;
+        use iroha_data_model::block::consensus::EvidencePenaltyStatus;
+
+        let mut state = blank_state();
+        let (id, mut prior) = liability::tests::first_generation_claim(&mut state.world);
+        let mut block = state.block(header(3));
+        let mut stx = block.transaction();
+        seed(&mut stx, ["10", "20", "30", "40"], 10_000);
+        prior.end.as_mut().unwrap().next_committee_root = sample_generation(2).committee_root;
+        install_generation(&mut stx, 1, &prior).unwrap();
+        store::raise_forgery_max_generation(&mut stx, 1);
+        let validator = authority(50);
+        let request_id = Hash::new([99]);
+        let pending = PublicLaneUnbonding {
+            request_id,
+            amount: Quantity::from(18_u32),
+            lots: [(1, Quantity::from(11_u32)), (2, Quantity::from(7_u32))].into(),
+            release_at_ms: 0,
+            slashable_through_height: 2,
+            liability_release_height: 100,
+        };
+        let key = (LaneId::SINGLE, validator.clone(), validator.clone());
+        stx.world
+            .public_lane_stake_shares
+            .get_mut(&key)
+            .unwrap()
+            .pending_unbonds
+            .insert(request_id, pending);
+        // The old pending penalty can take all 10 bonded and 11 of the pending
+        // request. Only 7 first liable at the new height and the next 20 remain.
+        assert_eq!(value(&stx), Quantity::from(27_u32));
+        let mut evidence = stx.world.consensus_evidence.get(&id).unwrap().clone();
+        evidence.penalty_status = EvidencePenaltyStatus::Applied { height: 3 };
+        stx.world.consensus_evidence.insert(id, evidence);
+        // An applied older offence does not consume the current generation's
+        // one-shot claim on whatever custody remains in this captured view.
+        assert_eq!(value(&stx), Quantity::from(48_u32));
+        stx.world.consensus_evidence.remove(id);
         assert!(matches!(
             floor(&stx, control(&AtomicBool::new(false))),
             Err(SccpNativeReadError::Unavailable(_))

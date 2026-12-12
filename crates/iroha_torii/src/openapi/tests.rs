@@ -2449,6 +2449,35 @@ fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
         );
     }
 
+    for name in ["PublicLaneStakeShare", "PublicLaneUnbonding"] {
+        let record = &schemas[name];
+        let lots = &record["properties"]["lots"];
+        assert_eq!(lots["type"].as_str(), Some("array"));
+        assert_eq!(
+            lots["maxItems"].as_u64(),
+            Some(iroha_data_model::nexus::PublicLaneStakeShare::MAX_LOTS as u64)
+        );
+        assert_eq!(
+            lots["items"]["$ref"].as_str(),
+            Some("#/components/schemas/PublicLaneStakeLot")
+        );
+        assert!(
+            record["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key.as_str() == Some("lots"))
+        );
+    }
+    assert_strict_object_schema(
+        schemas,
+        "PublicLaneStakeLot",
+        &["liability_start_height", "amount"],
+        &[],
+    );
+    let lot = &schemas["PublicLaneStakeLot"]["properties"];
+    assert_eq!(lot["liability_start_height"]["minimum"].as_u64(), Some(1));
+    assert_eq!(lot["amount"]["type"].as_str(), Some("string"));
     let unbonding = schemas["PublicLaneUnbonding"]
         .as_object()
         .expect("public-lane unbonding schema");

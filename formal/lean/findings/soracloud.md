@@ -51,6 +51,10 @@ a client-signed ID from a future sequence fails. Rust coverage includes
 
 ### 5. Inrou rollback carries the lease placement
 
+Both `Upgrade.capacity_checked` and `Rollback.capacity_checked` require a complete in-term
+reservation, an active projected lease, headroom for one more byte on each slot and the exact
+host's ability to run the candidate. The check uses the previous committed placement and the
+proposed resource envelope. It makes no claim about subsequent guest startup.
 Upgrades and explicit rollbacks rekey the previous placement before reconciliation. This preserves
 host affinity under the same lease incarnation and removes abandoned replica observations.
 `Rollback.placements_current` and `InrouHost.Reconcile.keeps_hosts` describe the resulting ownership

@@ -266,7 +266,15 @@ def write_json(path: Path, value: Any) -> None:
 def outside_repo(path: Path, repo: Path) -> None:
     """Require an absolute canonical path outside the complete source checkout."""
     require(path.is_absolute() and path == path.resolve(), "output must be absolute and canonical")
-    require(path != repo and repo not in path.parents, "campaign evidence must be outside the repository")
+    require(path != repo and repo not in path.parents, "campaign output must be outside the repository")
+
+
+def validate_campaign_paths(repo: Path, output: Path, target: Path) -> None:
+    """Keep both the Cargo target and retained evidence outside the sealed tree."""
+    outside_repo(output, repo)
+    outside_repo(target, repo)
+    require(output not in target.parents and target not in output.parents and target != output,
+            "build and evidence directories must be disjoint")
 
 
 def validate_request(value: Any, commit: str, run: int, *, kind: str = "smoke") -> dict[str, Any]:
@@ -435,6 +443,14 @@ def validate_states(evidence: dict[str, Any], finalized_height: int,
     for phase in STATE_PHASES[1:6]:
         require(all(release_runner._fault_ledger_attempt_identity(row) == baseline for row in vectors[phase]),
                 f"partial financial application during {phase}")
+    # Financial equality deliberately excludes staging. Independently replay the
+    # sponsor's replicated registration without requiring a fourth local vote.
+    registered = vectors["registered"][0][1]
+    require(registered != before[1], "sponsor's replicated Prepare commitment remained empty")
+    for phase in ("collecting", "audited", "prepared", "registered", "commit-certified"):
+        expected = (registered, 28) if phase in ("registered", "commit-certified") else (before[1], 0)
+        require(all((row[1], dict(row[3])["replicated_staged_locks"]) == expected
+                    for row in vectors[phase]), f"wrong replicated Prepare map during {phase}")
     for phase, vector in vectors.items():
         if phase == "replay" or phase.startswith("restarted-"):
             require(all(row == after for row in vector), f"replay/restart changed financial state: {phase}")
@@ -1251,11 +1267,8 @@ def run_campaign(repo: Path, output: Path, target: Path, commit: str, *, kind: s
     require(kind in ("smoke", "cold_one_call"), "use the separate happy-day owner for its campaign")
     selected = selected_test(kind)
     repo = repo.resolve(strict=True)
-    outside_repo(output, repo)
-    require(target.is_absolute() and target.resolve() == target, "target directory must be canonical")
+    validate_campaign_paths(repo, output, target)
     require(not target.exists() and not target.is_symlink(), "smoke requires a fresh build target directory")
-    require(output not in target.parents and target not in output.parents and target != output,
-            "build and evidence directories must be disjoint")
     output.mkdir(mode=0o700)
     owner_path(output, directory=True)
     try:
@@ -1371,7 +1384,7 @@ def validate_campaign(path: Path | str, *, expected_commit: str | None = None, k
             and campaign["passed"] is True and campaign["cryptographic_scope"] == CRYPTOGRAPHIC_SCOPE,
             "campaign is not a current completed smoke gate")
     repo, target = Path(campaign["repo"]), Path(campaign["target"])
-    outside_repo(path, repo)
+    validate_campaign_paths(repo, path, target)
     seal = campaign["source"]
     commit = digest(seal["commit"], "campaign commit", (40, 64))
     require(expected_commit is None or commit == expected_commit, "campaign uses another source commit")
@@ -1459,7 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
     execute = commands.add_parser("run", help="build once and execute ten fresh real networks serially")
     execute.add_argument("--repo", type=Path, default=SCRIPT_DIR.parent)
     execute.add_argument("--output", type=Path, required=True, help="fresh canonical owner-only directory OUTSIDE the repository")
-    execute.add_argument("--target-dir", type=Path, required=True, help="fresh canonical build directory; prebuilt targets are rejected")
+    execute.add_argument("--target-dir", type=Path, required=True, help="fresh canonical build directory outside the repository")
     execute.add_argument("--commit", required=True, help="exact signed clean HEAD (full 40/64 lowercase hex)")
     validate = commands.add_parser("validate", help="read and revalidate all retained evidence without executing a network")
     validate.add_argument("campaign", type=Path)

@@ -48,7 +48,8 @@ def releaseCheck (x : Observations) : Option Bool :=
 
 def checks (x : Observations) : Checks :=
   ⟨publications x.descriptors, x.resolved,
-    x.predecessorEncodes && encoded x.descriptors && x.capacity && x.transitions && x.migration,
+    x.predecessorEncodes && encoded x.descriptors && x.capacity && x.transitions && x.migration &&
+      x.sccpVerifiers && x.sccpAccounting,
     x.stranded.isSome, releaseCheck x⟩
 
 theorem collect_refines (defs : Definitions) (prev : Option Nat) (xs : List (Option Nat × Nat)) :

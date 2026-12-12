@@ -421,6 +421,14 @@ static GOV_APPROVERS_METADATA_KEY: LazyLock<Name> = LazyLock::new(|| {
 static CONTRACT_ADDRESS_METADATA_KEY: LazyLock<Name> =
     LazyLock::new(|| Name::from_str("contract_address").expect("static contract metadata key"));
 
+/// Position within a lane builder's finite pass over the admission FIFO.
+/// The first window freezes its upper bound so new arrivals cannot extend this pass.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingLaneCursor {
+    from: u64,
+    through: Option<u64>,
+}
+
 /// Queue for admitted transactions.
 ///
 /// Producers publish under one mutation lock. Native lane and global payload builders sample
@@ -1797,6 +1805,14 @@ impl Queue {
         }
         removed
     }
+    /// Run a certified fixture's real admission and expiry checks against its original clock.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    pub(crate) fn for_certified_fixture(time_source: TimeSource) -> Self {
+        let mut queue = Self::from_config(Config::default(), tokio::sync::broadcast::channel(1).0);
+        queue.time_source = time_source;
+        queue
+    }
+
     /// Inspect the bounded native pending-input window in component integration tests.
     ///
     /// This samples exactly as the production builders do, then copies the sampled inputs so
@@ -3700,6 +3716,19 @@ impl Queue {
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
+        self.bounded_pending_window(state_view, max_scan, None)
+            .map(|(pending, _)| pending)
+    }
+
+    /// Share a bounded window for the global proposer or a lane's independent FIFO scan.
+    /// A lane supplies its first admission key and gets its own continuation. It never
+    /// advances the global cursor or wakes unrelated lanes to service its continuation.
+    pub(crate) fn bounded_pending_window(
+        self: &Arc<Self>,
+        state_view: &StateView<'_>,
+        max_scan: NonZeroUsize,
+        lane: Option<PendingLaneCursor>,
+    ) -> Option<(Vec<QueuedTransaction>, Option<PendingLaneCursor>)> {
         let _ = self.cull_expired_entries_if_due();
         if self.admission_faulted() {
             return None;
@@ -3708,7 +3737,23 @@ impl Queue {
         if self.admission_faulted() {
             return None;
         }
-        let (window, more) = self.pending_order.lock().next_window(max_scan.get());
+        let (window, more, continuation) = {
+            let mut index = self.pending_order.lock();
+            if let Some(cursor) = lane {
+                let through = cursor
+                    .through
+                    .unwrap_or_else(|| self.pending_ownership_generation.load(Ordering::Acquire));
+                let (window, next) = index.window_from(cursor.from..=through, max_scan.get());
+                let continuation = next.map(|from| PendingLaneCursor {
+                    from,
+                    through: Some(through),
+                });
+                (window, false, continuation)
+            } else {
+                let (window, more) = index.next_window(max_scan.get());
+                (window, more, None)
+            }
+        };
         let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());
         let mut sccp_committed_time_ms = None;
         let mut ballots = anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
@@ -3791,7 +3836,7 @@ impl Queue {
         if more {
             self.wake_sumeragi();
         }
-        Some(pending)
+        Some((pending, continuation))
     }
     /// Copy a bounded FIFO window for unit tests; production builders share handles.
     #[cfg(test)]

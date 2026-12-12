@@ -49,6 +49,126 @@ fn checkpoint_phase_binds_epoch_replica_and_exact_lease_incarnation() {
 }
 
 #[test]
+fn revision_rollover_reserves_all_slots_before_the_first_checkpoint() {
+    let mut lease = sample_hosted_service_lease(3);
+    let mut retired = checkpoint();
+    retired.finalize_reporter = true;
+    let maximum = SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+    lease.egress_reporter_checkpoints = (0..maximum - 3)
+        .map(|index| {
+            let mut row = retired.clone();
+            row.assignment.service_version = format!("retired-{index:04}");
+            row
+        })
+        .collect();
+    assert!(!lease.requires_reporting_rollover_for_revision("returning"));
+    for slot in 1..=3 {
+        let mut row = checkpoint();
+        row.assignment.service_version = "returning".to_owned();
+        row.assignment.placement.replica_slot = slot;
+        row.assignment.placement.placement_incarnation = Hash::new(slot.to_be_bytes());
+        lease.egress_reporter_checkpoints.push(row);
+        assert!(lease.requires_reporting_rollover_for_revision("new"));
+        assert_eq!(lease.requires_reporting_rollover_for_revision("returning"), slot == 3);
+        if slot == 2 {
+            assert_eq!(lease.egress_reporter_checkpoints.len(), 4095);
+            assert!(!lease.requires_reporting_rollover_for_revision("retired-0000"));
+        }
+    }
+    lease.refresh_accounted_egress_bytes().unwrap();
+    lease.validate().expect("a complete roster may fill the epoch exactly");
+}
+
+#[test]
+fn reporting_rollover_audit_accepts_only_possible_terminal_counts() {
+    use norito::codec::DecodeAll as _;
+
+    let placement = checkpoint().assignment.placement;
+    let mut audit = SoraServiceLeaseReportingEpochRolloverV1 {
+        schema_version: SORA_SERVICE_LEASE_REPORTING_EPOCH_ROLLOVER_VERSION_V1,
+        economic_clock: placement.economic_clock,
+        lease_started_height: placement.lease_started_height,
+        previous_reporting_epoch: 1,
+        new_reporting_epoch: 2,
+        reporter_account_id: placement.validator_account_id,
+        active_service_version: "next".to_owned(),
+        replica_slot: placement.replica_slot,
+        placement_incarnation: placement.placement_incarnation,
+        finalized_checkpoint_count: 0,
+        settled_egress_bytes_delta: 7,
+        settled_egress_bytes: 10,
+    };
+    for count in 4093..=4096 {
+        audit.finalized_checkpoint_count = count;
+        audit.validate().expect("reachable V1 rollover count");
+        let encoded = audit.encode();
+        let decoded = SoraServiceLeaseReportingEpochRolloverV1::decode_all(&mut encoded.as_slice())
+            .expect("decode exact rollover count");
+        assert_eq!(decoded, audit);
+    }
+    for count in [0, 4092, 4097, u32::MAX] {
+        audit.finalized_checkpoint_count = count;
+        assert_soracloud_invalid_field(audit.validate().unwrap_err(), "finalized_checkpoint_count");
+    }
+}
+
+#[test]
+fn reporting_rollover_audit_binds_the_opening_assignment_to_the_same_lease() {
+    let assignment = checkpoint().assignment;
+    let placement = &assignment.placement;
+    let mut event = sample_service_audit_event();
+    event.action = SoraServiceLifecycleActionV1::LeaseReportingEpochRollover;
+    event.block_height = placement.lease_started_height + 1;
+    event.from_version = Some(assignment.service_version.clone());
+    event.to_version = assignment.service_version.clone();
+    event.signer = KeyPair::from_seed(vec![202; 32], Algorithm::Ed25519).public_key().clone();
+    event.governance_tx_hash = None;
+    event.binding_name = None;
+    event.state_key = None;
+    event.policy_name = None;
+    event.policy_snapshot_hash = None;
+    event.jurisdiction_tag = None;
+    event.consent_evidence_hash = None;
+    event.break_glass = None;
+    event.break_glass_reason = None;
+    event.service_lease_commitment = Some(Hash::new(b"lease-after-rollover"));
+    event.lease_reporting_epoch_rollover = Some(SoraServiceLeaseReportingEpochRolloverV1 {
+        schema_version: SORA_SERVICE_LEASE_REPORTING_EPOCH_ROLLOVER_VERSION_V1,
+        economic_clock: placement.economic_clock,
+        lease_started_height: placement.lease_started_height,
+        previous_reporting_epoch: 1,
+        new_reporting_epoch: 2,
+        reporter_account_id: placement.validator_account_id.clone(),
+        active_service_version: assignment.service_version.clone(),
+        replica_slot: placement.replica_slot,
+        placement_incarnation: placement.placement_incarnation,
+        finalized_checkpoint_count: 4095,
+        settled_egress_bytes_delta: 7,
+        settled_egress_bytes: 10,
+    });
+    event.lease_usage = Some(SoraServiceLeaseUsageAuditV1 {
+        schema_version: SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+        reporting_epoch: 2,
+        assignment,
+        replica_accounted_egress_bytes: 0,
+        finalize_reporter: false,
+    });
+    event.validate().expect("same lease and reporter");
+    let reject = |changed: SoraServiceAuditEventV1| {
+        assert_soracloud_invalid_field(changed.validate().unwrap_err(), "lease_reporting_epoch_rollover");
+    };
+    let mut changed = event.clone();
+    changed.lease_reporting_epoch_rollover.as_mut().unwrap().lease_started_height += 1;
+    reject(changed);
+    let mut changed = event.clone();
+    changed.lease_reporting_epoch_rollover.as_mut().unwrap().placement_incarnation = Hash::new(b"reassigned");
+    reject(changed);
+    event.to_version = "other".to_owned();
+    event.from_version = Some(event.to_version.clone());
+    reject(event);
+}
+
+#[test]
 fn checkpoint_count_and_order_precede_exact_aggregate_accounting() {
     let mut lease = sample_hosted_service_lease(1);
     lease.settled_egress_bytes = 5;

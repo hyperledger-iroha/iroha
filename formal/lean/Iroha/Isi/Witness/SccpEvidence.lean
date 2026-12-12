@@ -38,7 +38,7 @@ def base : State Unit where
   unlock := fun _ => none
   released := fun _ => 0
   pendingFace := fun _ => 0
-  clientRevision := fun _ => 1
+  client := fun _ => ⟨1, some false, 0⟩
   frozenAt := fun _ => 0
   recon := fun _ => none
   forgedMints := fun _ => false

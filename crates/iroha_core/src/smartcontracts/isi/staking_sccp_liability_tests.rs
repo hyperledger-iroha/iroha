@@ -1,5 +1,8 @@
 // L3 component controls use admitted DATA generation fixtures, not forged cryptographic
 // authority. The existing native monetary-plan and lifecycle helpers remain unchanged.
+// Meet the global self-bond floor so admission reaches the SCCP custody checks.
+const SCCP_FIXTURE_BOND: u64 = 1_000;
+
 fn fixture_sccp_liability_generation(
     stx: &mut StateTransaction<'_, '_>,
     record: &PublicLaneValidatorRecord,
@@ -99,7 +102,7 @@ fn sccp_liable_unbond_keeps_exact_pending_request_and_both_balances() {
     // A signed candidate may fund a future tenure without joining the current
     // topology. The default one-block key lead fits before the H4 boundary.
     let peer_key = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let candidate = signed_candidate(&stx, &validator, &peer_key, 500, lane_id);
+    let candidate = signed_candidate(&stx, &validator, &peer_key, SCCP_FIXTURE_BOND, lane_id);
     assert_eq!(candidate.activation_height, 9);
     candidate.execute(&validator, &mut stx).unwrap();
     stx.apply();
@@ -119,7 +122,7 @@ fn sccp_liable_unbond_keeps_exact_pending_request_and_both_balances() {
         validator: validator.clone(),
         staker: validator.clone(),
         request_id,
-        amount: Quantity::from(500_u64),
+        amount: Quantity::from(SCCP_FIXTURE_BOND),
         release_at_ms: stx.block_unix_timestamp_ms(),
     }
     .execute(&validator, &mut stx)
@@ -243,7 +246,7 @@ fn unbond_of_never_registered_validator_keeps_the_retained_custody_rejection_fir
     set_test_npos_penalty_windows(&mut stx, 1, 1);
     let lane_id = LaneId::SINGLE;
     let peer_key = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    signed_candidate(&stx, &validator, &peer_key, 500, lane_id)
+    signed_candidate(&stx, &validator, &peer_key, SCCP_FIXTURE_BOND, lane_id)
         .execute(&validator, &mut stx)
         .unwrap();
     stx.apply();
@@ -261,7 +264,7 @@ fn unbond_of_never_registered_validator_keeps_the_retained_custody_rejection_fir
         validator: validator.clone(),
         staker: validator.clone(),
         request_id,
-        amount: Quantity::from(500_u64),
+        amount: Quantity::from(SCCP_FIXTURE_BOND),
         release_at_ms: stx.block_unix_timestamp_ms(),
     }
     .execute(&validator, &mut stx)
@@ -343,7 +346,7 @@ fn sccp_liable_zero_custody_registration_survives_pruning_and_replacement() {
     let asset = AssetId::new(asset_definition, validator.clone());
     let balance = stx.world.assets.get(&asset).unwrap().clone();
     let peer_key = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let candidate = signed_candidate(&stx, &validator, &peer_key, 500, lane_id);
+    let candidate = signed_candidate(&stx, &validator, &peer_key, SCCP_FIXTURE_BOND, lane_id);
     assert_eq!(candidate.activation_height, 10);
     let error = candidate.execute(&validator, &mut stx).unwrap_err();
     assert!(

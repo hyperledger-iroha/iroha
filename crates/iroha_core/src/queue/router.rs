@@ -2069,6 +2069,12 @@ fn instruction_settlement_dataspace_target_with_stack(
     if let Some(activation) = any.downcast_ref::<ActivatePrivateSettlementPoolV1>() {
         return Ok(Some(activation.route.dataspace_id));
     }
+    if let Some(padded) = any.downcast_ref::<iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1>() {
+        return Ok(Some(padded.activation.route.dataspace_id));
+    }
+    if let Some(padded) = any.downcast_ref::<iroha_data_model::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1>() {
+        return Ok(Some(padded.rotation.route.dataspace_id));
+    }
     if any
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
         .is_some()
@@ -2285,6 +2291,12 @@ fn instruction_settlement_dataspace_target_with_world_and_stack<W: WorldReadOnly
     }
     if let Some(activation) = any.downcast_ref::<ActivatePrivateSettlementPoolV1>() {
         return Ok(Some(activation.route.dataspace_id));
+    }
+    if let Some(padded) = any.downcast_ref::<iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1>() {
+        return Ok(Some(padded.activation.route.dataspace_id));
+    }
+    if let Some(padded) = any.downcast_ref::<iroha_data_model::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1>() {
+        return Ok(Some(padded.rotation.route.dataspace_id));
     }
     if any
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()

@@ -67,26 +67,17 @@ creates sealed artifact metadata. It rejects an inherited sealed marker before
 starting a build, so contradictory metadata cannot waste a build and fail only at
 startup. PK2 test fixtures supply explicit identities.
 
-On Unix, this explicit local mode also checks native source inputs before and
-after Cargo using the source-identity evaluator compiled by PLONK's build script.
-The first build prepares that evaluator; subsequent builds keep a private stamp
-in the existing build directory unchanged when source contents and the watched
-inventory are unchanged. Cargo then reuses PLONK and its dependents on no-op
-builds. Git staging and same-byte touches of files watched only by the source
-census no longer force recompilation. New, edited or deleted source inputs still
-invalidate the stamp, and a source change during the
-build fails the wrapper. The full source digest is still computed; this removes
-unnecessary compilation rather than weakening source capture. Packages whose
-dependency graph excludes PLONK skip this preflight.
-
-The stamp and evaluator receipt are local build artifacts, not release evidence.
-Direct Cargo and builds without `--stable-local-metadata` retain the conservative
-per-invocation rescan. A missing or outdated evaluator falls back to that path
-until Cargo rebuilds it. Runtime source identity and release admission are
-unchanged.
+Direct Cargo and the wrapper rely on Cargo freshness for ordinary builds.
+PLONK admission uses the explicit proof ABI and artifact identities. The
+[local profiler](profile_build.md) checks the selected source tree and toolchain
+before and after a measurement. The independent
+[native input audit](../scripts/audit_native_source_inputs.py) checks the
+successful build's actual inputs against the maintained source census.
 
 The local wrapper resolves both Cargo target and intermediate build directories
-with offline, locked metadata before building. It rejects lanes whose
+with offline, locked metadata before building. It reuses the resolved workspace
+when its manifest is the nearest one above an output directory. A closer
+manifest still requires Cargo to resolve its ownership. It rejects lanes whose
 `.taira-build-lane/role.json` assigns them to authenticated release work, including
 default and config-selected targets. Select one stable `--target-slot <name>` for
 concurrent development, or an existing external development lane. It creates no

@@ -56,7 +56,7 @@ def boundary(monkeypatch):
     monkeypatch.setitem(sys.modules, crypto.__name__, crypto)
     signing_calls = []
     clock_calls = []
-    envelope = types.SimpleNamespace(hash="ab" * 32)
+    envelope = types.SimpleNamespace(hash="ab" * 32, signed_transaction_versioned=b"signed")
 
     def sign(*args, **kwargs):
         signing_calls.append((args, kwargs))
@@ -106,7 +106,13 @@ def boundary(monkeypatch):
     client._require_local_signing_context = lambda context: types.SimpleNamespace(network_id=network_id)
     client._envelope_hash_hex = lambda signed: signed.hash
     submissions = []
-    client.submit_transaction_envelope = lambda signed: submissions.append(signed) or {"accepted": True}
+    def submit(wire, expected_hash):
+        assert wire == envelope.signed_transaction_versioned
+        assert expected_hash == envelope.hash
+        submissions.append(envelope)
+        return None
+
+    client._submit_signed_transaction = submit
     polls = []
     client.wait_for_transaction_status = lambda hash_hex, **kwargs: polls.append(hash_hex) or {"kind": "Applied"}
     instruction = Instruction()

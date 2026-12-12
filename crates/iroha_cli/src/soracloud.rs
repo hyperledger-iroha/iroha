@@ -52,9 +52,9 @@ use iroha::{
             SoraContainerRuntimeV1, SoraDeploymentBundleV1, SoraHfSharedLeaseAuditEventV1,
             SoraHfSharedLeaseMemberV1, SoraHfSharedLeasePoolV1, SoraHfSourceRecordV1,
             SoraInrouGuestImageV1, SoraInrouGuestIsaV1, SoraInrouHostCapabilityRecordV1,
-            SoraInrouManifestV1, SoraInrouPlacementTargetV1, SoraLeaseVolumeBindingV1,
-            SoraLeaseVolumeKindV1, SoraLifecycleHooksV1, SoraMailboxContractV1,
-            SoraNetworkAllowlistEntryV1, SoraNetworkPolicyV1,
+            SoraInrouManifestV1, SoraInrouPlacementTargetV1, SoraInrouServicePlacementRecordV1,
+            SoraLeaseVolumeBindingV1, SoraLeaseVolumeKindV1, SoraLifecycleHooksV1,
+            SoraMailboxContractV1, SoraNetworkAllowlistEntryV1, SoraNetworkPolicyV1,
             SoraPublishedInrouGuestImageArtifactV1, SoraResourceLimitsV1, SoraRolloutStageV1,
             SoraRouteTargetV1, SoraRouteVisibilityV1, SoraRuntimeDeterministicValidatorHostV1,
             SoraServiceAuditEventV1, SoraServiceConfigEntryV1, SoraServiceConfigMutationV1,
@@ -601,6 +601,8 @@ impl Drop for SoracloudInvocationGuard {
 thread_local! {
     static SORACLOUD_TEST_SUBMITTED_TX_HASH: RefCell<Option<Hash>> = const { RefCell::new(None) };
 }
+mod availability;
+mod lease_projection;
 pub(crate) mod readiness;
 mod rolling_preseed;
 mod wait;
@@ -2132,7 +2134,7 @@ impl AppReleaseMutationArgs {
             planned_service_mutations
                 .iter()
                 .map(|(_, _, _, bundle)| bundle),
-        );
+        )?;
         let receipt = wait::ReceiptOutput::prepare(
             self.receipt_out.as_deref(),
             required_preseed_store_count.is_some(),
@@ -2322,9 +2324,15 @@ impl AppReleaseMutationArgs {
             )?;
             let (_, current_host_status) =
                 decode_network_control_plane_snapshot(&current_host_status)?;
-            require_active_inrou_qualification_targets(
+            availability::preflight(
                 &qualification.placement_targets(),
-                &current_host_status.active_inrou_hosts,
+                &current_host_status,
+                prepared_service_publications.iter().map(|prepared| {
+                    (
+                        &prepared.service_artifacts.admitted_bundle,
+                        &prepared.precondition,
+                    )
+                }),
             )?;
         }
         if let Some((_, artifact)) = prepared_static_site_publication.as_ref() {
@@ -2479,9 +2487,14 @@ impl AppReleaseMutationArgs {
                 self.timeout_secs,
             )?;
             let (_, current_status) = decode_network_control_plane_snapshot(&current_status)?;
-            require_active_inrou_qualification_targets(
+            availability::preflight(
                 &qualification.placement_targets(),
-                &current_status.active_inrou_hosts,
+                &current_status,
+                app_infra_request
+                    .deploy_services
+                    .iter()
+                    .chain(&app_infra_request.upgrade_services)
+                    .map(|request| (&request.bundle, &request.precondition)),
             )?;
         }
         let app_infra_response = run_app_infra_mutation(
@@ -3186,7 +3199,7 @@ impl InrouServicePreseedArgs {
         let service: SoraServiceManifestV1 = load_json(&self.service)?;
         let mut bundle = UnpublishedDeploymentBundleV1 { container, service };
         validate_inrou_preseed_artifact_count([&bundle])?;
-        let required_count = required_inrou_preseed_store_count([&bundle]).ok_or_else(|| {
+        let required_count = required_inrou_preseed_store_count([&bundle])?.ok_or_else(|| {
             eyre!("soracloud service preseed requires an HttpService + Inrou manifest pair")
         })?;
         let config = PreseedPreparation::new(
@@ -3308,7 +3321,7 @@ impl InrouAppPreseedArgs {
         }
         validate_inrou_preseed_artifact_count(bundles.iter().map(|(_, _, _, bundle)| bundle))?;
         let required_count =
-            required_inrou_preseed_store_count(bundles.iter().map(|(_, _, _, bundle)| bundle))
+            required_inrou_preseed_store_count(bundles.iter().map(|(_, _, _, bundle)| bundle))?
                 .ok_or_else(|| {
                     eyre!("soracloud app preseed requires at least one HttpService + Inrou service")
                 })?;
@@ -4802,7 +4815,7 @@ macro_rules! impl_service_bundle_mutation {
                     &self.bundle_file,
                 );
                 validate_inrou_preseed_artifact_count([&bundle])?;
-                let required_stores = required_inrou_preseed_store_count([&bundle]);
+                let required_stores = required_inrou_preseed_store_count([&bundle])?;
                 let receipt = wait::ReceiptOutput::prepare(
                     self.receipt_out.as_deref(),
                     required_stores.is_some(),
@@ -4876,15 +4889,16 @@ macro_rules! impl_service_bundle_mutation {
                     qualification.revalidate()?;
                     let (_, current_host_status) = fetch_torii_soracloud_status(
                         &torii_url,
-                        Some(&service_name),
+                        None,
                         self.api_token.as_deref(),
                         self.timeout_secs,
                     )?;
                     let (_, current_host_status) =
                         decode_network_control_plane_snapshot(&current_host_status)?;
-                    require_active_inrou_qualification_targets(
+                    availability::preflight(
                         &qualification.placement_targets(),
-                        &current_host_status.active_inrou_hosts,
+                        &current_host_status,
+                        [(&prepared_artifacts.admitted_bundle, &precondition)],
                     )?;
                 }
                 register_prepared_sorafs_artifacts(
@@ -4917,15 +4931,16 @@ macro_rules! impl_service_bundle_mutation {
                     qualification.revalidate()?;
                     let (_, current_status) = fetch_torii_soracloud_status(
                         &torii_url,
-                        Some(&service_name),
+                        None,
                         self.api_token.as_deref(),
                         self.timeout_secs,
                     )?;
                     let (_, current_status) =
                         decode_network_control_plane_snapshot(&current_status)?;
-                    require_active_inrou_qualification_targets(
+                    availability::preflight(
                         &qualification.placement_targets(),
-                        &current_status.active_inrou_hosts,
+                        &current_status,
+                        [(&bundle, &precondition)],
                     )?;
                 }
                 let response = run_service_bundle_mutation(
@@ -11436,6 +11451,14 @@ struct StatusOutput {
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
+struct InrouRequirements {
+    placement_targets: BTreeSet<SoraInrouPlacementTargetV1>,
+    guest_platform: SoraInrouManifestV1,
+    block_height: u64,
+    accounted_storage_bytes: u64,
+}
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 struct ServiceStatusOutput {
     service_name: String,
     current_version: String,
@@ -11456,6 +11479,10 @@ struct ServiceStatusOutput {
     latest_revision: Option<ControlPlaneServiceRevision>,
     #[norito(default, skip_serializing_if = "Option::is_none")]
     inrou_readiness: Option<InrouReadiness>,
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    inrou_requirements: Option<InrouRequirements>,
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    inrou_placement: Option<SoraInrouServicePlacementRecordV1>,
     #[norito(required)]
     active_rollout: Option<RolloutRuntimeState>,
     #[norito(required)]
@@ -15606,23 +15633,30 @@ impl Drop for InrouOperatorPreseedSession {
     }
 }
 
-fn required_inrou_preseed_store_count<B>(bundles: impl IntoIterator<Item = B>) -> Option<usize>
+fn required_inrou_preseed_store_count<B>(
+    bundles: impl IntoIterator<Item = B>,
+) -> Result<Option<usize>>
 where
     B: std::borrow::Borrow<UnpublishedDeploymentBundleV1>,
 {
-    bundles
-        .into_iter()
-        .filter(|bundle| {
-            let bundle = <B as std::borrow::Borrow<UnpublishedDeploymentBundleV1>>::borrow(bundle);
-            bundle.service.execution_plane == SoraServiceExecutionPlaneV1::HttpService
-                && bundle.container.runtime == SoraContainerRuntimeV1::Inrou
-        })
-        .map(|bundle| {
-            let bundle = <B as std::borrow::Borrow<UnpublishedDeploymentBundleV1>>::borrow(&bundle);
-            usize::from(bundle.service.replicas.get())
-        })
-        .max()
-        .map(|replicas: usize| replicas.max(SORACLOUD_ARTIFACT_MIN_REPLICAS_V1))
+    // Every Inrou service shares the signed roster. A validator can hold only one V1 replica.
+    let mut replicas = 0_usize;
+    for bundle in bundles {
+        let bundle = <B as std::borrow::Borrow<UnpublishedDeploymentBundleV1>>::borrow(&bundle);
+        if bundle.service.execution_plane == SoraServiceExecutionPlaneV1::HttpService
+            && bundle.container.runtime == SoraContainerRuntimeV1::Inrou
+        {
+            replicas = replicas
+                .checked_add(usize::from(bundle.service.replicas.get()))
+                .ok_or_else(|| eyre!("Inrou release replica count exceeds usize"))?;
+        }
+    }
+    if replicas > OPERATOR_PRESEED_SESSION_MAX_STORES_V1 {
+        return Err(eyre!(
+            "Inrou release needs {replicas} distinct validator hosts, but the V1 preseed roster admits at most {OPERATOR_PRESEED_SESSION_MAX_STORES_V1} targets"
+        ));
+    }
+    Ok((replicas != 0).then_some(replicas.max(SORACLOUD_ARTIFACT_MIN_REPLICAS_V1)))
 }
 
 fn validate_inrou_preseed_artifact_count<B>(bundles: impl IntoIterator<Item = B>) -> Result<()>
@@ -16088,10 +16122,11 @@ impl LoadedInrouPreseedQualification {
     }
 }
 
-fn require_active_inrou_qualification_targets(
+fn require_active_inrou_qualification_targets<'a>(
     targets: &BTreeSet<SoraInrouPlacementTargetV1>,
-    active_hosts: &[SoraInrouHostCapabilityRecordV1],
-) -> Result<()> {
+    active_hosts: &'a [SoraInrouHostCapabilityRecordV1],
+) -> Result<BTreeMap<&'a AccountId, &'a SoraInrouHostCapabilityRecordV1>> {
+    let now_ms = soracloud_signature_timestamp_ms(SystemTime::now())?;
     let mut active_by_validator = BTreeMap::new();
     let mut previous_validator: Option<&AccountId> = None;
     for (index, capability) in active_hosts.iter().enumerate() {
@@ -16106,10 +16141,7 @@ fn require_active_inrou_qualification_targets(
         }
         previous_validator = Some(&capability.validator_account_id);
         if active_by_validator
-            .insert(
-                capability.validator_account_id.clone(),
-                capability.peer_id.as_str(),
-            )
+            .insert(&capability.validator_account_id, capability)
             .is_some()
         {
             return Err(eyre!(
@@ -16118,7 +16150,7 @@ fn require_active_inrou_qualification_targets(
         }
     }
     for target in targets {
-        let active_peer = active_by_validator
+        let host = active_by_validator
             .get(&target.validator_account_id)
             .ok_or_else(|| {
                 eyre!(
@@ -16126,16 +16158,26 @@ fn require_active_inrou_qualification_targets(
                     target.validator_account_id
                 )
             })?;
-        if *active_peer != target.peer_id {
+        if host.peer_id != target.peer_id {
             return Err(eyre!(
                 "qualified Inrou target `{}` binds peer `{}`, but the active capability binds `{}`",
                 target.validator_account_id,
                 target.peer_id,
-                active_peer
+                host.peer_id
+            ));
+        }
+        if !host.is_active_at(now_ms) {
+            return Err(eyre!(
+                "qualified Inrou target `{}` heartbeat expired at {} ms (now {now_ms} ms)",
+                target.validator_account_id,
+                host.heartbeat_expires_at_ms
             ));
         }
     }
-    Ok(())
+    // Competing services can also choose hosts outside the receipt roster. Their
+    // alternatives must be evaluated at the same heartbeat cutoff as our targets.
+    active_by_validator.retain(|_, host| host.is_active_at(now_ms));
+    Ok(active_by_validator)
 }
 
 fn read_inrou_preseed_qualification_file(path: &Path) -> Result<Vec<u8>> {

@@ -58,23 +58,72 @@ thread_local! {
     // Scope records have stable stack or originally admitted control addresses.
     // Only their active thread links or follows this chain.
     static REFUND_SCOPES: Cell<*const RefundScope> = const { Cell::new(ptr::null()) };
-    // Attempt records live on their strictly nested `with_attempt_credits` frames.
+    // Attempt records live on their strictly nested `try_with_attempt_credits` frames.
     // Only their own thread links or follows this chain.
     static ATTEMPT_CREDITS: Cell<*const AttemptCreditScope> = const { Cell::new(ptr::null()) };
 }
 
-/// One thread's retryable attempt on one pool; see [`AllocationBudget::with_attempt_credits`].
+// Reservations and charges still carry one pointer. The pool's default route
+// is fixed control storage. An attempt admits its own route from the original
+// pool, and every descendant of the reservation retains that exact route.
+type RefundOwner = shared::Shared<RefundRoute, Option<AllocationCharge>>;
+
+// An active route's own nonzero control charge is also in Pool::reserved,
+// so even a usize::MAX limit cannot produce this many refundable bytes.
+const CLOSED: usize = usize::MAX;
+
+struct RefundRoute {
+    pool: Arc<Pool>,
+    credits: AtomicUsize,
+}
+
+impl std::ops::Deref for RefundRoute {
+    type Target = Arc<Pool>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pool
+    }
+}
+
+impl RefundRoute {
+    fn refund(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        // The only spender is the unique attempt owner. Any thread can
+        // reclaim a charge, including while the owner is parked or retiring.
+        // Closing and returning a charge linearize on the same atomic.
+        if self
+            .credits
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held != CLOSED).then(|| held + bytes)
+            })
+            .is_err()
+        {
+            self.pool.refund(bytes);
+        }
+    }
+}
+
+/// Failure before a new attempt can retain its own refund control.
+#[derive(Debug)]
+pub enum AttemptCreditError {
+    /// The exact original control layout could not be admitted.
+    Admission(AllocationRefusal),
+    /// The allocator refused the prepaid original control.
+    Allocator(AllocatorRefusal),
+}
+
+// Only reservations consult TLS. Refunds always use the reservation's owner.
 struct AttemptCreditScope {
-    pool: *const Pool,
+    retained: RetainedAttemptCredits,
     previous: *const AttemptCreditScope,
-    // Credits owned by this attempt and still counted in `Pool::reserved`.
-    credits: Cell<usize>,
 }
 
 impl AttemptCreditScope {
     /// The innermost attempt of `pool` on this thread.
     ///
-    /// The record lives on an enclosing `with_attempt_credits` frame of this
+    /// The record lives on an enclosing `try_with_attempt_credits` frame of this
     /// thread, so it outlives every synchronous pool call made inside that
     /// frame. Callers use the borrow only within such a call.
     fn innermost(pool: &Pool) -> Option<&Self> {
@@ -83,7 +132,7 @@ impl AttemptCreditScope {
             // SAFETY: linked records stay at their frame's address until that
             // same frame unlinks them; no other thread follows this chain.
             let scope = unsafe { &*current };
-            if ptr::eq(scope.pool, pool) {
+            if ptr::eq(Arc::as_ptr(&scope.retained.pool), pool) {
                 return Some(scope);
             }
             current = scope.previous;
@@ -92,19 +141,9 @@ impl AttemptCreditScope {
     }
 }
 
-// Unlinks its record on exit or unwind. An unwind abandons the attempt and
-// returns its credits to the pool.
+// Unlink before the retained owner can publish any wake on unwind.
 struct EnteredAttemptScope<'scope> {
     scope: &'scope AttemptCreditScope,
-    pool: &'scope Pool,
-}
-
-impl EnteredAttemptScope<'_> {
-    fn finish(self) -> usize {
-        let credits = self.scope.credits.replace(0);
-        drop(self);
-        credits
-    }
 }
 
 impl Drop for EnteredAttemptScope<'_> {
@@ -114,8 +153,6 @@ impl Drop for EnteredAttemptScope<'_> {
             debug_assert!(ptr::eq(head.get(), self.scope));
             head.set(self.scope.previous);
         });
-        let credits = self.scope.credits.replace(0);
-        self.pool.refund(credits);
     }
 }
 
@@ -196,14 +233,6 @@ struct Pool {
 impl Pool {
     fn refund(&self, bytes: usize) {
         if bytes == 0 {
-            return;
-        }
-        // An attempt keeps what it returns on this thread, including its own
-        // rollback: no credit, sequence or wake reaches the pool's waiters.
-        if let Some(scope) = AttemptCreditScope::innermost(self) {
-            let credits = scope.credits.get().saturating_add(bytes);
-            debug_assert!(credits <= self.reserved.load(Ordering::Acquire));
-            scope.credits.set(credits);
             return;
         }
         // Credits and callback-free thread retries become available immediately.
@@ -525,7 +554,7 @@ impl AllocationScope<'_> {
 /// limit in place without forgiving charges held by earlier borrowers.
 #[derive(Clone)]
 pub struct AllocationBudget {
-    pool: Arc<Pool>,
+    pool: RefundOwner,
 }
 
 impl AllocationBudget {
@@ -540,12 +569,18 @@ impl AllocationBudget {
     /// Construct a pool with an explicit finite requested-byte limit.
     pub fn new(limit_bytes: usize) -> Self {
         Self {
-            pool: Arc::new(Pool {
-                limit: RwLock::new(limit_bytes),
-                reserved: AtomicUsize::new(0),
-                peak_reserved: AtomicUsize::new(0),
-                released: ReleaseNotification::for_capacity(),
-            }),
+            pool: RefundOwner::new(
+                RefundRoute {
+                    pool: Arc::new(Pool {
+                        limit: RwLock::new(limit_bytes),
+                        reserved: AtomicUsize::new(0),
+                        peak_reserved: AtomicUsize::new(0),
+                        released: ReleaseNotification::for_capacity(),
+                    }),
+                    credits: AtomicUsize::new(CLOSED),
+                },
+                None,
+            ),
         }
     }
 
@@ -582,12 +617,12 @@ impl AllocationBudget {
     /// Observe credits currently held by prepaid or allocated owners.
     /// This snapshot is diagnostic and grants no allocation permission.
     ///
-    /// Inside this thread's [`Self::with_attempt_credits`] scope, credits the
+    /// Inside this thread's [`Self::try_with_attempt_credits`] scope, credits the
     /// attempt kept count as available: only this thread's reservations spend them.
     pub fn reserved_bytes(&self) -> usize {
         let reserved = self.pool.reserved.load(Ordering::Acquire);
         AttemptCreditScope::innermost(&self.pool).map_or(reserved, |scope| {
-            reserved.saturating_sub(scope.credits.get())
+            reserved.saturating_sub(scope.retained.retained_bytes())
         })
     }
 
@@ -656,54 +691,55 @@ impl AllocationBudget {
         AllocationRefundBatch::new(self.clone())
     }
 
-    /// Run one synchronous retryable attempt whose own refunds cannot wake its refusal.
+    /// Run a synchronous attempt with a distinct refund owner for this job.
     ///
-    /// Inside `operation`, this thread's refunds to this pool stay with the
-    /// attempt, and this thread's reservations spend them before the pool's. No
-    /// credit, sequence or deferred wake of the attempt's own releases, its
-    /// rollback included, reaches the pool, so a capacity refusal's release
-    /// observation can be satisfied only by another owner's release. The attempt
-    /// therefore holds its peak demand until it ends; inside the scope,
-    /// [`Self::reserved_bytes`] and capacity refusals count its kept credits as
-    /// available. `retained` credits of the
-    /// same job's earlier attempt seed the scope; credits of another pool are
-    /// first returned to that pool.
+    /// Every reservation made on this thread from this pool inside the callback
+    /// retains the owner through partition, split and actual deallocation, even on
+    /// another thread after the callback returns. Only the same job's retry may
+    /// spend those credits. Unrelated releases always reach their original owner.
+    /// Keep the returned owner on a refusal even if no bytes have returned yet.
+    /// Dropping the owner or unwinding closes it, returns held credits, and routes
+    /// subsequent releases to the pool. A retry allocates no control storage.
     ///
-    /// The caller receives the attempt's remaining credits. A refused job keeps
-    /// them for its next attempt; dropping them returns them to the pool and
-    /// wakes its waiters. Refunds this thread makes for other owners inside the
-    /// scope, such as deferred reclamation, also stay until then. Refunds made
-    /// on other threads return to the pool. Entering and leaving the scope
-    /// allocate nothing; an unwind returns the attempt's credits to the pool.
-    pub fn with_attempt_credits<R>(
+    /// # Errors
+    /// Refuses before calling the operation if the pool or physical allocator
+    /// cannot fund a fresh attempt control. Foreign credits retire first.
+    pub fn try_with_attempt_credits<R>(
         &self,
         retained: Option<RetainedAttemptCredits>,
         operation: impl FnOnce() -> R,
-    ) -> (R, Option<RetainedAttemptCredits>) {
-        let credits = match retained {
-            Some(original) if original.belongs_to(self) => original.into_credits(),
+    ) -> Result<(R, RetainedAttemptCredits), AttemptCreditError> {
+        let retained = match retained {
+            Some(original) if original.belongs_to(self) => original,
             foreign => {
                 drop(foreign);
-                0
+                // A nested job must neither draw from nor refund its parent's bank.
+                let layout = RetainedAttemptCredits::allocation_layout();
+                let charge = self
+                    .reserve_bytes(layout.size(), None)
+                    .map_err(AttemptCreditError::Admission)?
+                    .try_split(layout)
+                    .expect("admitted exact attempt control");
+                let pool = RefundOwner::try_new(
+                    RefundRoute {
+                        pool: Arc::clone(&self.pool),
+                        credits: AtomicUsize::new(0),
+                    },
+                    Some(charge),
+                )
+                .map_err(|(_, _, error)| AttemptCreditError::Allocator(error.into()))?;
+                RetainedAttemptCredits { pool }
             }
         };
         let scope = AttemptCreditScope {
-            pool: Arc::as_ptr(&self.pool),
             previous: ATTEMPT_CREDITS.with(Cell::get),
-            credits: Cell::new(credits),
+            retained,
         };
-        let entered = EnteredAttemptScope {
-            scope: &scope,
-            pool: &self.pool,
-        };
+        let entered = EnteredAttemptScope { scope: &scope };
         ATTEMPT_CREDITS.with(|head| head.set(ptr::from_ref(&scope)));
         let output = operation();
-        let credits = entered.finish();
-        let retained = (credits > 0).then(|| RetainedAttemptCredits {
-            pool: Arc::clone(&self.pool),
-            credits,
-        });
-        (output, retained)
+        drop(entered);
+        Ok((output, scope.retained))
     }
 
     /// Whether credit returns to this exact pool can satisfy `wait`.
@@ -777,6 +813,14 @@ impl AllocationBudget {
         &self,
         bytes: usize,
     ) -> Result<AllocationReservation, AllocationRefusal> {
+        self.reserve_bytes(bytes, AttemptCreditScope::innermost(&self.pool))
+    }
+
+    fn reserve_bytes(
+        &self,
+        bytes: usize,
+        attempt: Option<&AttemptCreditScope>,
+    ) -> Result<AllocationReservation, AllocationRefusal> {
         let limit_guard = self
             .pool
             .limit
@@ -790,14 +834,12 @@ impl AllocationBudget {
             });
         }
         // An attempt spends the credits it kept before the pool's.
-        let attempt = AttemptCreditScope::innermost(&self.pool);
-        let retained = attempt.map_or(0, |scope| scope.credits.get());
-        if let Some(scope) = attempt
-            && retained >= bytes
-        {
-            scope.credits.set(retained - bytes);
+        let owner = attempt.map_or(&self.pool, |scope| &scope.retained.pool);
+        let retained = attempt.map_or(0, |scope| scope.retained.retained_bytes().min(bytes));
+        if attempt.is_some() && retained == bytes {
+            owner.credits.fetch_sub(retained, Ordering::AcqRel);
             return Ok(AllocationReservation {
-                pool: Arc::clone(&self.pool),
+                pool: owner.clone(),
                 remaining: bytes,
             });
         }
@@ -823,14 +865,15 @@ impl AllocationBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if let Some(scope) = attempt {
-                        scope.credits.set(0);
+                    if retained != 0 {
+                        // A concurrent refund after our snapshot stays available.
+                        owner.credits.fetch_sub(retained, Ordering::AcqRel);
                     }
                     self.pool
                         .peak_reserved
                         .fetch_max(reserved + needed, Ordering::AcqRel);
                     return Ok(AllocationReservation {
-                        pool: Arc::clone(&self.pool),
+                        pool: owner.clone(),
                         remaining: bytes,
                     });
                 }
@@ -911,7 +954,7 @@ impl std::error::Error for AllocationRefusal {}
 /// into allocations remain reserved until those allocation owners release them.
 #[must_use = "retain prepaid credits until split into actual allocation owners"]
 pub struct AllocationReservation {
-    pool: Arc<Pool>,
+    pool: RefundOwner,
     remaining: usize,
 }
 
@@ -920,9 +963,14 @@ impl AllocationReservation {
     /// acquiring capacity. Equal configured limits never substitute another pool.
     #[must_use]
     pub fn allocation_budget(&self) -> AllocationBudget {
-        AllocationBudget {
-            pool: Arc::clone(&self.pool),
-        }
+        // A budget handle conveys pool identity only, never the authority
+        // to spend or inherit this specific reservation's attempt credits.
+        let root = self
+            .pool
+            .charge()
+            .as_ref()
+            .map_or(&self.pool, |charge| &charge.pool);
+        AllocationBudget { pool: root.clone() }
     }
 
     /// Return prepaid bytes not yet moved into an allocation charge.
@@ -953,7 +1001,7 @@ impl AllocationReservation {
         }
         self.remaining -= bytes;
         Ok(Self {
-            pool: Arc::clone(&self.pool),
+            pool: self.pool.clone(),
             remaining: bytes,
         })
     }
@@ -977,7 +1025,7 @@ impl AllocationReservation {
         }
         self.remaining -= bytes;
         Ok(AllocationCharge {
-            pool: Arc::clone(&self.pool),
+            pool: self.pool.clone(),
             layout,
         })
     }
@@ -1001,41 +1049,43 @@ impl Drop for AllocationReservation {
 ///
 /// They stay reserved in the pool, so retaining them cannot wake the attempt's
 /// own refusal. Pass them to the same job's next
-/// [`AllocationBudget::with_attempt_credits`] scope, or drop them to return them
+/// [`AllocationBudget::try_with_attempt_credits`] scope, or drop them to return them
 /// to the pool and wake its waiters.
 #[must_use = "keep an attempt's credits with its refused job or drop them to return them"]
 pub struct RetainedAttemptCredits {
-    pool: Arc<Pool>,
-    credits: usize,
+    pool: RefundOwner,
 }
 
 impl RetainedAttemptCredits {
+    /// Exact original control layout retained until this job and its last
+    /// outstanding allocation have both retired.
+    pub fn allocation_layout() -> Layout {
+        RefundOwner::layout()
+    }
+
     /// Credits still reserved for the refused attempt.
     pub fn retained_bytes(&self) -> usize {
-        self.credits
+        self.pool.credits.load(Ordering::Acquire)
     }
 
     /// Whether these credits belong to the exact original pool, not an equal limit.
     pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         Arc::ptr_eq(&self.pool, &budget.pool)
     }
-
-    fn into_credits(mut self) -> usize {
-        std::mem::take(&mut self.credits)
-    }
 }
 
 impl fmt::Debug for RetainedAttemptCredits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RetainedAttemptCredits")
-            .field("retained_bytes", &self.credits)
+            .field("retained_bytes", &self.retained_bytes())
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for RetainedAttemptCredits {
     fn drop(&mut self) {
-        self.pool.refund(self.credits);
+        let held = self.pool.credits.swap(CLOSED, Ordering::AcqRel);
+        self.pool.pool.refund(held);
     }
 }
 
@@ -1067,7 +1117,7 @@ impl std::error::Error for InsufficientReservation {}
 /// This value deliberately cannot be cloned or detached into a refundable count.
 #[must_use = "move this charge into its actual allocation owner"]
 pub struct AllocationCharge {
-    pool: Arc<Pool>,
+    pool: RefundOwner,
     layout: Layout,
 }
 

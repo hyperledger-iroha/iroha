@@ -56,6 +56,90 @@ fn initialization(
 }
 
 #[test]
+fn progress_and_client_changes_are_separate_effects_on_the_same_network() {
+    use iroha_data_model::sccp::governance::{
+        SccpActivateLightClientProfileActionV1, SccpAttestDeploymentProgressActionV1,
+        SccpDeploymentProgressV1,
+    };
+    let state = blank_state();
+    let mut block = state.block(header(NOW));
+    let mut tx = block.transaction();
+    store::parameters::set(&mut tx, Some(SccpParametersV1::taira_default()));
+    let network = SccpNetworkV1::TonMainnet;
+    let mut replacement = initialization(&tx, network).actions.remove(0);
+    let SccpGovernanceActionV1::InitializeLightClient(init) = &mut replacement else {
+        unreachable!();
+    };
+    init.expected = SccpLcInitExpectationV1::Unusable;
+    let activation = |network| {
+        SccpGovernanceActionV1::ActivateLightClientProfile(SccpActivateLightClientProfileActionV1 {
+            network,
+            version: 2,
+            profile_hash: [3; 32],
+        })
+    };
+    let id = *tx.network_id();
+    let proposal = |actions| {
+        let mut p = SccpGovernanceProposalV1 {
+            network_id: id,
+            base_revisions: Vec::new(),
+            actions,
+        };
+        p.base_revisions = p.subjects().into_iter().map(|s| (s, 0).into()).collect();
+        p.validate_static(&id).unwrap();
+        p
+    };
+    let anchor = GovernanceAnchorV1 {
+        height: 1,
+        position: 0,
+        timestamp_ms: NOW,
+    };
+    for at in [
+        SccpDeploymentProgressV1::Frozen,
+        SccpDeploymentProgressV1::Generation {
+            generation: 2,
+            committee_root: [4; 32],
+        },
+    ] {
+        let attest = SccpGovernanceActionV1::AttestSccpDeploymentProgress(
+            SccpAttestDeploymentProgressActionV1 {
+                network,
+                revision: 1,
+                at,
+            },
+        );
+        for change in [&replacement, &activation(network)] {
+            for actions in [
+                vec![attest.clone(), change.clone()],
+                vec![change.clone(), attest.clone()],
+            ] {
+                let p = proposal(actions);
+                assert_eq!(
+                    preflight_rejection_in(tx.world(), &p),
+                    Some(PreflightRejection::MixedClientProgress)
+                );
+                for result in [
+                    preflight_attempt(&mut tx, &p),
+                    enact_as_operator(&mut tx, &authority(31), &p),
+                    enact(&mut tx, [1; 32], [2; 32], anchor, &p),
+                ] {
+                    let error = result.expect_err("cannot attest across a client change");
+                    assert!(error.to_string().contains("same light client"), "{error}");
+                }
+            }
+        }
+        let unrelated = proposal(vec![attest, activation(SccpNetworkV1::EthereumMainnet)]);
+        preflight_attempt(&mut tx, &unrelated).expect("different networks are independent");
+    }
+    assert!(store::light_clients::get(tx.world(), &network).is_none());
+    assert_eq!(
+        store::governance_revision(tx.world(), &SccpGovernanceSubjectV1::LightClient(network)),
+        0
+    );
+    assert!(!tx.is_execution_deferred());
+}
+
+#[test]
 fn a_ton_attempt_requires_qualified_latency_inside_the_original_epoch() {
     for network in [SccpNetworkV1::TonMainnet, SccpNetworkV1::TonTestnet] {
         let state = blank_state();

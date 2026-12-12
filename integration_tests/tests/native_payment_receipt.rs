@@ -307,6 +307,7 @@ fn executed_payment_at_final_tip_credits_once_across_carriers_and_restart() {
     drop(independent);
     let mut restored = CertifiedTestChain::start(config()).unwrap();
     restored.replay_from(&chain).unwrap();
+    compare_replay(&chain, &restored, &payment);
     drop(chain);
     assert_eq!(
         restored.height(),
@@ -387,6 +388,10 @@ fn insufficient_funds_payment_is_included_but_cannot_authorize_customer_credit()
     assert_eq!(balance(&chain, principal(), payer()), 1_000_000_u32.into());
     assert_eq!(balance(&chain, principal(), recipient()), Quantity::zero());
     assert_eq!(balance(&chain, fee_asset(), payer()), 99_u32.into());
+    assert_eq!(allowance(&chain, &payment), None);
+    let mut restored = CertifiedTestChain::start(config()).unwrap();
+    restored.replay_from(&chain).unwrap();
+    compare_replay(&chain, &restored, &payment);
     assert!(
         chain
             .state()
@@ -484,6 +489,10 @@ fn full_return_is_a_separate_once_only_payment_and_preserves_original_after_rest
     assert_ne!(reverse_hash, rejected_hash);
     assert_eq!(chain.commit(carriers), vec![true, false]);
     assert_eq!(chain.height(), 3, "the reverse payment needs no successor");
+    assert_eq!(
+        allowance(&chain, &payment),
+        Some((original_hash, Quantity::zero()))
+    );
     assert_eq!(balance(&chain, principal(), payer()), 1_000_000_u32.into());
     assert_eq!(balance(&chain, principal(), recipient()), Quantity::zero());
     assert_eq!(balance(&chain, fee_asset(), payer()), 99_u32.into());
@@ -529,6 +538,7 @@ fn full_return_is_a_separate_once_only_payment_and_preserves_original_after_rest
 
     let mut restored = CertifiedTestChain::start(config()).unwrap();
     restored.replay_from(&chain).unwrap();
+    compare_replay(&chain, &restored, &payment);
     drop(chain);
     let mut fresh = verifier(&genesis_wire, &pins);
     fresh
@@ -566,4 +576,267 @@ fn full_return_is_a_separate_once_only_payment_and_preserves_original_after_rest
     );
     assert_eq!(restored.height(), 3);
     assert_eq!(balance(&restored, fee_asset(), recipient()), 99_u32.into());
+}
+
+fn allowance(
+    chain: &CertifiedTestChain,
+    original: &SettleAtomic,
+) -> Option<(HashOf<SignedTransaction>, Quantity)> {
+    let key = iroha_data_model::isi::NativePaymentReturnLink::allowance_path(
+        original.intent_hash().unwrap(),
+    );
+    chain
+        .state()
+        .view()
+        .world()
+        .smart_contract_state()
+        .get(&key)
+        .map(|bytes| norito::decode_canonical(bytes).unwrap())
+}
+
+/// Compare the entire customer ledger, every successful receipt, all certified outputs
+/// (including fees on failed attempts) and the independently stored remaining principal.
+fn compare_replay(
+    before: &CertifiedTestChain,
+    after: &CertifiedTestChain,
+    original: &SettleAtomic,
+) {
+    assert_eq!(before.height(), after.height());
+    assert_eq!(before.genesis().hash(), after.genesis().hash());
+    for height in 2..=before.height() {
+        let left = before.committed(height);
+        let right = after.committed(height);
+        assert_eq!(left.result(), right.result());
+        assert_eq!(
+            left.block().execution_outputs(),
+            right.block().execution_outputs()
+        );
+    }
+    let left = before.state().view();
+    let right = after.state().view();
+    assert!(
+        left.world()
+            .assets()
+            .iter()
+            .eq(right.world().assets().iter())
+    );
+    assert!(
+        left.world()
+            .settlement_receipts()
+            .iter()
+            .eq(right.world().settlement_receipts().iter())
+    );
+    assert_eq!(allowance(before, original), allowance(after, original));
+}
+
+#[test]
+fn partial_returns_compete_for_one_funded_ceiling_and_recover_at_the_final_tip() {
+    use iroha::client::NativePaymentPartialReturnRequest;
+    use iroha_data_model::executor::{SettlementReplayDispositionV1, ValidationFail};
+    use iroha_data_model::transaction::error::TransactionRejectionReason;
+
+    let funded = || {
+        let mut configuration = config();
+        // Even the over-limit full return could be funded. Only the allowance can stop it.
+        configuration
+            .genesis_instructions
+            .push(Mint::asset_quantity(300_000_u32, AssetId::of(principal(), recipient())).into());
+        configuration
+    };
+    let mut chain = CertifiedTestChain::start(funded()).unwrap();
+    let (wire, pins) = pinned_genesis(&chain);
+    let payment = intent(&chain);
+    let tx = signed(&chain, &payment, 1_001);
+    let hash = tx.hash();
+    assert_eq!(chain.commit(vec![tx]), vec![true]);
+    assert_eq!(
+        allowance(&chain, &payment),
+        Some((hash, 250_000_u32.into()))
+    );
+    let mut trusted = verifier(&wire, &pins);
+    trusted
+        .verify(&build_proof(&chain.state().view(), 1).unwrap())
+        .unwrap();
+    let block = trusted
+        .verify(&build_proof(&chain.state().view(), 2).unwrap())
+        .unwrap();
+    let original = VerifiedPaymentReceipt::verify(
+        &block,
+        pins.network_id,
+        hash,
+        &payment,
+        evidence(block.block(), 0),
+    )
+    .unwrap();
+    let fee = FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            fee_asset(),
+            Quantity::one(),
+        )],
+        None,
+    );
+    let expiry = NonZeroU64::new(4).unwrap();
+    let part = |number, amount: u32| {
+        NativePaymentPartialReturnRequest::new(
+            original.clone(),
+            NonZeroU64::new(number).unwrap(),
+            amount.into(),
+            expiry,
+            fee.clone(),
+        )
+        .unwrap()
+    };
+    let first = part(1, 150_000);
+    let other_gateway = part(1, 150_000);
+    let conflict = part(1, 130_000);
+    let excess = part(2, 100_001);
+    let last = part(3, 100_000);
+    let full = NativePaymentFullReturnRequest::new(original.clone(), expiry, fee.clone()).unwrap();
+    assert_eq!(first.settlement_id(), other_gateway.settlement_id());
+    assert_eq!(first.settlement_id(), conflict.settlement_id());
+    assert_ne!(first.settlement_id(), last.settlement_id());
+    let sign = |terms: &SettleAtomic, time| {
+        let mut builder = TransactionBuilder::new(pins.network_id, recipient(), fee.clone())
+            .with_instructions([terms.clone()]);
+        builder.set_creation_time(Duration::from_millis(time));
+        builder.sign(recipient_key().private_key())
+    };
+    let carriers = vec![
+        sign(first.payment().intent(), 1_002),
+        sign(other_gateway.payment().intent(), 1_003),
+        sign(conflict.payment().intent(), 1_004),
+        sign(excess.payment().intent(), 1_005),
+        sign(full.payment().intent(), 1_006),
+    ];
+    let first_hash = carriers[0].hash();
+    assert_eq!(
+        chain.commit(carriers),
+        vec![true, false, false, false, false]
+    );
+    let first_block = trusted
+        .verify(&build_proof(&chain.state().view(), 3).unwrap())
+        .unwrap();
+    let included = |index| evidence(first_block.block(), index);
+    let reverse = first
+        .verify_return(
+            VerifiedPaymentReceipt::verify(
+                &first_block,
+                pins.network_id,
+                first_hash,
+                first.payment().intent(),
+                included(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(reverse.original().settlement(), original.settlement());
+    assert_eq!(
+        reverse.reverse().nexus_fee_receipt().unwrap().fee_amount,
+        Quantity::one()
+    );
+    for (index, expected) in [
+        (1, SettlementReplayDispositionV1::AlreadySettled),
+        (2, SettlementReplayDispositionV1::ConflictingIntent),
+    ] {
+        let retry = included(index);
+        let Err(TransactionRejectionReason::Validation(ValidationFail::SettlementReplay(record))) =
+            retry.result().baseline().unwrap().0.as_ref()
+        else {
+            panic!("expected uncharged replay at {index}")
+        };
+        assert_eq!(record.disposition, expected);
+        assert!(retry.result().nexus_fee_receipt().is_none());
+    }
+    for index in [3, 4] {
+        let failed = included(index);
+        assert!(matches!(failed.result().baseline().unwrap().0.as_ref(),
+            Err(TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(reason)
+            ))) if reason.as_ref() == "return exceeds remaining original principal"
+        ));
+        assert_eq!(
+            failed.result().nexus_fee_receipt().unwrap().fee_amount,
+            Quantity::one()
+        );
+    }
+    assert_eq!(balance(&chain, principal(), payer()), 900_000_u32.into());
+    assert_eq!(
+        balance(&chain, principal(), recipient()),
+        400_000_u32.into()
+    );
+    assert_eq!(balance(&chain, fee_asset(), recipient()), 97_u32.into());
+    assert_eq!(
+        allowance(&chain, &payment),
+        Some((hash, 100_000_u32.into()))
+    );
+    assert_eq!(allowance(&chain, first.payment().intent()), None);
+    let mut restarted = CertifiedTestChain::start(funded()).unwrap();
+    restarted.replay_from(&chain).unwrap();
+    compare_replay(&chain, &restarted, &payment);
+    let final_tx = sign(last.payment().intent(), 2_001);
+    let final_hash = final_tx.hash();
+    assert_eq!(restarted.commit(vec![final_tx]), vec![true]);
+    assert_eq!(
+        allowance(&restarted, &payment),
+        Some((hash, Quantity::zero()))
+    );
+    assert_eq!(
+        balance(&restarted, principal(), payer()),
+        1_000_000_u32.into()
+    );
+    assert_eq!(
+        balance(&restarted, principal(), recipient()),
+        300_000_u32.into()
+    );
+    assert_eq!(balance(&restarted, fee_asset(), payer()), 99_u32.into());
+    assert_eq!(balance(&restarted, fee_asset(), recipient()), 96_u32.into());
+    let mut cold = CertifiedTestChain::start(funded()).unwrap();
+    cold.replay_from(&restarted).unwrap();
+    compare_replay(&restarted, &cold, &payment);
+    let mut fresh = verifier(&wire, &pins);
+    fresh
+        .verify(&build_proof(&cold.state().view(), 1).unwrap())
+        .unwrap();
+    for (height, terms, expected_hash) in [
+        (2, &payment, hash),
+        (3, first.payment().intent(), first_hash),
+        (4, last.payment().intent(), final_hash),
+    ] {
+        let block = fresh
+            .verify(&build_proof(&cold.state().view(), height).unwrap())
+            .unwrap();
+        let receipt = VerifiedPaymentReceipt::verify_recovered(
+            &block,
+            pins.network_id,
+            terms,
+            evidence(block.block(), 0),
+        )
+        .unwrap();
+        assert_eq!(receipt.transaction_hash(), expected_hash);
+        assert_eq!(
+            receipt.nexus_fee_receipt().unwrap().fee_amount,
+            Quantity::one()
+        );
+        assert_eq!(
+            cold.state()
+                .view()
+                .world()
+                .settlement_receipts()
+                .get(&terms.settlement_id),
+            Some(receipt.settlement())
+        );
+        if height == 3 {
+            assert_eq!(
+                first.verify_return(receipt).unwrap().reverse().settlement(),
+                reverse.reverse().settlement()
+            );
+        } else if height == 4 {
+            assert_eq!(
+                last.verify_return(receipt).unwrap().original().settlement(),
+                original.settlement()
+            );
+        }
+    }
+    assert_eq!(cold.height(), 4);
 }

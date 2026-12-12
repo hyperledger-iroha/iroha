@@ -1,13 +1,12 @@
 //! Parliament progress is limited by authenticated deployment facts. A proven frozen
 //! void still needs a clean-history review before releasing historical liabilities.
 
-use super::{Error, controls::ControlCauseV1, refuse, store};
+use super::{Error, controls::ControlCauseV1, light_clients, refuse, store};
 use crate::state::StateTransaction;
 use iroha_data_model::sccp::{
     events::{SccpEvent, SccpRevisionForgeryReleasedV1, SccpRevisionQuarantinedV1},
     governance::{
-        SccpAttestDeploymentProgressActionV1, SccpDeploymentProgressV1, SccpGovernanceSubjectV1,
-        SccpRouteRevisionActionV1,
+        SccpAttestDeploymentProgressActionV1, SccpDeploymentProgressV1, SccpRouteRevisionActionV1,
     },
     native::SccpQuarantineV1,
 };
@@ -53,14 +52,8 @@ pub(super) fn attest(
             super::super::risk::require_selected(world)?;
             let proof = super::super::risk::get(world, (action.network, action.revision));
             if !revision.destination_frozen
-                || proof.frozen_void_client_revision == 0
-                || proof.frozen_void_client_revision
-                    != store::governance_revision(
-                        world,
-                        &SccpGovernanceSubjectV1::LightClient(action.network),
-                    )
-                || store::light_clients::get(world, &action.network)
-                    .is_none_or(|client| client.is_frozen())
+                || light_clients::progress_revision(stx, action.network)
+                    != Some(proof.frozen_void_client_revision)
             {
                 return Err(refuse(
                     "deployment freeze needs a proven frozen void from the current unfrozen client",
@@ -72,10 +65,6 @@ pub(super) fn attest(
             // for reviewing earlier certificates, mints and outstanding obligations.
             super::super::risk::require_selected(world)?;
             let risk = super::super::risk::get(world, (action.network, action.revision));
-            let client_revision = store::governance_revision(
-                world,
-                &SccpGovernanceSubjectV1::LightClient(action.network),
-            );
             // Destinations advance monotonically. A newer proof cannot invalidate
             // a pending review or authorize more than its independently checked floor.
             let pin = risk
@@ -83,10 +72,8 @@ pub(super) fn attest(
                 .filter(|pin| pin.generation >= floor && pin.is_well_formed())
                 .ok_or_else(|| refuse("deployment progress needs a proven rotation"))?;
             if revision.destination_frozen
-                || client_revision == 0
-                || risk.rotation_client_revision != client_revision
-                || store::light_clients::get(world, &action.network)
-                    .is_none_or(|client| client.is_frozen())
+                || light_clients::progress_revision(stx, action.network)
+                    != Some(risk.rotation_client_revision)
                 || pin.generation > *store::committee_current::get(world)
                 || store::committee_generations::get(world, &pin.generation).is_none_or(|record| {
                     !record.is_well_formed()

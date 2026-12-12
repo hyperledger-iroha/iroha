@@ -50,6 +50,23 @@ def _assert_absence(response, hash_value: str, scope: str | None) -> None:
     }
 
 
+def test_minimal_submission_has_matching_marked_identity_headers() -> None:
+    state = MOCK._MockState()
+    identities = set()
+    for _ in range(2):
+        response = state.handle_request(
+            "POST", "/v1/pipeline/transactions", {}, b"signed", {"Prefer": "return=minimal"}
+        )
+        assert response.status == 202
+        assert response.body == b""
+        assert response.headers["Preference-Applied"] == "return=minimal"
+        identity = response.headers["x-iroha-entrypoint-hash"]
+        assert response.headers["x-iroha-signed-transaction-hash"] == identity
+        assert len(identity) == 64 and int(identity, 16) & 1
+        identities.add(identity)
+    assert len(identities) == 2
+
+
 class MockPipelineTests(unittest.TestCase):
     def test_stdio_mock_terminates_after_signal(self) -> None:
         process = subprocess.Popen(

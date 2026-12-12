@@ -183,7 +183,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
             "iroha_data_model/sm",
             "iroha_telemetry?/sm",
         ),
-        "ipa-commitment": ("dep:iroha_zkp_halo2",),
+        "ipa-commitment": ("dep:iroha_zkp_halo2", "sorafs_car/da-ipa"),
         "profiling": ("dep:pprof", "dep:bytes"),
         "iroha_schema": ("dep:iroha_schema",),
         "iroha_schema_gen": ("dep:iroha_schema_gen",),

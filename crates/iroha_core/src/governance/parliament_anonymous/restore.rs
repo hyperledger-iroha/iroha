@@ -12,11 +12,11 @@ use iroha_data_model::{
         GovernanceAnchorV1,
         anonymous_ballot::{
             AnonymousBodyResultV1, AnonymousClosePhaseEarlyV1, AnonymousParliamentBodyBindingV1,
-            BallotClosureRecordV1, MIN_SEALED_SEATS_V1,
+            BallotClosureRecordV1, MIN_SEALED_SEATS_V1, checked_anonymous_governance_attempt_id_v1,
         },
         types::{
             AssignmentId, BeaconSessionId, BodyElectionAttemptId, DeliberationPhaseV1,
-            GovernanceAttemptStatusV1, GovernanceStageV1, ParliamentBody,
+            GovernanceAttemptId, GovernanceAttemptStatusV1, GovernanceStageV1, ParliamentBody,
             checked_parliament_candidate_root_v1, parliament_quorum_seats_v1,
         },
     },
@@ -68,6 +68,53 @@ fn no_roster_height(
 }
 
 impl AnonymousParliamentAttemptStateV1 {
+    /// Check the retry against its exact predecessor in this cut. Each row needs only one
+    /// lookup because the same check runs on every row and the sequence strictly decreases.
+    ///
+    /// # Errors
+    /// Refuses a broken lineage or an unavailable identifier derivation.
+    pub(crate) fn validate_restored_retry_v1<'a>(
+        &self,
+        lookup: impl FnOnce(&GovernanceAttemptId) -> Option<&'a Self>,
+    ) -> Result<(), Error> {
+        let Some(sequence) = self.attempt.sequence.checked_sub(1) else {
+            return Ok(()); // validate_bindings already required a zero prefix.
+        };
+        let id =
+            checked_anonymous_governance_attempt_id_v1(self.attempt.proposal_content_id, sequence)?;
+        let previous = lookup(&id).ok_or(Error::RedrawLineage)?;
+        let ended = match (previous.attempt.status, &previous.rejection) {
+            (GovernanceAttemptStatusV1::Rejected, Some(reason)) => match reason {
+                AnonymousAttemptRejectionV1::Ballot(record)
+                | AnonymousAttemptRejectionV1::ConfirmationCapacityUnavailable(record) => {
+                    record.closure_anchor
+                }
+                AnonymousAttemptRejectionV1::PublicFinding(failure) => failure.at,
+                AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion) => exhaustion.at,
+            },
+            (
+                GovernanceAttemptStatusV1::Superseded | GovernanceAttemptStatusV1::ExecutionFailed,
+                None,
+            ) => previous.execution.ok_or(Error::RedrawLineage)?.at,
+            _ => return Err(Error::RedrawLineage),
+        };
+        // A transaction may create the retry after the predecessor's terminal pass in
+        // that same block. The retry's first pass must be in a later block.
+        if previous.attempt.id != id
+            || previous.purpose != self.purpose
+            || previous.proposal != self.proposal
+            || previous.randomness_redraws_used()? != self.randomness_redraws_before_attempt
+            || self.qualification.created_at_ms < ended.timestamp_ms
+            || self
+                .qualification
+                .started
+                .is_some_and(|at| at.height <= ended.height)
+        {
+            return Err(Error::RedrawLineage);
+        }
+        Ok(())
+    }
+
     /// Refuse realized lifecycle facts above a restored committed cut.
     ///
     /// Pending pulse slots and governance-clock deadlines may remain in the future. A

@@ -2559,7 +2559,7 @@ pub struct FeeAdmissionQuote {
     pub relay_leases: BTreeMap<AssetDefinitionId, FeeSponsorRelayLeaseCapacity>,
     /// Per-asset sponsor capacity snapshot, empty for authority payment.
     pub capacities: BTreeMap<AssetDefinitionId, FeeSponsorCapacity>,
-    /// Exact authority balance buckets observed for account-paid charges.
+    /// Authority balances available for fees after staking and funded fee reserves.
     ///
     /// Keys include global versus dataspace-restricted scope so queue
     /// reservations cannot overbook two components against the same bucket.
@@ -5020,10 +5020,30 @@ fn evaluate_nexus_fee_admission_payload(
             }
             let mut authority_balances = BTreeMap::new();
             for (payer_asset, required) in required_by_asset {
-                let available = world
+                // Queue reservations share this capacity across transactions. The same
+                // principal and funded claims remain protected at the actual debit.
+                let reserved = crate::smartcontracts::isi::staking::public_lane_reserve_floor(
+                    world,
+                    &payer_asset,
+                )
+                .map_err(|error| {
+                    error.map_rejection(|reason| {
+                        NexusFeeAdmissionError::ConfigInvalid(reason.to_string())
+                    })
+                })?;
+                let balance = world
                     .assets()
                     .get(&payer_asset)
                     .map_or_else(Quantity::zero, |balance| balance.as_ref().clone());
+                let available = if reserved.is_zero() {
+                    balance
+                } else {
+                    balance.checked_sub(&reserved).map_err(|_| {
+                        NexusFeeAdmissionError::ConfigInvalid(format!(
+                            "fee balance `{payer_asset}` cannot cover its custody reserves"
+                        ))
+                    })?
+                };
                 if available < required {
                     return Err(NexusFeeAdmissionError::rejected(
                         FeeRejectionCode::AuthorityPayerInsufficient,
@@ -7846,6 +7866,7 @@ impl Executor {
             .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?;
         let result =
             self.execute_transaction_body(state_transaction, authority, transaction, ivm_cache);
+        state_transaction.direct_payment_id = None;
         state_transaction.clear_sccp_forgery_source();
         // The self-claim marker belongs to the signed body only, never to later callbacks.
         state_transaction.sccp_exempt_self_claim = None;
@@ -7947,6 +7968,9 @@ impl Executor {
             transaction.hash()
         };
         state_transaction.current_tx_hash = Some(tx_hash);
+        state_transaction.direct_payment_id = settlement_replay::direct_payment(state_transaction, transaction)
+            .filter(|_| state_transaction.current_network_entrypoint_hash == Some(call_hash))
+            .map(|payment| payment.settlement_id().clone());
         let tx_bytes_len = fee_metered_bytes(transaction).map_err(|err| {
             if generic_carrier {
                 return state_transaction.attempt_error_to_validation_fail(

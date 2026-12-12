@@ -5,7 +5,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const m = require("./sccp_v1_model.js");
-const { certificate, decodeBundle } = require("./sccp_live_heartbeat.js");
+const { certificate, decodeBundle, verifyCheckpointLogs } = require("./sccp_live_heartbeat.js");
 const vectors = require("../../../../fixtures/sccp/finality_v1.json");
 
 function row(label) {
@@ -29,6 +29,19 @@ function sequence(role) {
     certificate_roles: ["normal", role, "successor"], certificates: [old.certificate,
       { ...old.certificate, height: Number(rotation.height), header: m.encodeHeader(rotation) },
       { ...next.certificate, height: Number(successor.height), header: m.encodeHeader(successor) }] };
+  const boundary = Number(rotation.height), start = Number(successor.height);
+  result.generations = [
+    { ...result.initial_generation, end: { end_height: boundary, end_timestamp_ms: Number(rotation.timestampMs),
+      next_committee_root: rotation.nextCommitteeRoot, successor_validity_ms: Number(rotation.validityMs) } },
+    { keys: next.keys, committee_root: successor.committeeRoot, generation: Number(successor.generation),
+      start_height: start, start_timestamp_ms: Number(rotation.timestampMs), validity_ms: Number(rotation.validityMs),
+      deadline_ms: Number(rotation.timestampMs + rotation.validityMs), end: null },
+  ];
+  if (role === "key_change") result.transition = {
+    boundary_height: boundary, successor_height: start, ordered_old_committee: old.keys, ordered_new_committee: next.keys,
+    original_boundary_wire: [1], original_successor_wire: [2],
+  };
+  if (role === "heartbeat") result.heartbeat = { height: boundary, signed_block_wire: [1] };
   if (role === "heartbeat") result.destination_latch = { version: 1, provenance: "runtime_test_quorum_not_chain_output", rule: "V1", certificate: {
     ...old.certificate, header: m.encodeHeader({ ...normal, timestampMs: normal.timestampMs + 1n }),
   } };
@@ -50,7 +63,42 @@ for (const role of ["heartbeat", "key_change"]) {
     assert.equal(decoded.successor.generation, decoded.normal.generation + 1n);
     assert.equal(decoded.root === decoded.nextRoot, role === "heartbeat");
   });
+  test(`rejects incomplete or conflicting ${role} generation records`, () => {
+    for (const mutate of [
+      (input) => { delete input.generations; },
+      (input) => input.generations.reverse(),
+      (input) => { input.generations[0].end.end_height -= 1; },
+      (input) => { input.generations[0].end.next_committee_root = m.ZERO32; },
+      (input) => { input.generations[1].deadline_ms += 1; },
+      (input) => { input.generations[1].end = input.generations[0].end; },
+      (input) => { input.certificate = input.certificates[0]; },
+      (input) => { if (input.transition) input.transition.original_successor_wire = []; else input.heartbeat.height--; },
+    ]) {
+      const input = sequence(role);
+      mutate(input);
+      assert.throws(() => decodeBundle(input));
+    }
+  });
 }
+
+test("native handoff replay requires the original checkpoint immediately before rotation", () => {
+  const { certificates, successor, nextRoot, successorDeadline } = decodeBundle(sequence("key_change"));
+  const [normal, rotation] = certificates;
+  const published = ({ parsed, encoded }) => m.eventLog("SccpCertificate", [parsed.height, parsed.generation, ...encoded.slice(0, 3)]);
+  const stored = ({ parsed, encoded }) => m.eventLog("SccpCheckpointed", [parsed.height, m.checkpointId(encoded[1])]);
+  const cert = published(rotation), checkpoint = stored(rotation);
+  const rotated = m.eventLog("SccpCommitteeRotated", [successor.generation, nextRoot, successorDeadline, successor.height]);
+  verifyCheckpointLogs([published(normal), stored(normal)], normal, successorDeadline);
+  verifyCheckpointLogs([cert, checkpoint, rotated], rotation, successorDeadline);
+  for (const logs of [
+    [cert, rotated], [cert, checkpoint], [cert, rotated, checkpoint],
+    [cert, checkpoint, stored(normal), rotated], [cert, stored(normal), rotated],
+    [cert, { ...checkpoint, data: m.ZERO32 }, rotated],
+    [cert, checkpoint, m.eventLog("SccpCommitteeRotated", [successor.generation, nextRoot, successorDeadline - 1n, successor.height])],
+  ]) {
+    assert.throws(() => verifyCheckpointLogs(logs, rotation, successorDeadline), /ordered original handoff/);
+  }
+});
 
 test("refuses role substitution", () => {
   const input = sequence("heartbeat"); input.certificate_roles[1] = "key_change";

@@ -275,17 +275,52 @@ pub(crate) fn readiness_cutoff_height(
 
 /// Check every persisted preparation, including exact storage identities.
 pub fn validate_persisted_progress(world: &impl WorldReadOnly) -> Result<(), String> {
+    // A suspended peer cannot be drawn again until it renews. Index only
+    // current suspensions, then check each retained roster once, including
+    // pending attempts. Continued service as an incumbent is not a new draw.
+    let mut waiting = std::collections::BTreeMap::new();
+    for (key, record) in world.public_lane_validators().iter() {
+        if let iroha_data_model::nexus::PublicLaneValidatorStatus::AwaitingReadiness(epoch) =
+            record.status
+        {
+            if !public_lane_validator_record_matches_key(key, record)
+                || waiting.insert(&record.peer_id, epoch).is_some()
+            {
+                return Err("ambiguous suspended validator identity".to_owned());
+            }
+            readiness_cutoff_height(world, record, epoch)?;
+        }
+    }
     for (epoch, transition) in world.validator_committee_transitions().iter() {
         if *epoch != transition.preparation.target_epoch {
             return Err("committee snapshot key differs from its exact target epoch".to_owned());
         }
         verify_progress(world, transition)?;
-    }
-    for (_, record) in world.public_lane_validators().iter() {
-        if let iroha_data_model::nexus::PublicLaneValidatorStatus::AwaitingReadiness(epoch) =
-            record.status
+        if !cfg!(all(test, sumeragi_core_mutation = "HC845"))
+            && transition.preparation.committee.iter().any(|seat| {
+                waiting
+                    .get(&seat.validator)
+                    .is_some_and(|missed| missed < epoch)
+            })
         {
-            readiness_cutoff_height(world, record, epoch)?;
+            return Err("restored readiness cancellation predates a later selection".to_owned());
+        }
+        // DKG finalization and credential publication are separate transactions. Even a
+        // transcript finalized without credentials must never have served after cancellation.
+        // A retired row can pass the active-pointer check while inventing past service.
+        let session_id = transition.preparation.beacon_session_id()?;
+        if let Some(record) = world.global_beacon_key_sessions().get(&session_id) {
+            let activation = transition
+                .outcome
+                .filter(|outcome| outcome.decision == ValidatorEpochDecisionV1::Activate)
+                .map(|outcome| outcome.first_height);
+            if !cfg!(all(test, sumeragi_core_mutation = "HC978"))
+                && record.activated_at_height != activation
+            {
+                return Err(
+                    "restored target beacon activation differs from its committee decision".into(),
+                );
+            }
         }
     }
     Ok(())
@@ -1075,6 +1110,17 @@ fn owns_validator(world: &impl WorldReadOnly, owner: &AccountId, peer: &PeerId) 
     })
 }
 
+/// Leave a full block for every target to answer a published challenge. The
+/// boundary at B reads B−1, so the latest publication is B−2, inclusive.
+fn credential_window_open(height: u64, boundary: u64) -> bool {
+    let remaining = boundary.saturating_sub(height);
+    if cfg!(all(test, sumeragi_core_mutation = "HC842")) {
+        remaining > 0
+    } else {
+        remaining > 1
+    }
+}
+
 /// Reverify the prepared transcript and every recorded actual-custody proof from public state.
 pub fn verify_progress(
     world: &impl WorldReadOnly,
@@ -1098,7 +1144,10 @@ pub fn verify_progress(
         || session.adaptive_dkg.session.authority_generation != preparation.authority_generation
         || session.transcript_hash != credentials.beacon.transcript_hash
         || session.adaptive_dkg.session.start_height <= preparation.selection_height
-        || session.adaptive_dkg.finalized_at_height >= preparation.first_height - 1
+        || !credential_window_open(
+            session.adaptive_dkg.finalized_at_height,
+            preparation.first_height - 1,
+        )
     {
         return Err(
             "beacon transcript is outside its exact preparation attempt or cutoff".to_owned(),
@@ -1148,6 +1197,13 @@ impl StateTransaction<'_, '_> {
                 if transition.credentials.is_some() || !transition.readiness.is_empty() {
                     return Err(
                         "prepared credentials cannot be replaced within a frozen attempt"
+                            .to_owned()
+                            .into(),
+                    );
+                }
+                if !credential_window_open(self.block_height(), authorization.last_height) {
+                    return Err(
+                        "credential publication must leave a full block for seat readiness"
                             .to_owned()
                             .into(),
                     );

@@ -3456,12 +3456,8 @@ pub mod isi {
                 .map_err(|error| {
                     InstructionExecutionError::InvariantViolation(error.to_string().into())
                 })?;
-            if !cfg!(all(test, sumeragi_core_mutation = "HC284"))
-                && !super::sccp::parliament_iface::parliament_binding_ballot_available()
-            {
-                return Err(InstructionExecutionError::InvariantViolation(
-                    "ParliamentBallotUnavailable".into(),
-                ));
+            if !cfg!(all(test, sumeragi_core_mutation = "HC284")) {
+                super::sccp::governance::require_parliament_attempt(&*state_transaction.world)?;
             }
             super::sccp::governance::preflight_attempt(state_transaction, &self.proposal)?;
             record_sccp_route_governance_proposal(self.proposal, authority, state_transaction)
@@ -9423,6 +9419,10 @@ pub mod isi {
             .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
         }
         if let Some(ProposalKind::SccpRouteGovernance(payload)) = host.baseline_kind() {
+            // A proposal retained across a restore or upgrade confers no ballot authority.
+            crate::smartcontracts::isi::sccp::governance::require_parliament_attempt(
+                &*state_transaction.world,
+            )?;
             crate::smartcontracts::isi::sccp::governance::preflight_attempt(
                 state_transaction,
                 &payload.proposal,
@@ -21868,27 +21868,39 @@ pub mod isi {
             assert!(live_json_bytes <= iroha_primitives::json::MAX_JSON_BYTES);
             let current_month = live.head().unwrap().policy.effective_from_ms;
             let mut now = current_month + 1_000;
-            // The refused successor must satisfy the real enactment notice rule too.
-            while candidate.effective_from_ms < now + RETAIL_FEE_NOTICE_MS + 60_000 {
+            // Retry the identical proposal at the next billing boundary. Its
+            // original notice must cover both the refusal and the later enactment.
+            let retry_time = honiara_month_bounds(current_month).unwrap().1;
+            while candidate.effective_from_ms < retry_time + RETAIL_FEE_NOTICE_MS + 60_000 {
                 candidate.effective_from_ms =
                     honiara_month_bounds(candidate.effective_from_ms).unwrap().1;
             }
             let wallet = parliament_test_account(2);
             let wallet_asset = AssetId::new(binding.ds_asset_id.clone(), wallet.clone());
+            let second_wallet = parliament_test_account(3);
+            let second_asset = AssetId::new(binding.ds_asset_id.clone(), second_wallet.clone());
             chain.setup_world_at(now, |stx| {
                 install_policy_registry_fixture(&live, stx);
-                let (_, amount) = Asset::new(
-                    wallet_asset.clone(),
-                    iroha_primitives::numeric::Quantity::from(100_u32),
-                )
-                .into_key_value();
-                stx.world.assets.insert(wallet_asset.clone(), amount);
-                crate::retail_fee::write_account(
-                    &mut stx.world,
-                    &RetailFeeAccountStateV1::enroll(wallet.clone(), FIRST_MONTH, WALLET_MINOR)
+                for (asset, opened) in
+                    [(&wallet_asset, FIRST_MONTH), (&second_asset, current_month)]
+                {
+                    let (_, amount) = Asset::new(
+                        asset.clone(),
+                        iroha_primitives::numeric::Quantity::from(100_u32),
+                    )
+                    .into_key_value();
+                    stx.world.assets.insert(asset.clone(), amount);
+                    crate::retail_fee::write_account(
+                        &mut stx.world,
+                        &RetailFeeAccountStateV1::enroll(
+                            asset.account().clone(),
+                            opened,
+                            WALLET_MINOR,
+                        )
                         .unwrap(),
-                )
-                .unwrap();
+                    )
+                    .unwrap();
+                }
                 assert_eq!(
                     crate::retail_fee::oldest_unsettled_policy_month(&stx.world, now).unwrap(),
                     FIRST_MONTH
@@ -22073,9 +22085,10 @@ pub mod isi {
             )
             .unwrap();
 
-            // The refused effect was never published. A fresh certified attempt can now
-            // enact the same successor against the unchanged governance head.
-            now += 1_000;
+            // The fresh certificate is due in the same block as two monthly
+            // settlements. The successor cannot reprice the just-ended month.
+            assert!(now < retry_time);
+            now = retry_time;
             let mut retry = None;
             chain.setup_world_at(now, |stx| {
                 retry = Some(seed_due_parliament_certificate(
@@ -22088,6 +22101,7 @@ pub mod isi {
             });
             let retry = retry.unwrap();
             chain.commit_at(now, Vec::new());
+            assert_eq!(retry.certificate.enact_at_height, chain.height());
             let view = chain.state().view();
             let accepted =
                 crate::query::native_receipts::committed_fee_evidence(&view, chain.height())
@@ -22096,6 +22110,32 @@ pub mod isi {
                 accepted.registry().unwrap().head().unwrap().policy,
                 candidate
             );
+            let first_remaining = u128::from(WALLET_MINOR) - expected_collected;
+            let first_charge = first_remaining.min(100);
+            let mut due_charges = BTreeMap::new();
+            for record in &accepted.records {
+                if let FeeEvidencePayloadV1::RetailReceipt(receipt) = &record.payload {
+                    assert_eq!(receipt.recorded_at_height, chain.height());
+                    assert_eq!(receipt.billing_month_start_ms, current_month);
+                    assert_eq!(receipt.effective_at_ms, Some(retry_time));
+                    assert_eq!(receipt.policy_hash, hot.head().unwrap().policy_hash);
+                    assert_eq!(receipt.scheduled_minor, 100);
+                    assert_eq!(receipt.waived_minor, 100 - receipt.collected_minor);
+                    assert!(
+                        due_charges
+                            .insert(
+                                receipt.account_id.clone(),
+                                u128::from(receipt.collected_minor)
+                            )
+                            .is_none()
+                    );
+                }
+            }
+            assert_eq!(
+                due_charges,
+                BTreeMap::from([(wallet, first_charge), (second_wallet, 100)])
+            );
+            let expected_collected = expected_collected + first_charge + 100;
             assert_eq!(
                 view.world
                     .parliament_attempts
@@ -22121,7 +22161,8 @@ pub mod isi {
                 (expected_collected, 0)
             );
             for (asset, minor) in [
-                (wallet_asset, u128::from(WALLET_MINOR) - expected_collected),
+                (wallet_asset, first_remaining - first_charge),
+                (second_asset, u128::from(WALLET_MINOR) - 100),
                 (
                     AssetId::new(
                         binding.ds_asset_id.clone(),

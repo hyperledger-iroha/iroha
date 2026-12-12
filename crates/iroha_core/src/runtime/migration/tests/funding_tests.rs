@@ -196,7 +196,8 @@ static SCRATCH_PROGRAM: TableMigration<PointAndScan, AccountId, u64, Hash, bool>
 #[test]
 fn adapters_issue_original_pool_scratch_and_preserve_real_refusal() {
     with_fixture(|| {
-        let world = started_world();
+        // These scratch-only callbacks report a complete copy and an empty drain.
+        let world = World::default();
         let mut block = world.block();
         let pool = block.sccp_committee_generations.allocation_budget().clone();
         ORIGINAL_POOL.with(|slot| *slot.borrow_mut() = Some(pool.clone()));
@@ -222,12 +223,15 @@ fn adapters_issue_original_pool_scratch_and_preserve_real_refusal() {
         drop(occupied);
         drop(child);
         let before = pool.reserved_bytes();
-        SCRATCH_PROGRAM.barrier(&mut block, &[]).unwrap();
+        SCRATCH_PROGRAM.barrier(&mut block, &[], false).unwrap();
         assert_eq!(pool.reserved_bytes(), before);
         let occupied = pool
             .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
             .unwrap();
-        capacity_refusal(SCRATCH_PROGRAM.barrier(&mut block, &[]).unwrap_err(), &pool);
+        capacity_refusal(
+            SCRATCH_PROGRAM.barrier(&mut block, &[], false).unwrap_err(),
+            &pool,
+        );
         drop(occupied);
         ORIGINAL_POOL.with(|slot| drop(slot.borrow_mut().take()));
     });

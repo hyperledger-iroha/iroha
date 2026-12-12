@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Guard the binaries selected by an ordinary workspace build.
 
-The check runs ``cargo metadata --locked`` and compares the resolved default
-feature graph with the first-release shipping inventory below. It also pins
-the exact declared binary owners and count so developer generators, probes,
+The check joins locked Cargo target declarations to the workspace's normal
+and build dependency features and compares them with the shipping inventory.
+It also pins the exact declared binary owners and count so generators, probes,
 benchmarks, and evidence tools cannot silently disappear or be replaced behind explicit
 non-default features such as ``dev-tools``.
 """
@@ -143,16 +143,52 @@ EXPECTED_DECLARED_BIN_COUNT = len(EXPECTED_DECLARED_BINS)
 
 
 def load_metadata(root: Path) -> dict[str, Any]:
-    """Load the locked Cargo metadata graph for ``root``."""
+    """Load workspace targets with the features selected by an ordinary build."""
 
     result = subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1"],
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=root,
         check=True,
         text=True,
         stdout=subprocess.PIPE,
     )
-    return json.loads(result.stdout)
+    metadata = json.loads(result.stdout)
+    # Cargo metadata unifies dev-dependency features, including Torii's test
+    # fixtures. Ask Cargo for the ordinary graph across all supported targets.
+    tree = subprocess.run(
+        [
+            "cargo", "tree", "--locked", "--workspace", "--target", "all",
+            "--edges", "normal,build", "--depth", "0", "--no-dedupe",
+            "--prefix", "none", "--format", "{p}\t{f}", "--color", "never",
+        ],
+        cwd=root,
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+    )
+    metadata["resolve"] = {"nodes": workspace_feature_nodes(metadata, tree.stdout)}
+    return metadata
+
+
+def workspace_feature_nodes(metadata: dict[str, Any], tree: str) -> list[dict[str, Any]]:
+    """Join Cargo roots to workspace IDs and include both host and target features."""
+    packages = {
+        (package["name"], "v" + package["version"]): package["id"]
+        for package in metadata["packages"]
+    }
+    enabled: dict[str, set[str]] = {}
+    for line in tree.splitlines():
+        if not line:
+            continue
+        label, separator, members = line.partition("\t")
+        key = tuple(label.split(maxsplit=2)[:2])
+        if not separator or key not in packages:
+            raise ValueError(f"unexpected Cargo workspace root: {line!r}")
+        # A package can occur as both a build dependency and a target.
+        enabled.setdefault(packages[key], set()).update(filter(None, members.split(",")))
+    if enabled.keys() != set(metadata["workspace_members"]):
+        raise ValueError("Cargo tree did not cover the complete workspace")
+    return [{"id": key, "features": sorted(features)} for key, features in enabled.items()]
 
 
 def resolved_default_bins(metadata: dict[str, Any]) -> set[tuple[str, str]]:

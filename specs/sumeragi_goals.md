@@ -66,6 +66,15 @@ evidence, and implementation coverage alone does not close its network or releas
 All six gates remain open. H6 uses the reset runbook's deployment authority and runtime-only
 signing inputs; local build or component results cannot stand in for live qualification.
 
+For H3/S8, qualify the [staking scenarios](staking_validator_completion.md)
+on a single candidate. Pair the selecting and deciding certificates through
+the full preparation interval and authenticate paid progress through the first
+successor. Include same-peer readiness renewal and its replay after retention,
+the separate nomination exit, expired-plan rejection and the withdrawal of the
+slashed self-bond remainder. Keep [funded reward evidence](staking_validator_completion.md#real-network-reward-gate)
+on an authentically aged network. Proposal penalty actions retain the original
+planner's allocations. The evidence list and mutable State graphs remain open.
+
 ### Current validation contract (2026-10-12)
 
 Validate the current implementation and its surviving requirements. Generic
@@ -128,6 +137,17 @@ record an actual positive fault window. Expired, late or clear-only injection an
 unconfirmed peer exit fail the harness; report-only analysis enforces the same
 requested-fault coverage contract. These controls do not qualify signed RS16
 withholding by themselves.
+
+The signed daemon workflow pins the release programs and the integration harness
+once. After `ci/sumeragi_last_row.sh run`, the `committees` phase uses those
+same programs for cold voter loss and selective withholding at every supported
+size. Each test requires its own successful terminal and clean exits for every
+boot. Loss requires `n + f` exits and exactly `n − f` surviving signers. The
+selective hold requires `n + 2` exits, including both observer boots. It binds
+the incomplete basis, final parity row, custody and application to one observer
+acquisition and the original certified payload. The four-validator hold provides
+the input for `prove`. Report missing sizes and failures separately.
+
 Each new safety, liveness or custody rule requires its current registered named
 mutation control under spec §13.4. A prepared runner is not execution evidence.
 Regenerate State inventory with its canonical Rust generator on the candidate;
@@ -182,6 +202,9 @@ and shipping mutation guards remain enforced.
 CI sweeps clear inherited single-seed and seed-base overrides. The nightly
 simulator explicitly runs 10,000 seeds; PR simulator and driver controls clear
 the inherited count as well to preserve each scenario's default coverage.
+The nightly receipt checks one complete seed result per §13.3 scenario
+(`exact-quorum` is F37) and per additional sweep (`F9r`, `F21+O3`, `F32s`).
+The 100,000-interval F22 control and durable signer tests run separately.
 
 Record source inputs, features, toolchain, artifact identity, invocation, results
 and elapsed time. Changed inputs require affected checks to run again; staging
@@ -229,8 +252,11 @@ not execution of a decoded State. Strict startup rejects nonempty LtHash snapsho
 replays the original journal: a World accumulator and local export signature do not
 authenticate State-level fields outside World. Under the governed keyed profile, the
 decoder authenticates the exact native tip and retained certified prefix and retains
-a complete-State root claim. Node preparation rebuilds the selected schema and matches
-the successor's certified parent root before replaying later blocks. The restored height
+a complete-State root claim. Before granting publication authority, node preparation
+verifies the retained frames through the certified successor again from durable storage,
+using the snapshot's original hash journal. It rebuilds the selected schema and matches
+the successor's certified parent root before replaying later blocks. Local allocation
+refusal leaves the original claim available for retry. The restored height
 serves no pre-tail row proofs. Current-candidate restore/replay equivalence and crash
 qualification remain S9/H4 obligations.
 

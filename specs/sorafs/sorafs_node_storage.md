@@ -937,7 +937,13 @@ each original source, so an expired replacement cannot make a failed copy
 eligible again. See [replacement planning](pin_registry_plan.md#planning-a-replacement)
 for the authenticated read and separate issuance step.
 An origin alone grants no access. If no eligible peer is configured, ingestion
-continues to wait for local staging.
+continues to wait for local staging. A recovery worker validates the complete
+bounded list before applying the per-fetch limit. If the list spans multiple
+pages, the durable claim generation rotates through them across deferrals and
+restarts. Each request divides the remaining transfer time among the untried
+peers. An invalid or busy response leaves the other peers eligible, and the
+next chunk starts with the last successful peer.
+
 The source repeats authorization after reading. Its sole canonical response is
 `ProviderSourceResponseV1::Metadata(header)` for a metadata request or
 `ProviderSourceResponseV1::Chunk(upload)` for an exact ordinal request, bounded to
@@ -945,9 +951,11 @@ The source repeats authorization after reading. Its sole canonical response is
 responses carry only the ordinal and bytes. Indexed storage reads retain the
 manifest lifecycle lease without cloning or scanning its full plan. The receiver
 checks each chunk against the retained ordinal, length and digest, buffers one
-verified chunk, rechecks authority before and after every read including EOF, and makes
-deadline, revocation and read failures terminal for that ingest stream. Final
-admission still rebuilds the complete CAR, PoR and PDP commitments.
+verified chunk and rechecks authority before and after every read, including EOF.
+Each check covers the metadata provider and every peer that contributed a verified
+chunk on a single certified view. Failed attempts add no contributor. Loss of
+authority, timeout or a failed read permanently closes that stream. Final admission
+still rebuilds the complete CAR, PoR and PDP commitments.
 
 The native checkpoint adapter retains a process lock and serializes exact
 predecessor CAS under an owner-only directory, bounded canonical records,
@@ -979,6 +987,13 @@ and expired prepared transactions manually. Independent issuers can submit
 duplicates. After journal rollback or loss of the journal root, stop issuance
 and reconcile against the ledger. Software custody cannot reconstruct the
 dispatch history or safely authorize a retry.
+
+The issuer continues to check applied orders when their tickets recur in the scan.
+A missing completion after the inclusive deadline on either clock triggers a warning.
+A separate notice requires a certified completion for the spare with its finalized
+anchor on the current chain. These notifications identify the order, can repeat after
+restart and never trigger another submission. A completion alone does not establish
+that the provider is currently reachable.
 
 ### Authenticated remote repair sources
 

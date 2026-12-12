@@ -418,11 +418,54 @@ fn certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat() 
         readiness_cutoff_height(&fixture.world.view(), &waiting, 2).unwrap(),
         20
     );
-    waiting.peer_id = fixture.transition.preparation.committee[0]
+    let mut wrong_seat = waiting.clone();
+    wrong_seat.peer_id = fixture.transition.preparation.committee[0]
         .validator
         .clone();
-    fixture.world.public_lane_validators.insert(key, waiting);
+    fixture
+        .world
+        .public_lane_validators
+        .insert(key.clone(), wrong_seat);
     assert!(validate_persisted_progress(&fixture.world.view()).is_err());
+
+    // A new draw two epochs later is possible after fresh consent. It
+    // permanently rules out restoring the old suspension and reusing its hash.
+    let preparing = successor_authorization(
+        &fixture.transition.outcome.unwrap(),
+        &fixture.incumbent,
+        40,
+        fixture.authorization.beacon,
+        ValidatorEpochDecisionV1::Retain,
+        [0; 32],
+    );
+    let mut later = unprepared;
+    later.outcome = None;
+    later.preparation.selection_epoch = 2;
+    later.preparation.selection_height = 30;
+    later.preparation.target_epoch = 4;
+    later.preparation.first_height = 41;
+    later.preparation.last_height = 50;
+    later.preparation.preparing_authorization_id = preparing.authorization_id().unwrap();
+    later
+        .preparation
+        .validate_against_preparing_authorization(&preparing)
+        .unwrap();
+    fixture
+        .world
+        .validator_committee_transitions
+        .insert(4, later);
+    fixture
+        .world
+        .public_lane_validators
+        .insert(key.clone(), waiting.clone());
+    assert!(
+        matches!(validate_persisted_progress(&fixture.world.view()),
+            Err(reason) if reason.contains("predates a later selection")),
+        "a new draw must supersede an earlier readiness suspension"
+    );
+    waiting.status = PublicLaneValidatorStatus::Active;
+    fixture.world.public_lane_validators.insert(key, waiting);
+    validate_persisted_progress(&fixture.world.view()).unwrap();
 }
 
 #[test]

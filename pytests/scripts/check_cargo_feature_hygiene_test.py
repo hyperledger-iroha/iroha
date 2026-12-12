@@ -451,6 +451,18 @@ def test_rejects_stale_explicit_opt_in_name(monkeypatch) -> None:
     )
 
 
+@pytest.mark.parametrize("owner", ["dep:iroha_zkp_halo2", "sorafs_car/da-ipa"])
+def test_torii_ipa_commitment_requires_both_owners(owner: str) -> None:
+    """Torii's IPA feature must select the shared chunk commitment implementation."""
+    document = _guarded_document("iroha_torii")
+    assert _guarded_errors("iroha_torii", document) == []
+    document["features"]["ipa-commitment"].remove(owner)
+    assert any(
+        "feature `ipa-commitment` must be" in error
+        for error in _guarded_errors("iroha_torii", document)
+    )
+
+
 @pytest.mark.parametrize("members", [[], ["dep:pprof"], ["dep:bytes"], ["pprof", "dep:bytes"]])
 def test_torii_profiling_retains_both_explicit_dependency_owners(members) -> None:
     """Profiling owns target pprof and host bytes without exporting a pprof alias."""

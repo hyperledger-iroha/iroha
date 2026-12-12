@@ -1,6 +1,6 @@
 //! Admission and release controls for the governed SCCP risk implementation.
 //! Restrict new exposure without blocking evidence, refunds or existing redemptions.
-use super::{Error, escrow, hold, light_clients, store};
+use super::{Error, escrow, hold, liability, light_clients, store};
 use crate::{
     runtime::{catalog::additions::SCCP_RISK, release_catalog},
     smartcontracts::isi::staking::validator_tenure_contains_height,
@@ -23,8 +23,12 @@ use iroha_model_base::topology::LaneId;
 use iroha_primitives::numeric::QuantityAccumulator;
 use mv::storage::StorageReadOnly as _;
 
+mod continuity;
+pub(super) use continuity::permits_reconciliation;
+
 type Key = (SccpNetworkV1, u32);
-const DAY_MS: u64 = 86_400_000;
+/// Liability-day length shared by release admission and snapshot validation.
+pub(crate) const DAY_MS: u64 = 86_400_000;
 
 fn refuse(reason: &'static str) -> Error {
     Error::InvariantViolation(reason.into())
@@ -98,22 +102,23 @@ pub(crate) fn preserves_obligations(
     ) else {
         return false;
     };
-    if was_selected == will_select {
+    if !was_selected && !will_select {
         return true;
     }
-    if will_select {
-        return store::inbound_messages::iter(world).next().is_none()
-            && store::outbound_messages::iter(world).next().is_none()
-            && world.sccp_reconciliations().iter().next().is_none()
-            && store::routes::iter(world)
-                .all(|(_, route)| route.revisions.values().all(|r| r.liability == 0));
+    if !was_selected
+        && (store::inbound_messages::iter(world).next().is_some()
+            || store::outbound_messages::iter(world).next().is_some()
+            || world.sccp_reconciliations().iter().next().is_some()
+            || world.sccp_release_at().iter().next().is_some()
+            || world.sccp_pending_counts().iter().next().is_some()
+            || world.sccp_pending_refund_amount().iter().next().is_some()
+            || store::routes::iter(world).any(|(_, route)| {
+                route.stranded != 0 || route.revisions.values().any(|r| r.liability != 0)
+            }))
+    {
+        return false;
     }
-    store::routes::iter(world).all(|(_, route)| {
-        route
-            .revisions
-            .values()
-            .all(|r| r.activation == SccpRouteActivationV1::Retired && r.liability == 0)
-    }) && world.sccp_release_at().iter().next().is_none()
+    continuity::preserves(world, successor, will_select)
 }
 
 pub(in crate::smartcontracts::isi) fn require_selected(
@@ -126,24 +131,13 @@ pub(in crate::smartcontracts::isi) fn require_selected(
 }
 
 /// Direct execution consumers must also respect a restricted or absent new wire.
-fn require_recovery_wire(selection: &RootSelectionV1, wire: &str) -> Result<(), Error> {
-    if selected(selection)
-        && let Ok(i) = selection
-            .bindings
-            .binary_search_by(|b| b.wire_id.as_str().cmp(wire))
-    {
-        let binding = &selection.bindings[i];
-        if [binding.interface, binding.implementation]
-            .iter()
-            .all(|id| {
-                selection
-                    .restrictions
-                    .binary_search_by_key(id, |r| r.definition)
-                    .is_err()
-            })
-        {
-            return Ok(());
-        }
+fn require_recovery_wire(
+    selection: &RootSelectionV1,
+    wire: &str,
+    height: u64,
+) -> Result<(), Error> {
+    if selected(selection) && continuity::executable(selection, wire, height) {
+        return Ok(());
     }
     Err(refuse(
         "SCCP recovery instruction is not selected or is restricted",
@@ -154,6 +148,7 @@ pub(super) fn require_funding_selected(stx: &StateTransaction<'_, '_>) -> Result
     require_recovery_wire(
         stx.world.runtime_selection(),
         iroha_data_model::isi::sccp::FundSccpReconciliationV1::WIRE_ID,
+        stx.block_height(),
     )
 }
 
@@ -161,6 +156,7 @@ pub(super) fn require_rotation_selected(stx: &StateTransaction<'_, '_>) -> Resul
     require_recovery_wire(
         stx.world.runtime_selection(),
         iroha_data_model::isi::sccp::ProveSccpRotationV1::WIRE_ID,
+        stx.block_height(),
     )
 }
 
@@ -307,6 +303,9 @@ pub(super) fn check_new_exposure(
         ));
     }
     require_selected(world)?;
+    if !continuity::permits_exposure(world) {
+        return Err(refuse("SCCP completion instructions are unavailable"));
+    }
     let candidate = store::routes::get(world, &network)
         .and_then(|r| r.revisions.get(&revision))
         .ok_or_else(|| refuse("missing SCCP revision"))?;
@@ -382,6 +381,11 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
         if !(4..=31).contains(&count) || (count - 1) % 3 != 0 || generation.members.len() != count {
             return Err(unavailable());
         }
+        // A rotation can lift the forgery hold before the old slash runs. An
+        // identical heartbeat still has the same prior cuts: all priced
+        // generations are strictly above the maximum recorded offence.
+        let pending =
+            liability::prior_pending_cuts(world, *id, &generation.members, || Ok(()), unavailable)?;
         let mut losses = [QuantityAccumulator::zero(); 31];
         for (i, member) in generation.members.iter().enumerate() {
             let member = member.as_ref().ok_or_else(unavailable)?;
@@ -427,8 +431,10 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
                 return Err(unavailable());
             }
             share.validate_lots().map_err(|_| unavailable())?;
-            for (_, lot) in share.lots.range(..=generation.start_height) {
-                losses[i].try_add(lot).map_err(|_| unavailable())?;
+            for (start, lot) in share.lots.range(..=generation.start_height) {
+                if *start > pending[i] {
+                    losses[i].try_add(lot).map_err(|_| unavailable())?;
+                }
             }
             losses[i]
                 .try_scale_xor_basis_points(policy.max_slash_bps)
@@ -469,7 +475,7 @@ mod tests {
         require_funding_selected(&stx).unwrap();
         require_rotation_selected(&stx).unwrap();
         for wire in SCCP_RISK.instructions {
-            assert!(require_recovery_wire(&baseline, wire).is_err());
+            assert!(require_recovery_wire(&baseline, wire, 1).is_err());
             let entry = partial
                 .bindings
                 .iter()
@@ -482,7 +488,7 @@ mod tests {
                     restriction: RestrictionV1::Disabled(1),
                 });
                 restricted.restrictions.sort_unstable();
-                assert!(require_recovery_wire(&restricted, wire).is_err());
+                assert!(require_recovery_wire(&restricted, wire, 1).is_err());
             }
             let mut missing = partial.clone();
             missing.bindings.retain(|b| b.wire_id != *wire);
@@ -578,6 +584,72 @@ mod tests {
         );
         check_collateral(&*stx.world, (network, 1))
             .expect("expired generation is no longer liable");
+    }
+
+    #[test]
+    fn rotation_above_a_pending_slash_prices_only_uncontested_self_bond() {
+        use crate::smartcontracts::isi::sccp::test_support::{
+            ONE_XOR, authority, blank_state, header, install_exposure_with_bond,
+            install_generation, install_value_route, sample_generation_at,
+        };
+        use iroha_data_model::block::consensus::EvidencePenaltyStatus;
+        use iroha_primitives::numeric::Quantity;
+
+        let mut state = blank_state();
+        let (id, prior) = liability::tests::first_generation_claim(&mut state.world);
+        let mut block = state.block(header(4));
+        let mut stx = block.transaction();
+        let network = SccpNetworkV1::EthereumMainnet;
+        let candidate = (network, 1);
+        install_value_route(
+            &mut stx,
+            network,
+            1,
+            SccpRouteActivationV1::Bidirectional,
+            75 * ONE_XOR,
+        );
+        install_exposure_with_bond(&mut stx, network, 100 * ONE_XOR, 5_000);
+        let mut next = sample_generation_at(2, 2);
+        next.members = prior.members.clone();
+        install_generation(&mut stx, 1, &prior).unwrap();
+        install_generation(&mut stx, 2, &next).unwrap();
+        store::committee_current::set(&mut stx, 2);
+        store::raise_forgery_max_generation(&mut stx, 1);
+        let mut route = store::routes::get(&*stx.world, &network).unwrap().clone();
+        route.revisions.get_mut(&1).unwrap().forgery_floor = 2;
+        store::routes::insert(&mut stx, network, route).unwrap();
+        store::liability_clock::set(&mut stx, prior.liable_until_lc + prior.progress_cap_ms + 1);
+        check_collateral(&*stx.world, candidate)
+            .expect_err("the old pending penalty still encumbers the first member's bond");
+
+        let key = (LaneId::SINGLE, authority(50), authority(50));
+        let half = Quantity::from(50_u32);
+        stx.world
+            .public_lane_stake_shares
+            .get_mut(&key)
+            .unwrap()
+            .lots = [(1, half.clone()), (2, half.clone())].into();
+        check_collateral(&*stx.world, candidate)
+            .expect("the later 50 and the next member's 100 cover a cap of 75");
+
+        // The old penalty has now consumed half of the original 100. Price
+        // the actual surviving lot, without reserving its old prefix again.
+        let mut evidence = stx.world.consensus_evidence.get(&id).unwrap().clone();
+        evidence.penalty_status = EvidencePenaltyStatus::Applied { height: 4 };
+        stx.world.consensus_evidence.insert(id, evidence);
+        let share = stx.world.public_lane_stake_shares.get_mut(&key).unwrap();
+        share.lots = [(1, half.clone())].into();
+        share.bonded = half.clone();
+        let record = stx
+            .world
+            .public_lane_validators
+            .get_mut(&(key.0, key.1))
+            .unwrap();
+        record.self_stake = half.clone();
+        record.total_stake = half;
+        check_collateral(&*stx.world, candidate).expect("only remaining custody is priced");
+        stx.world.consensus_evidence.remove(id);
+        check_collateral(&*stx.world, candidate).expect_err("missing prior penalty disposition");
     }
 
     #[test]

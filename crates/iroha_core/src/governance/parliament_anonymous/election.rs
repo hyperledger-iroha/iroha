@@ -501,9 +501,7 @@ impl AnonymousParliamentAttemptStateV1 {
     /// The first generation of a sequence-zero attempt is the baseline; every other
     /// generation consumes one unit (design §8.1).
     ///
-    /// TODO(E2, design §12.3 slice 2): the attempts table checks the lineage across one
-    /// proposal's attempts (each successor starts from its predecessor's final count), as
-    /// `validate_parliament_randomness_redraw_lineage_v1` does for the baseline.
+    /// Restore checks each successor's prefix against the exact predecessor in the same cut.
     ///
     /// # Errors
     /// [`Error::RedrawBudgetExhausted`] if the count overflows.
@@ -781,8 +779,10 @@ impl AnonymousParliamentAttemptStateV1 {
         eligible: Vec<AccountId>,
     ) -> Result<bool, Error> {
         let candidates = self.exclude_policy_jury(eligible)?;
+        // Only an objective bound can end the attempt. A codec refusal while measuring
+        // the snapshot must reach the pass owner, and register_generation checks order.
         if candidates.len() < usize::from(MIN_SEALED_SEATS_V1)
-            || check_snapshot(&candidates).is_err()
+            || !candidate_snapshot_fits_resource_bounds_checked_v1(&candidates)?
             || !self.redraw_available()?
         {
             return Ok(false);

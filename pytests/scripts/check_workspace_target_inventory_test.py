@@ -31,6 +31,25 @@ def test_repository_target_inventory() -> None:
     assert TARGET_INVENTORY.check_metadata(metadata) == []
 
 
+def test_workspace_feature_nodes_include_host_and_target_and_reject_incomplete_trees() -> None:
+    metadata = {
+        "workspace_members": ["a", "b"],
+        "packages": [
+            {"id": "a", "name": "one", "version": "1.0.0"},
+            {"id": "b", "name": "two", "version": "2.0.0"},
+        ],
+    }
+    tree = "one v1.0.0 (/a path)\tdefault\n\none v1.0.0 (/a path)\tbuild,default\n"
+    complete = tree + "two v2.0.0 (/two)\t\n"
+    assert TARGET_INVENTORY.workspace_feature_nodes(metadata, complete) == [
+        {"id": "a", "features": ["build", "default"]},
+        {"id": "b", "features": []},
+    ]
+    for invalid in (tree, complete.replace("v2", "v3"), complete.replace("\t", " ")):
+        with pytest.raises(ValueError):
+            TARGET_INVENTORY.workspace_feature_nodes(metadata, invalid)
+
+
 def test_musubi_fixture_owner_is_declared_but_never_default() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     target = ("iroha_data_model", "musubi_fixtures")
@@ -51,6 +70,12 @@ def test_iso_payment_verifier_is_available_to_operators_and_notary_tests() -> No
     assert package["features"][feature] == []
     assert feature in package["features"]["test-fixtures"]
     assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
+    node = next(row for row in metadata["resolve"]["nodes"] if row["id"] == package["id"])
+    assert "test-fixtures" not in node["features"]
+    node["features"].append(feature)
+    errors = TARGET_INVENTORY.check_metadata(metadata)
+    assert any("non-shipping binaries enabled by default" in e and repr(owner) in e for e in errors)
+    assert any("default binary count 25 exceeds 24" in e for e in errors)
 
 
 def test_external_software_signer_is_declared_but_never_default() -> None:

@@ -549,12 +549,14 @@ pub(super) fn operator_stake_identity(
     current: &AccountId,
     original: &AccountId,
 ) -> Result<(), Error> {
-    if current != original
-        && let Some(amount) = stakes.remove(current)
-    {
-        if stakes.insert(original.clone(), amount).is_some() {
-            return Err(fail("duplicate operator identity in stake exposure"));
-        }
+    if current == original {
+        return Ok(());
+    }
+    if stakes.contains_key(original) && stakes.contains_key(current) {
+        return Err(fail("duplicate operator identity in stake exposure"));
+    }
+    if let Some(amount) = stakes.remove(current) {
+        stakes.insert(original.clone(), amount);
     }
     Ok(())
 }
@@ -1167,16 +1169,29 @@ fn recovered_operator_and_commission_share_one_beneficiary() {
     let mut stakes = (1..=u8::MAX)
         .map(|i| (super::tests::account(i), Quantity::one()))
         .collect::<BTreeMap<_, _>>();
-    operator_stake_identity(&mut stakes, &current, &original).unwrap();
-    assert!(!stakes.contains_key(&current));
-    assert_eq!(stakes.get(&original), Some(&Quantity::one()));
+    stakes.insert(iroha_test_samples::ALICE_ID.clone(), Quantity::one());
+    assert_eq!(stakes.len(), MAX_REWARD_RECIPIENTS);
     let mut page = ValidationFeeExposurePage {
         earning_period_start_ms: 0,
         validator: original.clone(),
         page_index: 0,
         exposure: vec![],
     };
+    // Counting the old and new operator keys separately would block service
+    // at the admissible stake limit, even though there is only one payee.
+    assert!(!append_service(&mut page, &stakes, 500).unwrap());
+    operator_stake_identity(&mut stakes, &current, &original).unwrap();
+    assert!(!stakes.contains_key(&current));
+    assert_eq!(stakes.get(&original), Some(&Quantity::one()));
     assert!(append_service(&mut page, &stakes, 500).unwrap());
-    stakes.insert(current.clone(), Quantity::one());
+    let gross = 20 * MAX_REWARD_RECIPIENTS as u128;
+    let credits =
+        iroha_data_model::validation_fee_rewards::allocate_page(gross, 1, 0, &page).unwrap();
+    assert_eq!(credits.len(), MAX_REWARD_RECIPIENTS);
+    assert_eq!(credits[&original], gross / 20 + 19);
+    assert_eq!(credits.values().sum::<u128>(), gross);
+    stakes.insert(current.clone(), Quantity::from(2u32));
+    let before = stakes.clone();
     assert!(operator_stake_identity(&mut stakes, &current, &original).is_err());
+    assert_eq!(stakes, before);
 }

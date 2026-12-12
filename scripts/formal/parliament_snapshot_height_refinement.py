@@ -202,6 +202,9 @@ RULES = {
             }
         };
         attempt.validate(network_id).map_err(refuse)?;
+        attempt
+            .validate_restored_retry_v1(|previous| attempts.get(previous))
+            .map_err(refuse)?;
         if let ParliamentBallotPurposeV1::NetworkBootstrap(bootstrap) = attempt.purpose() {
             if authority.is_none() {
                 authority = crate::runtime::taira_parliament_bootstrap::purpose_authority(
@@ -306,6 +309,7 @@ unsigned fields, erasing positions and timestamps. Every realized anchor inspect
 by the native method is represented. The full World gate binds the same attempt
 map to both validation passes, with separate observations for external services. -/
 -- Rust: {ATTEMPT}::pub(crate) fn validate_restored_height_v1(
+-- Rust: {ATTEMPT}::pub(crate) fn validate_restored_retry_v1<
 -- Rust: {WORLD}::pub(crate) fn validate_cut(
 -- Rust: {WORLD}::pub(crate) fn election_credentials(
 -- Rust: {WORLD}::pub(crate) fn derived_due_index(
@@ -437,6 +441,8 @@ structure WorldChecks (A : Type) where
   receipts : List (Nat × Nat)
   accepted : A → List Nat
   terminal : A → Bool
+  /-- The retry validator observes the exact predecessor in the same immutable map. -/
+  retry : List (Nat × A) → A → Bool
   enactments : Nat → List (Nat × A) → List (Nat × Nat) → Bool
   chain : Nat
   purpose : A → Option BootstrapId
@@ -488,7 +494,8 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     w.enactments cut attempts w.receipts &&
     (w.registrations.all fun pair => accepted.contains pair.1) &&
     (w.boards.all fun b => boardAdmitted cut (fun id => attempts.any (fun pair => pair.1 == id)) b) &&
-    checkWorldAttempts cut network structural w attempts none w.boards
+    checkWorldAttempts cut network (fun n a => structural n a && w.retry attempts a)
+      w attempts none w.boards
 
 end ParliamentUpgrade.SnapshotHeight
 """

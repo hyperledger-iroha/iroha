@@ -766,6 +766,22 @@ pub fn resolve_active_inrou_placement_record(
     inrou_placement_record_at(world, service_name, service_version, current_height, true)
 }
 
+/// Return the current lease's physical reservations, including unavailable slots
+/// and reservations held while service is suspended or out of quota.
+///
+/// This view is for capacity planning. It never authorizes serving traffic.
+///
+/// # Errors
+/// Rejects malformed or cross-keyed deployment, revision, volume and placement data.
+pub fn resolve_reserved_inrou_placement_record(
+    world: &impl WorldReadOnly,
+    service_name: &str,
+    service_version: &str,
+    current_height: u64,
+) -> Result<Option<SoraInrouServicePlacementRecordV1>, String> {
+    inrou_placement_record_at(world, service_name, service_version, current_height, false)
+}
+
 // An exhausted or suspended service cannot serve, but still reserves its
 // exact disks and host through the contractual expiry height.
 fn inrou_placement_record_at(
@@ -853,10 +869,20 @@ fn inrou_placement_record_at(
             "active Inrou placement for service `{service_name}` revision `{service_version}` has noncanonical lease-volume economics: {error}"
         )
     })?;
-    if deployment.service_lease.as_ref().is_none_or(|lease| {
-        current_height < lease.lease_started_height || current_height >= lease.lease_expires_height
-    }) {
+    let Some(lease) = deployment.service_lease.as_ref() else {
         return Ok(None);
+    };
+    if current_height < lease.lease_started_height || current_height >= lease.lease_expires_height {
+        return Ok(None);
+    }
+    if record
+        .placements
+        .iter()
+        .any(|slot| slot.lease_started_height != lease.lease_started_height)
+    {
+        return Err(format!(
+            "Inrou placement for service `{service_name}` revision `{service_version}` belongs to a different lease"
+        ));
     }
     if require_serving && !deployment
         .hosted_service_lease_active_at(current_height)
@@ -897,7 +923,70 @@ struct ActiveInrouReservationUsage {
     memory_bytes: u64,
     storage_bytes: u64,
 }
-fn inrou_bundle_per_replica_storage_bytes(bundle: &SoraDeploymentBundleV1) -> Option<u64> {
+/// Compute the placement ordering key used by both admission and publisher preflight.
+/// Rank descending by digest, then ascending by guest ISA and validator account.
+///
+/// # Errors
+/// Returns the Norito encoding error for an invalid placement seed.
+pub fn inrou_replica_selection_digest(
+    service_name: &Name,
+    service_version: &str,
+    replica_slot: u16,
+    validator_account_id: &AccountId,
+) -> Result<[u8; 32], String> {
+    let payload = norito::encode_canonical(&(
+        service_name.clone(),
+        service_version.to_owned(),
+        replica_slot,
+        validator_account_id.clone(),
+    ))
+    .map_err(|err| format!("failed to encode Inrou placement seed: {err}"))?;
+    Ok(*Hash::new(payload).as_ref())
+}
+
+/// Ensure every slot can open or reopen a usage checkpoint after a revision switch.
+/// A partially started rollback target can reuse its own counters. If the remaining
+/// slots no longer fit, those same assignments would prevent a safe epoch rollover.
+///
+/// # Errors
+/// Returns an error if the revision could strand a reporter or exhaust the epoch counter.
+pub fn validate_inrou_revision_reporter_capacity(
+    lease: &iroha_data_model::soracloud::SoraServiceLeaseStateV1,
+    version: &str,
+    record: &SoraInrouServicePlacementRecordV1,
+) -> Result<(), String> {
+    use iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1 as LIMIT;
+
+    let free = LIMIT.saturating_sub(lease.egress_reporter_checkpoints.len());
+    if free >= record.placements.len() {
+        return Ok(());
+    }
+    let missing = record.placements.iter().filter(|slot| {
+        !lease.egress_reporter_checkpoints.iter().any(|checkpoint| {
+            let prior = &checkpoint.assignment.placement;
+            checkpoint.reporting_epoch == lease.reporting_epoch
+                && checkpoint.assignment.service_version == version
+                && prior.replica_slot == slot.replica_slot
+                && prior.placement_incarnation == slot.placement_incarnation
+                && prior.validator_account_id == slot.validator_account_id
+        })
+    }).count();
+    if missing <= free
+        || (missing == record.placements.len()
+            && lease.requires_reporting_rollover_for_revision(version)
+            && lease.reporting_epoch < u64::MAX)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Inrou service `{}` revision `{version}` needs {missing} new reporter checkpoints but only {free} fit and the epoch cannot roll",
+        record.service_name
+    ))
+}
+
+/// Total ephemeral storage and replica-private lease volumes, or `None` on overflow.
+#[must_use]
+pub fn inrou_bundle_per_replica_storage_bytes(bundle: &SoraDeploymentBundleV1) -> Option<u64> {
     bundle
         .service
         .lease_volumes
@@ -916,8 +1005,12 @@ fn active_inrou_reservation_usage_by_validator(
     for ((service_name, service_version), _record) in
         world.soracloud_inrou_service_placements().iter()
     {
-        let Some(record) =
-            inrou_placement_record_at(world, service_name, service_version, current_height, false)?
+        let Some(record) = resolve_reserved_inrou_placement_record(
+            world,
+            service_name,
+            service_version,
+            current_height,
+        )?
         else {
             continue;
         };
@@ -2252,6 +2345,52 @@ mod tests {
                 .reservations_at(first, || Err("no stale reuse".into()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn inrou_reserved_slots_bind_lease_expiry_and_canonical_selection_seed() {
+        let (mut world, name, version, validator) = seed_active_inrou_resolver_world();
+        let key = (name.clone(), version.clone());
+        let resolve = |world: &World, height| {
+            resolve_reserved_inrou_placement_record(&world.view(), &name, &version, height)
+        };
+        let mut record = resolve(&world, 1).unwrap().unwrap();
+        let digest = inrou_replica_selection_digest(&record.service_name, &version, 1, &validator)
+            .expect("placement seed");
+        let wire = norito::encode_canonical(&(
+            record.service_name.clone(),
+            version.clone(),
+            1_u16,
+            validator.clone(),
+        ))
+        .unwrap();
+        let expected: [u8; 32] = *Hash::new(wire).as_ref();
+        assert_eq!(digest, expected);
+        {
+            let _flags = norito::core::DecodeFlagsGuard::enter(0);
+            assert_eq!(
+                inrou_replica_selection_digest(&record.service_name, &version, 1, &validator)
+                    .unwrap(),
+                expected,
+                "an enclosing decoder must not change host ordering"
+            );
+        }
+        assert_ne!(
+            digest,
+            inrou_replica_selection_digest(&record.service_name, &version, 2, &validator).unwrap()
+        );
+        assert!(resolve(&world, 100).unwrap().is_none());
+        record.placements[0].host_availability = SoraInrouReplicaHostAvailabilityV1::Unavailable;
+        record.last_error = Some("host withdrawn".to_owned());
+        world
+            .soracloud_inrou_service_placements_mut_for_testing()
+            .insert(key.clone(), record.clone());
+        assert_eq!(resolve(&world, 2).unwrap().as_ref(), Some(&record));
+        record.placements[0].lease_started_height += 1;
+        world
+            .soracloud_inrou_service_placements_mut_for_testing()
+            .insert(key, record);
+        assert!(resolve(&world, 2).unwrap_err().contains("different lease"));
     }
 
     #[test]

@@ -70,6 +70,7 @@ def createdRecord (ctx : Ctx) (a : CreateArgs) : Record where
   rest := a.rest
   authenticated := a.authenticated
   admission := []
+  hostOtherEntries := 0
   rate := a.rate
 
 def createGuards (ctx : Ctx) (w : World State) (who : AccountId) (a : CreateArgs) : Guards :=
@@ -143,8 +144,12 @@ isi "iroha.instruction.v1::kaigi::CreateKaigi" where
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_record_with_previous_dependencies",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub fn validate_kaigi_record_v1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::const PREFIX",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) const BAN_JSON_BYTES",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn validate",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::const ACTION_RESERVATION_BYTES",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::fn required_bytes",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::fn eviction_growth",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::pub(super) fn enforce",
     "crates/iroha_data_model/src/kaigi.rs::pub fn expires_at_ms",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_authorization"]

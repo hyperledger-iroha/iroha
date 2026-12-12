@@ -24,7 +24,7 @@ use iroha_data_model::{
 use iroha_model_base::{domain::DomainId, metadata::Metadata};
 use iroha_primitives::json::Json;
 use iroha_sumeragi::types::ControlWitness;
-use std::{num::NonZeroU64, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 /// Real execution shape selected by the signed original and its funded genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +123,12 @@ pub fn payment_chain(
     kind: PaymentKind,
     principal: u32,
 ) -> (CertifiedTestChain, iroha_crypto::KeyPair) {
+    let config = payment_config(kind, principal);
+    let signer = config.genesis_key.clone();
+    (CertifiedTestChain::start(config).unwrap(), signer)
+}
+
+fn payment_config(kind: PaymentKind, principal: u32) -> TestChainConfig {
     let mut config = TestChainConfig::new(World::new(), 10_000);
     if kind == PaymentKind::Applied {
         let payer = AccountId::new(config.genesis_key.public_key().clone());
@@ -160,8 +166,312 @@ pub fn payment_chain(
             Mint::asset_quantity(10_u32, AssetId::of(fee_asset(), payer)).into(),
         ]);
     }
+    config
+}
+
+/// One originally funded Queue admission, carried by the native payload builder through RS16.
+pub struct QueuedPayment {
+    /// Signed genesis and the executor that assembled this exact pending proposal.
+    pub chain: CertifiedTestChain,
+    /// The executor's original admission queue.
+    pub queue: Arc<crate::queue::Queue>,
+    /// Exact signed identity used for both membership and receipt verification.
+    pub original: SignedTransaction,
+    /// Available body with the original funded payload backing.
+    pub body: iroha_sumeragi::availability::AvailableBody,
+    /// Keep the original signing owner alive through the decision.
+    pub admission: iroha_sumeragi::proposal_admission::ProposalAdmission,
+}
+
+const PAYMENT_REFERENCE: &str = "funded_handoff";
+
+// The component fixture starts at a keyed genesis. Only the four-validator
+// governance harness can establish a transition from another live profile.
+fn queued_payment_config() -> TestChainConfig {
+    let mut config = payment_config(PaymentKind::Applied, 2);
+    crate::runtime::keyed_state::install_for_test(&mut config.world);
+    config
+}
+
+/// Assemble one real fee-paying settlement directly from the queue.
+///
+/// # Panics
+/// The ordinary admission, builder or availability owner refuses this funded fixture.
+#[must_use]
+pub fn queued_payment() -> QueuedPayment {
+    use crate::sumeragi::driver::exec::{ExecDone, ExecOp};
+    use iroha_sumeragi::{
+        availability::PayloadAuthoring, crypto::Signer as _, message::BlockHeader,
+        preimage::payload_hash, types::Hash32,
+    };
+
+    let config = queued_payment_config();
     let signer = config.genesis_key.clone();
-    (CertifiedTestChain::start(config).unwrap(), signer)
+    let mut chain = CertifiedTestChain::start(config).unwrap();
+    let original = signed_payment(
+        &chain,
+        &signer,
+        PAYMENT_REFERENCE,
+        10_100,
+        0,
+        PaymentKind::Applied,
+    );
+    let now = Duration::from_millis(10_101);
+    chain.set_execution_time(now);
+    let (_clock, time) = iroha_primitives::time::TimeSource::new_mock(now);
+    let queue = Arc::new(crate::queue::Queue::for_certified_fixture(time.clone()));
+    let view = chain.state().view();
+    let accepted = crate::tx::AcceptedTransaction::accept_with_time_source(
+        original.clone(),
+        &chain.network_id(),
+        view.world().parameters().sumeragi().max_clock_drift(),
+        view.world().parameters().transaction(),
+        chain
+            .state()
+            .transaction_admission_parameters()
+            .require_crypto_policy()
+            .unwrap(),
+        &time,
+    )
+    .unwrap();
+    queue.push(accepted, view).unwrap();
+    chain.executor.attach_queue(Arc::clone(&queue));
+    let built = match chain.replay_worker(ExecOp::Build {
+        req: 1,
+        height: 2,
+        view: 0,
+        max_bytes: 1 << 20,
+        exec_budget_ms: 100,
+    }) {
+        ExecDone::Built(Ok(Some(built))) => built,
+        other => panic!("funded queued build: {other:?}"),
+    };
+    let config = chain.availability.height_config(2).unwrap().unwrap();
+    let header = BlockHeader {
+        control_witness: ControlWitness::default(),
+        instance: chain.instance,
+        epoch: config.epoch.id,
+        height: 2,
+        origin_view: 0,
+        parent_hash: chain.tip.1,
+        parent_result: chain.tip.2,
+        payload_hash: payload_hash(&*chain.crypto, built.payload.as_slice()),
+        availability_digest: Hash32::ZERO,
+        payload_len: u32::try_from(built.payload.as_slice().len()).unwrap(),
+        proposer: 0,
+        skipped_leaders: Vec::new(),
+    };
+    let proposer = config.committee.get(header.proposer).unwrap();
+    let signer = chain
+        .signers
+        .iter()
+        .find(|key| key.public_key() == proposer)
+        .unwrap();
+    let original_payload = built.payload.as_slice().as_ptr();
+    let body = PayloadAuthoring::new(header, built.payload)
+        .complete(
+            chain.instance,
+            &config,
+            &chain.execution_budget(),
+            &*chain.crypto,
+            signer,
+        )
+        .unwrap_or_else(|(_, error)| panic!("signed funded RS16 body: {error:?}"))
+        .body;
+    assert_eq!(body.payload().as_slice().as_ptr(), original_payload);
+    assert_eq!(queue.queued_len(), 1);
+    QueuedPayment {
+        chain,
+        queue,
+        original,
+        body,
+        admission: built.admission,
+    }
+}
+
+pub(crate) fn assert_single_effect(state: &crate::state::State, original: &SignedTransaction) {
+    let payer = original.authority();
+    assert_eq!(state.committed_height(), 2);
+    assert_eq!(
+        state.committed_entrypoint_height(&original.hash_as_entrypoint()),
+        std::num::NonZeroUsize::new(2)
+    );
+    let view = state.view();
+    let world = view.world();
+    assert!(
+        world
+            .settlement_receipts
+            .get(&SettlementId::new(
+                payer.clone(),
+                PAYMENT_REFERENCE.parse().unwrap()
+            ))
+            .is_some()
+    );
+    for account in [payer.clone(), recipient()] {
+        assert_eq!(
+            world
+                .assets
+                .get(&AssetId::of(asset("cash"), account))
+                .unwrap()
+                .0,
+            1_u32.into()
+        );
+    }
+    assert_eq!(
+        world
+            .assets
+            .get(&AssetId::of(fee_asset(), payer.clone()))
+            .unwrap()
+            .0,
+        9_u32.into()
+    );
+    assert_eq!(
+        world
+            .asset_definitions
+            .get(&fee_asset())
+            .unwrap()
+            .total_quantity(),
+        &9_u32.into()
+    );
+}
+
+/// Independently reopen the durable journals while Core still awaits application feedback.
+/// A fresh State and allocation pool replay the canonical genesis and paid block from disk.
+///
+/// # Panics
+/// Signed identity, fee, monetary state, membership or either replayed root differs.
+pub fn assert_single_payment_replay(chain: CertifiedTestChain, original: &SignedTransaction) {
+    use crate::{
+        kura::{BlockIndex, BlockStore, Kura},
+        state::StateReadOnly,
+        sumeragi::node,
+    };
+    use iroha_data_model::block::{SharedSignedBlock, decode_framed_signed_block};
+
+    let committed = chain.committed(2);
+    let block = committed.block();
+    assert_eq!(block.network_input_hashes().len(), 1);
+    assert_eq!(block.external_signed_transaction_ref_at(0), Some(original));
+    let result = &block.network_output_at(0).unwrap().1.result;
+    assert!(result.is_ok());
+    let fee = result.nexus_fee_receipt().unwrap();
+    fee.validate_for_network_input(block.network_entrypoint_at(0).unwrap(), 2)
+        .unwrap();
+    assert_eq!(fee.fee_asset_id, fee_asset());
+    assert_eq!(fee.fee_amount, 1_u32.into());
+    assert_eq!(
+        fee.debit_source,
+        FeeDebitSource::Account(chain.genesis_account().clone())
+    );
+    assert_eq!(fee.settlement, NexusFeeSettlementV1::Burn);
+    assert_single_effect(chain.state(), original);
+
+    let published = chain.state().verify_replayed_state_commitment().unwrap();
+    let tip = chain.state().view().native_execution_tip().unwrap();
+    let genesis = chain.genesis().hash();
+    let genesis_account = chain.genesis_account().clone();
+    let kura = Arc::clone(chain.kura());
+    // Discard the forward worker before recovering. Only the independent disk
+    // reader below acquires the frames for the fresh execution.
+    drop(committed);
+    drop(chain);
+    let restarted = CertifiedTestChain::prepare(queued_payment_config()).unwrap();
+    assert_eq!(restarted.genesis.block().hash(), genesis);
+    let mut disk =
+        BlockStore::open_read_only(Kura::canonical_storage_path(&kura.store_root())).unwrap();
+    let mut indexes = [BlockIndex::default(); 2];
+    disk.read_block_indices(0, &mut indexes).unwrap();
+    for index in indexes {
+        let bytes = disk.block_bytes(index.start, index.length).unwrap();
+        let decoded = decode_framed_signed_block(bytes).unwrap();
+        assert_eq!(decoded.encode_wire().unwrap(), bytes);
+        let restored = SharedSignedBlock::reserve(&restarted.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(decoded);
+        restarted.kura.store_block(restored).unwrap();
+    }
+    let _node = node::prepare(node::PrepareInputs {
+        state: Arc::clone(&restarted.state),
+        events: tokio::sync::broadcast::channel(1024).0,
+        genesis: None,
+        genesis_account,
+        consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+    })
+    .unwrap();
+    assert_single_effect(&restarted.state, original);
+    assert_eq!(
+        restarted.state.verify_replayed_state_commitment().unwrap(),
+        published
+    );
+    assert_eq!(restarted.state.view().native_execution_tip(), Some(tip));
+}
+
+#[test]
+fn funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay() {
+    crate::sumeragi::threads::sumeragi_thread_builder("funded-queue-replay")
+        .spawn(|| {
+            let QueuedPayment {
+                mut chain,
+                queue,
+                original,
+                body,
+                admission,
+            } = queued_payment();
+            let signing = iroha_sumeragi::testing::proposal_signing_request(
+                &body,
+                body.hash(&*chain.crypto),
+                0,
+                iroha_sumeragi::types::Hash32::ZERO,
+                false,
+            );
+            assert_eq!(admission.check(&signing), Ok(()));
+            let genesis = chain.genesis().clone();
+            let kura = Arc::clone(chain.kura());
+            let state = Arc::clone(chain.state());
+            let mut pending = chain.begin_available_proposal(body).unwrap();
+            pending.prepare(Signers::Quorum).unwrap();
+            pending
+                .inspect_staged(|successor, _| {
+                    crate::kura::BlockStore::check_canonical_append_crash_cuts(&genesis, successor);
+                })
+                .unwrap();
+            kura.fail_next_store_for_tests();
+            assert!(pending.append_prepared().is_err());
+            assert_eq!(state.committed_height(), 1);
+            assert_eq!(queue.queued_len(), 1);
+            let result = pending.result();
+            pending
+                .prepare_publication_for_inspection(Signers::Quorum)
+                .unwrap();
+            let identity = |source: crate::sumeragi::executor::PreparedExecutionView<'_, '_>| {
+                (
+                    std::ptr::from_ref(source.block.block()).addr(),
+                    std::ptr::from_ref(source.state).addr(),
+                    std::ptr::from_ref(source.witness).addr(),
+                )
+            };
+            let original_execution = pending.inspect_prepared(identity).unwrap();
+            let held = state.ivm_execution_budget().reserved_bytes();
+            pending
+                .prepare_publication_for_inspection(Signers::Quorum)
+                .unwrap();
+            assert_eq!(
+                pending.inspect_prepared(identity).unwrap(),
+                original_execution
+            );
+            assert_eq!(state.ivm_execution_budget().reserved_bytes(), held);
+            assert_eq!(state.committed_height(), 1);
+            assert_eq!(queue.queued_len(), 1);
+            assert_eq!(pending.publish(Signers::Quorum).unwrap().result(), result);
+            assert_eq!(pending.publish(Signers::Quorum).unwrap().result(), result);
+            drop(pending);
+            assert_eq!(queue.queued_len(), 0);
+            drop((state, admission, queue));
+            assert_single_payment_replay(chain, &original);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[inline(never)]

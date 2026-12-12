@@ -375,6 +375,21 @@ pub fn fetch_private_settlement_auditor_view_v1(
         .private_settlement_governance
         .get(&key)
         .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
+    for (height, policy) in [
+        (view.manifest.authority_context_height, &view.policy),
+        (authoritative_height, access_policy),
+    ] {
+        let revision = governance
+            .revision_at(height)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
+        if !state.world.private_settlement_padding_matches(
+            key,
+            revision,
+            policy.body.capsule_padding,
+        ) {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
+        }
+    }
     authorize_private_settlement_auditor_view_against_governance_v1(
         governance,
         &state.network_id,

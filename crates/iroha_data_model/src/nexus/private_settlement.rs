@@ -17,7 +17,9 @@ mod confidential_encoding;
 mod context;
 pub use context::*;
 mod error;
+mod padding;
 mod proof_intent;
+pub use padding::*;
 mod settlement_validation;
 pub use proof_intent::PrivateSettlementProofIntentV1;
 
@@ -89,10 +91,12 @@ pub const PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1: usize = 24;
 pub const PRIVATE_SETTLEMENT_WRAPPED_DEK_BYTES_V1: usize = 48;
 /// Conservative canonical framing budget for the capsule header, AAD, nonce, and vectors.
 pub const PRIVATE_SETTLEMENT_CAPSULE_ENVELOPE_BOUND_BYTES_V1: u64 = 8 * 1024;
-/// Conservative canonical framing budget for one governed auditor's complete wrapped-DEK row.
+/// Reference budget for one wrapped-DEK row in the minimum capsule capacity check.
 ///
 /// The budget includes the account identifier, algorithm-tagged public key,
 /// ML-KEM ciphertext, X25519 component, nonce, wrapped key, and Norito framing.
+/// A large multisig controller can exceed this budget. Admission must check
+/// the actual encoded capsule against the governed limit.
 pub const PRIVATE_SETTLEMENT_WRAPPED_DEK_ROW_BOUND_BYTES_V1: u64 = 8 * 1024;
 /// Upper bound for the canonical public carrier receipt.
 pub const PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1: usize = 4 * 1024 * 1024;
@@ -121,12 +125,12 @@ pub const PRIVATE_SETTLEMENT_SUCCESS_FEE_BEARING_CARRIERS_V1: u8 = 2;
 /// Exact audited settlement-local proof profile descriptor.
 pub const PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:native-rust:first-release:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:inputs=2-fixed:payer-authorization=purpose-separated-controller-signatures:outputs=3-fixed:roles=recipient+change+sponsor-reimbursement:activity=positive-value-membership-or-zero-virtual-domain-dummy:input-openings=air-sha256-raw256-exact-ordered-values-authorities-rhos-blindings-memos:values=u128-checked-balanced:asset=salted-hidden-binding:tree=sha256-depth32:successor=proof-statement-bound-root+epoch:successor-correctness=validator-derived-frontier:public-intent=canonical-proof-binding-excluding-post-proof-artifacts:reimbursement-success-fee-carriers=2:business-plaintext=auditor-capsule-sha256-commitment:wallet=x25519+xchacha20poly1305:proof=stark-fri-sha3-384-goldilocks";
 
-/// Return a deterministic safe upper bound for one canonical V1 audit capsule.
+/// Bound a canonical V1 capsule whose wrapped-DEK rows each fit the reference budget.
 ///
 /// `padded_plaintext_bytes` excludes the 16-byte payload authentication tag.
-/// The bound is intentionally conservative so configuration validation can
-/// prove that at least the governed minimum auditor roster is usable without
-/// constructing identities or cryptographic material.
+/// Configuration validation uses this to provision the minimum auditor count.
+/// Roster length alone cannot bound a capsule with arbitrary multisig identities.
+/// Measure the canonical frame when validating an actual capsule.
 #[must_use]
 pub const fn private_settlement_capsule_canonical_upper_bound_v1(
     padded_plaintext_bytes: u64,

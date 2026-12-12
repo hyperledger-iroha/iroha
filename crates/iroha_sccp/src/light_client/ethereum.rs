@@ -1395,7 +1395,7 @@ pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     taira_now_ms: u64,
 ) -> Result<SccpVerifiedProofV1, SccpLcError> {
     let mut output = SccpLcDeltaV1::default();
-    let event = verify_proof_native(
+    let (event, _) = verify_proof_native(
         profile,
         view,
         light_client,
@@ -1419,7 +1419,7 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized, D: DeltaWriter>(
     taira_now_ms: u64,
     memory: &LcMemory<'_>,
     output: &mut D,
-) -> Result<SccpNativeEventV1, SccpLcAttemptErrorV1>
+) -> Result<(SccpNativeEventV1, SccpLcPointV1), SccpLcAttemptErrorV1>
 where
     D::Error: Into<SccpLcAttemptErrorV1>,
 {
@@ -1471,7 +1471,7 @@ where
     for checkpoint in recorder.into_records() {
         output.checkpoint(checkpoint).map_err(Into::into)?;
     }
-    Ok(event)
+    Ok((event, point(&event_checkpoint)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2418,7 +2418,11 @@ mod tests {
             let native = prepared
                 .verify_proof(SccpChainProfilesV1::genesis(), &memory, NETWORK, now)
                 .unwrap();
-            assert_eq!(native.finality_height, 1_000);
+            assert_eq!(native.finality.source_height, 1_000);
+            assert_eq!(
+                native.finality.block_hash,
+                verified.event.locator().block_hash
+            );
             assert_eq!(native.event.into_detached(), verified.event);
         }
         assert_eq!(pool.reserved_bytes(), 0);

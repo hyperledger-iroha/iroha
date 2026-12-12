@@ -82,6 +82,48 @@ impl PreparedRuntimeHistoryBoundary {
 }
 
 impl Kura {
+    /// Rejoin a committed history cut to this writable store before reclaiming lane frames.
+    /// An adoption setting or a cached high-water mark alone cannot authorize removal.
+    pub(crate) fn lane_retirement_root(
+        &self,
+        boundary: &UpgradeCheckpointV1,
+    ) -> Result<iroha_fs::OwnerDirectory> {
+        self.durable_mutation_authorized()?;
+        self.ensure_prune_recovery_not_required()?;
+        let recorded = *self.runtime_history_boundary.lock();
+        if recorded != Some(*boundary) || self.history_boundary() != recorded {
+            return Err(self.runtime_boundary_error("lane retirement requires the durable floor"));
+        }
+        let root = iroha_fs::OwnerDirectory::open(&self.store_root)
+            .map_err(|error| Error::IO(error, self.store_root.clone()))?;
+        self.validate_runtime_boundary_directory(
+            root.identity()
+                .map_err(|error| Error::IO(error, self.store_root.clone()))?,
+        )?;
+        let lock = self
+            ._store_root_lock_file
+            .as_ref()
+            .ok_or_else(|| self.runtime_boundary_error("missing original Kura root lock"))?;
+        root.require_same_regular_file(super::STORE_ROOT_LOCK_FILE_NAME, lock)
+            .map_err(|error| Error::IO(error, self.store_root.clone()))?;
+        let bytes = root
+            .read_private_optional(FILE_NAME, MAX_BYTES)
+            .map_err(|error| Error::IO(error, self.store_root.join(FILE_NAME)))?
+            .ok_or_else(|| {
+                self.runtime_boundary_error("missing durable runtime history boundary")
+            })?;
+        let record: RuntimeHistoryBoundaryV1 =
+            norito::decode_canonical(&bytes).map_err(Error::NoritoFrame)?;
+        if record.version != 1
+            || record.checkpoint() != *boundary
+            || self.get_durable_block_hash(NonZeroUsize::MIN) != Some(record.genesis)
+        {
+            return Err(self.runtime_boundary_error("changed lane retirement boundary"));
+        }
+        self.validate_runtime_boundary_hash(boundary)?;
+        Ok(root)
+    }
+
     fn validate_runtime_boundary_directory(&self, actual: iroha_fs::FileIdentity) -> Result<()> {
         let original = iroha_fs::FileIdentity::of(&self.store_root_directory.file)
             .map_err(|error| Error::IO(error, self.store_root.clone()))?;

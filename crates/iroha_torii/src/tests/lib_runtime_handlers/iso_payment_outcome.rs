@@ -8,6 +8,7 @@ struct IsoPaymentOutcomeFixture {
     config: iroha_config::parameters::actual::IsoBridge,
     pending_payment: Option<SignedTransaction>,
     original_bytes: String,
+    amount: u32,
     chain: iroha_core::sumeragi::test_chain::CertifiedTestChain,
     _store: tempfile::TempDir,
     _reference: tempfile::NamedTempFile,
@@ -29,6 +30,16 @@ impl IsoPaymentOutcomeFixture {
         committed: bool,
         history_height: u64,
         expires_at_height: u64,
+    ) -> Self {
+        Self::with_amount(rejected, committed, history_height, expires_at_height, 10)
+    }
+
+    fn with_amount(
+        rejected: bool,
+        committed: bool,
+        history_height: u64,
+        expires_at_height: u64,
+        amount: u32,
     ) -> Self {
         use iroha_config::parameters::actual;
         use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
@@ -87,7 +98,7 @@ impl IsoPaymentOutcomeFixture {
             currency_assets: vec![actual::IsoCurrencyAsset {
                 currency: "USD".to_owned(),
                 asset_definition: definition.to_string(),
-                max_amount: Quantity::from(1_000_u32),
+                max_amount: Quantity::from(amount.max(1_000)),
             }],
             reference_data: actual::IsoReferenceData {
                 bic_lei_path: Some(reference.path().to_owned()),
@@ -106,7 +117,7 @@ impl IsoPaymentOutcomeFixture {
             .build(&sender)],
             [Asset::new(
                 AssetId::new(definition.clone(), sender.clone()),
-                Quantity::from(if rejected { 5_u32 } else { 10_u32 }),
+                Quantity::from(if rejected { 5_u32 } else { amount }),
             )],
             [],
         );
@@ -120,7 +131,9 @@ impl IsoPaymentOutcomeFixture {
         unique.state = chain.state().clone();
         unique.kura = chain.kura().clone();
         let runtime = app.iso_bridge.as_ref().expect("ISO bridge enabled");
-        let original_fields = "AppHdr/Fr/FIId/FinInstnId/BICFI=DEUTDEFF\nAppHdr/To/FIId/FinInstnId/BICFI=MARKDEFF\nAppHdr/BizSvc=generic-iso20022\nMsgId=outcome-payment\nIntrBkSttlmCcy=USD\nIntrBkSttlmAmt=10\nIntrBkSttlmDt=2026-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB33BUKB20201555555555\nDbtrAgt=DEUTDEFF\nCdtrAgt=MARKDEFF";
+        let original_fields = format!(
+            "AppHdr/Fr/FIId/FinInstnId/BICFI=DEUTDEFF\nAppHdr/To/FIId/FinInstnId/BICFI=MARKDEFF\nAppHdr/BizSvc=generic-iso20022\nMsgId=outcome-payment\nIntrBkSttlmCcy=USD\nIntrBkSttlmAmt={amount}\nIntrBkSttlmDt=2026-01-01\nDbtrAcct=GB82WEST12345698765432\nCdtrAcct=GB33BUKB20201555555555\nDbtrAgt=DEUTDEFF\nCdtrAgt=MARKDEFF"
+        );
         let original_bytes = format!(
             "{original_fields}\nUETR=123e4567-e89b-42d3-a456-426614174000\nNexusSettlement/NetworkId={}\nNexusSettlement/ExpiresAtHeight={expires_at_height}\nNexusSettlement/SourceAccountId={sender}\nNexusSettlement/TargetAccountId={recipient}\nNexusSettlement/AssetDefinitionId={definition}",
             chain.network_id()
@@ -185,7 +198,7 @@ impl IsoPaymentOutcomeFixture {
                         .value()
                         .clone()
                         .into_inner(),
-                    Quantity::from(10_u32)
+                    Quantity::from(amount)
                 );
             }
         }
@@ -208,6 +221,7 @@ impl IsoPaymentOutcomeFixture {
             config,
             pending_payment,
             original_bytes,
+            amount,
             chain,
             _store: store,
             _reference: reference,
@@ -234,11 +248,42 @@ impl IsoPaymentOutcomeFixture {
         )
         .await
     }
+
+    // Capture the original before either gateway reconciles. The bridge must
+    // project this receipt and its fee, even when a retry paid a separate fee.
+    fn original_projection(&self) -> (String, Option<String>) {
+        use base64::Engine as _;
+
+        let runtime = self.app.iso_bridge.as_ref().unwrap();
+        let request = runtime.native_payment_requests().unwrap().remove(0);
+        let receipt = canonical_iso_business_locator(&self.app.state, &request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.block_height, 2);
+        let movement = receipt.details.movements().next().unwrap();
+        assert_eq!(movement.quantity, Quantity::from(self.amount));
+        assert_eq!(
+            movement.source,
+            request.intent.movements.as_slice()[0].source
+        );
+        assert_eq!(
+            movement.destination,
+            request.intent.movements.as_slice()[0].destination()
+        );
+        let block = self.chain.committed(2);
+        let (_, output) = block.block().network_output_at(0).unwrap();
+        let fee = output.result.nexus_fee_receipt().map(|fee| {
+            base64::engine::general_purpose::STANDARD.encode(norito::encode_canonical(fee).unwrap())
+        });
+        let frame = base64::engine::general_purpose::STANDARD
+            .encode(norito::encode_canonical(&receipt).unwrap());
+        (frame, fee)
+    }
 }
 
 #[tokio::test]
 async fn iso_settlement_rejects_included_but_rejected_payment_before_reconciliation() {
-    let fixture = IsoPaymentOutcomeFixture::new(true);
+    let fixture = IsoPaymentOutcomeFixture::with_amount(true, true, 1, 100, 250_000);
     let error = fixture
         .submit_settlement()
         .await
@@ -269,6 +314,14 @@ async fn iso_settlement_rejects_included_but_rejected_payment_before_reconciliat
             .status_label(),
         "Rejected"
     );
+    let rejected = runtime
+        .message_status("outcome-payment")
+        .unwrap()
+        .native_payment_json();
+    assert_eq!(rejected["verified"].as_bool(), Some(true));
+    assert_eq!(rejected["carrier"]["applied"].as_bool(), Some(false));
+    assert_eq!(rejected["carrier"]["height"].as_u64(), Some(2));
+    assert_eq!(rejected["business_settlement"], norito::json::Value::Null);
     assert_eq!(
         fixture.chain.height(),
         2,
@@ -278,7 +331,8 @@ async fn iso_settlement_rejects_included_but_rejected_payment_before_reconciliat
 
 #[tokio::test]
 async fn iso_settlement_accepts_successful_payment_without_later_network_traffic() {
-    let fixture = IsoPaymentOutcomeFixture::new(false);
+    let fixture = IsoPaymentOutcomeFixture::with_amount(false, true, 1, 100, 250_000);
+    let (receipt, fee) = fixture.original_projection();
     assert_eq!(
         fixture
             .submit_settlement()
@@ -294,6 +348,25 @@ async fn iso_settlement_accepts_successful_payment_without_later_network_traffic
             .unwrap()
             .pacs002_code(),
         "ACSC"
+    );
+    let native = runtime
+        .message_status("outcome-payment")
+        .unwrap()
+        .native_payment_json();
+    assert_eq!(native["verified"].as_bool(), Some(true));
+    assert_eq!(native["carrier"]["applied"].as_bool(), Some(true));
+    assert_eq!(native["carrier"]["height"].as_u64(), Some(2));
+    assert_eq!(
+        native["business_settlement"]["receipt_frame"].as_str(),
+        Some(receipt.as_str())
+    );
+    assert_eq!(
+        native["business_settlement"]["nexus_fee_frame"].as_str(),
+        fee.as_deref()
+    );
+    assert_eq!(
+        native["business_settlement"]["transaction_hash"].as_str(),
+        Some(fixture.transaction_hash.to_string().as_str())
     );
     let canonical_time = SystemTime::UNIX_EPOCH
         .checked_add(fixture.chain.committed(2).block().header().creation_time())
@@ -313,6 +386,20 @@ async fn iso_settlement_accepts_successful_payment_without_later_network_traffic
             .settled_at(),
         Some(canonical_time)
     );
+    let restored = Iso20022BridgeRuntime::from_config(&fixture.config)
+        .unwrap()
+        .unwrap();
+    let pending = restored.message_status("outcome-payment").unwrap();
+    assert_eq!(pending.pacs002_code(), "PDNG");
+    assert_eq!(
+        pending.native_payment_json()["verified"].as_bool(),
+        Some(false)
+    );
+    reconcile_iso_bridge_transactions(&restored, &fixture.app).expect("authenticate after restart");
+    let recovered = restored.message_status("outcome-payment").unwrap();
+    assert_eq!(recovered.pacs002_code(), "ACSC");
+    assert_eq!(recovered.native_payment_json(), native);
+    assert_eq!(recovered.settled_at(), Some(canonical_time));
     assert_eq!(
         fixture.chain.height(),
         2,
@@ -704,7 +791,7 @@ async fn iso_reported_return_canonical_success_supersedes_local_queue_expiry() {
 impl IsoPaymentOutcomeFixture {
     fn second_gateway(
         &self,
-        amount: &str,
+        amount: u32,
     ) -> (
         SharedAppState,
         SignedTransaction,
@@ -722,7 +809,10 @@ impl IsoPaymentOutcomeFixture {
         let bytes = self
             .original_bytes
             .replace("MsgId=outcome-payment", "MsgId=other-gateway-payment")
-            .replace("IntrBkSttlmAmt=10", &format!("IntrBkSttlmAmt={amount}"));
+            .replace(
+                &format!("IntrBkSttlmAmt={}", self.amount),
+                &format!("IntrBkSttlmAmt={amount}"),
+            );
         let parsed = ivm::iso20022::parse_message("pacs.008", bytes.as_bytes()).unwrap();
         let originator = checked_torii_test_ed25519_keypair(0x81, "ISO originator operator");
         let parties = runtime
@@ -789,8 +879,9 @@ impl IsoPaymentOutcomeFixture {
 #[tokio::test]
 async fn iso_native_two_gateways_recover_one_business_effect_and_honest_rejected_retry_after_restart()
  {
-    let mut fixture = IsoPaymentOutcomeFixture::new(false);
-    let (app, transaction, _store, config) = fixture.second_gateway("10");
+    let mut fixture = IsoPaymentOutcomeFixture::with_amount(false, true, 1, 100, 250_000);
+    let (receipt, fee) = fixture.original_projection();
+    let (app, transaction, _store, config) = fixture.second_gateway(fixture.amount);
     let attempted = transaction.hash();
     assert_ne!(attempted, fixture.transaction_hash);
     assert_eq!(fixture.chain.commit(vec![transaction]), vec![false]);
@@ -811,6 +902,14 @@ async fn iso_native_two_gateways_recover_one_business_effect_and_honest_rejected
         Some(attempted.to_string().as_str())
     );
     assert_eq!(native["carrier"]["applied"].as_bool(), Some(false));
+    assert_eq!(
+        native["business_settlement"]["receipt_frame"].as_str(),
+        Some(receipt.as_str())
+    );
+    assert_eq!(
+        native["business_settlement"]["nexus_fee_frame"].as_str(),
+        fee.as_deref()
+    );
     assert_eq!(
         native["business_settlement"]["transaction_hash"].as_str(),
         Some(fixture.transaction_hash.to_string().as_str())
@@ -848,7 +947,7 @@ async fn iso_native_two_gateways_recover_one_business_effect_and_honest_rejected
             .value()
             .clone()
             .into_inner(),
-        Quantity::from(10_u32)
+        Quantity::from(250_000_u32)
     );
     assert_eq!(
         fixture.chain.height(),
@@ -859,8 +958,8 @@ async fn iso_native_two_gateways_recover_one_business_effect_and_honest_rejected
 
 #[tokio::test]
 async fn iso_native_same_reference_different_terms_never_recovers_original_as_requested_payment() {
-    let mut fixture = IsoPaymentOutcomeFixture::new(false);
-    let (app, transaction, _store, _config) = fixture.second_gateway("11");
+    let mut fixture = IsoPaymentOutcomeFixture::with_amount(false, true, 1, 100, 250_000);
+    let (app, transaction, _store, _config) = fixture.second_gateway(fixture.amount - 1);
     assert_eq!(fixture.chain.commit(vec![transaction]), vec![false]);
     assert!(fixture.settle_other_gateway(app.clone()).await.is_err());
     let status = app

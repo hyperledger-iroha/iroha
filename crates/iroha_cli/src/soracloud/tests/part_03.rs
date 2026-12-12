@@ -1291,6 +1291,8 @@ fn mock_control_plane_status_payload(service_names: &[&str]) -> norito::json::Va
             public_discovery_cid_host_url: None,
             latest_revision: None,
             inrou_readiness: None,
+            inrou_requirements: None,
+            inrou_placement: None,
             active_rollout: None,
             last_rollout: None,
         })
@@ -1456,6 +1458,15 @@ fn mock_prior_service_status(workspace: &Path, final_status: &Value) -> Value {
                 last_status_reason: None,
             };
             object.insert(
+                "inrou_placement".to_owned(),
+                json::to_value(&availability_tests::mock_placement(
+                    &service.service_name,
+                    &revision.service_version,
+                    &lease,
+                ))
+                .unwrap(),
+            );
+            object.insert(
                 "service_lease".to_owned(),
                 json::to_value(&ServiceLeaseStatusOutput {
                     effective_status: lease.status,
@@ -1483,6 +1494,7 @@ fn mock_prior_service_status(workspace: &Path, final_status: &Value) -> Value {
 }
 fn mock_bundle_mutation_server(
     workspace: &Path,
+    inrou_publisher: Option<&KeyPair>,
     mutation_route: &str,
     draft_response: &norito::json::Value,
     status_payload: &norito::json::Value,
@@ -1490,11 +1502,14 @@ fn mock_bundle_mutation_server(
     draft_encode_error: &str,
 ) -> MockHttpServer {
     let upgrading = mutation_route.ends_with("/upgrade");
-    let initial_status = if upgrading {
+    let mut initial_status = if upgrading {
         mock_prior_service_status(workspace, status_payload)
     } else {
         mock_control_plane_status_payload(&[])
     };
+    if let Some(key) = inrou_publisher {
+        availability_tests::advertise_fixture(workspace, key, &mut initial_status);
+    }
     let mut initial_apps = app_infra_status_fixture_for_name("travel_ops");
     if upgrading {
         let app = &mut initial_apps.apps[0];
@@ -1783,6 +1798,8 @@ fn status_output_projects_embedded_control_plane_services() {
         secret_entry_count: 0,
         service_lease: None,
         inrou_readiness: None,
+        inrou_requirements: None,
+        inrou_placement: None,
         public_discovery_content_cid: Some("bafyteststatus".to_owned()),
         public_discovery_url: Some(
             "https://taira.sora.org/sorafs/cid/bafyteststatus/index.json".to_owned(),

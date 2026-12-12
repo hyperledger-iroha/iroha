@@ -18,7 +18,7 @@ pub mod certified;
 pub mod group;
 pub mod receipt;
 
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 use iroha_crypto::{
     Algorithm, KeyPair, PublicKey, Signature,
@@ -106,9 +106,12 @@ fn identity(account: &AccountId) -> Result<Digest> {
 /// snapshot whenever the roster, account lineages, or call status changes.
 pub struct KaigiMediaRoster {
     digest: Digest,
+    // Local to one uninterrupted series of certified reads. Never transmitted
+    // or mixed into the digest shared by independent endpoints.
+    continuity: Option<Arc<()>>,
     host_signer: Digest,
     meter: receipt::Meter,
-    signers: BTreeSet<Digest>,
+    signers: BTreeMap<Digest, PublicKey>,
     created_at_ms: u64,
     expires_at_ms: u64,
     live: bool,
@@ -196,12 +199,13 @@ impl KaigiMediaRoster {
             .map_err(|_| KaigiMediaError::Membership)?;
         let ids = KaigiAuthorizationIdentitiesV1::new(network, &call.id, &call.host, &call.host)
             .map_err(|_| KaigiMediaError::Membership)?;
-        let mut signers = BTreeSet::new();
+        let mut signers = BTreeMap::new();
         let mut bindings = Vec::new();
         let mut bind = |owner: &AccountId| -> Result<Digest> {
             let signer = resolve(owner).ok_or(KaigiMediaError::Membership)?;
             let signer_id = identity(&signer)?;
-            if signer.try_signatory().is_none() || !signers.insert(signer_id) {
+            let key = signer.try_signatory().ok_or(KaigiMediaError::Membership)?;
+            if signers.insert(signer_id, key.clone()).is_some() {
                 return Err(KaigiMediaError::Membership);
             }
             bindings.extend_from_slice(&identity(owner)?);
@@ -246,6 +250,7 @@ impl KaigiMediaRoster {
         )?;
         Ok(Self {
             digest,
+            continuity: None,
             host_signer,
             meter: receipt::Meter::from(call),
             signers,
@@ -272,30 +277,68 @@ pub struct KaigiMediaView<'a> {
     ledger_ms: u64,
 }
 
-impl KaigiMediaView<'_> {
-    fn validate(self, digest: Digest) -> Result<()> {
+impl<'a> KaigiMediaView<'a> {
+    /// Active account keys for this snapshot, including the host. To publish
+    /// a group stream, establish a channel to each key except your own.
+    pub fn signers(self) -> impl ExactSizeIterator<Item = &'a PublicKey> {
+        self.roster.signers.values()
+    }
+
+    /// Current account key of the host in this snapshot.
+    #[must_use]
+    pub fn host_signer(self) -> &'a PublicKey {
+        &self.roster.signers[&self.roster.host_signer]
+    }
+
+    fn validate(self) -> Result<()> {
         if !self.roster.live
             || !(self.roster.created_at_ms..self.roster.expires_at_ms).contains(&self.ledger_ms)
         {
             return Err(KaigiMediaError::Inactive);
         }
-        if self.roster.digest != digest {
-            return Err(KaigiMediaError::Rekey);
-        }
         Ok(())
     }
 
     fn pair(self, publisher: &PublicKey, viewer: &PublicKey) -> Result<Digest> {
-        self.validate(self.roster.digest)?;
+        self.validate()?;
         let sender = identity(&AccountId::new(publisher.clone()))?;
         let receiver = identity(&AccountId::new(viewer.clone()))?;
         if sender == receiver
-            || !self.roster.signers.contains(&sender)
-            || !self.roster.signers.contains(&receiver)
+            || !self.roster.signers.contains_key(&sender)
+            || !self.roster.signers.contains_key(&receiver)
         {
             return Err(KaigiMediaError::Membership);
         }
         commit(b"ordered-peers", &[&self.roster.digest, &sender, &receiver])
+    }
+}
+
+// A proof gap must break a channel even when the next certified roster
+// contains exactly the same accounts. Pointer identity is process-local.
+struct MediaBinding {
+    digest: Digest,
+    continuity: Option<Arc<()>>,
+}
+
+impl MediaBinding {
+    fn new(view: KaigiMediaView<'_>) -> Self {
+        Self {
+            digest: view.roster.digest,
+            continuity: view.roster.continuity.clone(),
+        }
+    }
+
+    fn check(&self, view: KaigiMediaView<'_>) -> Result<()> {
+        view.validate()?;
+        let continuous = match (&self.continuity, &view.roster.continuity) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !continuous || self.digest != view.roster.digest {
+            return Err(KaigiMediaError::Rekey);
+        }
+        Ok(())
     }
 }
 
@@ -387,7 +430,7 @@ impl SignedUpdate {
 pub struct KaigiMediaOffer {
     pair: Digest,
     stream: StreamingSession,
-    roster: Digest,
+    binding: MediaBinding,
     ledger_ms: u64,
     id: Digest,
     viewer: PublicKey,
@@ -416,7 +459,7 @@ impl KaigiMediaOffer {
             Self {
                 stream,
                 pair,
-                roster: view.roster.digest,
+                binding: MediaBinding::new(view),
                 ledger_ms: view.ledger_ms,
                 id,
                 viewer: viewer.clone(),
@@ -430,7 +473,7 @@ impl KaigiMediaOffer {
     /// # Errors
     /// Rejects stale membership, altered answers and answers for another offer.
     pub fn finish(mut self, view: KaigiMediaView<'_>, answer: &[u8]) -> Result<KaigiMediaSession> {
-        view.validate(self.roster)?;
+        self.binding.check(view)?;
         if view.ledger_ms < self.ledger_ms {
             return Err(KaigiMediaError::Rekey);
         }
@@ -461,7 +504,7 @@ pub struct KaigiMediaSession {
 struct MediaEpoch<K> {
     cadence: SessionCadence,
     started: std::time::Instant,
-    roster: Digest,
+    binding: MediaBinding,
     channel: Digest,
     suite: EncryptionSuite,
     keys: Option<K>,
@@ -560,7 +603,7 @@ impl<K> MediaEpoch<K> {
         Self {
             cadence: SessionCadence::new(view.ledger_ms),
             started: std::time::Instant::now(),
-            roster: view.roster.digest,
+            binding: MediaBinding::new(view),
             channel,
             suite,
             keys: Some(keys),
@@ -579,7 +622,7 @@ impl<K> MediaEpoch<K> {
             self.revoke();
             return Err(KaigiMediaError::Rekey);
         }
-        if let Err(error) = view.validate(self.roster) {
+        if let Err(error) = self.binding.check(view) {
             self.revoke();
             return Err(error);
         }

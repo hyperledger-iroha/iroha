@@ -2088,6 +2088,23 @@ impl SoracloudInrouPersistedStateV1<'_> {
                     ),
                 ));
             }
+            // An older revision can still owe its terminal report after a
+            // switch. Compare the disk assignment as it was when the reporter
+            // opened. Availability and the reconciliation time can change.
+            let mut retained = placement.placements.clone();
+            for slot in &mut retained {
+                slot.host_availability =
+                    iroha_data_model::soracloud::SoraInrouReplicaHostAvailabilityV1::Available;
+            }
+            if lease.egress_reporter_checkpoints.iter().any(|checkpoint| {
+                !checkpoint.finalize_reporter
+                    && !retained.contains(&checkpoint.assignment.placement)
+            }) {
+                return Err(invalid_soracloud_state(
+                    "soracloud_inrou_service_placements",
+                    "open Inrou reporter must match the retained lease slot and placement incarnation",
+                ));
+            }
             let inrou = admitted_bundle.container.inrou.as_ref().ok_or_else(|| {
                 invalid_soracloud_state(
                     "soracloud_inrou_service_placements",
@@ -2247,6 +2264,16 @@ impl SoracloudInrouPersistedStateV1<'_> {
         for (validator_account_id, (replicas, cpu_millis, memory_bytes, storage_bytes)) in
             inrou_reservation_usage
         {
+            // Losing the advert leaves the lease's disk reserved on its original
+            // validator. Reconciliation cannot free that slot for another service.
+            if replicas
+                > u32::from(iroha_data_model::soracloud::SORA_INROU_HOSTED_REPLICA_CAPACITY_V1)
+            {
+                return Err(invalid_soracloud_state(
+                    "soracloud_inrou_service_placements",
+                    "aggregate Inrou reservations exceed the V1 per-validator replica limit",
+                ));
+            }
             if !inrou_available_hosts.contains(&validator_account_id) {
                 continue;
             }
@@ -4252,8 +4279,8 @@ fn replay_soracloud_service_lease_usage(
     accounted_storage_bytes: u64,
 ) -> Result<iroha_data_model::soracloud::SoraServiceLeaseStateV1, String> {
     use iroha_data_model::soracloud::{
-        SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1, SoraServiceLeaseEgressCheckpointV1,
-        SoraServiceLeaseReporterAssignmentV1, SoraServiceLeaseStatusV1,
+        SoraServiceLeaseEgressCheckpointV1, SoraServiceLeaseReporterAssignmentV1,
+        SoraServiceLeaseStatusV1,
     };
 
     if prior.status == SoraServiceLeaseStatusV1::Suspended {
@@ -4273,6 +4300,14 @@ fn replay_soracloud_service_lease_usage(
     if !belongs_to_lease(&usage.assignment) {
         return Err("lease usage assignment belongs to another economic lease".to_owned());
     }
+    let same_reporter = |checkpoint: &SoraServiceLeaseEgressCheckpointV1| {
+        let previous = &checkpoint.assignment;
+        let current = &usage.assignment;
+        previous.service_version == current.service_version
+            && previous.placement.replica_slot == current.placement.replica_slot
+            && previous.placement.placement_incarnation == current.placement.placement_incarnation
+            && previous.placement.validator_account_id == current.placement.validator_account_id
+    };
     let mut next = prior.clone();
     if usage.reporting_epoch == prior.reporting_epoch {
         if rollover.is_some() {
@@ -4282,14 +4317,7 @@ fn replay_soracloud_service_lease_usage(
             .egress_reporter_checkpoints
             .iter_mut()
             .find(|checkpoint| {
-                checkpoint.reporting_epoch == usage.reporting_epoch
-                    && checkpoint.assignment.service_version == usage.assignment.service_version
-                    && checkpoint.assignment.placement.replica_slot
-                        == usage.assignment.placement.replica_slot
-                    && checkpoint.assignment.placement.placement_incarnation
-                        == usage.assignment.placement.placement_incarnation
-                    && checkpoint.assignment.placement.validator_account_id
-                        == usage.assignment.placement.validator_account_id
+                checkpoint.reporting_epoch == usage.reporting_epoch && same_reporter(checkpoint)
             })
         {
             if checkpoint.assignment != usage.assignment {
@@ -4333,10 +4361,8 @@ fn replay_soracloud_service_lease_usage(
                     "a new reporter checkpoint must open at zero and remain active".to_owned(),
                 );
             }
-            if next.egress_reporter_checkpoints.len()
-                >= SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1
-            {
-                return Err("reporter checkpoint limit is exhausted".to_owned());
+            if prior.requires_reporting_rollover_for_revision(&usage.assignment.service_version) {
+                return Err("reporter checkpoints cannot fit the revision in this epoch".to_owned());
             }
             next.egress_reporter_checkpoints
                 .push(SoraServiceLeaseEgressCheckpointV1 {
@@ -4358,8 +4384,7 @@ fn replay_soracloud_service_lease_usage(
         if usage.reporting_epoch != successor
             || usage.replica_accounted_egress_bytes != 0
             || usage.finalize_reporter
-            || prior.egress_reporter_checkpoints.len()
-                != SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1
+            || !prior.requires_reporting_rollover_for_revision(&usage.assignment.service_version)
         {
             return Err(
                 "lease rollover trigger is not the one canonical successor transition".to_owned(),
@@ -4374,6 +4399,11 @@ fn replay_soracloud_service_lease_usage(
             }
             if !belongs_to_lease(&checkpoint.assignment) {
                 return Err("rollover cannot settle another economic lease".to_owned());
+            }
+            // The successor opener proves this exact reporter was still placed
+            // at the transition, even if the host has since been withdrawn.
+            if same_reporter(checkpoint) {
+                return Err("rollover cannot settle the active successor opener".to_owned());
             }
         }
         let settled_delta = next
@@ -4396,7 +4426,7 @@ fn replay_soracloud_service_lease_usage(
             || rollover.replica_slot != usage.assignment.placement.replica_slot
             || rollover.placement_incarnation != usage.assignment.placement.placement_incarnation
             || usize::try_from(rollover.finalized_checkpoint_count).ok()
-                != Some(SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1)
+                != Some(prior.egress_reporter_checkpoints.len())
             || rollover.settled_egress_bytes_delta != settled_delta
             || rollover.settled_egress_bytes != settled
         {
@@ -4770,6 +4800,98 @@ mod soracloud_service_lease_replay_tests {
     }
 
     #[test]
+    fn replay_rollover_reserves_room_for_three_reporters_and_binds_the_actual_count() {
+        let mut lease = finalized_lease(sample_assignment("retired"));
+        lease.replica_count = NonZeroU16::new(3).unwrap();
+        let checkpoint = lease.egress_reporter_checkpoints[0].clone();
+        lease.egress_reporter_checkpoints = (0..4_095)
+            .map(|index| {
+                let mut row = checkpoint.clone();
+                row.assignment.service_version = format!("retired-{index:04}");
+                row
+            })
+            .collect();
+        lease.refresh_accounted_egress_bytes().unwrap();
+        lease.validate().expect("one spare reporter row");
+        let mut usage = SoraServiceLeaseUsageAuditV1 {
+            schema_version: SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+            reporting_epoch: 1,
+            assignment: sample_assignment("candidate"),
+            replica_accounted_egress_bytes: 0,
+            finalize_reporter: false,
+        };
+        assert!(
+            replay_soracloud_service_lease_usage(&lease, &usage, None, 11, 0)
+                .expect_err("the roster must not be split at the epoch boundary")
+                .contains("reporter checkpoints")
+        );
+        let mut existing = usage.clone();
+        existing.assignment = lease.egress_reporter_checkpoints[0].assignment.clone();
+        existing.replica_accounted_egress_bytes = checkpoint.accounted_egress_bytes;
+        let reopened = replay_soracloud_service_lease_usage(&lease, &existing, None, 11, 0)
+            .expect("reopening an existing identity uses no additional slot");
+        assert_eq!(reopened.egress_reporter_checkpoints.len(), 4_095);
+        assert!(!reopened.egress_reporter_checkpoints[0].finalize_reporter);
+
+        usage.reporting_epoch = 2;
+        let mut rollover = SoraServiceLeaseReportingEpochRolloverV1 {
+            schema_version: SORA_SERVICE_LEASE_REPORTING_EPOCH_ROLLOVER_VERSION_V1,
+            economic_clock: lease.economic_clock,
+            lease_started_height: lease.lease_started_height,
+            previous_reporting_epoch: 1,
+            new_reporting_epoch: 2,
+            reporter_account_id: usage.assignment.placement.validator_account_id.clone(),
+            active_service_version: usage.assignment.service_version.clone(),
+            replica_slot: usage.assignment.placement.replica_slot,
+            placement_incarnation: usage.assignment.placement.placement_incarnation,
+            finalized_checkpoint_count: 4_095,
+            settled_egress_bytes_delta: lease.accounted_egress_bytes,
+            settled_egress_bytes: lease.accounted_egress_bytes,
+        };
+        rollover
+            .validate()
+            .expect("one remaining row is insufficient for three replicas");
+        assert!(
+            replay_soracloud_service_lease_usage(&reopened, &usage, Some(&rollover), 12, 0)
+                .expect_err("an open reporter still prevents settlement")
+                .contains("must be finalized")
+        );
+        let rolled = replay_soracloud_service_lease_usage(&lease, &usage, Some(&rollover), 12, 0)
+            .expect("a fresh revision may open the successor epoch");
+        rolled.validate().expect("canonical successor lease");
+        assert_eq!(rolled.reporting_epoch, 2);
+        assert_eq!(rolled.settled_egress_bytes, 4_095 * 10);
+        assert_eq!(rolled.accounted_egress_bytes, lease.accounted_egress_bytes);
+        assert_eq!(rolled.egress_reporter_checkpoints.len(), 1);
+        assert_eq!(
+            rolled.egress_reporter_checkpoints[0].assignment,
+            usage.assignment
+        );
+        for count in [4_094, 4_096] {
+            rollover.finalized_checkpoint_count = count;
+            assert!(
+                replay_soracloud_service_lease_usage(&lease, &usage, Some(&rollover), 12, 0)
+                    .expect_err("the settlement cannot understate or overstate the actual count")
+                    .contains("exact replayed settlement")
+            );
+        }
+        lease.egress_reporter_checkpoints.truncate(4_093);
+        lease.refresh_accounted_egress_bytes().unwrap();
+        rollover.finalized_checkpoint_count = 4_093;
+        rollover.settled_egress_bytes_delta = lease.accounted_egress_bytes;
+        rollover.settled_egress_bytes = lease.accounted_egress_bytes;
+        assert!(
+            replay_soracloud_service_lease_usage(&lease, &usage, Some(&rollover), 12, 0)
+                .expect_err("all three new reporters still fit in the current epoch")
+                .contains("canonical successor")
+        );
+        usage.reporting_epoch = 1;
+        let opened = replay_soracloud_service_lease_usage(&lease, &usage, None, 12, 0)
+            .expect("an exact-fit roster may start in the current epoch");
+        assert_eq!(opened.egress_reporter_checkpoints.len(), 4_094);
+    }
+
+    #[test]
     fn replay_rollover_rejects_another_placement_incarnation() {
         let assignment = sample_assignment("current");
         let mut lease = finalized_lease(assignment.clone());
@@ -4819,6 +4941,14 @@ mod soracloud_service_lease_replay_tests {
         rolled.validate().expect("valid successor lease");
         assert_eq!(rolled.egress_reporter_checkpoints[0].assignment, assignment);
         assert_eq!(rolled.accounted_egress_bytes, lease.accounted_egress_bytes);
+
+        let mut active = lease.clone();
+        active.egress_reporter_checkpoints[0].assignment = assignment.clone();
+        assert!(
+            replay_soracloud_service_lease_usage(&active, &usage, Some(&rollover), 11, 0)
+                .expect_err("the successor opener cannot already be placed in the prior epoch")
+                .contains("active successor opener")
+        );
 
         let mut foreign_opener = usage.clone();
         foreign_opener.assignment.placement.lease_started_height += 1;
@@ -9111,6 +9241,30 @@ fn decode_world_fields(
         PrivateSettlementPoolKeyV1,
         PrivateSettlementPoolGovernanceProjectionV1,
     > = take_required(&mut map, "private_settlement_governance")?;
+    let private_settlement_padding: Storage<
+        PrivateSettlementPaddingKeyV1,
+        PrivateSettlementPaddingRevisionV1,
+    > = take_required(&mut map, "private_settlement_padding")?;
+    for valid in [
+        super::private_settlement_padding::valid_padding_cut(
+            runtime_selection.view().get(),
+            &private_settlement_governance.view(),
+            &private_settlement_padding.view(),
+        ),
+        super::private_settlement_padding::valid_padding_cut(
+            runtime_selection.block_and_revert().get(),
+            &private_settlement_governance.block_and_revert(),
+            &private_settlement_padding.block_and_revert(),
+        ),
+    ] {
+        if !valid {
+            return Err(json::Error::InvalidField {
+                field: "world.private_settlement_padding".into(),
+                message: "padding revisions differ from selected pool governance".into(),
+            }
+            .into());
+        }
+    }
     let private_settlement_pools: Storage<
         PrivateSettlementPoolKeyV1,
         PrivateSettlementPoolStateV1,
@@ -9643,6 +9797,7 @@ fn decode_world_fields(
         sccp_release_at,
         priced_settlement_bundles,
         private_swap_head_locks,
+        private_settlement_padding,
         private_swap_transitions,
         runtime_obligations,
         runtime_deferred_consents,
@@ -13576,6 +13731,88 @@ mod decode_tests {
     mod private_settlement_base_replay_tests {
         use super::*;
         include!("private_settlement_snapshot_base_replay_tests.rs");
+    }
+
+    #[test]
+    fn private_settlement_padding_snapshot_binds_the_selected_revision_and_rejects_omission() {
+        let fixture = crate::private_settlement::sidecar_store::tests::sidecar_fixture();
+        let governance =
+            PrivateSettlementPoolGovernanceProjectionV1::from_restricted(&fixture.pool_governance)
+                .unwrap();
+        let world = World::default();
+        crate::runtime::activate_additions_for_testing(
+            &world,
+            "iroha.private_settlement.padding.v1",
+        )
+        .unwrap();
+        let plan = plan_private_settlement_pool_bootstrap_v1(
+            &world.private_settlement_governance.view(),
+            &world.private_settlement_pools.view(),
+            &world.private_settlement_roots.view(),
+            governance,
+            &[iroha_data_model::privacy::PrivacyCommitmentV1::new(
+                [0xE1; 32],
+            )],
+            5,
+        )
+        .unwrap()
+        .unwrap();
+        let key = PrivateSettlementPaddingKeyV1 {
+            pool: plan.key,
+            revision: 1,
+        };
+        let row = PrivateSettlementPaddingRevisionV1 {
+            governance: plan.governance.current_public_revision(),
+            capsule_padding: fixture.sidecar.policy.body.capsule_padding,
+        };
+        // Commit the two projections and the original frontier at one cut.
+        {
+            let mut block = world.block();
+            block
+                .private_settlement_governance
+                .insert(plan.key, plan.governance);
+            block.private_settlement_pools.insert(plan.key, plan.pool);
+            block
+                .private_settlement_roots
+                .insert(plan.root_key, plan.root_provenance);
+            block.private_settlement_padding.insert(key, row);
+            block.commit();
+        }
+        let ivm = IVM::new(0);
+        let restore = |world: &World| {
+            let encoded = json::to_json(world).unwrap();
+            parse_world(
+                &iroha_allocation::AllocationBudget::new(
+                    iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+                ),
+                SnapshotJsonMap::parse_world_fixture(&encoded).unwrap(),
+                &IvmSeed {
+                    ivm: &ivm,
+                    _marker: PhantomData,
+                },
+            )
+            .map_err(crate::state::deserialize::snapshot_format_error_for_test)
+        };
+        let restored = restore(&world).expect("both selected cuts restore");
+        assert_eq!(
+            restored.private_settlement_padding.view().get(&key),
+            Some(&row)
+        );
+        assert!(
+            restored
+                .private_settlement_padding
+                .block_and_revert()
+                .is_empty()
+        );
+        let mut block = world.block();
+        block.private_settlement_padding.remove(key);
+        block.commit();
+        assert!(restore(&world).is_err());
+        // Repairing only the latest cut must not hide a corrupt predecessor.
+        let mut block = world.block();
+        block.private_settlement_padding.insert(key, row);
+        block.commit();
+        assert!(restore(&world).is_err());
     }
 
     #[test]

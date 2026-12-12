@@ -9,7 +9,7 @@ transcript and zero-knowledge qualification remain required; activation stays
 unavailable. Current evidence is recorded in [the goal tracker](zk_first_release_goals.md).
 
 The credential has no public intermediate terminal products. MAIN uses the local
-SHA relation with 594 constraints and the local RFC relation with 2,145
+SHA relation with 594 constraints and the local RFC relation with 2,179
 constraints. CA uses 1,363 local constraints. The full reference evaluators remain
 algebraic test oracles; they are not independent proof acceptance paths.
 The omitted terminal equations are replaced by 108 quotients in the original
@@ -88,7 +88,7 @@ address-space compliance.
 
 ## Candidate interactive algebraic ledger
 
-The following argument is under independent review. It does not install a soundness certificate or establish the round-by-round/Fiat–Shamir lift. The activation pin remains zero.
+The following argument requires independent review for the current profile. It does not install a soundness certificate or establish the round-by-round/Fiat–Shamir lift. The activation pin remains zero.
 
 Primary references: Haböck, *A summary on the FRI low degree test*, December 17 2024, https://eprint.iacr.org/2022/1216.pdf, Theorem 2/Remark 3 for affine FRI and Section 5.2 for the DEEP-ALI configuration method; Ben-Sasson et al., *DEEP-FRI*, https://arxiv.org/abs/1903.12243. The former theorem uses L−1/2, replaced by 3/2 for affine batching. Its reduction arities are those of every FRI fold. These references motivate the proof method; the mixed-domain and power-map argument below is a new application under review, not a theorem quoted from either source.
 
@@ -125,9 +125,9 @@ The original local affine batch contains each current and next divided differenc
 
 The accepted FRI coefficient caps are K_MAIN=144*2^12=589,824 and K_CA=144*2^6=9,216. A candidate divided-difference polynomial has degree at most K−1; multiplying its linear denominator and adding its claim restores a polynomial of degree at most K. This is the adversarial recovered degree, not the smaller honest masked-column degree. The actual query evaluator uses the same original f(x) value for both (f(x)−v_current)/(x−z) and (f(x)−v_next)/(x−omega*z), and for every supplemental denominator. It does not query an independently shifted f(omega*x) codeword. On the single common correlated-agreement set, all restored representatives of a given original column therefore coincide; no intersection of shifted agreement sets is assumed. Since that set has more than K points, their differences vanish identically, including repeated or coinciding supplemental points. All fields of each original trace/composition configuration are thus consistent. An original trace codeword is Fp-valued; its recovered polynomial is also over Fp because coefficientwise Frobenius difference vanishes on more than K base-field points.
 
-For each domain, take agreement a>7/16 and pairwise intersection bound r=K/N=9/64. For L distinct complete vector configurations, any pair agrees on at most K points (choose one differing component). L=1 is trivial. For L>=2, the normalized incidence mean is at least L*a>=7/8, where the function mu^2−mu is increasing, so replacing the mean by its lower bound in the next inequality is valid. If s_x counts configurations agreeing with the oracle vector at x, Cauchy gives sum s_x(s_x−1) >= N*(L^2*a^2−L*a), whereas pairwise intersection gives <=L(L−1)K. Hence L <= (a−r)/(a^2−r). At a=7/16, r=9/64 this is76/13<6. Using eight per domain and64 pairs is conservative. This is a list of complete jointly agreeing vector configurations, not independent choices per column. If using only the coarser r<=1/7, the ratio is <=528/87≈6.07, still below eight; the '<6' statement specifically uses9/64.
+For each domain, take agreement a≥7/16 and pairwise intersection bound r=K/N=9/64. For L distinct complete vector configurations, any pair agrees on at most K points (choose one differing component). L=1 is trivial. For L>=2, the normalized incidence mean is at least L*a>=7/8, where the function mu^2−mu is increasing, so replacing the mean by its lower bound in the next inequality is valid. If s_x counts configurations agreeing with the oracle vector at x, Cauchy gives sum s_x(s_x−1) >= N*(L^2*a^2−L*a), whereas pairwise intersection gives <=L(L−1)K. Hence L <= (a−r)/(a^2−r). At a=7/16, r=9/64 this is 76/13<6. Using eight per domain and 64 pairs is conservative. This is a list of complete jointly agreeing vector configurations, not independent choices per column. If using only the coarser r<=1/7, the ratio is <=528/87≈6.07, still below eight; the '<6' statement specifically uses 9/64.
 
-For fixed base oracles, the projected base configurations also form such lists before bus challenges. For fixed base+aux oracles, their paired configurations form such lists before alphas. For fixed base+aux+composition+mask oracles, they form such lists before z. Taking Cartesian products of the two local lists gives at most 64 candidate pairs in each stage; it does not require the two query sets or their agreement sets to intersect. The common z imposes the cross identity on candidate polynomials, not on intersecting native domains. The lists here are the entire lists defined by the already committed oracle words, never chosen post-challenge extractions. Immediately after paired openings define Bad_MAIN and Bad_CA as the fixed predicates that the respective batch lacks correlated agreement. At every prefix, each local FRI theorem bounds Pr[joint acceptance AND Bad_i] by its local error. For CA, condition additionally on the completed MAIN transcript, which supplies no future CA verifier coins. Adding these two bounds neither conditions on eventual acceptance nor assumes independent acceptance events. Outside these bad events, the restoration/projection argument applies to both domains. Independent review found no contradiction in this fresh-coin interactive argument; it supplies no round-by-round or Fiat–Shamir lift.
+For fixed base oracles, the projected base configurations also form such lists before bus challenges. For fixed base+aux oracles, their paired configurations form such lists before alphas. For fixed base+aux+composition+mask oracles, they form such lists before z. Taking Cartesian products of the two local lists gives at most 64 candidate pairs in each stage; it does not require the two query sets or their agreement sets to intersect. The common z imposes the cross identity on candidate polynomials, not on intersecting native domains. The lists here are the entire lists defined by the already committed oracle words, never chosen post-challenge extractions. Immediately after paired openings define Bad_MAIN and Bad_CA as the fixed predicates that the respective batch lacks correlated agreement. At every prefix, each local FRI theorem bounds Pr[joint acceptance AND Bad_i] by its local error. In a serial interactive replay the completed MAIN transcript supplies no future CA verifier coins. Adding these two bounds neither conditions on eventual acceptance nor assumes independent acceptance events. Outside these bad events, the restoration/projection argument applies to both domains. Independent review found no contradiction in this fresh-coin interactive argument; it supplies no round-by-round or Fiat–Shamir lift.
 
 ## Explicit degree census
 
@@ -188,15 +188,15 @@ either pole the singular count is nonzero. This is a factor-level obstruction,
 not a complete AIR or credential forgery. Tests retain source/query key mapping,
 both poles, scalar/extension parity and the existing replay singular controls.
 
-TODO: complete the joint semantic coverage and round-by-round/Fiat–Shamir proofs.
+TODO: complete semantic coverage and discharge the hypotheses of the joint argument below.
 The elementary factor argument does not establish either proof or authorize
 consensus use; `JointSecurityReductionIncomplete` remains the enforced refusal.
 
 ## Error accounting
 
-Base configuration selection can depend on later bus challenges, so apply the same factor 64 to the existing RFC/P256/SHA collision bounds. Keep each SHA term separate before exact dyadic addition: two memory terms<2^-172, the combined call/projection-list term<2^-200, one base-fold term<2^-165. Their sum is<2^-164; after the factor 64 it is<2^-158. RFC becomes164 bits and P256165 bits.
+Base configuration selection can depend on later bus challenges, so apply the same factor 64 to the existing RFC/P256/SHA collision bounds. Keep each SHA term separate before exact dyadic addition: two memory terms<2^-172, the combined call/projection-list term<2^-200, one base-fold term<2^-165. Their sum is<2^-164; after the factor 64 it is<2^-158. The allowances are 164 bits for RFC and local buses together and 165 bits for P-256.
 
-The actual complete fold schedules are MAIN twelve binary folds (sum24) and CA six (sum12). At rate>=1/8, 7/sqrt(rho)*sum(arities)<7*3*24=504<512. Therefore the existing loose FRI terms remain valid: MAIN first<2^-188, second<2^-220; CA combined<2^-199. The new joint<2^-219 term fits with the first two inside MAIN's existing<2^-187 allowance. The final seven exponents are [160,187,160,199,164,165,158]. Their exact dyadic sum is below 2^-157. A minimum-exponent-minus-log(number-of-terms) estimate would unnecessarily lose precision; the held checker performs checked integer addition instead.
+For the earlier component calculations the actual complete fold schedules are MAIN twelve binary folds (sum24) and CA six (sum12). At rate>=1/8, 7/sqrt(rho)*sum(arities)<7*3*24=504<512. Therefore the existing loose FRI terms remain valid: MAIN first<2^-188, second<2^-220; CA combined<2^-199. The new joint<2^-219 term fits with the first two inside MAIN's existing<2^-187 allowance. The conditional per-move argument below uses the same allowances. The seven exponents are [160,187,160,199,164,165,158]. Their exact dyadic sum is below 2^-157. A minimum-exponent-minus-log(number-of-terms) estimate would unnecessarily lose precision; the held checker performs checked integer addition instead.
 
 This ledger is a candidate interactive algebraic argument. Installing a nonzero certificate pin still requires independent acceptance of the mixed-domain conditional argument and of the round-by-round/ROM derivation recorded at the end of this document; neither is supplied by native tests or these integer inequalities. The separate joint zero-knowledge proof must compose per-column mask closure,137-coefficient adjacent chunk masks, independent FRI-mask decoupling, adaptive transcript simulation and failure behavior.
 
@@ -559,153 +559,464 @@ process, mostly the five RFC 5280 compiles, and a transient 390 MB.
 
 ## Round-by-round state function and Fiat–Shamir lift
 
-This section puts the candidate ledger above into round-by-round form and lifts
-it to the random-oracle model. It is a derivation recorded for independent
-review, not an accepted certificate. Its three dependencies are listed at the
-end; the activation pin stays zero and `JointSecurityReductionIncomplete`
-remains the production result.
+Review target: X5S1, q136, compiled profile
+`694620f9af23d340e017f201ac25aebe7bc15d36eef90ddb16220e2a3a1fb018`.
+The conclusions below are conditional. The final checklist separates the
+hypotheses still requiring proof or independent review. The consensus result
+remains `JointSecurityReductionIncomplete`.
 
-### Rounds
+### Coins, adversary and state
 
-The underlying public-coin protocol has four shared rounds and two FRI tails.
-`verify_zk_x509_credential_subproofs_v1` replays exactly this order.
+Fix one public statement, genesis, authoritative snapshot and profile. Let
+`p = 2^64 − 2^32 + 1`, `F = Fp4`, `s = |F|`. For soundness allow the prover
+to choose **any** nonce and adaptive, possibly partial, oracle words. Falsity
+means no pair of base vectors of degrees **at most** the respective restored
+bounds satisfies every exact row, byte, public-input and endpoint equation and
+every uncompressed multiset equality. Conservatively allow the extra degree
+from multiplying back a DEEP denominator. The implication to credential
+semantics requires the [coverage argument](zk_x509_relation_coverage.md).
+This is a soundness game, without a knowledge extractor.
 
-| Round | Prover messages bound first | Verifier coins | Binding owner |
-|---|---|---|---|
-| 1 | joined MAIN base root, CA base root | the eleven X5B1 challenge families, 272 nonzero Goldilocks lanes | `derive_zk_x509_credential_pre_aux_binding_v1` |
-| 2 | MAIN auxiliary root, CA auxiliary root | every local and link composition coefficient of MAIN and of CA, uniform in Fp4 | `JointAuxiliaryBindingV1` |
-| 3 | both local checkpoints, both composition roots, both FRI-mask roots | one point `z`, uniform on Fp4 minus the E excluded values | `JointOracleCheckpointsV1::derive_point_v1` |
-| 4 | both local DEEP records, MAIN's 32 key, Projection and digest values, the 24 MAIN and 108 CA translated openings | MAIN's 11,724 and CA's 1,758 independent DEEP weights | `JointOriginalOpeningsV1::bind_both_v1` |
-| M1–M12 | root of MAIN FRI layer `i-1` | one fold challenge, uniform in Fp4 | `absorb_fri_root_v1` |
-| M13 | MAIN terminal root, grinding nonce | 136 distinct indices of the 2^22 domain | `query_indices_v1` |
-| C1–C6 | root of CA FRI layer `i-1` | one fold challenge, uniform in Fp4 | `absorb_fri_root_v1` |
-| C7 | CA terminal root, grinding nonce | 136 distinct indices of the 2^16 domain | `query_indices_v1` |
+In the ideal game append each word once. Complete holes by zero for algebra,
+retain the definedness mask and reject a query needing a missing or malformed
+symbol. Complete application of the terminal test requires every terminal
+value. Prover moves cannot fill a hole. Passing positions on partial words
+are a subset of passing positions on these fixed completions.
 
-Rounds 1 and 3 draw from one joint hash chain. Rounds 2 and 4 draw MAIN's coins
-from MAIN's chain and CA's from CA's, after both chains absorbed the same joint
-digest of every message of that round. From M1 and C1 onward the two chains no
-longer absorb each other. Every coin is the oracle's answer on a chain state;
-a state determines its whole message prefix unless two oracle answers collide.
+The state is a sticky bit, initially zero. Only a verifier move can set it.
+A permanently rejecting error needs no flag. At each legal prefix with bit
+zero the events below are evaluated **before** any subsequent prover message.
+A vector with no intervening prover choice is one move. Bound each branch
+separately, even if the prover computes the other branch first.
 
-The order is pinned by `every_byte_of_every_public_profile_and_base_root_input_is_bound`,
-`all_eleven_family_positions_are_order_bound`,
-`joint_auxiliary_binding_preserves_both_original_roots_and_context`,
-`shared_point_binds_every_oracle_and_both_complete_local_transcript_states`,
-`both_complete_deep_states_and_each_original_opening_precede_each_local_mix` and
-`actual_ca_joint_fri_binds_every_original_supplemental_opening_and_paired_main_record`.
+| Move | Already fixed | Verifier output and Rust owner |
+|---|---|---|
+| 1 | Both base roots, nonce, profiles, public bindings | Eleven ordered X5B1 families, 272 encoded field coordinates. `derive_zk_x509_credential_pre_aux_binding_v1` reuses the SHA bus in Projection. |
+| 2M, 2C | Both auxiliary roots, X5B1 state | Local active alphas. MAIN additionally uses 192 endpoint, 26 key/digest/public CRL, 24 SHA-union and 108 CA-link alphas. `JointAuxiliaryBindingV1` precedes active draws. MAIN's earlier component draws are discarded but still advance its chain. |
+| 3 | Both checkpoints, both composition roots and both mask roots | One admissible z from `JointOracleCheckpointsV1::derive_point_v1`. Both chains absorb the sampled state. |
+| 4M, 4C | Both current/next and composition records, 36 MAIN key-plan values, 24 MAIN and 108 CA translations | `JointOriginalOpeningsV1::bind_both_v1` binds the two local states and all 132 values. MAIN uses 11,728 weights, CA 1,758. MAIN also consumes 108 unused squeezes between its 24 translations and the ordinary mixes. CA derives its own 108. |
+| M1–12, C1–6 | Respective layer root | One Fp4 fold scalar per root via `verify_fri_commitments_v1`. |
+| MQ, CQ | Respective terminal root and valid grinding nonce | `query_indices_v1` draws one ordered vector of 136 distinct positions per domain. |
 
-### Exact relation and candidates
+The engine's `verify_zk_x509_credential_subproofs_v1` requires both finishes.
+This schedule has 26 verifier moves. A rejection sampler's accepted scalar is
+uniform over its public support. Charge events on independent ideal draws
+before duplicate or other vector checks, rejecting on any exhaustion or
+validation failure. Never assume independence conditional on passing a
+duplicate check, a grinding predicate or eventual verification.
 
-Call a statement false when no pair of base polynomial vectors, of degree below
-K_MAIN and K_CA, satisfies the exact relation: every base-only constraint on its
-rows, every key, digest, public-digest and public-time join, and every multiset
-equality that an auxiliary product encodes, inside one adapter, between
-adapters and between MAIN and CA. This is the algebraic statement only. Whether
-it implies the native reference relation is the separate coverage obligation.
+### Shared-prefix events
 
-For oracle words committed so far, a candidate is a complete vector of
-polynomials below the degree cap that agrees with all of them on one common set
-of density above 7/16. The incidence bound above gives fewer than six candidates
-per domain and at most 64 pairs. A candidate for a longer vector restricts to a
-candidate for every prefix, so the pairs of a later round extend pairs of an
-earlier round.
+Use the entire list of configurations with agreement **at least** `a=7/16`
+at each prefix. The incidence calculation above includes equality. Extending
+a vector can only project into the previous list. Pair lists by Cartesian
+product, charging 64 throughout. There is no shared set of MAIN and CA rows.
 
-### State function
+1. Flag if a false candidate base pair can satisfy all auxiliary equations
+   despite an unequal exact bus. An uncompressed base constraint that fails rules out a candidate.
+   Charge escape of SHA's compressed base constraints separately. In
+   `sha_word_stark.rs`, fix the first row and group containing a nonzero
+   raw residual, including inactive groups. Its Horner polynomial has at
+   most 441 coefficients. All four lanes must vanish. Charging only three
+   gives at most `(440/(p−1))^3` per fixed pair without a row factor.
+   This is included in the SHA allowance below. For each unequal product, nonassociation gives
+   a nonzero difference polynomial. For a reciprocal equality combine equal
+   tuples, clear distinct denominators and use the exact singular counts at
+   poles as above. If each such polynomial has degree at most d in each
+   independent lane's challenge vector, four simultaneous zeros cost at
+   most `(d/(p−1))^4`. Reuse across equalities requires a union bound.
+   This step assumes the gates, multiplicities and tuples in these polynomials
+   are already determined by the base pair, including any auxiliary selector
+   forced by a base identity.
+2. Flag on either chain if any nonzero residue for a candidate base/auxiliary
+   pair cancels modulo its local vanisher. Fix all other coefficients and use
+   the nonzero remainder in the degree census. Each chain costs at most
+   `64/s`. An auxiliary pair that could satisfy every equation would already
+   have triggered move 1.
+3. Extend to the committed composition chunks. Flag if a nonzero cleared
+   identity vanishes at z. The union costs at most
+   `64(B_MAIN+B_CA)/(s−E)`, even for the same z on both sides. The point
+   and alpha allowances together fit `2^-219`, including both alpha chains.
+4. If the opened composition identities fail, verification rejects. Otherwise
+   at least one domain lacks correlated agreement of its complete vector of
+   divided differences and FRI offset at rate a. Indeed if both had it, the
+   restored representatives above give a pair from move 3 accounting for
+   every claimed value, including all translated openings. That contradicts
+   the surviving nonzero identity. Flag on a deficient side if its random
+   affine batch nevertheless agrees with a degree-<K polynomial at rate a.
 
-For a false statement the transcript starts doomed. It stays doomed after each
-round unless the stated event occurs.
+For move 1, explicitly account for local buses beyond the RFC tally. Put
+`N=2^19`. The following is a sufficient **degree budget**, with conservative
+overlap between charges. It requires the stated number of factors or distinct
+denominators per equality and no omitted equality.
 
-1. After round 1: some candidate base pair violates the exact relation and
-   still admits auxiliary polynomials satisfying every auxiliary and link
-   equation under the sampled lanes. This is the RFC, P256 and SHA collision
-   event taken over all pairs: below 2^-164 + 2^-165 + 2^-158.
-2. After round 2: for some candidate base-and-auxiliary pair the sampled
-   coefficients cancel a nonzero residue modulo its vanishing polynomial. A
-   pair whose nonzero residue lies in MAIN's local or link set needs MAIN's
-   coefficients to cancel it, and one whose residue lies in CA's local set needs
-   CA's: below 64/|F| < 2^-246 on either chain.
-3. After round 3: for some candidate pair extended by composition chunks, the
-   nonzero cleared relation vanishes at `z`: below 64(B_MAIN+B_CA)/(|F|-E) <
-   2^-220.
-4. After round 4, given the openings. If they equal the evaluations of some
-   candidate pair, the verifier's own evaluation of the composition identity
-   fails and the state stays doomed through every later round. Otherwise the
-   restoration argument above shows that the DEEP-quotient vector of at least
-   one domain has no correlated agreement above 7/16; the state leaves doomed
-   only if that domain's batched function is nevertheless that close. Affine
-   batching bounds this by the first commitment term: below 2^-188 for MAIN and
-   2^-200 for CA.
-5. In the tails each domain carries the state of batched FRI. The joint state
-   is doomed while the identity check fails or either tail is doomed. A doomed
-   tail leaves its state in a fold round with at most the first commitment term
-   of its domain, and in its query round with probability below 2^-160, because
-   136 distinct indices all land in a set of density at most
-   sqrt(rho)(1 + 1/6) with rho <= 1/7.
+| Family | Charge before four-lane amplification | Implementation |
+|---|---|---|
+| RFC | 39 of degree N | `rfc5280_stark.rs` including affine normalization and singular counts |
+| DER | Four of degree N and one of degree 3N | `evaluate_zk_x509_der_stark_local_residues_into_v1`, stack and SET pairs, input byte and node joins with RFC, byte table plus two comparator queries. Check `main_terminal_links.rs` for external endpoints. |
+| I/O | One of degree 2^18 | `io_air.rs` and ByteMemory in `stark.rs`, fixed coefficient of beta |
+| Projection | Two of degree 2^15 | `projection_air.rs`, identity/sigma copy and used-slot compaction, fixed coefficient of gamma. SHA uses the shared bus. |
 
-A complete doomed transcript is rejected: the identity check fails, or a
-doomed tail fails a fold, terminal or query check. Acceptance needs both tails.
+The sum of fourth powers divided by `(p−1)^4` is below `2^-173`, since
+`p−1 > 255·2^56` and the numerator
+`43N^4 + (3N)^4 + (2^18)^4 + 2(2^15)^4 < 255^4·2^51`. It fits the
+existing `2^-164` allowance after 64 pairs. Add the separate P-256 and SHA
+charges above. The resulting move-1 bound is
+`2^-164 + 2^-165 + 2^-158`. A tag or count alone cannot show the AIR
+forces the intended tuple. In particular review the DER document running
+product separately from checked equalities and rule out adaptive auxiliary
+gates, proportional factors and unmatched multiplicity cancellation.
 
-The largest single-round term is round 1. The seven-term sum
-[160,187,160,199,164,165,158] of the ledger bounds every round at once, so the
-round-by-round error is below 2^-157. The second commitment term of the
-interactive theorem is not needed here and stays in the sum as slack. Grinding
-is not credited.
+### The two weighted FRI tails
 
-### Split tails
+Apply [Ben-Sasson et al., Proximity Gaps for Reed–Solomon Codes, revision 2,
+Theorems 7.2 and 7.4](https://eccc.weizmann.ac.il/report/2020/083/revision/2/download/#page=34)
+directly to the affine batch and binary folds. This avoids extrapolating a
+constant-terminal theorem. For each domain let initial length L be 2^22 or
+2^16 and K be 589,824 or 9,216 respectively. Throughout,
+`rho=K/L=9/64`, `m=3` and `sqrt(rho)(1+1/(2m))=a`.
+For word length n and weights in [0,1] with common denominator M, use
 
-The event that moves a tail out of its doomed state depends only on the shared
-prefix, that tail's own messages and the coin. All of them are encoded in the
-chain state the coin is drawn from. The same holds for the per-chain events of
-rounds 2 and 4. An oracle answer can therefore move the joint state out of
-doomed only when it is lucky for the state function of its own chain, which has
-probability below 2^-157 for each distinct state. No independence between the
-two tails is used, and conditioning on a completed MAIN tail supplies no CA
-coin.
-
-### Random-oracle bound
-
-With the hash functions modelled as random oracles with at least 256 output
-bits and a classical adversary making at most Q queries, the BCS reduction
-gives adaptive soundness error at most
-
-```text
-Q * 2^-157 + 3(Q^2 + 1) / 2^256
+```
+agr_mu(w,P) = sum_x mu(x) [w(x)=P(x)] / n
+epsilon(n,M) = max((7/2)^7 n^2 / (3 rho^(3/2)), 7(M n + 1)/sqrt(rho)) / s .
 ```
 
-for one proof of one fixed false statement. Chain-state collisions among Q
-answers of a 384-bit digest add at most Q^2 / 2^385 and fit the same slack.
-Dividing by Q is the work-normalized form that
-`checked_transparent_stark_work_security_v1(128, 157, 256, 64)` checks: both
-halves are below 2^-129 for every Q up to 2^64.
+By the contrapositive of Theorem 7.4, in the absence of a common weighted
+agreement at least a, a uniform affine combination reaches a with probability
+at most epsilon. A linear map with a kernel has equally sized fibers, so
+dependent component words cause no problem. Apply this first at move 4 with
+unit weights and the offset as the affine constant, before the first layer
+word is chosen.
 
-### Dependencies and scope
+On each deficient side, write h for the affine combination and f_i for the
+layer words. After arbitrary f_0, put `mu_0(x)=[f_0(x)=h(x)]`. At depth i
+the invariant is that every polynomial of degree below `K/2^i` has
+agreement strictly below a with f_i under mu_i. The initial case follows
+from move 4. At a fold, before seeing the next word, set
 
-1. The interactive mixed-domain ledger of the preceding sections: restoration,
-   the degree census, the candidate bound and the copy normalization. An
-   independent bounded review accepted it for source15; later source changes
-   need a fresh applicability review.
-2. Batched FRI. Block, Garreta, Katz, Thaler, Tiwari and Zając, *Fiat-Shamir
-   Security of FRI and Related SNARKs*, ASIACRYPT 2023, Theorem 7 gives the
-   round-by-round error `max{(m+1/2)^7 |L0|^2 / (3 rho^(3/2) |F|), (1-delta)^l}`
-   and Corollary 5 the bound above. They are stated for a dyadic degree bound
-   folded to a constant. This profile folds K = 9*2^16 coefficients over 2^22
-   points twelve times, and 9*2^10 over 2^16 six times, to an explicit terminal
-   of degree at most 143 over 2^10 points, with an affine mask offset. The
-   proximity-gap statements behind the theorem hold for every Reed–Solomon
-   rate, and `validate_affine_batched_fri_theorem2_v1` checks the same two
-   terms for these parameters, but the theorem has not been re-derived or
-   independently checked for them.
-3. Commitments and framing. Joined roots, multiproof frontiers, retained cuts
-   and salted leaves are treated as the Merkle commitments of the BCS
-   transformation, and every transcript frame as injective and domain
-   separated. The framing tests named above are the implementation
-   correspondence; they are not a proof of it.
+```
+y = x^2
+nu(y) = (mu_i(x) + mu_i(-x))/2
+e(y) = (f_i(x)+f_i(-x))/2
+o(y) = (f_i(x)-f_i(-x))/(2x)
+g(y) = e(y)+beta o(y)
+```
 
-The bound is classical random-oracle soundness of the algebraic statement for
-at most 2^64 queries. It does not cover the quantum random-oracle model,
-several proofs sharing one nonce, concrete hash or entropy guarantees, the
-coverage of the native reference relation, or zero knowledge.
+The domain is the squared coset. The odd part is well defined because x is
+nonzero and the characteristic is odd. Common nu-agreement of e,o with E,O
+below the next cap would lift to the same mu_i-agreement or better with
+`E(X²)+X O(X²)`, contradicting the invariant. Flag if g reaches a under nu
+against any next-code polynomial. Theorem 7.2 with line degree one gives
+epsilon at `n=L/2^(i+1), M=2^(i+1)`. For **every** subsequent f_(i+1),
+`mu_(i+1)=nu [f_(i+1)=g]` preserves the invariant. Zero-weight paths stay
+dead. The averaging counts passing original indices even when several
+queries share a folded position or a paired leaf.
 
-TODO: obtain independent acceptance of dependencies 1–3, complete the coverage
-and hiding arguments, and only then replace the refusal in
-`require_consensus_security_v1`.
+At each depth `Mn=L`. Both numerators fit `2^20 L²`, hence each flag costs
+less than `2^-188` for MAIN and `2^-200` for CA. After 12 or 6 folds
+the submitted 1,024 values must rebuild the terminal root and have degree
+at most 143. Use that polynomial itself in the invariant. The surviving
+original positions number at most `b = aL−1`. Flag on a deficient side if
+all 136 draws hit them. Conditional on the pre-query prefix this costs at
+most `(b)_136/(L)_136 ≤ a^136 < 2^-160`. A complete zero-bit transcript
+therefore rejects. In particular the last query is **not** a fresh 160-bit
+test after observing 135 hits.
+
+Every flag refers only to its own chain and its already bound shared
+ancestors. Define the local flags even when the other chain is deficient.
+The maximum per-move cost is below `2^-157` using the seven allowances
+above. This is an every-prefix bound, not a total-error charge obtained
+by treating all folds as one move.
+
+### Classical Fiat–Shamir reduction and its scope
+
+The [round-by-round analysis of Block et al.](https://opencryptology.org/2023/1071.pdf)
+motivates charging one lucky verifier move per attempt. Applying a compiler
+corollary verbatim would skip the split chains and many SHA3 calls per move.
+Here is the precise **conditional** lazy-sampling argument for one output
+proof of the fixed false instance. Model the dynamic 48-byte hash by a
+classical random oracle. Include grinding attempts. Hold the public 32-byte
+profile and statement bindings fixed. Substitution of those inputs or
+a break of the surrounding primitives is outside this game.
+
+The following correspondence hypotheses are needed for this reduction.
+
+* **Frames.** On the fixed schedule each typed hash dependency has an
+  unambiguous parent and slot, including references inside serialized
+  records. Every edge used to commit or advance a state carries the complete
+  384-bit digest. Include both kinds of `TRANSCRIPT_ABSORB_DOMAIN_V1` input
+  (message hash and accepted challenge digest). Parsing the predecessor,
+  counter, label and role must uniquely recover the required transition.
+  Each oracle request has at most d possible predecessor slots in the union
+  of admissible parses. A malformed request that can later matter must
+  still be counted. This needs a framing audit, including the cached
+  implementations and labels used more than once.
+* **Binding.** Given a table of earlier requests, walk the typed edges of
+  each commitment to extract a partial word. The joined base/aux row order,
+  level, position, paired low/high order, canonical multiproof and terminal
+  reconstruction must coincide with this walk. A missing child cannot be
+  opened later unless its digest is hit. Cuts are prover caches only.
+* **Expansion.** A move has a unique initiating input given its bound
+  ancestors. No additional prover choice intervenes in its scalar sequence,
+  including any public descriptors between blocks. Distinct starts cannot
+  share challenge inputs except by sharing the identical determining prefix
+  or a hash accident. A valid start has a unique local flag determined from
+  that prefix, including in the presence of a partially explored other tail.
+
+Let A count adversary requests. Let T count all distinct dynamic table
+entries, **including** verifier calls and any speculative continuations below.
+Bad occurs if a fresh output equals an earlier output or a digest already
+named in an earlier dependency slot for which the required preimage was
+missing. Include a request's own slots to exclude self-reference. A union
+bound on sequential uniform outputs gives
+
+```
+Pr[Bad] ≤ (T(T−1) + d T(T+1)) / (2 · 2^384).
+```
+
+Off Bad, a successful final replay can only use paths whose parents already
+existed when referenced. Induct backwards from each start through the
+state and message hashes. Every bound oracle is then fixed as a partial word,
+since a missing leaf or internal node could not become openable. Earlier
+commitment prefixes cannot merge. An arbitrary order of work on both tails
+is allowed.
+
+At the first request touching a move's initial draw, **including a later
+attempt number queried first**, privately evaluate its entire deterministic
+sequence in a lazy table. Return only requested answers. Use the first
+canonical accepted draw at each counter, absorbing the full accepted digest.
+There are at most 16 field attempts. For MQ and CQ start at the post-grinding
+seed and expand all Fisher–Yates offsets, at most 256 attempts each with
+the actual carried counter and decreasing range. Rejection above the largest
+multiple of the range gives exact uniform offsets. Exhaustion rejects.
+If a necessary ancestor is missing, a valid future completion would trigger
+Bad. A previously queried interior input would require guessing a still
+unknown state, absorbed digest or seed, or returning to an identical start.
+In the latter case reuse the same flag. These implications depend on all
+three hypotheses. Evaluate the fresh continuation with independent coins
+up to the **first** bad event, charging the entire vector's flag under that
+coupling. Do not condition a fresh coin on future absence of collisions.
+A scalar-by-scalar lucky-event estimate after an adaptive prefix of one
+vector would not be justified.
+
+There are at most A adversary starts and 26 additional starts on final
+verification. Consequently, with `epsilon = 2^-157`,
+
+```
+Pr[accept false] ≤ min(A+26,T) epsilon + Pr[Bad].
+```
+
+For illustration, if the slot audit establishes `d ≤ 2^32` and the **total**
+budget is `1 ≤ T ≤ 2^64`, the second term fits
+`3(T²+1)/2^256`. Dividing the whole expression by T gives less than
+`2^-128`, the kind of work comparison in
+`checked_transparent_stark_work_security_v1(128,157,256,64)`. At the top
+budget the first absolute term can be `2^-93`. A bound on A alone cannot be
+substituted for T. To relate the two budgets, a sufficient alternative
+audit target is `T ≤ 2^40 (A+1)` and `d ≤ 2^32`. With `1 ≤ A ≤ 2^64`,
+`T ≤ 2^41 A`, so `Pr[Bad]/A < 2^-205` and the first term divided by A
+is at most `27·2^-157`. This includes the 26 moves when computing work.
+For example, 49 registration counts bounded by u16 and 350 link
+coefficients would cost at most `(49·65535+350)·17 < 2^26` challenge
+and accepted-digest calls for one active MAIN alpha expansion. The
+full audit must bound the discarded history, descriptors, verifier
+Merkle paths, malformed inputs, starts and all other expansions. Counting
+every 48-byte window in any admissible input is one way to bound d.
+Neither audit target is established here. No grinding gain is credited.
+This is neither an absolute 128-bit bound at that budget nor a qROM,
+multi-proof or concrete SHA3 theorem.
+
+### Hiding the correlated view
+
+Consider one honest proof, the same fixed public input, ideal independent
+mask coefficients and verifier coins chosen independently of the masks.
+First reason about the algebraic replies, without commitment digests, time
+or failures. Assume the honest identities and degree bounds hold for the
+entire coin space considered. Conditioning on a secret-dependent success
+event would require a separate argument.
+
+1. For each original column close the two query sets and z under the
+   evaluations needed for the two **recomposed** quotients. Account for
+   current/next and every power or linear map used at that position. Base
+   query points cost one scalar and each extension point at most four.
+   The busiest MAIN key column costs `(2+6)(136+4)=1120 ≤ 1816`.
+   Each of the 24 MAIN auxiliary translations has a different column.
+   On CA, columns 116–119 have 13 MAIN translations in addition to the two
+   local maps. Charge `2(136+4)+13(136+4)=2100`, exactly the allowance,
+   even when the two query sets do not meet. Counting only explicit
+   DEEP translations would miss the MAIN query contributions.
+2. For each column order distinct Frobenius orbits, keeping coincident
+   points once. The native vanisher is invertible at each such point.
+   For query maps this uses the generator's nontrivial odd-order component
+   after powers of two and scales in the two-power subgroup. For z it uses
+   the joint admissibility predicate. By CRT modulo the distinct minimal
+   polynomials, evaluation of the randomizer is onto the product of orbit
+   fields whenever their summed degrees fit. Translation by the native
+   interpolant preserves uniformity. Thus sample one value per orbit in
+   its own field and reuse conjugates. Fresh auxiliary masks permit the
+   same argument conditional on the native witness and shared buses.
+3. At each domain's at most 137 distinct points, compute the unsplit
+   quotient from that joint view, public tables and alphas. With stride
+   `K−137`, adjacent changes `X^stride T_j − T_(j−1)` telescope. The
+   boundary map at a point has rank chunks minus one by its unit
+   subdiagonal, exactly the kernel of weighted recomposition. Independent
+   137-coefficient Fp4 polynomials interpolate all these shifts. Sample
+   chunk replies uniformly subject to the recomposition, sharing repeated
+   positions. This argument has **no spare boundary coefficient**.
+4. Honest divided differences have degree at most K−2. Adding the independent
+   `K−1`-coefficient Fp4 offset makes the full batch polynomial uniform in
+   that space. Sample it once per side. At queried positions derive the
+   offset by subtraction from the same mixture, then fold that same batch
+   to obtain every paired opening and all 1,024 terminal values. Independent
+   sampling of terminal or partner values would give the wrong law.
+
+For an adaptive observer, a proposed programmable-oracle simulation would
+sample labels for unopened private subtrees, generate the real transcript
+and FRI trees using these simulated replies, and program the private
+authentication paths consistently. Until a first conflicting query, answers
+at fresh hidden frames can be coupled to independent labels. A distinguishing
+bound must therefore include the probability of **any** prior or subsequent
+query hitting a hidden input, programming collisions, nonce/entropy reuse,
+sampling differences and observable aborts. Unopened internal compressions
+can hide behind unknown child labels. The leaves in `aggregate_stark.rs`
+are **unsalted**. A public nonce separates instances but supplies no secret
+leaf entropy. The fixed-coin interpolation proof alone gives no adaptive
+guessing bound for a concealed composition or offset leaf.
+
+### Conditional single-proof hiding bound
+
+Here is one way to handle adaptive guesses in the classical model. It
+requires fresh independent masks, a fresh uniform nonce, unique typed
+frames, an observer with access to the oracle **before and after** one
+atomic proof, and no observable failures or timing. None of these
+assumptions licenses ignoring failures of the actual prover.
+
+Replace private tree labels by independent random labels, reserving oracle
+inputs at the opened leaves and along their paths for the corresponding
+answers. Compute the public transcript, grinding and both FRI trees with
+the real algorithms in this experiment. This is implementable in protocol
+order. Choose the private roots first, generate the DEEP replies at z,
+choose the uniform batch polynomials at mixing, then extend the replies at
+the sampled queries using conditional interpolation. In particular use the
+same orbit values and boundary shares already sampled at z. Sample frontier
+labels and path labels consistently at shared nodes. The simulated table
+need never contain an unopened private input.
+
+In the experiment one can equivalently generate the honest algebraic
+view with independent coins. Private roots are independent labels, so the
+coins in the transcript are fresh on new inputs. A uniform batch is
+independent of the unmixed replies even though the implied offset depends
+on them. Query sets therefore have their ideal law given the earlier
+algebraic data. This reasoning requires unique fresh hash inputs and the
+same schedule even for grinding failures. Couple until the first exceptional
+event and charge it separately.
+
+For each fixed extra unqueried base-field point y on a local coset, consider
+the following eight coordinates **per row type**.
+
+| Domain | Base | Auxiliary |
+|---|---|---|
+| MAIN | ByteMemory `EXEC_BITS` through `EXEC_BITS+7` in `stark.rs` | DER `AUX_STACK_PUSH_AFTER` and `AUX_STACK_POP_AFTER`, four lanes each |
+| CA | First eight `CA_DIGEST_BYTE_BITS_START` bits | `source_aux_cell_v1(0,lane)` and `digest_aux_cell_v1(0,lane)`, four lanes each |
+
+These columns enter the local numerator at the current point only. For
+example the DER transition reads the **before** values at the next point
+and the terminal columns are input byte and node. The CA next-row auxiliary
+reads are serialized SHA and root I/O. MAIN's key plan uses the execution
+value and the CA translations use the endpoints. Require this absence of
+shifted or supplemental uses in every evaluator. For these columns retain
+only the actual current queries, z and the local next-z in the interpolation
+argument. Artificially revealing every next-query value could reveal y.
+Including y costs at most `136+8+1=145` independent scalar coordinates per
+column. Thus their values at y are uniform even fixing the native witness,
+the bus coins and the needed evaluations of every other column. The masks
+on auxiliary columns are fresh conditional on native base values. Guessing
+a whole hidden trace leaf costs probability at most `p^-8` for either type.
+
+For composition vary the eight **auxiliary** coordinates at y. Their
+residues contain eight unit current coefficients with independent alphas
+and nonzero divisors at y. Distinct choices give distinct residue vectors.
+The visible recompositions use none of these extra coordinates. For each
+alpha vector take the visible chunk shares uniformly in their fibers and
+the full masked batch independently. Thus those observations add no
+information about the choices given the coins. Do not fix the boundary
+polynomials themselves. For uniform choices among `p^8` inputs the
+expected collision probability of the recomposed quotient over random
+alphas is at most `1/s + p^-8`. This follows by separating equal inputs
+and conditioning on all but one distinguishing alpha for unequal inputs.
+The expected squared Euclidean distance from uniform is at most `p^-8`,
+so the expected largest mass is at most `1/s + p^-4 = 2p^-4`.
+Guessing the chunk vector also guesses that recomposition. For the offset,
+fix alphas and visible shares and repeat with the independent mixes. One
+current divided difference distinguishes each unequal pair, its denominator
+is nonzero and the batch is independent. Guessing the offset therefore
+has the same bound. The averages include the coins, even though the
+observer sees them before choosing an input.
+
+Let A now count classical observer requests. A prequery naming the future
+nonce costs at most `A/2^256` under unique framing. For postproof requests
+run the observer against the simulated table **without** stopping at hits.
+Its guesses can depend on every visible reply and on fresh table entries.
+They have no additional information about the hidden coordinates. Union
+over all positions, tree types and requests, avoiding any conditioning on
+previous misses. Each unopened internal input has an independent hidden
+child label, even if its own digest is in the frontier. There are fewer
+internal nodes than leaves. The first-hit term for the two sets of four
+private trees is at most
+
+```
+A (2^22 + 2^16) (2p^-8 + 4p^-4 + 4·2^-384).
+```
+
+Off a hit, fresh private labels can be coupled to the real oracle outputs.
+For the initial health check of an ideal 64-byte stream in
+`prover_randomness.rs`, couple before rejection. A constant 32-byte half
+costs at most `2·2^-248` for either half together. Every prohibited period
+divides 32, so equal halves cost at most another `2^-256`. If each mask is
+sampled once the trace, boundary and offset count in base scalars is
+`5831·1816 + 823·2100 + 4(8·137 + 589823 + 9215) < 2^24`. Sixteen
+independent rejected u64 draws have probability below `2^-512` per
+scalar, hence below `2^-488` for these masks together.
+This bound still needs charges for any inconsistent programming or repeated
+frames, differences in entropy and rejection sampling, and observer-visible
+failures, retries and side channels. A concrete application must also
+justify the independent coin experiment for these exact shared chains,
+including challenge rejections. No bound on those remaining terms or
+quantum hiding is asserted here.
+
+### Implementation checks and independent review request
+
+The following checks can falsify individual implementation premises. They
+cannot certify the quantified arguments.
+
+| Obligation and owner | Regression or adversarial control | Remaining review |
+|---|---|---|
+| Move 1, `credential_pre_aux.rs`, local AIRs, `profile/readiness_certificates.rs` | `every_byte_of_every_public_profile_and_base_root_input_is_bound`, `all_eleven_family_positions_are_order_bound`, `every_byte_of_all_272_encoded_challenges_is_locally_bound`, `joint_first_round_local_buses_fit_the_configuration_allowance` | Close the tuple, gate, pole and multiplicity census and [credential coverage](zk_x509_relation_coverage.md) including CRL, ownership and selective disclosure. |
+| Moves 2–3, `credential_joint.rs` and both quotient evaluators | `joint_auxiliary_binding_preserves_both_original_roots_and_context`, `shared_point_binds_every_oracle_and_both_complete_local_transcript_states`, `deep_point_census_counts_the_actual_opening_maps` | Check every active independent coefficient, divisor and restored degree against the verifier and the original relation. |
+| Move 4, `stark/main_joint.rs` and `accumulator_joint_verifier.rs` | `both_complete_deep_states_and_each_original_opening_precede_each_local_mix`, `main_batch_counts_active_weights_and_preserves_unused_squeezes`, `actual_ca_joint_fri_binds_every_original_supplemental_opening_and_paired_main_record` | Check both ordered opening maps, the unused draws and the affine offset. Resolve the stale `both-local-DEEP-plus-MAIN31-key` text in the hashed `ZK_X509_ACCUMULATOR_STARK_DESCRIPTOR_V1` against the 36 actual values and field 9. Changing the descriptor changes the profile. |
+| Weighted tails, `aggregate_stark.rs` and `profile.rs` | `joint_weighted_fri_bounds_cover_every_fold_and_explicit_terminal`, `paired_fri_leaf_authenticates_both_values_and_context`, `streaming_fri_replay_rejects_material_and_query_substitution`, `noncanonical_fields_and_terminal_high_degree_reject` | Check the weighted theorem hypotheses, squared cosets, index order, terminal reconstruction and authentication of partial words. |
+| Classical reduction, `transparent_stark.rs`, `privacy_outer_hash.rs` and Merkle owners | `sha3_fp4_sampler_rejects_whole_tuple_and_absorbs_all_accepted_bytes`, `sha3_query_sampler_uses_full_u64_rejection_space_and_checked_counter`, `scoped_x509_frames_match_independent_bytes_and_all_stream_owners`, `original_joint_capabilities_reject_foreign_nonce_and_swapped_families_before_mutation` | Audit parses, roots and every dependency, challenge start, speculative work and shared prefix, including acceleration. Resolve quantum and composition scope. |
+| Hiding, `main_key_joins.rs`, `accumulator_private_links_tests.rs`, `composition_masking.rs` and entropy owners | `translated_point_census_bounds_actual_per_column_mask_coordinates`, `complete_key_and_digest_opening_plan_has_sufficient_conditional_trace_masks`, `adjacent_masks_cancel_in_every_coefficient_with_distinct_private_randomness` | Check the actual masked support, current-only coordinate choices, oracle coupling, aborts, entropy health, repeated proofs and side channels. |
+
+The production caller of `profile::require_consensus_security_v1` is
+`privacy_profiles.rs::compiled_zk_x509_profile_v1` via
+`compiled_privacy_profile_v1`. Snapshot construction and validation reselect
+the compiled profile. Core State, Torii, Kagami and SDK catalog consumers
+inherit unavailability. Policy in `privacy_state/protocol_policy.rs`, Core's
+`smartcontracts/isi/privacy/x509_submission.rs` and
+`privacy_verifier/x509_attachment.rs` cannot obtain authority from the raw
+holder/replay verifier. Generic dispatch is separately unsupported. Controls
+include `zk_x509_construction_refusal_preserves_exact_immutable_profile_binding`,
+`consensus_entry_point_reports_the_missing_joint_security_reduction` and
+`x509_policy_cannot_replace_missing_joint_security_construction`.
+
+**TODO for [V.4](zk_delivery_plan.md#v4-independent-security-and-hardware-evidence).**
+Request independent cryptographic findings for each row above and separate
+platform findings for the maximum prover. Bind each finding to exact source
+and local changes, compiled profile, artifact digest, attack or assumption,
+and reproducer. The earlier bounded source15 review does not cover this
+candidate. This is a local review request. Independent acceptance remains
+outstanding. Retain the typed refusal until the actual construction and
+correspondence are established. A signature or resource receipt cannot
+replace them.

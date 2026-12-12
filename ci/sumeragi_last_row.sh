@@ -40,6 +40,45 @@ input_hashes() {
     sumeragi.cargo.json discovery.txt libtest.log)
 }
 
+# Each invocation owns a single network and a separate discovery and execution transcript.
+# Use explicit error returns so a failed size doesn't suppress later diagnostics.
+run_case() {
+  local kind=$1 n=$2 test_name=$3 discovery=$4 log=$5
+  local f=$(((n - 1) / 3)) flags=(--exact)
+  if ((n > 4)); then flags+=(--ignored); fi
+  export IROHA_RS16_QUALIFICATION_COMMITTEE="$n"
+  (cd integration_tests && "$programs/sumeragi" "$test_name" "${flags[@]}" \
+    --list --format terse --color never) > "$discovery" || return 1
+  printf '%s: test\n' "$test_name" | diff -u - "$discovery" || return 1
+  (cd integration_tests && "$programs/sumeragi" "$test_name" "${flags[@]}" \
+    --format pretty --color never --test-threads=1 --show-output) 2>&1 | tee "$log" || return 1
+  # Concurrent worker logs can interrupt libtest's live status line. Its captured output,
+  # successful test list and summary must agree with the ordered daemon observations.
+  awk -v test_name="$test_name" -v kind="$kind" -v n="$n" -v f="$f" '
+    $0 == "---- " test_name " stdout ----" { if (phase != 0) bad = 1; phase = 1 }
+    /^RS16_LAST_ROW certified / {
+      if (kind != "hold" || phase != 1 || $3 != "committee=" n) bad = 1
+      phase = 2
+    }
+    /^RS16_LAST_ROW held / { if (phase != 2) bad = 1; phase = 3 }
+    /^RS16_LAST_ROW recovered / { if (phase != 3) bad = 1; phase = 4 }
+    /^RS16_VOTER_LOSS / {
+      if (kind != "loss" || phase != 1 || $0 != "RS16_VOTER_LOSS committee=" n " stopped=" f " exact_signers=" (n-f) " height=2") bad = 1
+      phase = 4
+    }
+    /^RS16_TRANSPORT_HOLD_CLEAN_EXITS/ {
+      if (phase != 4 || $0 != "RS16_TRANSPORT_HOLD_CLEAN_EXITS " (n + (kind == "hold" ? 2 : f))) bad = 1
+      phase = 5
+    }
+    $0 == "    " test_name { if (phase != 5) bad = 1; phase = 6 }
+    /^test result:/ {
+      if (phase != 6 || !/^test result: ok\. 1 passed; 0 failed; 0 ignored;/) bad = 1
+      phase = 7
+    }
+    END { exit (bad || phase != 7) }
+  ' "$log"
+}
+
 check_source
 case "$1" in
   build-daemons)
@@ -60,22 +99,32 @@ case "$1" in
     (cd "$programs" && sha256sum sumeragi) >> "$receipt/binaries.sha256"
     (cd "$programs" && sha256sum --check "$receipt/binaries.sha256")
     export TEST_NETWORK_BIN_IROHAD="$programs/iroha3d" TEST_NETWORK_BIN_IROHA="$programs/iroha"
-    # Cargo normally runs the test with the package root as its working directory.
-    (cd integration_tests && "$programs/sumeragi" "$selector" --exact --list --format terse --color never) \
-      > "$receipt/discovery.txt"
-    printf '%s: test\n' "$selector" | diff -u - "$receipt/discovery.txt"
-    (cd integration_tests && "$programs/sumeragi" "$selector" --exact --format pretty --color never \
-      --test-threads=1 --show-output) 2>&1 | tee "$receipt/libtest.log"
-    # Concurrent worker logs can interrupt libtest's live status line.
-    test "$(grep -Fxc -- "---- $selector stdout ----" "$receipt/libtest.log")" -eq 1
-    test "$(grep -Fxc -- "    $selector" "$receipt/libtest.log")" -eq 1
-    test "$(grep -c '^test result:' "$receipt/libtest.log")" -eq 1
-    test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$receipt/libtest.log")" -eq 1
-    for phase in certified held recovered; do
-      test "$(grep -c "^RS16_LAST_ROW $phase " "$receipt/libtest.log")" -eq 1
-    done
+    run_case hold 4 "$selector" "$receipt/discovery.txt" "$receipt/libtest.log"
     (cd "$programs" && sha256sum --check "$receipt/binaries.sha256")
     input_hashes > "$receipt/inputs.sha256"
+    ;;
+  committees)
+    input_hashes | diff -u "$receipt/inputs.sha256" -
+    test "$(cat "$receipt/commit.txt")" = "$GITHUB_SHA"
+    (cd "$programs" && sha256sum --check "$receipt/binaries.sha256")
+    export TEST_NETWORK_BIN_IROHAD="$programs/iroha3d" TEST_NETWORK_BIN_IROHA="$programs/iroha"
+    matrix="$receipt/committees"
+    mkdir -m 0700 "$matrix"
+    failed=0
+    for ((n = 4; n <= 31; n += 3)); do
+      loss=rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality
+      if ((n == 4)); then
+        # The four-validator hold is already bound to the original Lean input above.
+        loss=rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality
+      else
+        run_case hold "$n" rs16_last_row::production_committee_recovers_on_the_last_required_signed_row \
+          "$matrix/hold-$n.txt" "$matrix/hold-$n.log" || failed=1
+      fi
+      run_case loss "$n" "$loss" "$matrix/loss-$n.txt" "$matrix/loss-$n.log" || failed=1
+    done
+    (cd "$programs" && sha256sum --check "$receipt/binaries.sha256")
+    test "$failed" = 0
+    (cd "$matrix" && sha256sum *.txt *.log) > "$receipt/committees.sha256"
     ;;
   prove)
     input_hashes | diff -u "$receipt/inputs.sha256" -
@@ -91,6 +140,6 @@ case "$1" in
       python3 -B scripts/formal/sumeragi_daemon_replay.py --transcript "$receipt/libtest.log"
     ) 2>&1 | tee "$receipt/proof.log"
     ;;
-  *) echo "usage: $0 {build-daemons|run|prove}" >&2; exit 2 ;;
+  *) echo "usage: $0 {build-daemons|run|committees|prove}" >&2; exit 2 ;;
 esac
 check_source

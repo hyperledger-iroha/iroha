@@ -1,5 +1,8 @@
 //! Read-only supplemental replication planning on one certified ledger view.
 use super::*;
+use crate::{
+    query::provider_admission::with_finalized_provider_admission_records, state::StateView,
+};
 use iroha_data_model::isi::sorafs::IssueReplicationOrder;
 
 /// Prepare an unsigned, single-copy order for a failed or escalated repair.
@@ -25,35 +28,72 @@ pub fn plan_replication_recovery(
     now_unix_ms: u64,
 ) -> Result<IssueReplicationOrder, InstructionExecutionError> {
     let target = recovery_target(world, authority, ticket_id, now_unix_ms)?;
-    plan_for_target(world, authority, target, now_unix_ms)
+    plan_for_target(world, authority, target, now_unix_ms, None)
 }
 
 /// Prepare an unsigned first replacement for the exact loss discovered by the daemon.
 ///
-/// Pass the world and time from one certified view. Only the original failure
-/// or escalation time counts toward the operator's inclusive start. An appeal
-/// cannot make an older failure eligible. The caller separately enforces the
-/// authorization deadline and journals the signed operation before submission.
+/// Preserve the original planning timestamp when rechecking a prepared order.
+/// Check the spare and at least one surviving source. Issuance must hold at the
+/// supplied local time. Expiry uses the later of local and certified time. Both the report
+/// and task must postdate the affected provider's receipt. Only the failure or
+/// escalation counts toward the operator's inclusive start. The caller enforces
+/// the authorization deadline and journals the signed operation before submission.
 ///
 /// # Errors
-/// Rejects a zero start, a mismatched or older loss, and every original slot
-/// with an issued replacement, including an expired one. All checks from
-/// [`plan_replication_recovery`] also apply.
+/// Rejects an uncertified view, unavailable admission evidence, a zero start,
+/// a mismatched or older loss, and every original slot with an issued replacement,
+/// including an expired one. All checks from [`plan_replication_recovery`] also apply.
 pub fn plan_automatic_replication_recovery(
+    view: &StateView<'_>,
+    authority: &AccountId,
+    ticket_id: &str,
+    original_copy: ([u8; 32], [u8; 32]),
+    valid_from_unix_ms: u64,
+    planned_at_unix_ms: u64,
+    admission_time_secs: u64,
+) -> Result<IssueReplicationOrder, InstructionExecutionError> {
+    let unavailable = |_| invalid_parameter("cannot authenticate recovery provider admissions");
+    with_finalized_provider_admission_records(view, admission_time_secs, |ledger_ms, admitted| {
+        if planned_at_unix_ms > ledger_ms {
+            return Err(invalid_parameter(
+                "recovery planning time exceeds ledger time",
+            ));
+        }
+        plan_for_authorized_loss(
+            view.world(),
+            authority,
+            ticket_id,
+            original_copy,
+            valid_from_unix_ms,
+            planned_at_unix_ms,
+            &mut |id| {
+                admitted(id)
+                    .map(|record| record.is_some())
+                    .map_err(unavailable)
+            },
+        )
+    })
+    .map_err(unavailable)?
+}
+
+// Only the certified entry point above supplies the admission predicate in
+// production. Isolate the placement rules for transaction-overlay unit tests.
+pub(in super::super::super) fn plan_for_authorized_loss(
     world: &impl WorldReadOnly,
     authority: &AccountId,
     ticket_id: &str,
-    manifest: [u8; 32],
-    original_provider: [u8; 32],
+    (manifest, original_provider): ([u8; 32], [u8; 32]),
     valid_from_unix_ms: u64,
-    now_unix_ms: u64,
-) -> Result<IssueReplicationOrder, InstructionExecutionError> {
-    if valid_from_unix_ms == 0 || valid_from_unix_ms > now_unix_ms {
+    planned_at_unix_ms: u64,
+    admitted: &mut dyn FnMut(ProviderId) -> ResultOf<bool>,
+) -> ResultOf<IssueReplicationOrder> {
+    if valid_from_unix_ms == 0 || valid_from_unix_ms > planned_at_unix_ms {
         return Err(invalid_parameter(
             "inactive automatic recovery authorization",
         ));
     }
-    let target = recovery_target(world, authority, ticket_id, now_unix_ms)?;
+    let target = recovery_target(world, authority, ticket_id, planned_at_unix_ms)?;
     if target.digest.as_bytes() != &manifest
         || target.original_provider.as_bytes() != &original_provider
         || target.terminal_unix_ms < valid_from_unix_ms
@@ -67,7 +107,7 @@ pub fn plan_automatic_replication_recovery(
             "automatic recovery cannot retry a previously replaced original copy",
         ));
     }
-    plan_for_target(world, authority, target, now_unix_ms)
+    plan_for_target(world, authority, target, planned_at_unix_ms, Some(admitted))
 }
 
 struct RecoveryTarget {
@@ -75,6 +115,8 @@ struct RecoveryTarget {
     digest: ManifestDigest,
     original_provider: ProviderId,
     terminal_unix_ms: u64,
+    submitted_at_unix_ms: u64,
+    canonical_report: Vec<u8>,
 }
 
 fn recovery_target(
@@ -108,6 +150,8 @@ fn recovery_target(
         digest: ManifestDigest::new(task.manifest_digest),
         original_provider: ProviderId::new(task.provider_id),
         terminal_unix_ms: terminal.finalized_at_unix_ms,
+        submitted_at_unix_ms: task.submitted_at_unix_ms,
+        canonical_report: task.canonical_report,
     })
 }
 
@@ -116,6 +160,7 @@ fn plan_for_target(
     authority: &AccountId,
     target: RecoveryTarget,
     now_unix_ms: u64,
+    mut admission: Option<&mut dyn FnMut(ProviderId) -> ResultOf<bool>>,
 ) -> ResultOf<IssueReplicationOrder> {
     let digest = target.digest;
     let pin = world
@@ -152,14 +197,25 @@ fn plan_for_target(
         .ok_or_else(|| invalid_parameter("recovery requires the original placement"))?;
     let mut order =
         validate_stored_automatic_replication_order(pin, original, &order_hex(&original_id))?;
-    if !matches!(original.status, ReplicationOrderStatus::Completed(_))
-        || original
-            .provider_completion(target.original_provider)
-            .is_none()
-    {
-        return Err(invalid_parameter(
-            "recovery requires a previously completed original copy",
-        ));
+    let receipt = original
+        .provider_completion(target.original_provider)
+        .filter(|_| matches!(original.status, ReplicationOrderStatus::Completed(_)))
+        .ok_or_else(|| {
+            invalid_parameter("recovery requires a previously completed original copy")
+        })?;
+    if admission.is_some() {
+        let report: RepairReportV1 =
+            decode_stored_repair_payload(&target.canonical_report, "stored repair report")?;
+        // Completion and the report are only second-granular. Ties cannot
+        // establish event order and therefore require manual review.
+        if target.submitted_at_unix_ms / 1_000 <= receipt.completion_epoch
+            || report.submitted_at_unix <= receipt.completion_epoch
+            || report.submitted_at_unix > target.submitted_at_unix_ms / 1_000
+        {
+            return Err(invalid_parameter(
+                "automatic recovery requires a report and task after the original copy completed",
+            ));
+        }
     }
     set_recovery_window(&mut order, issued, pin.policy.retention_epoch)?;
     let existing = live(world, pin)?;
@@ -168,7 +224,11 @@ fn plan_for_target(
             "all supplemental recovery slots are in use",
         ));
     }
-    let spare = select_spare(world, pin, original, &order, &existing)?;
+    let mut admitted = |provider| match &mut admission {
+        Some(check) => check(provider),
+        None => Ok(true),
+    };
+    let spare = select_spare(world, pin, original, &order, &existing, &mut admitted)?;
     order.order_id = *id.as_bytes();
     order.target_replicas = 1;
     order.assignments = vec![ReplicationAssignmentV1 {
@@ -186,7 +246,7 @@ fn plan_for_target(
     // Rerun the exact issuance checks for the winner, including immutable
     // original receipts, overlapping recoveries and retained identities.
     let sources = surviving_sources(world, pin, &order, existing, false)?;
-    require_survivor(world, pin, issued, sources)?;
+    require_survivor(world, pin, issued, sources, &mut admitted)?;
     prepare_instruction(world, pin, authority, &order)
 }
 
@@ -215,6 +275,7 @@ fn select_spare(
     original: &ReplicationOrderRecord,
     order: &ReplicationOrderV1,
     existing: &[&ReplicationOrderRecord],
+    admitted: &mut dyn FnMut(ProviderId) -> ResultOf<bool>,
 ) -> ResultOf<ProviderId> {
     let mut excluded = Vec::new();
     for slot in &order.assignments {
@@ -245,6 +306,7 @@ fn select_spare(
             && existing
                 .iter()
                 .all(|other| independent_of_completions(&item, other))
+            && admitted(*id)?
         {
             best = Some(item);
         }
@@ -258,11 +320,13 @@ fn require_survivor(
     pin: &PinManifestRecord,
     issued: u64,
     sources: BTreeSet<[u8; 32]>,
+    admitted: &mut dyn FnMut(ProviderId) -> ResultOf<bool>,
 ) -> ResultOf<()> {
     for source in sources {
         let id = ProviderId::new(source);
         if let Some(declaration) = world.capacity_declarations().get(&id)
             && candidate(world, pin, issued, id, declaration, true)?.is_some()
+            && admitted(id)?
         {
             return Ok(());
         }

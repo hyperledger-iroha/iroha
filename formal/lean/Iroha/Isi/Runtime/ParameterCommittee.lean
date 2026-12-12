@@ -64,6 +64,7 @@ def pending (e : Env) (c : Command) (s : State) : Guards :=
 def prepareGuards (e : Env) (a : AccountId) (c : Command) (k : Credentials) (s : State) : Guards :=
   pending e c s ++
   [((s.transitions c.target).all (fun t => t.credentials.isNone && t.readiness.isEmpty), .alreadyExists),
+   (s.authorization.any (fun x => decide (s.height + 1 < x.2)), .policy),
    ((s.transitions c.target).all (fun t => t.committee.any (owns s a)), .unauthorized),
    ((s.beacons k.session).isSome, .notFound), (s.beacons k.session == some false, .policy),
    ((s.transitions c.target).all (fun t => e.progress s.beacons { t with credentials := some k }), .verification)]
@@ -128,10 +129,18 @@ theorem prepareCredentials_authority {e a c k} {w w' : World State}
   obtain ⟨g, _⟩ := (prepareCredentials_ok ..).1 h
   simp only [prepareGuards, List.forall_mem_append, List.forall_mem_cons] at g
   obtain ⟨t, ht, _, _⟩ := pending_found g.1
-  have o := g.2.2.1
+  have o := g.2.2.2.1
   simp only [ht, Option.all_some, List.any_eq_true] at o
   obtain ⟨p, hp, hw⟩ := o
   exact ⟨t, p, ht, hp, owns_spec hw⟩
+
+/-- The final response block is reserved for seats that observed the published credentials. -/
+theorem prepareCredentials_response_block {e a c k} {w w' : World State}
+    (h : (prepareCredentials e a c k).run w = .ok ((), w')) :
+    ∃ heights, w.fam.authorization = some heights ∧ w.fam.height + 1 < heights.2 := by
+  obtain ⟨g, _⟩ := (prepareCredentials_ok ..).1 h
+  simp only [prepareGuards, List.forall_mem_append, List.forall_mem_cons] at g
+  simpa [Option.any_eq_true] using g.2.2.1
 
 /-- A seat is admitted only by the staked owner of exactly that seat's validator. -/
 theorem admitSeat_authority {e a c seat proof} {w w' : World State}
@@ -253,13 +262,14 @@ theorem admitSeat_counted {e a c seat proof} {w w' : World State} (u : Counted w
 isi "iroha.set_parameter" / "Custom.ValidatorCommittee.PrepareCredentials" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn apply_validator_committee_operation(",
+    "crates/iroha_core/src/state/validator_committee.rs::fn credential_window_open(",
     "crates/iroha_core/src/state/validator_committee.rs::fn pending_committee_transition(",
     "crates/iroha_core/src/state/validator_committee.rs::fn owns_validator("]
   model := prepareCredentials
   characterization := [prepareCredentials_ok]
   effects := [prepareCredentials_within]
   authority := [prepareCredentials_authority]
-  invariant := [prepareCredentials_once, prepareCredentials_counted]
+  invariant := [prepareCredentials_once, prepareCredentials_counted, prepareCredentials_response_block]
 
 isi "iroha.set_parameter" / "Custom.ValidatorCommittee.AdmitSeat" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",

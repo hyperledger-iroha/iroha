@@ -266,3 +266,26 @@ fn replacement_store_directories_cannot_receive_or_supply_boundary_authority() {
         assert_eq!(kura.history_boundary(), Some(floor));
     });
 }
+
+#[test]
+fn lane_retirement_rechecks_the_original_durable_boundary() {
+    run(|| {
+        let chain = chain();
+        let kura = chain.kura();
+        let floor = boundary(kura, 2);
+        kura.set_upgrade_checkpoint(&floor).unwrap();
+        assert!(kura.lane_retirement_root(&floor).is_err());
+        kura.record_history_boundary(&floor).unwrap();
+        let root = kura.lane_retirement_root(&floor).unwrap();
+        assert_eq!(root.path(), kura.store_root());
+        assert!(kura.lane_retirement_root(&boundary(kura, 1)).is_err());
+        let path = kura.store_root.join(FILE_NAME);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert!(kura.lane_retirement_root(&floor).is_err());
+        std::fs::write(&path, bytes).unwrap();
+        assert!(kura.lane_retirement_root(&floor).is_ok());
+        std::fs::remove_file(path).unwrap();
+        assert!(kura.lane_retirement_root(&floor).is_err());
+    });
+}

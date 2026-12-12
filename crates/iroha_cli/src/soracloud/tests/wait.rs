@@ -133,6 +133,9 @@ fn wait_ignores_previous_healthy_revision_until_the_submitted_revision_is_ready(
     let entry = current.pointer_mut("/control_plane/services/0").unwrap();
     *entry.pointer_mut("/current_version").unwrap() =
         json::to_value(&bundle.service.service_version).unwrap();
+    *entry
+        .pointer_mut("/inrou_placement/service_version")
+        .unwrap() = json::to_value(&bundle.service.service_version).unwrap();
     for path in ["/latest_revision", "/inrou_readiness"] {
         let revision = entry.pointer_mut(path).unwrap();
         *revision.pointer_mut("/service_version").unwrap() =

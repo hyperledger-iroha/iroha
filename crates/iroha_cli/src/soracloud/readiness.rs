@@ -22,7 +22,7 @@ impl ServiceStatusOutput {
             .as_ref()
             .filter(|revision| revision.runtime == SoraContainerRuntimeV1::Inrou);
         match (revision, &self.inrou_readiness, &self.service_lease) {
-            (None, None, _) => Ok(()),
+            (None, None, _) if self.inrou_placement.is_none() => Ok(()),
             (Some(revision), Some(report), Some(lease))
                 if revision.execution_plane == SoraServiceExecutionPlaneV1::HttpService
                     && self.current_version == revision.service_version
@@ -43,10 +43,42 @@ impl ServiceStatusOutput {
                             && !lease.remaining_runtime_balance.is_zero()))
                     && report.ready == (report.healthy_replicas == report.desired_replicas) =>
             {
-                lease
-                    .authoritative_state
-                    .validate()
-                    .map_err(|error| eyre!(error))
+                let state = &lease.authoritative_state;
+                state.validate().map_err(|error| eyre!(error))?;
+                if let Some(record) = &self.inrou_placement {
+                    record.validate().map_err(|error| eyre!(error))?;
+                    if record.service_name.as_ref() != self.service_name.as_str()
+                        || record.service_version != self.current_version
+                        || record.desired_replica_count != revision.replicas
+                        || lease.effective_status == SoraServiceLeaseStatusV1::Expired
+                        || record.placements.iter().any(|slot| {
+                            slot.lease_started_height != state.lease_started_height
+                                || slot.economic_clock != state.economic_clock
+                        })
+                    {
+                        return Err(eyre!(
+                            "service `{}` has inconsistent Inrou placement for its current revision and lease",
+                            self.service_name
+                        ));
+                    }
+                }
+                if report.healthy_replicas != 0 {
+                    let available = self.inrou_placement.as_ref().map_or(0, |record| {
+                        record
+                            .placements
+                            .iter()
+                            .filter(|slot| slot.host_availability.is_available())
+                            .count()
+                    });
+                    if usize::from(report.healthy_replicas) > available {
+                        return Err(eyre!(
+                            "service `{}` reports {} healthy Inrou replicas with only {available} available slots in the current lease",
+                            self.service_name,
+                            report.healthy_replicas
+                        ));
+                    }
+                }
+                Ok(())
             }
             _ => Err(eyre!(
                 "service `{}` has missing or inconsistent inrou_readiness for its current revision",

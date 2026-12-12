@@ -36,6 +36,15 @@ the registered configuration's single Cargo job and one codegen unit for both
 release code and build dependencies. Its retained commands bind those settings,
 and the registered session requires the exact executables that passed those runs.
 
+For the separate cold one-call campaign, select `--kind cold_one_call` for
+both commands and use fresh external directories. This runs
+`nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_cold_one_call`.
+Each run also retains the custody record and the 33 SDK child processes'
+bounded Norito reports and output streams. The validator checks original
+operation identities, zero-read cached calls and a single verified wallet
+consumption across the continuations and validator restarts. The registered
+release prerequisite still requires its own ten prepared smoke runs.
+
 ```sh
 python3 scripts/private_settlement_smoke_campaign.py run \
   --repo /absolute/path/to/signed-checkout \
@@ -118,8 +127,13 @@ process IDs for every restart, and the final atomic financial deltas (three
 roots, six nullifiers, nine commitments/encrypted outputs, one replay marker and
 one receipt). It rejects intermediate partial application and rollback,
 including a mismatch between retained responses and continuous observer
-summaries. Replay and every restart must retain the exact finalized financial
-state and signed finality decision. Observation/file bounds are strict;
+summaries. The replicated Prepare map must remain empty through `prepared`.
+At `registered` and `commit-certified` every validator must report exactly
+28 rows and the sponsor's registration commitment. Three local Prepare
+voters per participant committee suffice. Response versions, peer indices,
+heights and counts must be integers in the raw evidence and its projection.
+Replay and every restart must retain the exact finalized financial state and
+signed finality decision. Observation/file bounds are strict;
 exceeding them fails and retains the run instead of truncating observations.
 
 The Rust harness verifies contiguous native finality through `CertifiedPrefix`

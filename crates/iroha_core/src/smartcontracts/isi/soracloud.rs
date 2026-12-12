@@ -5336,11 +5336,9 @@ pub(crate) fn write_soracloud_service_lease_usage(
                     "a newly assigned Inrou reporter must open its current-epoch checkpoint at zero before serving",
                 ));
             }
-            if lease.egress_reporter_checkpoints.len()
-                >= SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1
-            {
+            if lease.requires_reporting_rollover_for_revision(active_service_version) {
                 return Err(invalid_parameter(format!(
-                    "service `{service_name}` reporting epoch {reporting_epoch} reached the protocol limit of {SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1} reporter checkpoints"
+                    "service `{service_name}` reporting epoch {reporting_epoch} cannot fit this revision within {SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1} reporter checkpoints"
                 )));
             }
             accepted_assignment = active_assignment.clone().ok_or_else(|| {
@@ -5380,11 +5378,9 @@ pub(crate) fn write_soracloud_service_lease_usage(
                 "a reporting-epoch rollover must open the successor reporter at zero",
             ));
         }
-        if lease.egress_reporter_checkpoints.len()
-            != SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1
-        {
+        if !lease.requires_reporting_rollover_for_revision(active_service_version) {
             return Err(invalid_parameter(format!(
-                "service `{service_name}` may roll reporting epoch only at exactly {SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1} checkpoints"
+                "service `{service_name}` may roll reporting epoch only when the reporter table cannot fit the revision"
             )));
         }
         if lease
@@ -5461,9 +5457,7 @@ pub(crate) fn write_soracloud_service_lease_usage(
             active_service_version: active_service_version.to_owned(),
             replica_slot,
             placement_incarnation,
-            finalized_checkpoint_count: u32::try_from(
-                SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
+            finalized_checkpoint_count: u32::try_from(lease.egress_reporter_checkpoints.len())
             .expect("reporter checkpoint protocol limit fits u32"),
             settled_egress_bytes_delta,
             settled_egress_bytes,
@@ -6370,8 +6364,36 @@ pub(crate) fn build_http_service_lease_state(
     if bundle.service.execution_plane != SoraServiceExecutionPlaneV1::HttpService {
         return Ok(None);
     }
+    let prior = if let Some(deployment) = existing
+        && let Some(lease) = deployment.service_lease.as_ref()
+    {
+        let storage = deployment.accounted_storage_bytes().map_err(|error| {
+            invalid_quantity_arithmetic("invalid hosted-service storage reservation", error)
+        })?;
+        Some((lease, storage))
+    } else {
+        None
+    };
+    project_http_service_lease_state(bundle, prior, block_height, extend_terms)
+}
+
+/// Project admission terms from an authoritative lease and its full storage reservation.
+/// Publication checks use the same arithmetic as block execution. A projection confers no
+/// authority to reserve a host or extend a lease.
+///
+/// # Errors
+/// Returns an error for changed prices, a lapsed or underfunded extension, or invalid arithmetic.
+pub fn project_http_service_lease_state(
+    bundle: &SoraDeploymentBundleV1,
+    prior: Option<(&SoraServiceLeaseStateV1, u64)>,
+    block_height: u64,
+    extend_terms: bool,
+) -> Result<Option<SoraServiceLeaseStateV1>, InstructionExecutionError> {
+    if bundle.service.execution_plane != SoraServiceExecutionPlaneV1::HttpService {
+        return Ok(None);
+    }
     let economics = &bundle.service.economics;
-    let existing_lease = existing.and_then(|deployment| deployment.service_lease.as_ref());
+    let existing_lease = prior.map(|(lease, _)| lease);
     if extend_terms
         && existing_lease.is_some_and(|lease| block_height >= lease.lease_expires_height)
     {
@@ -6461,10 +6483,7 @@ pub(crate) fn build_http_service_lease_state(
         accounted_egress_bytes: existing_lease.map_or(0, |lease| lease.accounted_egress_bytes),
         last_status_reason: existing_lease.and_then(|lease| lease.last_status_reason.clone()),
     };
-    if let (Some(previous), Some(deployment)) = (existing_lease, existing) {
-        let storage = deployment.accounted_storage_bytes().map_err(|error| {
-            invalid_quantity_arithmetic("invalid hosted-service storage reservation", error)
-        })?;
+    if let Some((previous, storage)) = prior {
         let budget = |lease: &SoraServiceLeaseStateV1| {
             lease.egress_budget(storage).map_err(|error| {
                 invalid_quantity_arithmetic("invalid full-term egress budget", error)
@@ -6926,23 +6945,9 @@ struct InrouHostReservationUsage {
 fn inrou_per_replica_storage_bytes(
     bundle: &SoraDeploymentBundleV1,
 ) -> Result<u64, InstructionExecutionError> {
-    bundle
-        .service
-        .lease_volumes
-        .iter()
-        .filter(|volume| volume.kind.is_per_replica())
-        .try_fold(
-            bundle.container.resources.ephemeral_storage_bytes.get(),
-            |total, volume| {
-                total
-                    .checked_add(volume.max_total_bytes.get())
-                    .ok_or_else(|| {
-                        invalid_parameter(
-                            "Inrou per-replica ephemeral and lease-volume storage exceeds u64",
-                        )
-                    })
-            },
-        )
+    crate::soracloud_runtime::inrou_bundle_per_replica_storage_bytes(bundle).ok_or_else(|| {
+        invalid_parameter("Inrou per-replica ephemeral and lease-volume storage exceeds u64")
+    })
 }
 fn checked_inrou_host_reservation_usage(
     usage: InrouHostReservationUsage,
@@ -7041,21 +7046,6 @@ fn inrou_host_supports_bundle(
     }
     Ok(Some(selected_guest_isa))
 }
-fn inrou_replica_selection_digest(
-    service_name: &Name,
-    service_version: &str,
-    replica_slot: u16,
-    validator_account_id: &AccountId,
-) -> Result<[u8; 32], InstructionExecutionError> {
-    let payload = norito::to_bytes(&(
-        service_name.clone(),
-        service_version.to_owned(),
-        replica_slot,
-        validator_account_id.clone(),
-    ))
-    .map_err(|err| invalid_parameter(format!("failed to encode Inrou placement seed: {err}")))?;
-    Ok(*Hash::new(payload).as_ref())
-}
 fn inrou_placement_target_allows(
     bundle: &SoraDeploymentBundleV1,
     validator_account_id: &AccountId,
@@ -7111,12 +7101,13 @@ fn select_inrou_replica_placement(
         else {
             continue;
         };
-        let digest = inrou_replica_selection_digest(
+        let digest = crate::soracloud_runtime::inrou_replica_selection_digest(
             service_name,
             service_version,
             replica_slot,
             validator_account_id,
-        )?;
+        )
+        .map_err(invalid_parameter)?;
         candidates.push((
             validator_account_id.clone(),
             capability.clone(),
@@ -7212,6 +7203,7 @@ fn exact_inrou_placement_host_is_eligible(
             &placement.validator_account_id,
             &placement.peer_id,
         )
+        && capability.validator_account_id == placement.validator_account_id
         && capability.peer_id == placement.peer_id
         && inrou_host_reservation_usage_fits_capability(capability, aggregate_usage, now_ms)
         && bundle.container.inrou.as_ref().is_some_and(|inrou| {
@@ -7231,6 +7223,82 @@ fn exact_inrou_placement_host_is_eligible(
             state_transaction,
         )
         .is_ok()
+}
+/// Validate a revision switch before writing the revision or clearing existing health.
+/// Initial admission may wait for host advertisements. A replacement must keep every
+/// reserved disk on its exact host, with room to boot and serve the new revision.
+fn require_inrou_revision_capacity(
+    state_transaction: &StateTransaction<'_, '_>,
+    existing: &SoraServiceDeploymentStateV1,
+    candidate: &SoraDeploymentBundleV1,
+    next_lease: Option<&SoraServiceLeaseStateV1>,
+) -> Result<(), InstructionExecutionError> {
+    if candidate.container.runtime != SoraContainerRuntimeV1::Inrou {
+        return Ok(());
+    }
+    let service = &existing.service_name;
+    let lease = next_lease
+        .filter(|lease| lease.status == SoraServiceLeaseStatusV1::Active)
+        .ok_or_else(|| {
+            invalid_parameter(format!(
+                "Inrou service `{service}` requires an active lease for a revision switch"
+            ))
+        })?;
+    let reservations = crate::soracloud_runtime::resolve_reserved_inrou_placement_record(
+        &state_transaction.world,
+        service.as_ref(),
+        &existing.current_service_version,
+        state_transaction.block_height(),
+    )
+    .map_err(invalid_parameter)?
+    .filter(|record| record.placements.len() == usize::from(candidate.service.replicas.get()))
+    .ok_or_else(|| invalid_parameter(format!(
+        "Inrou service `{service}` needs all {} reserved replica slots before switching revisions",
+        candidate.service.replicas
+    )))?;
+    crate::soracloud_runtime::validate_inrou_revision_reporter_capacity(
+        lease,
+        &candidate.service.service_version,
+        &reservations,
+    )
+    .map_err(invalid_parameter)?;
+    // V1 admits exactly one replica per validator. Substitute the candidate's
+    // reservation in that slot without charging the old revision a second time.
+    let usage =
+        checked_inrou_host_reservation_usage(InrouHostReservationUsage::default(), candidate)?;
+    let now_ms = state_transaction.block_unix_timestamp_ms().max(1);
+    let storage = existing
+        .accounted_storage_bytes()
+        .map_err(|error| invalid_quantity_arithmetic("invalid Inrou storage reservation", error))?;
+    for slot in reservations.placements {
+        if slot.lease_started_height != lease.lease_started_height
+            || !exact_inrou_placement_host_is_eligible(
+                state_transaction,
+                &slot,
+                candidate,
+                &usage,
+                now_ms,
+            )
+        {
+            return Err(invalid_parameter(format!(
+                "Inrou service `{service}` slot {} cannot run revision `{}` on its reserved host: check the active peer, guest and physical capacity",
+                slot.replica_slot, candidate.service.service_version
+            )));
+        }
+        if lease
+            .egress_window_for_slot(slot.replica_slot, storage, 1)
+            .map_err(|error| {
+                invalid_quantity_arithmetic("invalid Inrou replica egress window", error)
+            })?
+            == 0
+        {
+            return Err(invalid_parameter(format!(
+                "Inrou service `{service}` slot {} has no egress quota for the candidate revision",
+                slot.replica_slot
+            )));
+        }
+    }
+    Ok(())
 }
 fn retain_inrou_replica_placement_for_lease(
     previous: Option<&SoraInrouReplicaPlacementV1>,
@@ -10045,6 +10113,14 @@ fn admit_bundle(
         state_transaction.block_height(),
         action == SoraServiceLifecycleActionV1::Upgrade,
     )?;
+    if let Some(previous) = existing.as_ref() {
+        require_inrou_revision_capacity(
+            state_transaction,
+            previous,
+            bundle,
+            service_lease.as_ref(),
+        )?;
+    }
     let lease_volume_states =
         build_http_service_lease_volume_states(bundle, service_lease.as_ref(), existing.as_ref())?;
     let audit_service_lease = service_lease.clone();
@@ -10501,6 +10577,12 @@ impl Execute for isi::RollbackSoracloudService {
         let block_height = state_transaction.block_height();
         let service_lease =
             build_http_service_lease_state(&bundle, Some(&existing), block_height, false)?;
+        require_inrou_revision_capacity(
+            state_transaction,
+            &existing,
+            &bundle,
+            service_lease.as_ref(),
+        )?;
         let lease_volume_states = build_http_service_lease_volume_states(
             &bundle,
             service_lease.as_ref(),

@@ -79,6 +79,24 @@ original finite deadline. Synchronous encoding, queries and local Kura/log reads
 checked against that deadline; local file operations are not preemptible. The test
 cannot return success after expiry. Cleanup still runs after a failure.
 
+## Return accounting at the idle tip
+
+The four-validator `native_payment_network::full_return::` cases exercise a
+250,000-unit full return and a 150,000-unit partial return on separate networks.
+Each checks the original 250,000-unit allowance at height two and its exact
+remaining principal (zero or 100,000) at height three. The signed World read
+binds the original transaction and remaining amount to the same certified cut
+as the account balances and fee supply. All peers must agree before and after
+restart. Recovery must preserve both successful receipts, both one-unit burns
+and the single customer credit without a successor block.
+
+The certified-chain fixture in `native_payment_receipt.rs` also gives the
+receiver excess funds, races duplicate and conflicting parts with over-limit
+returns, then consumes the final 100,000 after restart. It compares the ledger,
+receipts, fees, allowance and execution results through replay. This fixture
+does not qualify the four-process or maximum-size runs. The latter keeps its
+original deadline and request sizes.
+
 ## Remaining private maximum boundary
 
 The native payment above carries no confidential proof. It does not establish

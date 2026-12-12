@@ -87,7 +87,7 @@ pub fn complete() -> Fixture {
     complete_for("private-wallet-all-leg-cleanup")
 }
 
-fn genesis(label: &str) -> NativeFinalityFixture {
+pub(super) fn genesis(label: &str) -> NativeFinalityFixture {
     // A chain label alone does not change signed genesis or its network identity.
     // Bind this fixture's distinct context into the actual signed genesis metadata.
     NativeFinalityFixture::start_with_genesis_extension(
@@ -232,10 +232,30 @@ pub(super) fn authorize_original(
     AtomicPrivateSettlementAuthorizedWalletLegV1::new(plaintext.clone(), inputs)
 }
 
+pub(super) fn initial_commitments(
+    authorized: &AtomicPrivateSettlementAuthorizedWalletLegV1,
+) -> [PrivacyCommitmentV1; 2] {
+    let mut commitments =
+        core::array::from_fn(|slot| authorized.plaintext().inputs[slot].commitment);
+    commitments.sort_unstable();
+    commitments
+}
+
 pub(super) fn complete_for(label: &str) -> Fixture {
+    complete_on_chain(&mut genesis(label))
+}
+
+pub(super) fn complete_at_three(label: &str) -> Fixture {
     let mut chain = genesis(label);
+    let block = chain.block_with_submitted_work(chain.next_header());
+    chain.certify(block);
+    complete_on_chain(&mut chain)
+}
+
+pub(super) fn complete_on_chain(chain: &mut NativeFinalityFixture) -> Fixture {
     let mut independent = chain.verifier();
-    let (mut originals, mut manifest) = original_materials(chain.network_id(), 1, 3);
+    let height = chain.latest().height();
+    let (mut originals, mut manifest) = original_materials(chain.network_id(), height, height + 2);
     let sponsor = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
     let intent = manifest.proof_intent();
     let mut terms = Vec::new();
@@ -290,6 +310,17 @@ pub(super) fn complete_for(label: &str) -> Fixture {
             .iter()
             .map(|output| output.note.commitment)
             .collect();
+        let transition = native::plan_atomic_private_settlement_bootstrap_v1(
+            statement.pool_id,
+            core::array::from_fn(|slot| plaintext.inputs[slot].commitment),
+            core::array::from_fn(|slot| statement.output_commitments[slot]),
+            [[0x81; 32], [0x82; 32]],
+        )
+        .unwrap();
+        statement.old_root = transition.old_root;
+        statement.new_root = transition.new_root;
+        payload.delta.old_root = transition.old_root;
+        payload.delta.new_root = transition.new_root;
         assert_eq!(
             plaintext.commitment().unwrap(),
             inspected.audit_plaintext_commitment

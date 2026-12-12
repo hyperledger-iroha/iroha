@@ -1,8 +1,8 @@
 """Persistent-checkout diagnostics for profile_cargo_build.py --local.
 
 Requires Unix, Python 3.10+, the installed pinned Cargo toolchain and an offline
-populated cache. This is a helper, not a separate profiling entry point. It runs
-cargo_fast.sh in the caller checkout, never cleans its persistent target, and
+populated cache. This helper runs cargo_fast.sh or the pinned Cargo directly
+in the caller checkout, never cleans its persistent target, and
 emits local diagnostic evidence distinct from the isolated release report.
 """
 
@@ -148,7 +148,7 @@ def summarize(samples):
     return result
 
 
-def cargo_evidence(lines):
+def cargo_evidence(lines, unit_count):
     """Require a completed build with actual artifact evidence, not Cargo help."""
     messages = []
     for line in lines:
@@ -159,9 +159,11 @@ def cargo_evidence(lines):
         if isinstance(value, dict):
             messages.append(value)
     finishes = [value for value in messages if value.get("reason") == "build-finished"]
-    if (len(finishes) != 1 or finishes[0].get("success") is not True
-            or not any(value.get("reason") == "compiler-artifact" for value in messages)):
+    artifacts = [value for value in messages if value.get("reason") == "compiler-artifact"]
+    if len(finishes) != 1 or finishes[0].get("success") is not True or not artifacts:
         raise ValueError("Cargo did not report one successful build with artifact evidence")
+    if len(artifacts) != unit_count or any(type(item.get("fresh")) is not bool for item in artifacts):
+        raise ValueError("Cargo artifact identity or freshness is incomplete")
     return messages
 
 
@@ -223,6 +225,8 @@ def run(argv, api):
     parser.add_argument("--warmup", type=int, default=0)
     parser.add_argument("--jobs", type=int)
     parser.add_argument("--measure-compiler", action="store_true")
+    parser.add_argument("--direct", action="store_true",
+                        help="Time pinned Cargo directly with the same incremental local metadata")
     parser.add_argument("--label", default="local-build")
     parser.add_argument("cargo_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -240,8 +244,14 @@ def run(argv, api):
         with out.open("x", encoding="utf-8") as output:
             try:
                 environment = os.environ.copy()
-                environment["CARGO_FAST_TIMINGS"] = "1"
-                environment["CARGO_TARGET_DIR"] = str(target)
+                if "IROHA_GIT_COMMIT_HASH" in environment:
+                    raise ValueError("local metadata conflicts with IROHA_GIT_COMMIT_HASH")
+                # Set the same explicit inputs before either guard. In particular,
+                # the wrapper must not clear inherited jobs/CGUs in just one arm
+                # when the caller supplies a single-worker build environment.
+                environment.update(CARGO_FAST_TIMINGS="1", CARGO_TARGET_DIR=str(target),
+                                   CARGO_INCREMENTAL="1", VERGEN_GIT_SHA="local-fast-build",
+                                   CARGO_BUILD_RUSTC_WRAPPER="")
                 if any(environment.get(key) for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")):
                     raise ValueError("unset custom compiler/wrapper overrides for a pinned local profile")
                 compiler = Path(subprocess.check_output(["rustup", "which", "rustc"], cwd=root, text=True).strip()).resolve(strict=True)
@@ -252,22 +262,28 @@ def run(argv, api):
                 environment["PATH"] = str(cargo.parent) + os.pathsep + environment.get("PATH", "")
                 # The existing read-only guard owns target/release-lane selection.
                 # It must run before this profiler creates even its private lock.
-                subprocess.run([sys.executable, str(root / "scripts/check_cargo_target_owner.py"),
-                                "--source-root", str(root), "--", *arguments],
-                               cwd=root, env=environment, check=True)
+                guard = [sys.executable, str(root / "scripts/check_cargo_target_owner.py"),
+                         "--source-root", str(root), "--", *arguments]
+                subprocess.run(guard, cwd=root, env=environment, check=True)
                 target.mkdir(parents=True, exist_ok=True)
                 state = private_directory(target / ".iroha-local-profile")
                 lock_path = state / "lock"
                 pinned_file(lock_path, b"", 0o600)
                 with lock_path.open("r+") as lock:
+                    waiting = time.perf_counter()
                     fcntl.flock(lock, fcntl.LOCK_EX)
+                    report["profiler_lock_wait_seconds"] = time.perf_counter() - waiting
                     git = shutil.which("git")
                     if git is None:
                         raise ValueError("Git is required for source inventory")
-                    def snapshot():
-                        return asdict(source_snapshot(root, environment, git, api))
+                    def snapshot(phase):
+                        started = time.perf_counter()
+                        try:
+                            return asdict(source_snapshot(root, environment, git, api))
+                        finally:
+                            report.setdefault("source_check_seconds", {})[phase] = time.perf_counter() - started
                     report.update(root=str(root), target=str(target), host=platform.platform(),
-                                  source_before=snapshot(), git_revision=api.closed_git_revision(root, git_environment(environment), git, root),
+                                  source_before=snapshot("before"), git_revision=api.closed_git_revision(root, git_environment(environment), git, root),
                                   cache_before=target_size(target), load_before=host_load())
                     report["toolchain"] = {name: {"path": str(path),
                         **api.RUSTC_PROFILE.stable_file_identity(path),
@@ -279,22 +295,31 @@ def run(argv, api):
                     report["command_environment"] = {key: value for key, value in sorted(environment.items())
                         if key in {"PATH", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_INCREMENTAL",
                                    "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                                   "CARGO_BUILD_TARGET", "CARGO_BUILD_JOBS", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH"}
+                                   "CARGO_BUILD_TARGET", "CARGO_BUILD_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL",
+                                   "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH",
+                                   "VERGEN_GIT_SHA", "CARGO_BUILD_RUSTC_WRAPPER"}
                         or key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_"))}
-                    command = [str(root / "scripts/cargo_fast.sh"), "--stable-local-metadata", "--incremental",
-                               "--target-dir", str(target), "--", *arguments]
+                    command = ([str(cargo), *arguments] if args.direct else
+                               [str(root / "scripts/cargo_fast.sh"), "--stable-local-metadata", "--incremental",
+                                "--target-dir", str(target), "--", *arguments])
                     report["command"] = command
                     for index in range(args.warmup + args.repeat):
                         prefix = out.with_name(out.name + f".run-{index + 1}")
                         log, errors = Path(str(prefix) + ".jsonl"), Path(str(prefix) + ".stderr.log")
                         old_records = set(record_dir.iterdir()) if record_dir else set()
+                        if args.direct:
+                            # Match the wrapper's per-invocation lane check outside the Cargo timer.
+                            subprocess.run(guard, cwd=root, env=environment, check=True)
                         before_load = host_load()
                         with log.open("x") as stdout, errors.open("x") as stderr:
                             started = time.perf_counter()
                             result = subprocess.run(command, cwd=root, env=environment, stdout=stdout, stderr=stderr)
                             elapsed = time.perf_counter() - started
-                        units, fresh, compiled = api.parse_cargo_messages(log.read_text().splitlines())
+                        lines = log.read_text().splitlines()
+                        diagnostics = errors.read_text()
+                        units, fresh, compiled = api.parse_cargo_messages(lines)
                         sample = {"elapsed_seconds": elapsed, "returncode": result.returncode,
+                                  "cargo_lock_notices": diagnostics.count("waiting for file lock"),
                                   "fresh": fresh, "compiled": compiled, "units": units,
                                   "load_before": before_load, "load_after": host_load(),
                                   "stdout": str(log), "stderr": str(errors)}
@@ -303,10 +328,8 @@ def run(argv, api):
                         report[group].append(sample)
                         if result.returncode:
                             raise ValueError(f"local command exited {result.returncode}; see {errors}")
-                        sample.update(phase_times(errors.read_text()))
-                        messages = cargo_evidence(log.read_text().splitlines())
-                        if not units:
-                            raise ValueError("Cargo emitted no complete artifact identities")
+                        sample.update({"cargo_seconds": elapsed} if args.direct else phase_times(diagnostics))
+                        messages = cargo_evidence(lines, len(units))
                         if record_dir:
                             captured = private_directory(Path(str(prefix) + ".compiler-records"))
                             for path in set(record_dir.iterdir()) - old_records:
@@ -317,9 +340,11 @@ def run(argv, api):
                                 records, {"source": root, "target": target}, api.artifact_unit,
                                 build_script_messages=[message for message in messages if message.get("reason") == "build-script-executed"],
                             )
-                    report.update(source_after=snapshot(),
+                    report.update(source_after=snapshot("after"),
                                   cache_after=target_size(target), load_after=host_load())
-                    report["source_unchanged"] = report["source_before"] == report["source_after"]
+                    report["git_revision_after"] = api.closed_git_revision(root, git_environment(environment), git, root)
+                    report["source_unchanged"] = (report["source_before"] == report["source_after"]
+                                                  and report["git_revision"] == report["git_revision_after"])
                     if not report["source_unchanged"]:
                         raise ValueError("local source changed during measurement; samples are diagnostic only")
                     for value in report["toolchain"].values():

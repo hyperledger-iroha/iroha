@@ -14,7 +14,7 @@ use super::{
     layout::Layout,
     word::{Access, Frame, Handle, REGISTERS, Region, Space, Table, WORD, Word},
 };
-use ivm_abi::pointer_abi::PointerType;
+use ivm_abi::{pointer_abi::PointerType, syscalls};
 use kotodama_verify::term::{FormulaId, Poly};
 use std::collections::{BTreeMap, HashMap};
 
@@ -90,17 +90,22 @@ pub(super) struct Path {
     pub(super) state: State,
     /// Declared scalars that exist.
     pub(super) present: BTreeMap<String, bool>,
-    pub(super) registers: Vec<Word>,
+    registers: Vec<Word>,
     pub(super) regions: Vec<Region>,
     pub(super) frames: Vec<Frame>,
     pub(super) at: usize,
+    /// A read whose option layout is awaiting a branch decision. This is a
+    /// symbolic value, never a shared machine allocation or a second read.
+    pub(super) pending_query: Option<Box<Value>>,
     /// Decisions this path has taken.
     forks: Vec<FormulaId>,
 }
 
 impl Path {
-    pub(super) fn get(&self, register: usize) -> &Word {
-        &self.registers[register]
+    pub(super) fn get(&self, register: usize) -> Stepped<&Word> {
+        self.registers[register]
+            .resolve(&self.forks)
+            .map_err(Stop::Fork)
     }
 
     pub(super) fn set(&mut self, register: usize, word: Word) {
@@ -213,14 +218,30 @@ impl<'m, 'p> Executor<'m, 'p> {
             regions: Vec::new(),
             frames: Vec::new(),
             at: start,
+            pending_query: None,
             forks: Vec::new(),
         };
         let mut checks = Vec::new();
-        let mut waiting = vec![(path, true)];
+        let initial = path;
+        let mut join_reads = false;
+        let mut waiting = vec![(initial.clone(), true)];
         let mut ends = Vec::new();
         let mut steps = 0_usize;
         while let Some((mut path, root)) = waiting.pop() {
-            if waiting.len() + ends.len() > MAX_PATHS {
+            if waiting.len() + ends.len() + 1 > MAX_PATHS {
+                // Separate paths specialize source arithmetic to the exact
+                // operand types and decisions at a fault. Keep that precision
+                // unless enumeration itself is incomplete. Only then restart
+                // the entire entry with read joins, before any comparison.
+                // Both attempts share one instruction budget.
+                if !join_reads {
+                    join_reads = true;
+                    waiting.clear();
+                    checks.clear();
+                    ends.clear();
+                    waiting.push((initial.clone(), true));
+                    continue;
+                }
                 return Err(Unsupported::new(format!(
                     "the bytecode has more than {MAX_PATHS} paths"
                 )));
@@ -288,6 +309,17 @@ impl<'m, 'p> Executor<'m, 'p> {
                         break;
                     }
                     Err(Stop::Fork(formula)) => {
+                        if join_reads
+                            && matches!(
+                                self.image.code.get(at),
+                                Some(Op::Syscall(syscalls::SYSCALL_STATE_GET))
+                            )
+                            && path.get(10).is_ok()
+                            && let Some(joined) = self.join_read(&path, formula, &mut steps)
+                        {
+                            path = joined;
+                            continue;
+                        }
                         self.split(&path, formula, &mut |path| waiting.push((path, false)));
                         break;
                     }
@@ -330,6 +362,89 @@ impl<'m, 'p> Executor<'m, 'p> {
             next.forks.push(fact);
             push(next);
         }
+    }
+
+    /// Execute a short read on *both* sides of map membership. Only follow
+    /// local instructions, decoding and allocation, up to the next effect
+    /// or call. A trap, another split or a long arm leaves the normal path
+    /// explorer in charge. Count speculative instructions against its budget.
+    fn read_arm(&mut self, path: &mut Path, fact: FormulaId, steps: &mut usize) -> Option<()> {
+        path.state.path.push(fact);
+        for distance in 0..96 {
+            let op = *self.image.code.get(path.at)?;
+            match op {
+                Op::Syscall(syscalls::SYSCALL_STATE_GET) if distance == 0 => {}
+                Op::Syscall(
+                    syscalls::SYSCALL_STATE_VALUE_DECODE
+                    | syscalls::SYSCALL_ALLOC
+                    | syscalls::SYSCALL_INPUT_PUBLISH_TLV,
+                )
+                | Op::Register(_)
+                | Op::Immediate { .. }
+                | Op::Load { .. }
+                | Op::Store { .. }
+                | Op::LiteralPointer { .. }
+                | Op::LiteralWord { .. }
+                | Op::Branch { .. }
+                | Op::Jump { link: 0, .. } => {}
+                _ => {
+                    return (path.state.path.pop() == Some(fact)).then_some(());
+                }
+            }
+            *steps += 1;
+            if *steps > MAX_STEPS {
+                return None;
+            }
+            let before = self.machine.checks.len();
+            let flow = self.step(path, op);
+            if self.machine.checks.len() != before {
+                self.machine.checks.truncate(before);
+                return None;
+            }
+            path.at = match flow.ok()? {
+                Flow::Next => path.at + 1,
+                Flow::Jump(target) => target,
+                Flow::End(_) => return None,
+            };
+        }
+        None
+    }
+
+    /// At a common instruction, select scalar results with the membership
+    /// formula. Keep incompatible scratch registers as delayed decisions,
+    /// never as one arm's value. The arms allocate disjoint regions. Existing
+    /// memory, frames, facts and durable state must agree at the join.
+    fn join_read(&mut self, path: &Path, yes: FormulaId, steps: &mut usize) -> Option<Path> {
+        let no = self.machine.arena.not(yes);
+        let mut a = path.clone();
+        self.read_arm(&mut a, yes, steps)?;
+        let mut b = path.clone();
+        b.regions
+            .extend_from_slice(&a.regions[path.regions.len()..]);
+        self.read_arm(&mut b, no, steps)?;
+        if a.at != b.at
+            || a.state != path.state
+            || b.state != path.state
+            || a.frames != b.frames
+            || a.present != b.present
+            || a.pending_query != b.pending_query
+            || a.regions != b.regions[..a.regions.len()]
+        {
+            return None;
+        }
+        for (left, right) in a.registers.into_iter().zip(&mut b.registers) {
+            if left == *right {
+                continue;
+            }
+            *right = self
+                .select_read(yes, &left, right)
+                .unwrap_or_else(|| Word::Choice {
+                    yes,
+                    no,
+                    arms: std::rc::Rc::new((left, right.clone())),
+                });
+        }
+        Some(b)
     }
 
     // ----- formulas -----------------------------------------------------------------------------
@@ -471,7 +586,13 @@ impl<'m, 'p> Executor<'m, 'p> {
         }
     }
 
-    fn store(&self, path: &mut Path, space: Space, offset: i64, word: Word) -> Stepped<()> {
+    pub(super) fn store(
+        &self,
+        path: &mut Path,
+        space: Space,
+        offset: i64,
+        word: Word,
+    ) -> Stepped<()> {
         if offset % WORD != 0 {
             return trap("a store is not aligned");
         }
@@ -1000,19 +1121,19 @@ impl<'m, 'p> Executor<'m, 'p> {
         let frame_bytes = i64::from(self.image.interface.callables[position].frame_bytes);
         let count = signed(layouts.iter().map(Layout::width).sum())?;
         let width = signed(result.width())?;
-        let (Word::Const(given), Word::Const(capacity)) = (path.get(11), path.get(13)) else {
+        let (Word::Const(given), Word::Const(capacity)) = (path.get(11)?, path.get(13)?) else {
             return unsupported("the size of a call table is not constant");
         };
         if *given != count.unsigned_abs() || *capacity != width.unsigned_abs() {
             return trap("a call table has another size");
         }
-        let Word::Address(Space::Stack, top) = *path.get(31) else {
+        let Word::Address(Space::Stack, top) = *path.get(31)? else {
             return unsupported("the stack pointer is not a stack address");
         };
         if top != parent.base {
             return trap("the stack pointer is not at the frame boundary");
         }
-        let Word::Address(result_space, result_start) = *path.get(12) else {
+        let Word::Address(result_space, result_start) = *path.get(12)? else {
             return unsupported("a result table is not an address");
         };
         let results = Table {
@@ -1020,7 +1141,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             start: result_start,
             words: width,
         };
-        let arguments = match (count, path.get(10)) {
+        let arguments = match (count, path.get(10)?) {
             (0, Word::Const(0)) => None,
             (0, Word::Address(..)) => return trap("an empty argument table has an address"),
             (_, Word::Address(space, start)) => Some(Table {
@@ -1074,19 +1195,19 @@ impl<'m, 'p> Executor<'m, 'p> {
         let Some(frame) = path.frames.last().cloned() else {
             return unsupported("a return outside a call");
         };
-        match path.get(1) {
+        match path.get(1)? {
             Word::Return(target) if *target == frame.return_to => {}
             Word::Return(_) => return trap("a return to another address"),
             _ => return unsupported("the return address is not known"),
         }
         let (_, result) = self.callable(frame.callable)?;
-        let Word::Const(count) = *path.get(11) else {
+        let Word::Const(count) = *path.get(11)? else {
             return unsupported("the result count is not constant");
         };
         if count != frame.results.words.unsigned_abs() {
             return trap("the result table has another size");
         }
-        match *path.get(10) {
+        match *path.get(10)? {
             Word::Address(space, start) if space == frame.results.space => {
                 if start != frame.results.start {
                     return trap("the result table has moved");
@@ -1094,7 +1215,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             }
             _ => return unsupported("the result table is not known"),
         }
-        match *path.get(31) {
+        match *path.get(31)? {
             Word::Address(Space::Stack, top) if top == frame.top => {}
             Word::Address(Space::Stack, _) => return trap("the stack pointer is not restored"),
             _ => return unsupported("the stack pointer is not known"),
@@ -1140,10 +1261,8 @@ impl<'m, 'p> Executor<'m, 'p> {
                 Ok(Flow::Next)
             }
             Op::Load { rd, base, offset } => {
-                let Word::Address(space, start) = *path.get(base) else {
-                    return not_an_address(path.get(base));
-                };
-                let word = self.load(path, space, start + offset)?;
+                let (space, address) = effective_address(path.get(base)?, offset, &path.frames)?;
+                let word = self.load(path, space, address)?;
                 path.set(rd, word);
                 Ok(Flow::Next)
             }
@@ -1152,11 +1271,9 @@ impl<'m, 'p> Executor<'m, 'p> {
                 base,
                 offset,
             } => {
-                let Word::Address(space, start) = *path.get(base) else {
-                    return not_an_address(path.get(base));
-                };
-                let word = path.get(value).clone();
-                self.store(path, space, start + offset, word)?;
+                let (space, address) = effective_address(path.get(base)?, offset, &path.frames)?;
+                let word = path.get(value)?.clone();
+                self.store(path, space, address, word)?;
                 Ok(Flow::Next)
             }
             Op::LiteralPointer { rd, index } => match self.image.literals.get(index) {
@@ -1183,7 +1300,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                 rhs,
                 target,
             } => {
-                let (a, b) = (path.get(lhs).clone(), path.get(rhs).clone());
+                let (a, b) = (path.get(lhs)?.clone(), path.get(rhs)?.clone());
                 let condition = match op {
                     control::BEQ | control::BNE => self.same(&a, &b)?,
                     control::BLT | control::BGE => self.below(&a, &b, true)?,
@@ -1238,7 +1355,7 @@ impl<'m, 'p> Executor<'m, 'p> {
     fn register(&mut self, path: &mut Path, op: Rrr) -> Stepped<()> {
         use arithmetic as a;
         let Rrr { op, rd, rs1, rs2 } = op;
-        let (x, y) = (path.get(rs1).clone(), path.get(rs2).clone());
+        let (x, y) = (path.get(rs1)?.clone(), path.get(rs2)?.clone());
         let word = match op {
             a::SEQ | a::SNE => {
                 let same = self.same(&x, &y)?;
@@ -1263,7 +1380,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             a::AND | a::OR | a::XOR if !matches!((&x, &y), (Word::Const(_), Word::Const(_))) => {
                 self.logic(op, &x, &y)?
             }
-            a::ADD => self.add(&x, &y)?,
+            a::ADD => add(&x, &y, &path.frames, &path.regions)?,
             _ => match (&x, &y) {
                 (Word::Const(x), Word::Const(y)) => Word::Const(compute(op, *x, *y)?),
                 _ => return unsupported("arithmetic on a word that is not constant"),
@@ -1282,10 +1399,10 @@ impl<'m, 'p> Executor<'m, 'p> {
         imm: i64,
     ) -> Stepped<()> {
         use arithmetic as a;
-        let x = path.get(rs1).clone();
+        let x = path.get(rs1)?.clone();
         let imm = Word::Const(imm.cast_unsigned());
         let word = match op {
-            a::ADDI => self.add(&x, &imm)?,
+            a::ADDI => add(&x, &imm, &path.frames, &path.regions)?,
             a::ANDI | a::ORI | a::XORI => {
                 let op = match op {
                     a::ANDI => a::AND,
@@ -1308,22 +1425,6 @@ impl<'m, 'p> Executor<'m, 'p> {
         };
         path.set(rd, word);
         Ok(())
-    }
-
-    /// Wrapping addition.
-    fn add(&self, x: &Word, y: &Word) -> Stepped<Word> {
-        Ok(match (x, y) {
-            (Word::Const(x), Word::Const(y)) => Word::Const(x.wrapping_add(*y)),
-            (word, Word::Const(0)) | (Word::Const(0), word) => word.clone(),
-            (Word::Address(space, start), Word::Const(offset))
-            | (Word::Const(offset), Word::Address(space, start)) => {
-                match start.checked_add(offset.cast_signed()) {
-                    Some(offset) => Word::Address(*space, offset),
-                    None => return unsupported("an address overflows"),
-                }
-            }
-            _ => return unsupported("addition of words that are not constant"),
-        })
     }
 
     /// Bitwise operations on truth values.
@@ -1357,6 +1458,61 @@ impl<'m, 'p> Executor<'m, 'p> {
             _ => return unsupported("a bitwise operation on a word that is not constant"),
         };
         Ok(self.truth(formula))
+    }
+}
+
+/// Relative offsets must fit the model even when machine arithmetic wraps.
+pub(super) fn checked_offset(start: i64, delta: i64) -> Stepped<i64> {
+    start
+        .checked_add(delta)
+        .ok_or_else(|| Stop::Unsupported("an address overflows".to_owned()))
+}
+
+/// Constants wrap. A symbolic address is known nonzero only while it stays
+/// within its allocation or the live stack, including their end pointers.
+/// Loads and stores separately check access to the entire addressed word.
+fn add(x: &Word, y: &Word, frames: &[Frame], regions: &[Region]) -> Stepped<Word> {
+    Ok(match (x, y) {
+        (Word::Const(x), Word::Const(y)) => Word::Const(x.wrapping_add(*y)),
+        (word, Word::Const(0)) | (Word::Const(0), word) => word.clone(),
+        (Word::Address(space, start), Word::Const(delta))
+        | (Word::Const(delta), Word::Address(space, start)) => {
+            let offset = checked_offset(*start, delta.cast_signed())?;
+            let inside = match *space {
+                Space::Stack if offset > 0 => return Ok(Word::DisplacedStack(offset)),
+                Space::Stack => frames
+                    .last()
+                    .is_some_and(|frame| (frame.base..=0).contains(&offset)),
+                Space::Region(index) => regions
+                    .get(index)
+                    .is_some_and(|region| (0..=region.bytes).contains(&offset)),
+            };
+            if !inside {
+                return unsupported("address arithmetic leaves the live stack or allocation");
+            }
+            Word::Address(*space, offset)
+        }
+        _ => return unsupported("addition of words that are not constant"),
+    })
+}
+
+/// Large frames use a temporary base above the stack top followed by
+/// a negative displacement. Never treat that temporary as non-null.
+fn effective_address(base: &Word, delta: i64, frames: &[Frame]) -> Stepped<(Space, i64)> {
+    match *base {
+        Word::Address(space, start) => Ok((space, checked_offset(start, delta)?)),
+        Word::DisplacedStack(start) => {
+            let address = checked_offset(start, delta)?;
+            if frames
+                .last()
+                .is_some_and(|frame| (frame.base..0).contains(&address))
+            {
+                Ok((Space::Stack, address))
+            } else {
+                unsupported("a displaced stack address leaves the live stack")
+            }
+        }
+        _ => not_an_address(base),
     }
 }
 
@@ -1435,6 +1591,89 @@ fn compute(op: u8, x: u64, y: u64) -> Stepped<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_arithmetic_keeps_frame_boundaries_and_caller_tables() {
+        let frame = |top, base| Frame {
+            callable: 0,
+            top,
+            base,
+            words: BTreeMap::new(),
+            arguments: None,
+            results: Table {
+                space: Space::Stack,
+                start: top,
+                words: 0,
+            },
+            written: BTreeMap::new(),
+            return_to: None,
+        };
+        let frames = [frame(0, -32), frame(-32, -160)];
+        let sp = |offset| Word::Address(Space::Stack, offset);
+        let shift = |start, delta: i64, depth: usize| {
+            add(
+                &sp(start),
+                &Word::Const(delta.cast_unsigned()),
+                &frames[..depth],
+                &[],
+            )
+        };
+        assert_eq!(shift(0, -32, 1).ok(), Some(sp(-32)));
+        assert_eq!(shift(-32, -128, 2).ok(), Some(sp(-160)));
+        assert_eq!(shift(-160, 128, 2).ok(), Some(sp(-32)));
+        assert_eq!(shift(-32, 8, 2).ok(), Some(sp(-24)));
+        assert_eq!(shift(-32, 32, 1).ok(), Some(sp(0)));
+        let base = shift(-160, 256, 2).ok().expect("temporary");
+        assert!(!base.is_pointer());
+        assert_eq!(
+            effective_address(&base, -128, &frames).ok(),
+            Some((Space::Stack, -32))
+        );
+        for delta in [0, -96, -257, i64::MAX] {
+            assert!(matches!(
+                effective_address(&base, delta, &frames),
+                Err(Stop::Unsupported(_))
+            ));
+        }
+        for (start, delta) in [(-32, -1), (-32, i64::MIN)] {
+            assert!(matches!(shift(start, delta, 1), Err(Stop::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn address_arithmetic_cannot_escape_its_region() {
+        let ptr = |offset| Word::Address(Space::Region(0), offset);
+        for access in [
+            Access::Heap,
+            Access::ReadOnly,
+            Access::Arguments,
+            Access::Results,
+        ] {
+            let regions = [Region {
+                access,
+                bytes: 16,
+                words: BTreeMap::new(),
+            }];
+            let shift = |start, delta: i64| {
+                add(
+                    &Word::Const(delta.cast_unsigned()),
+                    &ptr(start),
+                    &[],
+                    &regions,
+                )
+            };
+            assert_eq!(shift(0, 8).ok(), Some(ptr(8)));
+            assert_eq!(shift(8, 8).ok(), Some(ptr(16)));
+            assert_eq!(shift(16, -16).ok(), Some(ptr(0)));
+            for (start, delta) in [(0, -1), (0, -0x10_0000), (16, 1), (8, i64::MAX)] {
+                assert!(matches!(shift(start, delta), Err(Stop::Unsupported(_))));
+            }
+        }
+        assert_eq!(
+            add(&Word::Const(u64::MAX), &Word::Const(1), &[], &[]).ok(),
+            Some(Word::Const(0))
+        );
+    }
 
     #[test]
     fn register_operations_follow_the_machine() {

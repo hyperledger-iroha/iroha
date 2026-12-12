@@ -219,6 +219,15 @@ fn four_validators_publish_native_sccp_finality_and_refuse_unqualified_launch() 
                 "the captured 1,000-unit stakes at one basis point each round to zero"
             );
             ensure!(!capabilities.parliament_binding_ballot_available);
+            ensure!(!capabilities.reconciliation_available);
+            let readiness = native_read::read(&client, "sccp.governance.readiness", |bounded| {
+                bounded.sccp().governance_readiness()
+            })?;
+            ensure!(readiness.committed_height >= after);
+            ensure!(!readiness.parliament_binding_ballot_available);
+            ensure!(!readiness.reconciliation_available);
+            ensure!(readiness.attempt_latency_ms.is_none());
+            ensure!(readiness.active_attempts.is_empty());
             let holds = native_read::read(&client, "sccp.forgery_hold.read", |bounded| {
                 bounded
                     .sccp()

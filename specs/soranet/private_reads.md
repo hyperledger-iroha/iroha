@@ -2,7 +2,8 @@
 
 The Rust orchestrator can retrieve public, immutable SoraFS objects through
 three separately authenticated relays. The caller supplies a trusted manifest
-digest, a validated CAR plan and an admitted ordered stream to the entry.
+digest, a validated CAR plan and a connector for the entry. The optional
+`private-read-quic` feature supplies an outbound connector for ordered streams.
 The relay executable still refuses production QUIC startup. No CLI, SDK,
 gateway, VPN or streaming endpoint inherits this capability by advertising
 a relay or selecting a route.
@@ -56,8 +57,14 @@ gateway sessions have a separate [identity boundary](../soranet_vpn.md).
    after restart and `update` for new proofs. An exclusive lock protects a
    bounded canonical Norito checkpoint in an owner-private directory. The
    checkpoint records the network, chain digest, schema, block height and
-   context, epoch, head digest and publication time. It contains no selected
-   guards or content identifiers. The same head can advance the height floor.
+   context, epoch, head digest and publication time. Its local Norito envelope
+   binds the native filesystem identities of the directory and lock under
+   `iroha.soranet.directory.profile.v1`. No local identity enters the signed
+   head. The checkpoint contains no selected guards or content identifiers.
+   A missing lock cannot be recreated by enrolling over a surviving checkpoint.
+   Copies to new filesystem objects require fresh enrollment in a separate
+   private directory with an independently verified current tip.
+   The same head can advance the height floor.
    At equal height the exact block context must match. A successor can replace
    an expired snapshot. After several rotations, `resume_with_history` checks
    each missed publication at its certified block time and requires the
@@ -116,6 +123,38 @@ certificate chain and selected server name, then uses
 `RelayTarget::verify_tls_peer` to check ALPN and the leaf SPKI pin before
 opening a stream.
 
+### Outbound ordered QUIC
+
+With `sorafs_orchestrator/private-read-quic`, the caller can pass
+`soranet::circuit::quic::ReadConnector::connect` through the dial callback on
+the client, entry or middle. Construct each connector with a dedicated
+client-only Quinn endpoint, independent TLS roots, a live operation limit
+and an open connection limit. Use only clones of that connector to dial
+through its endpoint. One live permit covers resolution through stream drop.
+The open limit also counts connections draining after close and needs headroom
+for consecutive chunks. At capacity the connector returns `WouldBlock`
+before resolution. It checks capacity again when registering the connection.
+
+Literal addresses bypass DNS. For DNS endpoints the caller supplies a
+resolver that returns the complete set of up to 32 addresses in preference
+order for the exact signed name. Any disallowed address, IPv4-mapped IPv6
+address or family mismatch rejects the set. The first address and signed
+UDP port are used once. The connector makes no ambient DNS queries. A
+resolver can learn the next hop and timing. Sharing a UDP endpoint exposes
+the same source port across reads. Isolate privacy contexts and restrict
+transport logs, including `quinn_udp` warnings and `quinn_proto` tracing,
+which may include network addresses.
+
+Each connection requires TLS 1.3 with the signed name, a trusted chain,
+the SoraNet ALPN and the signed leaf SPKI. It disables TLS resumption,
+early data, reusable QUIC tokens, spin bits, peer-initiated streams and
+DATAGRAM. The connector opens only client bidirectional stream zero. Both
+directions enforce the original deadline even when polled by separate tasks.
+Shutdown waits for acknowledgement of the request FIN. On drop the client
+sends an empty-reason application close with code zero only after that
+acknowledgement and response EOF. Other drops use code one. Code zero
+describes transport completion only. Content verification still applies.
+
 ### Admission at each hop
 
 Before dialing the guard, the client builds three independent client
@@ -139,7 +178,9 @@ credential or storage ticket accompanies the proof.
 `ReadRelay::create` enrolls an exclusive, owner-private replay ledger per
 relay. `ReadRelay::resume` requires the original durable history. The ledger
 namespace follows the relay identity across directory rotations. A detected
-change to the named lock permanently disables writes through that handle.
+change to the named lock or its last published snapshot permanently disables
+writes through that handle. Publication also checks the predecessor under
+a short [snapshot lock](../soranet_handshake.md#pow-replay-guard).
 Each identity needs one authoritative ledger for this service. The operator
 must protect that directory against rollback and concurrent replicas. The relay
 checks the hello and the ledger before Argon2 verification and persists
@@ -171,7 +212,8 @@ complete payload, CAR and PoR. Only the pinned manifest and its exact chunk
 ranges are available. The response type binds both digests to the original
 request, including when identical chunk bytes exist in multiple manifests.
 The operator controls which sources remain available and caps their total
-memory. Each payload is limited to 64 MiB.
+memory. Pins discard spare loading-buffer capacity. Each payload is limited
+to 64 MiB. The exit reserves one padded response buffer per request.
 
 * The client runs a fresh two-flight hybrid handshake with each hop through
   the preceding encrypted layers. Each flight uses a big-endian 16-bit length
@@ -187,7 +229,10 @@ memory. Each payload is limited to 64 MiB.
 * The single-use request is 1,024 bytes. A big-endian 16-bit length precedes
   canonical Norito `ReadRequest` bytes and zero padding. The encrypted response
   carries a big-endian 32-bit object length and the object padded with zeros
-  to a positive multiple of 16 KiB. Objects are capped at 4 MiB. Noncanonical
+  to a positive multiple of 16 KiB. Manifests are capped at 512 KiB and chunks
+  at 4 MiB. The client checks the object limit and padded buffer budget
+  before allocating or reading the body. A planned chunk must also declare
+  exactly the length in the CAR plan. Noncanonical
   padding, trailing data or a digest mismatch fails the read. The client
   closes its sending direction after one request. The exit requires EOF
   before accessing content. Relays propagate each FIN independently and
@@ -212,8 +257,12 @@ shared relay keys, endpoint selection, pin substitution and a
 [multi-chunk QUIC read](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch/quic.rs)
 through three TLS 1.3 connections per circuit. Rotation invalidates old
 plans and unspent proofs even if every key and puzzle cost stays the same.
-The QUIC tests check FIN acknowledgement, a reset during the first chunk
-and a fresh fetch with one stream slot per relay. The synthetic directory uses
+The [connector tests](../../crates/sorafs_orchestrator/src/soranet/circuit/quic/loopback.rs)
+use synthetic DNS answers and a UDP adapter that sends only to loopback.
+They exercise name, trust and ALPN failures, split stream deadlines,
+drain limits and cancellation. The three-hop tests check FIN acknowledgement,
+a reset during the first chunk and a fresh fetch with one stream slot per
+relay. The synthetic directory uses
 low-cost test puzzles. Live governance, production puzzle costs and production
 listeners remain unqualified.
 Production requires independently operated relays, admission and resource

@@ -50,6 +50,7 @@ inductive Support | refusal | missing | supported
 /-- Named observations at their exact call sites in the release-specific filter. The SoraFS
 flag represents the pair of returned results matching `(Ok(false), Ok(true))`. -/
 inductive NativeCheck where
+  | soracloud
   | scopeBefore
   | scopeAfter
   | keyed
@@ -68,6 +69,8 @@ inductive NativeCheck where
   | spartanTransition
   | parliament
   | consent
+  | padding
+  | replication
   | amx
   | game
   | retirement
@@ -79,6 +82,7 @@ inductive NativeCheck where
   deriving DecidableEq
 
 def nativePass (n : NativeCheck → Bool) : Bool :=
+  n .soracloud &&
   (!n .scopeAfter || n .keyed) &&
   (!(n .scopeBefore != n .scopeAfter || (n .scopeBefore && n .scopeAfter && n .revokeBefore && !n .revokeAfter)) || n .scopeInventory) &&
   (n .rowBefore || !n .rowAfter || n .rowInventory) &&
@@ -87,6 +91,8 @@ def nativePass (n : NativeCheck → Bool) : Bool :=
   (n .spartanCutover && n .spartanTransition) &&
   n .parliament &&
   n .consent &&
+  n .padding &&
+  n .replication &&
   n .amx &&
   n .game &&
   n .retirement &&
@@ -105,6 +111,8 @@ structure Observations where
   capacity : Bool
   transitions : Bool
   migration : Bool
+  sccpVerifiers : Bool
+  sccpAccounting : Bool
   stranded : Option Nat
   support : Support
   native : NativeCheck → Bool
@@ -131,7 +139,8 @@ def apply (s : Store) (r : Record) (x : Observations) : Option Candidate := do
     if resolved != r.changeSet.successor then none else return ⟨resolved, added⟩
 
 def common (x : Observations) : Bool :=
-  x.capacity && x.transitions && x.migration && x.stranded.isNone
+  x.capacity && x.transitions && x.migration && x.sccpVerifiers && x.sccpAccounting &&
+  x.stranded.isNone
 
 /-- The callback returns true immediately for a missing definition. An encoding refusal
 escapes the row before any of its writes. The supported case runs the native filter. -/

@@ -9,8 +9,9 @@
 //! the lifetime and nonce, the `tx_sequence` and `expires_at_height` metadata that the governed
 //! `require_sequence` and `require_height_ttl` flags make mandatory (both at `u64::MAX`, so the
 //! guarantee holds whatever the flags say), and the Submit and transaction framing, including
-//! the direct X.509 proof attachment bound to the transaction authority. Larger
-//! multisig member sets and other transaction metadata are not required context; they share the
+//! the direct X.509 proof attachment bound to the transaction authority. An optional
+//! explicit account binding repeats the authority in the descriptor. That copy, larger
+//! multisig member sets and other transaction metadata share the
 //! same transaction cap with no promise that a ceiling proof still fits. Committed parameters
 //! keep this guarantee:
 //! coherence (`validate_privacy_action_context`) refuses any transaction cap, signature cap or
@@ -51,11 +52,12 @@ use iroha_data_model::{
         PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProofV1, PrivacyRuntimeStatementV1,
         PrivacyStatementValidationError, TAIRA_PRIVACY_MAX_ACTION_BYTES_V1,
         TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1,
-        TAIRA_PRIVACY_PROOF_ENVELOPE_METADATA_ALLOWANCE_BYTES_V1,
+        TAIRA_PRIVACY_PROOF_ENVELOPE_METADATA_ALLOWANCE_BYTES_V1, privacy_action_role_samples_v1,
         privacy_exact12_fixture_bundle_v1,
     },
     transaction::{
-        FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
+        Executable, FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction,
+        TransactionBuilder,
     },
 };
 use iroha_model_base::metadata::Metadata;
@@ -211,6 +213,51 @@ fn transport_builder(
     }
 }
 
+/// Read the charge from the same borrowed request and occurrence as admission.
+fn signed_x509_charge(signed: &SignedTransaction) -> usize {
+    signed.validate_signed_attachments_v1().unwrap();
+    let Executable::Instructions(instructions) = signed.instructions() else {
+        panic!("expected a direct X.509 instruction");
+    };
+    let request = instructions[0]
+        .as_any()
+        .downcast_ref::<SubmitPrivacyZkX509CertificateV1>()
+        .unwrap();
+    let attachments = signed.attachments().unwrap();
+    let [action] = attachments.actions() else {
+        panic!("expected one X.509 action");
+    };
+    let [proof] = attachments.occurrences() else {
+        panic!("expected one X.509 proof");
+    };
+    let limits = PrivacyConsensusLimitsV1::taira_default();
+    let statement = request
+        .materialize_statement_v1(action, signed.ordered_intent_digest_v1().unwrap(), &limits)
+        .unwrap();
+    assert_eq!(&statement.wallet_account, signed.authority());
+    let profile = privacy_action_role_samples_v1()
+        .unwrap()
+        .into_iter()
+        .find(|sample| {
+            matches!(
+                sample.envelope.statement,
+                PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(_)
+            )
+        })
+        .unwrap()
+        .profile;
+    let (_, charged) = request
+        .validate_materialized_against_profile_v1(
+            &statement,
+            &proof.bytes,
+            &profile,
+            &profile.protocol_limits,
+            &limits,
+        )
+        .unwrap();
+    usize::try_from(charged).unwrap()
+}
+
 /// Measure the action charge and complete signed frame of the same transaction.
 fn multisig_transport_bytes(
     envelope: &PrivacyRuntimeProofEnvelopeV1,
@@ -247,10 +294,7 @@ fn multisig_transport_bytes(
     assert_eq!(signed.signature_count(), count);
     assert_flag_required_metadata(&signed);
     let charged = if signed.attachments().is_some() {
-        // The builder bound the request's wallet account to this exact multisig authority.
-        signed
-            .validate_signed_attachments_v1()
-            .expect("signed X.509 occurrence");
+        assert_eq!(signed_x509_charge(&signed), submit_bytes);
         submit_bytes
     } else {
         envelope
@@ -529,9 +573,7 @@ fn ceiling_proof_complete_envelopes_fit_the_fixed_transaction_cap() {
                 submit_bytes - charged,
             );
             if x509 {
-                signed
-                    .validate_signed_attachments_v1()
-                    .expect("exact signed X509 occurrence");
+                assert_eq!(signed_x509_charge(&decoded), charged);
                 assert_eq!(
                     signed
                         .attachments()

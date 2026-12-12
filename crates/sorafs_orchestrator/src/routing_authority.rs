@@ -90,9 +90,14 @@ impl FinalizedStateIdentityV1 {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize)]
+struct RoutingProviderGrantV1 {
+    provider_id: [u8; 32],
+    retention_epoch: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize)]
 struct RoutingAuthorityRouteV1 {
     manifest_root_cid: ManifestRootCid,
-    provider_ids: Vec<[u8; 32]>,
+    providers: Vec<RoutingProviderGrantV1>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, norito::NoritoSchema)]
 #[norito_schema(
@@ -107,8 +112,8 @@ struct RoutingAuthorityProjectionEnvelopeV1 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutingAuthorityProjection {
     identity: FinalizedStateIdentityV1,
-    by_content: BTreeMap<ManifestRootCid, BTreeSet<[u8; 32]>>,
-    all_providers: BTreeSet<[u8; 32]>,
+    by_content: BTreeMap<ManifestRootCid, BTreeMap<[u8; 32], u64>>,
+    all_providers: BTreeMap<[u8; 32], u64>,
     canonical_bytes: Vec<u8>,
 }
 impl RoutingAuthorityProjection {
@@ -117,14 +122,19 @@ impl RoutingAuthorityProjection {
     pub const fn identity(&self) -> FinalizedStateIdentityV1 {
         self.identity
     }
-    /// Providers authorized for one canonical manifest root CID.
+    /// Providers for this root and the exclusive Unix-second expiry of each grant.
+    /// Recheck local time on every cache hit, even if no new block arrived.
     #[must_use]
-    pub fn providers_for_content(&self, content: &ManifestRootCid) -> Option<&BTreeSet<[u8; 32]>> {
+    pub fn providers_for_content(
+        &self,
+        content: &ManifestRootCid,
+    ) -> Option<&BTreeMap<[u8; 32], u64>> {
         self.by_content.get(content)
     }
-    /// Every provider referenced by an active authoritative route.
+    /// Each provider and the latest exclusive expiry among its active routes.
+    /// Use this only for peer lookup. Content lookup requires a grant for the exact CID.
     #[must_use]
-    pub fn all_providers(&self) -> &BTreeSet<[u8; 32]> {
+    pub fn all_providers(&self) -> &BTreeMap<[u8; 32], u64> {
         &self.all_providers
     }
     /// Canonical Norito bytes used for cross-replica parity checks.
@@ -187,7 +197,7 @@ struct CachedAuthorityProjection {
 /// fallback can become authoritative.
 #[derive(Debug, Default)]
 pub struct RoutingAuthorityCache {
-    cached: tokio::sync::Mutex<Option<CachedAuthorityProjection>>,
+    cached: std::sync::Mutex<Option<CachedAuthorityProjection>>,
     hits: AtomicU64,
     rebuilds: AtomicU64,
     rebuild_failures: AtomicU64,
@@ -241,9 +251,11 @@ impl RoutingAuthorityCacheOutcome {
 impl RoutingAuthorityCache {
     /// Resolve or rebuild the projection from one immutable finalized source.
     ///
-    /// `open_source` is invoked after the single-flight lock is acquired. This lets a service open
-    /// one point-in-time ledger view without carrying that view across an async suspension.
-    pub async fn get_or_rebuild<F, S>(
+    /// Call this on an admitted blocking worker. The source may need disk-backed finality
+    /// verification even on a hit. Open it under the single-flight lock so that the source
+    /// sees the current cut after contention. A failure to authenticate the source is
+    /// transient and must not become a cached deterministic projection failure.
+    pub fn get_or_rebuild<F, S>(
         &self,
         open_source: F,
     ) -> (
@@ -254,7 +266,13 @@ impl RoutingAuthorityCache {
         F: FnOnce() -> S,
         S: RoutingAuthoritySource,
     {
-        let mut cached = self.cached.lock().await;
+        let Ok(mut cached) = self.cached.lock() else {
+            increment(&self.rebuild_failures);
+            return (
+                Err(RoutingAuthorityError::Corrupt),
+                RoutingAuthorityCacheOutcome::RebuildFailure,
+            );
+        };
         let source = open_source();
         let identity = match source.finalized_identity() {
             Ok(identity) => identity,
@@ -330,6 +348,9 @@ fn increment(counter: &AtomicU64) {
 ///
 /// Input iteration order does not affect the projection or its canonical bytes. Only approved
 /// manifests and valid completed replication orders anchored to `identity` grant authority.
+/// `certified_epoch` is Unix time in seconds from that same block, independent of local time.
+/// `block_hash_at` reads one-based block heights from the same certified history. Each
+/// completion anchor must be a member of that history, including those older than the tip.
 /// For each supplemental order, `resolve_loss` must authenticate its original
 /// placement and failed ticket against that same immutable view. An ordinary
 /// order's metadata alone cannot identify a lost provider.
@@ -340,8 +361,10 @@ fn increment(counter: &AtomicU64) {
 /// [`RoutingAuthorityError::Corrupt`] for non-canonical or inconsistent ledger state.
 pub fn build_routing_authority_projection<'a, M, O>(
     identity: FinalizedStateIdentityV1,
+    certified_epoch: u64,
     manifests: M,
     orders: O,
+    block_hash_at: impl Fn(u64) -> Option<[u8; 32]>,
     resolve_loss: impl FnMut(
         &PinManifestRecord,
         &ReplicationOrderRecord,
@@ -353,16 +376,20 @@ where
 {
     build_routing_authority_projection_with_limits(
         identity,
+        certified_epoch,
         manifests,
         orders,
+        block_hash_at,
         resolve_loss,
         AuthorityJoinLimits::PRODUCTION,
     )
 }
 fn build_routing_authority_projection_with_limits<'a, M, O>(
     identity: FinalizedStateIdentityV1,
+    certified_epoch: u64,
     manifests: M,
     orders: O,
+    block_hash_at: impl Fn(u64) -> Option<[u8; 32]>,
     mut resolve_loss: impl FnMut(
         &PinManifestRecord,
         &ReplicationOrderRecord,
@@ -409,8 +436,8 @@ where
             return Err(RoutingAuthorityError::Corrupt);
         }
     }
-    let mut by_content: BTreeMap<ManifestRootCid, BTreeSet<[u8; 32]>> = BTreeMap::new();
-    let mut all_providers = BTreeSet::new();
+    let mut by_content: BTreeMap<ManifestRootCid, BTreeMap<[u8; 32], u64>> = BTreeMap::new();
+    let mut all_providers = BTreeMap::new();
     let mut order_count = 0usize;
     let mut order_payload_bytes = 0usize;
     let mut provider_refs = 0usize;
@@ -482,6 +509,9 @@ where
             }
             _ => {}
         }
+        if record.provider_completions.len() > target_replicas {
+            return Err(RoutingAuthorityError::Corrupt);
+        }
         let mut completed_providers = BTreeSet::new();
         let mut previous_completion_epoch = None;
         for completion in &record.provider_completions {
@@ -499,6 +529,8 @@ where
                 || completion.completed_by != completion.completion_authority.completion_signer
                 || !completion.finalized_anchor.is_valid()
                 || completion.finalized_anchor.height > identity.height()
+                || block_hash_at(completion.finalized_anchor.height)
+                    != Some(completion.finalized_anchor.block_hash)
                 || completion.finalized_anchor.height == identity.height()
                     && identity.block_hash() != Some(completion.finalized_anchor.block_hash)
             {
@@ -563,11 +595,14 @@ where
         if provider_refs > limits.provider_refs {
             return Err(RoutingAuthorityError::CapacityExceeded);
         }
-        grants.insert(*order_id, (record, completed_providers));
+        grants.insert(
+            *order_id,
+            (record, completed_providers, manifest.policy.retention_epoch),
+        );
     }
     for (digest, lost, spare) in replacements {
         let original = derive_sorafs_auto_replication_order_id_v1(&digest);
-        if !grants.get(&original).is_some_and(|(order, providers)| {
+        if !grants.get(&original).is_some_and(|(order, providers, _)| {
             order.manifest_digest == digest
                 && providers.contains(&lost)
                 && !providers.contains(&spare)
@@ -575,14 +610,23 @@ where
             return Err(RoutingAuthorityError::Corrupt);
         }
     }
-    for (record, providers) in grants.into_values() {
+    // Verify all original/loss bindings before filtering time. An expired
+    // replacement must never restore an original provider to the routing set.
+    for (record, providers, retention) in grants.into_values() {
+        if certified_epoch >= retention
+            || !matches!(record.status, ReplicationOrderStatus::Completed(epoch) if epoch <= certified_epoch)
+        {
+            continue;
+        }
         for provider_id in providers {
             if !losses.contains(&(record.manifest_digest, provider_id)) {
-                by_content
-                    .entry(record.manifest_root_cid)
-                    .or_default()
-                    .insert(provider_id);
-                all_providers.insert(provider_id);
+                // A distinct live pin for this root may independently grant
+                // the same provider a longer interval.
+                let content = by_content.entry(record.manifest_root_cid).or_default();
+                for routes in [content, &mut all_providers] {
+                    let until = routes.entry(provider_id).or_default();
+                    *until = (*until).max(retention);
+                }
             }
         }
     }
@@ -591,7 +635,13 @@ where
         .map(
             |(manifest_root_cid, provider_ids)| RoutingAuthorityRouteV1 {
                 manifest_root_cid: *manifest_root_cid,
-                provider_ids: provider_ids.iter().copied().collect(),
+                providers: provider_ids
+                    .iter()
+                    .map(|(&provider_id, &retention_epoch)| RoutingProviderGrantV1 {
+                        provider_id,
+                        retention_epoch,
+                    })
+                    .collect(),
             },
         )
         .collect();
@@ -814,8 +864,10 @@ mod tests {
     ) -> Result<RoutingAuthorityProjection, RoutingAuthorityError> {
         build_routing_authority_projection(
             identity,
+            30,
             manifests.iter().map(|(id, record)| (id, record)),
             orders.iter().map(|(id, record)| (id, record)),
+            |_| Some([0xA3; 32]),
             |_, _| Err(RoutingAuthorityError::Corrupt),
         )
     }
@@ -862,8 +914,10 @@ mod tests {
             identity,
             projection: build_routing_authority_projection(
                 identity,
+                30,
                 std::iter::empty(),
                 std::iter::empty(),
+                |_| Some([0xA3; 32]),
                 |_, _| Err(RoutingAuthorityError::Corrupt),
             )
             .expect("empty projection"),
@@ -887,7 +941,9 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                cache.get_or_rebuild(|| source).await
+                tokio::task::spawn_blocking(move || cache.get_or_rebuild(|| source))
+                    .await
+                    .unwrap()
             }));
         }
         let mut first = None;
@@ -913,29 +969,24 @@ mod tests {
             }
         );
     }
-    #[tokio::test]
-    async fn stale_and_fork_identities_fail_without_evicting() {
+    #[test]
+    fn stale_and_fork_identities_fail_without_evicting() {
         let cache = RoutingAuthorityCache::default();
         let builds = Arc::new(AtomicUsize::new(0));
         let current = finalized_identity(10, 1);
-        let (original, outcome) = cache
-            .get_or_rebuild(|| empty_source(current, Arc::clone(&builds)))
-            .await;
+        let (original, outcome) =
+            cache.get_or_rebuild(|| empty_source(current, Arc::clone(&builds)));
         let original = original.expect("initial projection");
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::Rebuild);
-        let (stale, outcome) = cache
-            .get_or_rebuild(|| empty_source(finalized_identity(9, 2), Arc::clone(&builds)))
-            .await;
+        let (stale, outcome) =
+            cache.get_or_rebuild(|| empty_source(finalized_identity(9, 2), Arc::clone(&builds)));
         assert_eq!(stale, Err(RoutingAuthorityError::StaleFinalizedIdentity));
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::StaleRejected);
-        let (fork, outcome) = cache
-            .get_or_rebuild(|| empty_source(finalized_identity(10, 3), Arc::clone(&builds)))
-            .await;
+        let (fork, outcome) =
+            cache.get_or_rebuild(|| empty_source(finalized_identity(10, 3), Arc::clone(&builds)));
         assert_eq!(fork, Err(RoutingAuthorityError::FinalizedFork));
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::ForkRejected);
-        let (cached, outcome) = cache
-            .get_or_rebuild(|| empty_source(current, Arc::clone(&builds)))
-            .await;
+        let (cached, outcome) = cache.get_or_rebuild(|| empty_source(current, Arc::clone(&builds)));
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::Hit);
         assert!(Arc::ptr_eq(
             &original,
@@ -953,20 +1004,18 @@ mod tests {
             }
         );
     }
-    #[tokio::test]
-    async fn newer_identity_rebuilds_and_evicts_atomically() {
+    #[test]
+    fn newer_identity_rebuilds_and_evicts_atomically() {
         let cache = RoutingAuthorityCache::default();
         let builds = Arc::new(AtomicUsize::new(0));
         let first = finalized_identity(10, 1);
         let second = finalized_identity(11, 2);
         cache
             .get_or_rebuild(|| empty_source(first, Arc::clone(&builds)))
-            .await
             .0
             .expect("first projection");
-        let (projection, outcome) = cache
-            .get_or_rebuild(|| empty_source(second, Arc::clone(&builds)))
-            .await;
+        let (projection, outcome) =
+            cache.get_or_rebuild(|| empty_source(second, Arc::clone(&builds)));
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::Rebuild);
         assert_eq!(projection.expect("new projection").identity(), second);
         assert_eq!(builds.load(AtomicUsizeOrdering::SeqCst), 2);
@@ -979,36 +1028,29 @@ mod tests {
             }
         );
     }
-    #[tokio::test]
-    async fn newer_failure_replaces_success_without_local_fallback() {
+    #[test]
+    fn newer_failure_replaces_success_without_local_fallback() {
         let cache = RoutingAuthorityCache::default();
         let builds = Arc::new(AtomicUsize::new(0));
         let first = finalized_identity(10, 1);
         let failed = finalized_identity(11, 2);
         cache
             .get_or_rebuild(|| empty_source(first, Arc::clone(&builds)))
-            .await
             .0
             .expect("first projection");
-        let (result, outcome) = cache
-            .get_or_rebuild(|| FailingSource {
-                identity: failed,
-                builds: Arc::clone(&builds),
-            })
-            .await;
+        let (result, outcome) = cache.get_or_rebuild(|| FailingSource {
+            identity: failed,
+            builds: Arc::clone(&builds),
+        });
         assert_eq!(result, Err(RoutingAuthorityError::Corrupt));
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::RebuildFailure);
-        let (stale, outcome) = cache
-            .get_or_rebuild(|| empty_source(first, Arc::clone(&builds)))
-            .await;
+        let (stale, outcome) = cache.get_or_rebuild(|| empty_source(first, Arc::clone(&builds)));
         assert_eq!(stale, Err(RoutingAuthorityError::StaleFinalizedIdentity));
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::StaleRejected);
-        let (cached_failure, outcome) = cache
-            .get_or_rebuild(|| FailingSource {
-                identity: failed,
-                builds: Arc::clone(&builds),
-            })
-            .await;
+        let (cached_failure, outcome) = cache.get_or_rebuild(|| FailingSource {
+            identity: failed,
+            builds: Arc::clone(&builds),
+        });
         assert_eq!(cached_failure, Err(RoutingAuthorityError::Corrupt));
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::Hit);
         assert_eq!(builds.load(AtomicUsizeOrdering::SeqCst), 2);
@@ -1086,7 +1128,7 @@ mod tests {
                 .expect("projection");
         assert_eq!(
             projection.providers_for_content(&approved.1.root_cid),
-            Some(&BTreeSet::from([provider]))
+            Some(&BTreeMap::from([(provider, 1_000)]))
         );
         for status in [
             ReplicationOrderStatus::Pending,
@@ -1155,7 +1197,7 @@ mod tests {
         .expect("exact completed evidence");
         assert_eq!(
             projection.providers_for_content(&manifest.1.root_cid),
-            Some(&BTreeSet::from(providers))
+            Some(&BTreeMap::from(providers.map(|id| (id, 1_000))))
         );
 
         let mut mismatched_approval = manifest.clone();
@@ -1232,7 +1274,7 @@ mod tests {
             .expect("surplus assignment does not gain authority");
         assert_eq!(
             projection.all_providers(),
-            &BTreeSet::from([completed_provider])
+            &BTreeMap::from([(completed_provider, 1_000)])
         );
     }
     #[test]
@@ -1258,8 +1300,10 @@ mod tests {
         assert_eq!(
             build_routing_authority_projection_with_limits(
                 identity,
+                30,
                 manifests.iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_| Some([0xA3; 32]),
                 |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     manifests: 1,
@@ -1271,8 +1315,10 @@ mod tests {
         assert_eq!(
             build_routing_authority_projection_with_limits(
                 identity,
+                30,
                 manifests[..1].iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_| Some([0xA3; 32]),
                 |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     orders: 0,
@@ -1284,8 +1330,10 @@ mod tests {
         assert_eq!(
             build_routing_authority_projection_with_limits(
                 identity,
+                30,
                 manifests[..1].iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_| Some([0xA3; 32]),
                 |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     provider_refs: 1,
@@ -1297,8 +1345,10 @@ mod tests {
         assert_eq!(
             build_routing_authority_projection_with_limits(
                 identity,
+                30,
                 manifests[..1].iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_| Some([0xA3; 32]),
                 |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     order_payload_bytes: order.1.canonical_order.len().saturating_sub(1),
@@ -1310,8 +1360,10 @@ mod tests {
         assert_eq!(
             build_routing_authority_projection_with_limits(
                 identity,
+                30,
                 manifests[..1].iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_| Some([0xA3; 32]),
                 |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     projection_bytes: 1,

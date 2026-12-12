@@ -506,6 +506,15 @@ retain a full audit trail.
   an active snapshot: doing so discards single-use history that must survive
   restarts. Snapshot paths follow the same reserved `.lock` suffix rule as token
   replay ledgers.
+- The persistent PoW, token and private-read stores keep the last published
+  snapshot open. Before replacement the writer briefly locks that file and
+  checks both its identity and the sibling ownership lock again. A writer
+  cannot overwrite a successor's snapshot even if its original ownership
+  lock was moved away and restored between checks. An initial publication
+  uses exclusive creation. A synced enrollment marker on the sibling lock
+  prevents silently recreating a missing snapshot. A missing lock can be
+  recovered with the intact snapshot. Protect both files against deletion,
+  rollback and independent copies of the same relay identity.
 
 ### Relay descriptor manifest
 

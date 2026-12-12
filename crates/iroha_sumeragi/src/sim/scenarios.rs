@@ -109,12 +109,13 @@ pub fn smoke(seed: u64, n: usize) -> Scenario {
     Scenario::base("smoke", seed, n)
 }
 
-/// F1: crashed leaders (≤ f, permanent). Every fourth seed (n = 7) crashes a member and, once
+/// F1: crashed leaders (≤ f, permanent). One seed in eight (n = 7) crashes a member and, once
 /// it is demoted, makes the member after its permutation slot a silent leader: each height may
 /// lose at most one view (a height anchored at the demoted slot must rotate to a third leader,
 /// ML18).
 pub fn f01(seed: u64) -> Scenario {
-    if seed % 4 == 3 {
+    // Alternate the demoted-slot attack with n = 22, which also occupies slot 3.
+    if seed % 8 == 3 {
         return f01_demoted_slot(seed);
     }
     let n = pick(seed, &[4, 7, 5, 22]);
@@ -132,6 +133,9 @@ pub fn f01(seed: u64) -> Scenario {
     sc.heal_at = last;
     sc.checks.perf = if at_start { Perf::P4 } else { Perf::None };
     sc.checks.progress = 8;
+    // At n = 22 the last crash can leave fewer than eight post-crash commits
+    // in the 40 s sample. Finish only the outstanding original O-LIVE targets.
+    sc.checks.complete_progress = n == 22;
     sc
 }
 
@@ -267,12 +271,13 @@ pub fn f05(seed: u64) -> Scenario {
     sc
 }
 
-/// F6: `f` Byzantine members withholding their votes while leading correctly.
+/// F6: up to `f` Byzantine members withholding their votes while leading correctly.
 pub fn f06(seed: u64) -> Scenario {
     let n = pick(seed, &[4, 7, 22, 5]);
     let mut sc = sized("F6", seed, n);
     let mut rng = side("F6", seed);
-    let count = if n == 22 && seed.is_multiple_of(2) {
+    // The n = 22 slot is always even. Vary the fault count between rotations.
+    let count = if n == 22 && (seed / 4).is_multiple_of(2) {
         1
     } else {
         f_of(n).max(1)
@@ -1690,7 +1695,13 @@ pub fn exact_quorum_adversary(seed: u64) -> Scenario {
     let n = pick(seed, &[4, 7, 10]);
     let mut sc = sized("exact-quorum", seed, n);
     let mut rng = side("exact-quorum", seed);
-    sc.byz = distinct(&mut rng, n, f_of(n))
+    // Pick the first proxy with hindsight so every run exercises the attack.
+    let proxy = role(&sc, 1, 0, true);
+    let mut attackers = distinct(&mut rng, n, f_of(n));
+    if !attackers.contains(&proxy) {
+        attackers[0] = proxy;
+    }
+    sc.byz = attackers
         .into_iter()
         .map(|machine| (machine, vec![Strategy::OverAggregate]))
         .collect();

@@ -27,6 +27,80 @@ def test_manual_workflow_runs_every_consumer_group():
     assert "matrix.group == 'network'" in job and "run: *prepare-local-data" in job
 
 
+def test_native_workflow_checks_cli_library_tests_and_validates_serial_selections():
+    workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
+    check = workflow.split("\n  windows-consumer-check:", 1)[1].split("\n  windows-consumer-runtime:", 1)[0]
+    packages = re.findall(r"-p (\w+)", check.split("cargo check --locked --tests", 1)[1])
+    assert {"iroha_cli", "iroha_cli_lib"} <= set(packages)
+    gas = workflow.split("- name: Require actual IVM SHA-NI", 1)[1].split("- name:", 1)[0]
+    assert gas.index("unset IVM_REQUIRED_NATIVE_SHA256 IROHA_GAS_POLICY_TEST_CHILD") < gas.index("cargo test")
+    assert "--test ivm_group_03 gas_bench_policy::" in gas
+    assert "verify_result(GAS_BENCH_POLICY," in gas
+    sdk = workflow.split("- name: Execute the actual Rust SDK", 1)[1].split("- name:", 1)[0]
+    assert 'workflow_suites(windows=sys.platform == "win32")' in sdk
+    assert "verify_result(suite," in sdk
+    for step in (gas, sdk):
+        assert "--test-threads=1 --format=pretty --color=never" in step
+
+
+def passing_transcript(names):
+    return (
+        f"running {len(names)} tests\n"
+        + "".join(f"test {name} ... ok\n" for name in names)
+        + f"\ntest result: ok. {len(names)} passed; 0 failed; 0 ignored; "
+        "0 measured; 5 filtered out; finished in 0.01s\n"
+    )
+
+
+def test_gas_policy_requires_the_isolated_parent_and_all_three_actual_cases():
+    names = [
+        "gas_bench_policy::policy_parser_requires_an_explicit_known_selection",
+        "gas_bench_policy::scalar_policy_is_observed_and_runtime_does_not_override_it",
+        "gas_bench_policy::environment_entry_refuses_invalid_policy_in_an_isolated_process",
+    ]
+    assert runner.verify_result(runner.GAS_BENCH_POLICY, passing_transcript(names)) == 3
+    for name in names:
+        with pytest.raises(ValueError, match="missing required passes"):
+            runner.verify_result(runner.GAS_BENCH_POLICY, passing_transcript(names).replace(name, "other"))
+
+
+def test_storage_requires_both_windows_custody_controls_only_on_windows():
+    prefix = "workflow::storage::tests::"
+    names = [f"{prefix}portable_{i}" for i in range(10)]
+    names.extend([
+        prefix + "original_journal_read_pins_native_name_through_both_read_boundaries",
+        prefix + "file_runner_lease_retains_native_ancestry_after_all_stores_drop",
+    ])
+    windows = runner.workflow_suites(windows=True)["storage"]
+    unix = runner.workflow_suites(windows=False)["storage"]
+    assert runner.verify_result(windows, passing_transcript(names)) == 12
+    for missing in names[-2:]:
+        other = passing_transcript(names).replace(missing, prefix + "other")
+        assert runner.verify_result(unix, other) == 12
+        with pytest.raises(ValueError, match="missing required passes"):
+            runner.verify_result(windows, other)
+    with pytest.raises(ValueError, match="missing required passes"):
+        runner.verify_result(windows, passing_transcript(names[1:]))
+
+
+def test_engine_requires_restart_secret_custody_and_both_continuations_but_allows_more_tests():
+    prefix = "workflow::engine_tests::"
+    names = [f"{prefix}case_{i}" for i in range(10)]
+    names.extend([
+        prefix + "a_secret_held_by_the_driver_never_reaches_the_durable_journal",
+        prefix + "a_file_backed_workflow_resumes_in_a_new_process_without_resubmitting",
+        prefix + "round_continuation_tests::first",
+        prefix + "round_continuation_tests::second",
+    ])
+    suite = runner.workflow_suites(windows=True)["engine_tests"]
+    assert runner.verify_result(suite, passing_transcript(names + [prefix + "extra"])) == 15
+    for missing in names[-4:]:
+        with pytest.raises(ValueError, match="missing required passes"):
+            runner.verify_result(suite, passing_transcript(names).replace(missing, prefix + "other"))
+    with pytest.raises(ValueError, match="missing required passes"):
+        runner.verify_result(suite, passing_transcript(names[1:]))
+
+
 def test_windows_kubo_step_authenticates_archive_and_requires_both_real_runs():
     workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
     step = workflow.split("- name: Check real Kubo publication", 1)[1].split("- name:", 1)[0]
@@ -165,13 +239,14 @@ def test_known_child_probe_earns_no_pass_and_native_diagnostics_are_retained():
      "original_child_changes_from_alive_to_dead_even_with_exit_code_259"),
     ("network", "shutdown_tests::", "peer_shutdown_child_fixture",
      "native_shutdown_closes_original_input_and_waits_for_clean_exit"),
+    ("services", "input_close::tests::", "stdin_shutdown_child_fixture",
+     "actual_child_stdin_data_and_original_pipe_close_drive_shutdown"),
     ("cli", "taira_dataspace_deploy::windows::refresh::tests::", "refresh_crash_child",
      "real_crashes_recover_each_durable_state_without_fresh_journal_adoption"),
 ])
 def test_child_entry_cannot_be_counted_as_a_parent_pass(group, module, probe, parent):
-    suite, = runner.GROUPS[group]
     child = module + probe
-    assert child in suite.allowed_ignores
+    suite, = (s for s in runner.GROUPS[group] if child in s.allowed_ignores)
     assert suite.minimum[parent] == 1
     assert any(selector in module for selector in suite.filters)
     focused = runner.Suite(
@@ -244,7 +319,7 @@ def test_serial_runner_retains_logs_and_continues_after_failure(tmp_path, monkey
         "SORAFS_NODE_SKIP_INGEST_TESTS", "IROHA_TEST_WINDOWS_RELATIVE_JOURNAL",
         "IROHA_TEST_WINDOWS_REFRESH_ROOT", "IROHA_TEST_WINDOWS_REFRESH_STEP",
         "IROHA_TEST_RELEASE_CACHE_CONTROL", "IROHA_TEST_NETWORK_LIVENESS_CHILD",
-        "IROHA_TEST_PEER_SHUTDOWN_CHILD",
+        "IROHA_TEST_PEER_SHUTDOWN_CHILD", "IROHAD_INPUT_CLOSE_TEST_CHILD",
         "IROHA_PORT_LEASE_TEST_ROOT", "IROHA_PORT_LEASE_TEST_MODE", "IROHA_PORT_LEASE_TEST_PORT",
     )
     for key in inherited:

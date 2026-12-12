@@ -272,15 +272,26 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   funding or active allocation, bounded round-robin maintenance retires the month
   summary and heads. It examines at most 64 candidates per block even while an
   allocation advances, so an older delayed conversion does not pin unrelated
-  completed months. A native monetary checkpoint compacts original funded allocations,
-  entitlement and claim receipts into exact lifetime totals and outstanding
-  original-beneficiary balances; the active allocation and uncompacted block
-  remain hot. Retirement journals require the original authenticated evidence
+  completed months. Restore requires an unfinished allocation's original
+  service summary and every validator head, even after the wallet frontier
+  seals the month. The cursor must agree with the credited service interval.
+  Page zero starts at service offset zero. Predecessor indices, offsets and
+  recording heights strictly decrease toward that first page.
+  A native monetary checkpoint compacts funded allocations, entitlements and
+  claims into exact lifetime totals and outstanding original-beneficiary
+  balances. The last compacted allocation remains live only while referenced
+  by the active cursor or a still-uncompacted entitlement. This covers restart
+  immediately after the last page removes the cursor. The next compaction
+  retires that page's receipt and the completed allocation together.
+  Retirement journals require the original authenticated evidence
   before removing any receipt. Superseded beneficiary revisions enter the recovery
   block's retirement journal; compaction verifies the original predecessor and
   successor evidence before retiring them alongside that block's claims. The
-  current owner and aliases needed by delayed exposure remain live, while original
-  native archives retain the audit trail. These bounds limit resident bodies and work per block;
+  current owner and every alias needed by delayed exposure remain live.
+  Restore checks the original alias, one additional alias per recovery
+  revision and the predecessor links of retained revisions, including for
+  beneficiaries with zero outstanding credit. Original native archives retain
+  the audit trail. These bounds limit resident bodies and work per block;
   cold chain custody and outstanding month or beneficiary roots have no fixed
   lifetime disk cap. Entitlements never expire.
   Exact source-asset reserves
@@ -297,7 +308,18 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   entitlements. Changing fee policy cannot change an existing entitlement's source.
 - Beacon startup authenticates the exact installed session and checks the local
   provider's non-signing capability for its actual seat. A present provider
-  handle alone does not establish usable custody.
+  handle alone does not establish usable custody. Before requesting a target
+  share, readiness checks the signed DKG attempt and nonzero generation against
+  the frozen seat context. Restore rejects service attributed to a pending or
+  cancelled attempt, including a record with an invented retirement height.
+- The selection digest streams the bare V1 preparation into its original hash
+  domain. Proposal clones share the planner's original penalty array, nested
+  charges and funded control until the last owner drops. The evidence list,
+  mutable World storage and slash application scratch still need independent
+  original-pool coverage.
+- Authority fee admission and debit apply the same reserve floor to each exact
+  asset and scope. Bonded and pending stake, unpaid rewards and retained fee
+  proceeds cannot supply available capacity for Nexus fees or pipeline gas.
 - The disposable scenarios in
   `integration_tests/tests/sumeragi_npos_committee_transition.rs` define pools of
   five, eight and eleven candidates, missing incumbent keys, missing target
@@ -308,7 +330,18 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   fraction. In the complete rotation a departing seven-seat voter schedules its
   full bond for release and its operator then double-signs (below); the
   remainder is withdrawn after replacement and retained liability expiry, with
-  separately settled native fees. The connected Parliament
+  separately settled native fees. The same owner separately nominates one XOR
+  to a returning validator under matching signed capacity and commission terms.
+  The nomination must survive the owner's own slash and restart intact. An
+  expired plan must fail before the fresh plan pays the same retained request.
+  Each finalized monetary interval checks the signed fee limit, actual burn,
+  balances, reserves and supply.
+  The history reader joins each disposition to its preceding selection. It checks
+  the ordered target and beacon on activation and unchanged authority on
+  cancellation. The first paid successor remains a separate check. Following
+  retention and restart the missing operator renews readiness against the exact
+  certified cancellation hash. Replay must fail without altering either draw.
+  The connected Parliament
   helper requests and consumes a genuine sortition pulse during E+1 while current
   and pending credentials coexist; it separately verifies the fresh epoch-boundary
   scheduling pulse and rejects early activation. These scenarios require compilation
@@ -471,13 +504,21 @@ signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.
 
 The canonical reward plan requires one positive `fee_claim` with exact lifecycle,
-beneficiary revision, global XOR source and destination, amount and next beneficiary
-claim sequence. Global receipt order is independent. Closed months with no
-service retain their SBD backing outside the conversion queue. Network scope and expiry are authenticated. Absent or null claims and
-stale signed state reject before payment. One bounded claim consumes only its
-funded entitlement; additive custody preserves all remaining fee and stake
-obligations. Current execution, restoration, client and fixture qualification
-must establish this behavior together.
+beneficiary identity and revision, global XOR source and destination, amount
+and the original beneficiary's next claim sequence. Network scope and expiry
+are authenticated. Absent or null claims and stale signed state reject before
+payment. Global receipt order is assigned at execution. Restore reconciles
+each beneficiary's sequence against compacted and outstanding receipts.
+One bounded claim consumes only its funded entitlement. Additive custody
+preserves all remaining fee and stake obligations.
+
+After parent service capture, each block can remove one elapsed month without
+service from the head of the conversion queue. Its SBD and later credits remain
+reserved under the same Honiara month. Restore requires canonical month starts,
+disjoint pending and unserved rows, no service in unserved months and exact
+agreement of their combined SBD total with `pending_sbd_total`. Current
+execution, restoration, client and fixture qualification must establish this
+behavior together.
 
 The beacon producer also retains an explicit allocation TODO: its lower
 transcript/reducer must use original-pool admission for nested allocations before

@@ -6,10 +6,10 @@
 
 use super::*;
 use iroha_data_model::validation_fee_rewards::{
-    ValidationFeeExposureArchive, ValidationFeeExposureHead, ValidationFeeExposurePage,
-    ValidationFeeRewardBeneficiaryAlias, ValidationFeeRewardBeneficiaryRevision,
-    ValidationFeeRewardEntitlement, allocate_page, validate_exposure_archive,
-    validate_exposure_page, validation_fee_beneficiary_alias_key,
+    ValidationFeeExposureArchive, ValidationFeeExposureArchiveRef, ValidationFeeExposureHead,
+    ValidationFeeExposurePage, ValidationFeeRewardBeneficiaryAlias,
+    ValidationFeeRewardBeneficiaryRevision, ValidationFeeRewardEntitlement, allocate_page,
+    validate_exposure_archive, validate_exposure_page, validation_fee_beneficiary_alias_key,
     validation_fee_beneficiary_revision_key, validation_fee_entitlement_key,
 };
 use iroha_primitives::bigint::BigInt;
@@ -35,6 +35,15 @@ fn difference(left: &BigInt, right: &BigInt) -> Result<u128, Error> {
         .map_err(|error| fail(error.to_string()))?
         .try_to_u128()
         .ok_or_else(|| fail("reward reconciliation balance is negative or oversized"))
+}
+
+/// Page zero starts at the first service. Each predecessor consumed at least one service unit.
+fn valid_service_start(reference: &ValidationFeeExposureArchiveRef) -> bool {
+    if reference.page_index == 0 {
+        reference.service_start == 0
+    } else {
+        reference.service_start >= reference.page_index
+    }
 }
 
 /// Validate current rights against their archived checkpoint and original hot suffix.
@@ -83,6 +92,8 @@ pub(super) fn validate(
     let mut claims = BTreeMap::<u64, ValidationFeeRewardClaim>::new();
     let mut compacted_claims = 0_u64;
     let mut hot_claim_counts = BTreeMap::<AccountId, u64>::new();
+    let mut recovery_counts = BTreeMap::<AccountId, u64>::new();
+    let mut current_owners = 0_usize;
     let mut entitlements = Vec::<(StatePath, ValidationFeeRewardEntitlement)>::new();
     let mut services = BTreeMap::<u64, ValidationFeeServiceSnapshot>::new();
     let mut heads = BTreeMap::<StatePath, ValidationFeeExposureHead>::new();
@@ -194,10 +205,10 @@ pub(super) fn validate(
                 .ok_or_else(|| fail("invalid pending reward month"))?;
             let amount: u64 =
                 read_from_world(world, key)?.ok_or_else(|| fail("pending reward disappeared"))?;
+            if earning_month(period)? != period {
+                return Err(fail("noncanonical reward credit month").into());
+            }
             let canonical = if leaf.starts_with("Unserved/") {
-                if earning_month(period)? != period {
-                    return Err(fail("noncanonical unserved reward month").into());
-                }
                 unserved_periods.insert(period);
                 unserved_key(binding, period)?
             } else {
@@ -211,6 +222,8 @@ pub(super) fn validate(
             let service: ValidationFeeServiceSnapshot =
                 read_from_world(world, key)?.ok_or_else(|| fail("reward service disappeared"))?;
             if *key != service_key(binding, service.earning_period_start_ms)?
+                || earning_month(service.earning_period_start_ms)?
+                    != service.earning_period_start_ms
                 || service.service_blocks.values().any(|count| *count == 0)
                 || service.service_blocks.len()
                     > iroha_data_model::validation_fee_rewards::MAX_REWARD_VALIDATORS
@@ -225,6 +238,7 @@ pub(super) fn validate(
                 .ok_or_else(|| fail("reward exposure head disappeared"))?;
             if head.page_count == 0
                 || head.latest.page_index.checked_add(1) != Some(head.page_count)
+                || !valid_service_start(&head.latest)
                 || head.latest.service_start >= head.service_total
                 || head.latest.recorded_at_height == 0
             {
@@ -289,6 +303,15 @@ pub(super) fn validate(
             {
                 return Err(fail("noncanonical reward beneficiary alias").into());
             }
+            let recovered = alias.account_id != alias.beneficiary_id;
+            let count = recovery_counts.entry(alias.beneficiary_id).or_default();
+            if recovered {
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| fail("reward beneficiary recovery count overflow"))?;
+            }
+        } else if leaf.starts_with("BeneficiaryCurrent/") {
+            current_owners += 1;
         } else if leaf.starts_with("BeneficiaryHistory/") {
             let revision: ValidationFeeRewardBeneficiaryRevision =
                 read_from_world(world, key)?.ok_or_else(|| fail("reward revision disappeared"))?;
@@ -296,14 +319,30 @@ pub(super) fn validate(
             ensure_reward_identity(&revision.beneficiary_id)?;
             if let Some(previous) = &revision.previous_account_id {
                 ensure_reward_identity(previous)?;
+                if revision.revision == 0
+                    || (revision.revision == 1) != (*previous == revision.beneficiary_id)
+                    || *previous == revision.account_id
+                    || beneficiary::root_in_world(world, binding, previous)?
+                        != revision.beneficiary_id
+                {
+                    return Err(fail(
+                        "reward beneficiary predecessor differs from retained aliases",
+                    )
+                    .into());
+                }
+            } else if revision.revision != 0 {
+                return Err(fail("recovered reward beneficiary lacks its predecessor").into());
             }
-            if *key
-                != validation_fee_beneficiary_revision_key(
-                    binding,
-                    &revision.beneficiary_id,
-                    revision.revision,
-                )
-                .map_err(fail)?
+            if (revision.revision == 0) != (revision.account_id == revision.beneficiary_id)
+                || beneficiary::root_in_world(world, binding, &revision.account_id)?
+                    != revision.beneficiary_id
+                || *key
+                    != validation_fee_beneficiary_revision_key(
+                        binding,
+                        &revision.beneficiary_id,
+                        revision.revision,
+                    )
+                    .map_err(fail)?
             {
                 return Err(fail("noncanonical reward beneficiary revision").into());
             }
@@ -327,6 +366,21 @@ pub(super) fn validate(
                 return Err(fail("zero claimable reward row is noncanonical").into());
             }
             actual_claimable.insert(key.clone(), amount);
+        }
+    }
+    // Recovery always adds one immutable alias. Older revision bodies can be
+    // archived while an as-yet unfunded exposure still names a former owner.
+    // Losing that alias would otherwise make the former account a fresh payee.
+    if current_owners != recovery_counts.len() {
+        return Err(fail("reward owner registry differs from retained aliases").into());
+    }
+    for (original, recoveries) in recovery_counts {
+        let owner = beneficiary::owner_in_world(world, binding, &original)?
+            .ok_or_else(|| fail("reward beneficiary alias has no retained owner"))?;
+        if owner.revision != recoveries {
+            return Err(
+                fail("reward beneficiary revision differs from retained recovery count").into(),
+            );
         }
     }
     if checkpoint_balance_total != checkpoint_claimable
@@ -355,19 +409,36 @@ pub(super) fn validate(
     }
     let closed = crate::retail_fee::reward_history_closed_through(world)
         .map_err(|error| error.map_rejection(fail))?;
+    let unfinished_period = cursor
+        .as_ref()
+        .and_then(|cursor| allocations.get(&cursor.allocation_sequence))
+        .map(|allocation| allocation.earning_period_start_ms);
+    let requires_source = |period| {
+        pending_periods.contains(&period)
+            || closed.is_none_or(|closed| period > closed)
+            || unfinished_period == Some(period)
+    };
+    // Check from the funded side too. Losing a summary and every exposure row
+    // together leaves no orphan for the service-index walk below to detect.
+    for allocation in allocations.values() {
+        let period = allocation.earning_period_start_ms;
+        match services.get(&period) {
+            Some(service) if service.service_blocks == allocation.service_blocks => {}
+            None if !requires_source(period) => {}
+            _ => {
+                return Err(
+                    fail("funded reward allocation differs from historical service").into(),
+                );
+            }
+        }
+    }
     let mut expected_heads = BTreeSet::new();
     for (period, service) in &services {
         for (validator, total) in &service.service_blocks {
             let head_key = exposure::head_key(binding, *period, validator)?;
             expected_heads.insert(head_key.clone());
-            let required = pending_periods.contains(period)
-                || closed.is_none_or(|closed| *period > closed)
-                || cursor
-                    .as_ref()
-                    .and_then(|cursor| allocations.get(&cursor.allocation_sequence))
-                    .is_some_and(|allocation| allocation.earning_period_start_ms == *period);
             let Some(head) = heads.get(&head_key) else {
-                if required {
+                if requires_source(*period) {
                     return Err(fail("pending funded rewards lack an exposure head").into());
                 }
                 continue;
@@ -393,6 +464,8 @@ pub(super) fn validate(
                 if archive.page != page
                     || archive.previous.as_ref().is_some_and(|previous| {
                         previous.recorded_at_height >= head.latest.recorded_at_height
+                            || previous.service_start >= head.latest.service_start
+                            || !valid_service_start(previous)
                     })
                     || head.latest.service_start.checked_add(count) != Some(*total)
                     || Hash::new(
@@ -431,14 +504,6 @@ pub(super) fn validate(
         }
     }
     history::validate_journals(world, binding, &checkpoint)?;
-    for allocation in allocations.values() {
-        if services
-            .get(&allocation.earning_period_start_ms)
-            .is_some_and(|service| service.service_blocks != allocation.service_blocks)
-        {
-            return Err(fail("funded reward allocation differs from historical service").into());
-        }
-    }
     let mut intervals = BTreeMap::<(u64, AccountId), Vec<(u64, u64)>>::new();
     for (key, receipt) in entitlements {
         let allocation = allocations
@@ -583,6 +648,13 @@ pub(super) fn validate(
         let remaining = total
             .checked_sub(cursor.service_offset)
             .ok_or_else(|| fail("reward cursor service offset exceeds source"))?;
+        let head = heads
+            .get(&exposure::head_key(
+                binding,
+                allocation.earning_period_start_ms,
+                validator,
+            )?)
+            .ok_or_else(|| fail("reward cursor lacks its historical exposure head"))?;
         let gross = allocation.gross_shares[validator];
         let expected = allocation
             .service_blocks
@@ -604,6 +676,12 @@ pub(super) fn validate(
                 |reference| {
                     cursor.service_offset == 0
                         || reference.recorded_at_height == 0
+                        || reference.recorded_at_height >= head.latest.recorded_at_height
+                        || reference.page_index >= head.latest.page_index
+                        || !valid_service_start(reference)
+                        || remaining > head.latest.service_start
+                        || (reference.page_index.checked_add(1) == Some(head.latest.page_index))
+                            != (remaining == head.latest.service_start)
                         || reference.page_index != cursor.page_index
                         || reference.service_start >= remaining
                 },
@@ -897,6 +975,33 @@ mod tests {
                 .unwrap();
             assert!(validate(&stx.world, &binding).is_err());
             stx.world.smart_contract_state.insert(page_key, page);
+            validate(&stx.world, &binding).unwrap();
+
+            // A sealed month may be pruned only after every funded page has
+            // been credited. Remove the complete family, leaving no orphans.
+            let period = allocation.earning_period_start_ms;
+            assert!(crate::retail_fee::reward_history_is_closed(stx, period).unwrap());
+            let mut keys = vec![service_key(&binding, period).unwrap()];
+            for validator in allocation.service_blocks.keys() {
+                keys.extend([
+                    exposure::head_key(&binding, period, validator).unwrap(),
+                    exposure::page_key(&binding, period, validator, 0).unwrap(),
+                    exposure::archive_key(&binding, period, validator, 0).unwrap(),
+                ]);
+            }
+            let missing = keys
+                .into_iter()
+                .map(|key| {
+                    let bytes = stx.world.smart_contract_state.remove(key.clone()).unwrap();
+                    (key, bytes)
+                })
+                .collect::<Vec<_>>();
+            assert!(validate(&stx.world, &binding).is_err());
+            for (key, bytes) in missing {
+                stx.world.smart_contract_state.insert(key, bytes);
+            }
+            validate(&stx.world, &binding).unwrap();
+            assert!(settlement::accrue_next_page(stx, &binding).unwrap());
             validate(&stx.world, &binding).unwrap();
         });
     }

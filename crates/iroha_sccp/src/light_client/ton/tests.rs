@@ -338,7 +338,11 @@ fn ton_rotation_requires_the_installing_checkpoint_in_the_same_minter_transactio
         let native = prepared
             .verify_proof(&profiles(), &memory, NETWORK, LATER_MS)
             .unwrap();
-        assert_eq!(native.finality_height, 150);
+        assert_eq!(native.finality.source_height, 150);
+        assert_ne!(
+            native.finality.block_hash,
+            opened.event.locator().block_hash
+        );
         assert_eq!(native.event.into_detached(), opened.event);
     }
     assert_eq!(pool.reserved_bytes(), 0);
@@ -510,6 +514,17 @@ fn back_links_reach_older_masterchain_blocks() {
     });
     let verified = verify(&memory, &linked, now).expect("back-linked proof");
     assert_eq!(verified.event.locator().source_height, 10);
+    let (_, registered) = verify_proof_native(
+        &profiles().ton,
+        &memory,
+        &linked,
+        now,
+        &LcMemory::detached(),
+    )
+    .unwrap();
+    assert_eq!(registered.source_height, 150);
+    assert_eq!(registered.block_hash, old.block_id.root_hash);
+    assert_ne!(registered.block_hash, fresh.block_id.root_hash);
     let mut wrong = linked;
     let TonMasterchainAnchorV1::BackLink(link) = &mut wrong.masterchain else {
         panic!("back link");
@@ -742,9 +757,13 @@ fn original_pool_refusal_preserves_prepared_ton_proof_for_retry_without_source_c
     ));
     drop(blocked);
     assert_eq!(budget.reserved_bytes(), retained);
-    let (event, master_height) =
+    let (event, master) =
         verify_proof_native(&profiles().ton, &view, input, LATER_MS, &memory).unwrap();
-    assert_eq!(master_height, 150);
+    assert_eq!(master.source_height, 150);
+    let TonMasterchainAnchorV1::Signed(block) = &input.masterchain else {
+        panic!("signed masterchain fixture");
+    };
+    assert_eq!(master.block_hash, block.block_id.root_hash);
     assert_eq!(event.locator().source_height, 10);
     assert_eq!(input.transaction.as_ptr(), original);
     assert_eq!(event.into_detached(), expected);

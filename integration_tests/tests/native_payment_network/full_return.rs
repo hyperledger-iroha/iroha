@@ -1,8 +1,9 @@
-//! Paid original and full reverse payments recover at H3 without successor traffic.
+//! Paid original and independently authorized reverse payments recover at H3 without successor traffic.
 
 use super::*;
 use iroha::client::{
-    NativePaymentFullReturnRequest, VerifiedPaymentReceipt, VerifiedPaymentReturn,
+    NativePaymentFullReturnRequest, NativePaymentPartialReturnRequest, NativePaymentReturnRequest,
+    VerifiedPaymentReceipt, VerifiedPaymentReturn,
 };
 use iroha_data_model::isi::{SettlementDetails, SettlementReceipt};
 use std::collections::BTreeMap;
@@ -40,6 +41,7 @@ fn check_linked(
     original: &SettlementReceipt,
     payer: &AccountId,
     recipient: &AccountId,
+    amount: u32,
 ) -> Result<()> {
     ensure!(
         receipt.original().settlement() == original,
@@ -59,8 +61,8 @@ fn check_linked(
     ensure!(
         movement.source == AssetId::of(principal(), recipient.clone())
             && movement.destination == AssetId::of(principal(), payer.clone())
-            && movement.quantity == Quantity::from(250_000_u32),
-        "full return must preserve the exact original principal and reverse bucket direction"
+            && movement.quantity == Quantity::from(amount),
+        "return must preserve the authorized amount and reverse bucket direction"
     );
     ensure!(receipt.link().original_settlement_id == *receipt.original().settlement_id());
     ensure!(receipt.link().original_transaction == receipt.original().transaction_hash());
@@ -80,7 +82,7 @@ fn check_balances(
     network: &Network,
     payer: &AccountId,
     recipient: &AccountId,
-    returned: bool,
+    returned: u32,
 ) -> Result<()> {
     for peer in network.validators() {
         let payer_client = peer.client_for(payer, key(0x76).private_key().clone());
@@ -90,7 +92,7 @@ fn check_balances(
                 == BTreeMap::from([
                     (
                         AssetId::of(principal(), payer.clone()),
-                        Quantity::from(if returned { 1_000_000_u32 } else { 750_000_u32 })
+                        Quantity::from(750_000_u32 + returned)
                     ),
                     (
                         AssetId::of(fee_asset(), payer.clone()),
@@ -100,17 +102,17 @@ fn check_balances(
         );
         let mut expected_receiver = BTreeMap::from([(
             AssetId::of(fee_asset(), recipient.clone()),
-            Quantity::from(if returned { 99_u32 } else { 100_u32 }),
+            Quantity::from(if returned > 0 { 99_u32 } else { 100_u32 }),
         )]);
-        if !returned {
+        if returned < 250_000 {
             expected_receiver.insert(
                 AssetId::of(principal(), recipient.clone()),
-                Quantity::from(250_000_u32),
+                Quantity::from(250_000_u32 - returned),
             );
         }
         ensure!(
             account_snapshot(&recipient_client, recipient)? == expected_receiver,
-            "full return removes the exact receiver principal row; a query failure is never zero"
+            "receiver principal must match the remaining allowance"
         );
         let sink_client = peer.client();
         let sink = account_snapshot(&sink_client, &ALICE_ID)?;
@@ -122,7 +124,7 @@ fn check_balances(
             .query_single(FindAssetDefinitionById::new(fee_asset()))?;
         ensure!(
             definition.total_quantity()
-                == &Quantity::from(if returned { 298_u32 } else { 299_u32 }),
+                == &Quantity::from(if returned > 0 { 298_u32 } else { 299_u32 }),
             "only the independently verified original and return fees may burn the genesis 300"
         );
     }
@@ -133,6 +135,32 @@ fn check_balances(
 #[ignore = "four validators and all-node restart; run with isolated network permit and immutable same-source daemon"]
 fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_new_effect()
 -> Result<()> {
+    run_return(250_000, "paid_full_return")
+}
+
+#[test]
+#[ignore = "four validators, authenticated partial allowance and all-node restart"]
+fn paid_partial_return_recovers_remaining_principal_without_new_effect() -> Result<()> {
+    run_return(150_000, "paid_partial_return")
+}
+
+fn run_return(amount: u32, label: &'static str) -> Result<()> {
+    let remaining = 250_000 - amount;
+    let authorize = |original| -> Result<NativePaymentReturnRequest> {
+        let expiry = NonZeroU64::new(102).unwrap();
+        if remaining == 0 {
+            Ok(NativePaymentFullReturnRequest::new(original, expiry, return_fee())?.into())
+        } else {
+            Ok(NativePaymentPartialReturnRequest::new(
+                original,
+                NonZeroU64::MIN,
+                amount.into(),
+                expiry,
+                return_fee(),
+            )?
+            .into())
+        }
+    };
     let payer = AccountId::new(key(0x76).public_key().clone());
     let recipient = AccountId::new(key(0x77).public_key().clone());
     let (network, rt) = sandbox::start_network_blocking_or_skip(
@@ -140,9 +168,7 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
             100_u32,
             AssetId::of(fee_asset(), recipient.clone()),
         )),
-        stringify!(
-            paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_new_effect
-        ),
+        label,
     )?
     .ok_or_else(|| eyre!("required four-process full-return acceptance cannot skip startup"))?;
     let result = (|| -> Result<()> {
@@ -206,7 +232,10 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
         check_fee(&paid.receipt, &payer, 2)?;
         rt.block_on(network.ensure_blocks(2))?;
         rt.block_on(wait_for_applied_height(&network, 2))?;
-        check_balances(&network, &payer, &recipient, false)?;
+        check_balances(&network, &payer, &recipient, 0)?;
+        let original_context =
+            rt.block_on(allowance::audit(&network, &paid.receipt, 2, 250_000, true))?;
+        ensure!(original_context == paid.receipt.context_id());
         let original_hash = paid.receipt.transaction_hash();
         let original_receipt = paid.receipt.settlement().clone();
         let customer: Name = "receiver-customer".parse()?;
@@ -218,11 +247,7 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
             original_inbox.credit(&paid.receipt, &customer, &original_destination)?
                 == PaymentCreditStatus::Recorded
         );
-        let return_request = NativePaymentFullReturnRequest::new(
-            paid.receipt.clone(),
-            NonZeroU64::new(102).unwrap(),
-            return_fee(),
-        )?;
+        let return_request = authorize(paid.receipt.clone())?;
         let return_id = return_request.settlement_id().clone();
         let return_terms = return_request.payment().intent().clone();
         let link = return_request.link().clone();
@@ -235,13 +260,28 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
             verifier(&wire, &trust)?,
         )?;
         let returned = rt.block_on(return_operation.submit(&options))?;
-        check_linked(&returned.receipt, &original_receipt, &payer, &recipient)?;
+        check_linked(
+            &returned.receipt,
+            &original_receipt,
+            &payer,
+            &recipient,
+            amount,
+        )?;
         let reverse_hash = returned.receipt.reverse().transaction_hash();
         let reverse_receipt = returned.receipt.reverse().settlement().clone();
         ensure!(returned.receipt.link() == &link);
         rt.block_on(network.ensure_blocks(3))?;
         rt.block_on(wait_for_applied_height(&network, 3))?;
-        check_balances(&network, &payer, &recipient, true)?;
+        check_balances(&network, &payer, &recipient, amount)?;
+        let live_context = rt.block_on(allowance::audit(
+            &network,
+            returned.receipt.original(),
+            3,
+            remaining,
+            true,
+        ))?;
+        ensure!(original_context == returned.receipt.original().context_id());
+        ensure!(live_context == returned.receipt.reverse().context_id());
         let reverse_customer: Name = "returned-payer-customer".parse()?;
         let reverse_destination = AssetId::of(principal(), payer.clone());
         let reverse_inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
@@ -295,11 +335,7 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
             original.transaction_hash() == original_hash
                 && original.settlement() == &original_receipt
         );
-        let restored_return = NativePaymentFullReturnRequest::new(
-            original.clone(),
-            NonZeroU64::new(102).unwrap(),
-            return_fee(),
-        )?;
+        let restored_return = authorize(original.clone())?;
         ensure!(
             restored_return.settlement_id() == &return_id
                 && restored_return.payment().intent() == &return_terms
@@ -317,7 +353,19 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
             .block_on(resumed_return.recover(&options))?
             .receipt
             .ok_or_else(|| eyre!("reverse H3 success was not freshly recovered"))?;
-        check_linked(&recovered, &original_receipt, &payer, &recipient)?;
+        check_linked(&recovered, &original_receipt, &payer, &recipient, amount)?;
+        ensure!(original_context == recovered.original().context_id());
+        ensure!(live_context == recovered.reverse().context_id());
+        ensure!(
+            live_context
+                == rt.block_on(allowance::audit(
+                    &network,
+                    recovered.original(),
+                    3,
+                    remaining,
+                    true
+                ))?
+        );
         ensure!(
             recovered.reverse().transaction_hash() == reverse_hash
                 && recovered.reverse().settlement() == &reverse_receipt
@@ -360,7 +408,13 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
             verifier(&wire, &trust)?,
         )?;
         let repeated = rt.block_on(repeated.resume(&options))?;
-        check_linked(&repeated.receipt, &original_receipt, &payer, &recipient)?;
+        check_linked(
+            &repeated.receipt,
+            &original_receipt,
+            &payer,
+            &recipient,
+            amount,
+        )?;
         ensure!(
             repeated.receipt.reverse().transaction_hash() == reverse_hash
                 && repeated.receipt.reverse().settlement() == &reverse_receipt
@@ -409,7 +463,7 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
                 )?
                 .is_none()
         );
-        check_balances(&network, &payer, &recipient, true)?;
+        check_balances(&network, &payer, &recipient, amount)?;
         for peer in network.validators() {
             ensure!(
                 rt.block_on(peer.client().client().status().get())?.blocks == 3,

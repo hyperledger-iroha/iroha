@@ -39,6 +39,7 @@ mod native_escrow_capture;
 mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
+pub(crate) mod private_settlement_padding;
 mod retirement;
 pub(crate) mod sccp;
 mod service_addition;
@@ -158,6 +159,8 @@ pub struct ReleaseCatalog {
     pub(super) sorafs_reliability_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Compiled SCCP accounting owners keyed by the exact monetary predecessor bundle.
     sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Pool policy successors keyed by the exact preceding native bundle.
+    padding_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
     pub(crate) spartan_predecessors: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// The kernel lifecycle addition composed over each compiled predecessor family, by the
@@ -621,6 +624,7 @@ impl ReleaseCatalog {
             multisig_registration_compositions: BTreeMap::new(),
             sorafs_reliability_compositions: BTreeMap::new(),
             sccp_risk_compositions: BTreeMap::new(),
+            padding_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
             deferred_consent_compositions: BTreeMap::new(),
@@ -835,6 +839,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::MULTISIG_REGISTRATION.module
                 || addition.module == additions::SCCP_RISK.module
                 || addition.module == additions::PRIVATE_SWAP.module
+                || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
                 || addition.module == additions::SORAFS_RELIABILITY.module
                 || addition.module == additions::CONTRACT_LIFECYCLE.module;
             let (storage_dependencies, interface_dependencies) = if addition.module
@@ -912,6 +917,7 @@ impl ReleaseCatalog {
         super::multisig_registration::compile(&mut catalog)?;
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
+        catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
         flatten(
@@ -951,6 +957,7 @@ impl ReleaseCatalog {
         // Before Spartan, which composes every native ledger owner: a root that activated the
         // anonymous Parliament family can still draft the Spartan addition.
         catalog.compile_parliament_anonymous()?;
+        catalog.compose_c10_after_parliament()?;
         catalog.compile_kagemusha_spartan()?;
         catalog.compile_child_admin()?;
         // A signed child foundation must be able to add retirement after its
@@ -961,6 +968,7 @@ impl ReleaseCatalog {
         super::multisig_registration::compile(&mut catalog)?;
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
+        catalog.compile_private_settlement_padding()?;
         catalog.publish_migrations(migrations)?;
         catalog.publish_sccp_profiles(
             &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
@@ -1496,6 +1504,8 @@ impl ReleaseCatalog {
             self.spartan_for_selection(current)?
         } else if module == additions::SCCP_RISK.module {
             self.sccp_risk_for(current)?
+        } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
+            self.padding_for(current)?
         } else if module == additions::SORAFS_RELIABILITY.module {
             selected_addition = super::sorafs_reliability::for_selection(self, current)?;
             &selected_addition
@@ -1570,6 +1580,8 @@ impl ReleaseCatalog {
             Some("iroha.grant")
         } else if module == additions::SCCP_RISK.module {
             Some(additions::SCCP_RISK.rebinds[0])
+        } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
+            Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
         } else if module == additions::SORAFS_RELIABILITY.module {
             Some(additions::SORAFS_RELIABILITY.rebinds[0])
         } else if module == additions::KAGEMUSHA_SPARTAN.module {

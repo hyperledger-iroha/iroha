@@ -1,5 +1,8 @@
 //! Bind the single signed instruction to its planning cut and verify actual execution.
 use super::*;
+use iroha_data_model::sorafs::pin_registry::{
+    PinManifestRecord, PinStatus, ReplicationOrderRecord, ReplicationOrderStatus,
+};
 
 /// Leave the final millisecond outside the signed lifetime even on paths that
 /// accept equality at expiry. Neither a restart nor a slow queue extends it.
@@ -88,16 +91,15 @@ fn plan(
     start: u64,
     planned_ms: u64,
 ) -> Option<IssueReplicationOrder> {
-    let world = view.world();
-    world.accounts().get(&scope.authority)?;
+    view.world().accounts().get(&scope.authority)?;
     plan_automatic_replication_recovery(
-        world,
+        view,
         &scope.authority,
         ticket,
-        scope.manifest,
-        scope.provider,
+        (scope.manifest, scope.provider),
         start,
         planned_ms,
+        wall_ms().ok()? / 1_000,
     )
     .ok()
 }
@@ -275,28 +277,114 @@ impl Worker {
                         .is_some_and(|(_, output)| output.result().is_ok()),
                 "recovery execution failed"
             );
-            let world = view.world();
-            let record = world
-                .replication_orders()
-                .get(&order.order_id)
-                .ok_or_else(|| eyre!("missing recovery record"))?;
-            let pin = world
-                .pin_manifests()
-                .get(&record.manifest_digest)
-                .ok_or_else(|| eyre!("missing recovery pin"))?;
+            let (pin, record) = bound_order(&view, scope, order)?;
             ensure!(
-                record.issued_by == scope.authority
-                    && record.manifest_digest.as_bytes() == &scope.manifest
-                    && record.issued_epoch == order.issued_epoch
-                    && record.deadline_epoch == order.deadline_epoch
-                    && record.canonical_order == order.order_payload
-                    && routing_loss(world, pin, record).ok() == Some(scope.provider),
+                routing_loss(view.world(), pin, record).ok() == Some(scope.provider),
                 "unbound recovery record"
             );
             block_hash
         };
         slot.mark_applied(attempt, height, block_hash)?;
         Ok(Outcome::Applied)
+    }
+}
+
+fn bound_order<'a>(
+    view: &'a StateView<'_>,
+    scope: &Scope,
+    order: &IssueReplicationOrder,
+) -> Result<(&'a PinManifestRecord, &'a ReplicationOrderRecord)> {
+    let world = view.world();
+    let record = world
+        .replication_orders()
+        .get(&order.order_id)
+        .ok_or_else(|| eyre!("missing recovery record"))?;
+    let pin = world
+        .pin_manifests()
+        .get(&record.manifest_digest)
+        .ok_or_else(|| eyre!("missing recovery pin"))?;
+    ensure!(
+        record.order_id == order.order_id
+            && record.issued_by == scope.authority
+            && record.manifest_digest.as_bytes() == &scope.manifest
+            && record.issued_epoch == order.issued_epoch
+            && record.deadline_epoch == order.deadline_epoch
+            && record.canonical_order == order.order_payload,
+        "unbound recovery record"
+    );
+    Ok((pin, record))
+}
+
+fn has_anchor(view: &StateView<'_>, height: u64, hash: [u8; 32]) -> bool {
+    height
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| view.block_hashes().get(index))
+        .is_some_and(|entry| entry.as_ref() == &hash)
+}
+
+impl Worker {
+    // The persisted application receipt only proves that issuance was previously
+    // observed. Bind it back to this chain and read the spare's actual status.
+    // This path never prepares, submits or updates a journal entry.
+    pub(super) fn observe_replacement(
+        &mut self,
+        scope: &Scope,
+        attempt: &Attempt,
+        application: RepairFinalizedCursorV1,
+        local_secs: u64,
+    ) -> Result<Outcome> {
+        let view = self.state.view();
+        let (tip, ledger_ms) = certified_tip(&view)?;
+        ensure!(
+            has_anchor(&view, application.height, application.block_hash),
+            "recovery issuance anchor changed"
+        );
+        let order = signed_order(scope, attempt)?;
+        let (pin, record) = bound_order(&view, scope, order)?;
+        if matches!(pin.status, PinStatus::Retired(_)) {
+            return Ok(Outcome::Idle);
+        }
+        // Core checks the original ticket and loss, the assigned provider,
+        // completion signer, revision, epoch and the order's lifecycle.
+        ensure!(
+            routing_loss(view.world(), pin, record).ok() == Some(scope.provider),
+            "unbound replacement"
+        );
+        let id = *order.order_id.as_bytes();
+        let outcome = match record.status {
+            ReplicationOrderStatus::Completed(_) => {
+                let [receipt] = record.provider_completions.as_slice() else {
+                    return Err(eyre!("missing spare completion"));
+                };
+                let anchor = &receipt.finalized_anchor;
+                ensure!(
+                    anchor.height >= application.height
+                        && anchor.height < tip.height
+                        && has_anchor(&view, anchor.height, anchor.block_hash),
+                    "unbound spare completion"
+                );
+                Outcome::ReplicaCompleted(id)
+            }
+            ReplicationOrderStatus::Pending
+                if local_secs.max(ledger_ms / 1_000) <= record.deadline_epoch =>
+            {
+                return Ok(Outcome::Idle);
+            }
+            ReplicationOrderStatus::Pending | ReplicationOrderStatus::Expired(_) => {
+                Outcome::ReplicaOverdue(id)
+            }
+            ReplicationOrderStatus::Cancelled(_) => {
+                return Err(eyre!("cancelled recovery on active pin"));
+            }
+        };
+        // At most one notification entry per configured copy. A late
+        // certified completion can follow a warning based on local time.
+        let key = (scope.manifest, scope.provider);
+        if self.notices.insert(key, outcome) == Some(outcome) {
+            return Ok(Outcome::Idle);
+        }
+        Ok(outcome)
     }
 }
 

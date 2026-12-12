@@ -358,6 +358,7 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
     fs::remove_dir_all(plan.parent().unwrap()).unwrap();
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&publisher),
         "/v1/soracloud/deploy",
         &mock_soracloud_draft_response(&authority, &publisher),
         &mock_control_plane_status_payload(&[]),

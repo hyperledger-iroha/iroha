@@ -1,7 +1,12 @@
-//! Daemon-to-Core exercise with a seeded placement and local three-of-four certificates.
-//! The task, terminal report and supplemental order are all signed and executed by Core.
+//! Daemon-to-Core exercise with a seeded original placement and local three-of-four
+//! certificates. Genesis admissions, grants, task, order and spare completion are signed.
+//! The native client fetches real Norito frames from a loopback fixture into local storage.
+//! This checks routing before advert filtering. It does not start Torii's HTTP server,
+//! run a scheduled worker pool or qualify a replicated network.
 
 use super::*;
+mod loopback;
+mod native;
 use iroha_core::{
     runtime::activate_additions_for_testing,
     smartcontracts::isi::sorafs::seed_eligible_auto_replication_providers_for_test,
@@ -12,9 +17,12 @@ use iroha_crypto::ExposedPrivateKey;
 use iroha_data_model::{
     Registrable,
     account::Account,
-    isi::sorafs::{
-        ApplySorafsRepairTaskAction, SorafsRepairClaimV1, SorafsRepairFailV1,
-        SorafsRepairTaskActionV1, SubmitSorafsRepairTask,
+    isi::{
+        Grant, Revoke,
+        sorafs::{
+            ApplySorafsRepairTaskAction, SorafsRepairClaimV1, SorafsRepairFailV1,
+            SorafsRepairTaskActionV1, SubmitSorafsRepairTask,
+        },
     },
     permission::Permission,
     sorafs::{
@@ -29,9 +37,7 @@ use iroha_data_model::{
         },
     },
 };
-use iroha_executor_data_model::permission::sorafs::{
-    CanIssueSorafsReplicationOrder, CanOperateSorafsRepair,
-};
+use iroha_executor_data_model::permission::sorafs::CanIssueSorafsReplicationOrder;
 use iroha_fs::PublishMode;
 use sorafs_manifest::{
     capacity::{REPLICATION_ORDER_VERSION_V1, ReplicationAssignmentV1, ReplicationOrderSlaV1},
@@ -42,7 +48,6 @@ use sorafs_manifest::{
 };
 use zeroize::Zeroizing;
 
-const MANIFEST: [u8; 32] = [0x41; 32];
 const TICKET: &str = "REP-AUTOMATIC";
 
 fn key(seed: u8) -> KeyPair {
@@ -58,27 +63,28 @@ fn seed_placement(
     time_ms: u64,
 ) -> (ProviderId, ProviderId, ReplicationOrderRecord) {
     let epoch = time_ms / 1_000;
-    let digest = ManifestDigest::new(MANIFEST);
-    let root = ManifestRootCid::from_blake3_digest([0x42; 32]).unwrap();
+    let (manifest, _) = loopback::material(epoch);
+    let digest = ManifestDigest::from_manifest(&manifest).unwrap();
+    let root = ManifestRootCid::try_from_slice(&manifest.root_cid).unwrap();
     let id = derive_sorafs_auto_replication_order_id_v1(&digest);
     let chunker = ChunkerProfileHandle {
-        profile_id: 1,
-        namespace: "sorafs".into(),
-        name: "sf1".into(),
-        semver: "1.0.0".into(),
-        multihash_code: 0x1f,
+        profile_id: manifest.chunking.profile_id.0,
+        namespace: manifest.chunking.namespace.clone(),
+        name: manifest.chunking.name.clone(),
+        semver: manifest.chunking.semver.clone(),
+        multihash_code: manifest.chunking.multihash_code,
     };
     let mut pin = PinManifestRecord::new(
         digest,
         root,
         chunker.clone(),
-        [0x43; 32],
-        [0x44; 32],
-        4096,
+        manifest.chunk_digest_sha3_256,
+        manifest.por_root,
+        manifest.content_length,
         PinPolicy {
             min_replicas: 2,
             storage_class: StorageClass::Hot,
-            retention_epoch: epoch + 95_000,
+            retention_epoch: manifest.pin_policy.retention_epoch,
         },
         account(2),
         epoch,
@@ -94,7 +100,7 @@ fn seed_placement(
     let mut placement = None;
     chain.setup_world_at(time_ms, |tx| {
         let [lost, survivor, spare] = [2, 3, 4].map(|seed| {
-            seed_eligible_auto_replication_providers_for_test(
+            let provider = seed_eligible_auto_replication_providers_for_test(
                 tx,
                 &account(seed),
                 1,
@@ -103,7 +109,9 @@ fn seed_placement(
                 (epoch, 100_000),
                 1,
             )
-            .unwrap()[0]
+            .unwrap()[0];
+            assert_eq!(provider, native::provider(seed));
+            provider
         });
         let mut originals = [lost, survivor];
         originals.sort_unstable();
@@ -112,7 +120,7 @@ fn seed_placement(
             version: REPLICATION_ORDER_VERSION_V1,
             order_id: *id.as_bytes(),
             manifest_cid: root.as_bytes().to_vec(),
-            manifest_digest: MANIFEST,
+            manifest_digest: *digest.as_bytes(),
             chunking_profile: chunker.to_handle(),
             target_replicas: 2,
             assignments: originals
@@ -164,10 +172,6 @@ fn seed_placement(
             status: ReplicationOrderStatus::Completed(epoch),
         };
         let world = tx.world_mut_for_testing();
-        world.add_account_permission(
-            &account(2),
-            Permission::from(CanOperateSorafsRepair { provider_id: lost }),
-        );
         world.pin_manifests_mut_for_testing().insert(digest, pin);
         world
             .replication_orders_mut_for_testing()
@@ -178,7 +182,12 @@ fn seed_placement(
     placement.unwrap()
 }
 
-fn report_failure(chain: &mut CertifiedTestChain, provider: ProviderId, time_ms: u64) {
+fn report_failure(
+    chain: &mut CertifiedTestChain,
+    provider: ProviderId,
+    digest: ManifestDigest,
+    time_ms: u64,
+) {
     let report = RepairReportV1 {
         version: REPAIR_REPORT_VERSION_V1,
         ticket_id: RepairTicketId(TICKET.into()),
@@ -186,7 +195,7 @@ fn report_failure(chain: &mut CertifiedTestChain, provider: ProviderId, time_ms:
         submitted_at_unix: time_ms / 1_000,
         evidence: RepairEvidenceV1 {
             version: REPAIR_EVIDENCE_VERSION_V1,
-            manifest_digest: MANIFEST,
+            manifest_digest: *digest.as_bytes(),
             provider_id: *provider.as_bytes(),
             por_history_id: None,
             cause: RepairCauseV1::Manual(RepairManualCauseV1 {
@@ -248,6 +257,7 @@ fn issuer(
         policy,
         root,
         cursor: None,
+        notices: Default::default(),
         state: chain.state().clone(),
         queue: Arc::new(Queue::from_config(
             iroha_config::parameters::actual::Queue::default(),
@@ -267,24 +277,36 @@ struct Fixture {
 }
 
 fn certified_failure() -> Fixture {
+    certified_failure_with_expiry(None)
+}
+
+fn certified_failure_with_expiry(expiring: Option<ProviderId>) -> Fixture {
     let now = wall_ms().unwrap();
     let (issuer_key, mut scope, mut policy) = super::tests::fixture();
     let world = World::with(
         [],
-        [scope.authority.clone(), account(2), account(3), account(4)]
-            .map(|id| Account::new(id).build(&scope.authority)),
+        [
+            scope.authority.clone(),
+            account(2),
+            account(3),
+            account(4),
+            account(5),
+        ]
+        .map(|id| Account::new(id).build(&scope.authority)),
         [],
     );
     activate_additions_for_testing(&world, "iroha.sorafs.reliability.v1").unwrap();
-    let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, now - 9_000))
+    let mut config = TestChainConfig::new(world, now - 9_000);
+    native::install_admissions(&mut config, expiring);
+    let mut chain = CertifiedTestChain::start(config)
         .map_err(|error| error.error)
         .unwrap();
     chain.commit_at(now - 7_000, Vec::new());
     let (lost, spare, original) = seed_placement(&mut chain, now - 5_000);
-    report_failure(&mut chain, lost, now - 3_000);
+    report_failure(&mut chain, lost, original.manifest_digest, now - 3_000);
 
     scope.network = chain.network_id();
-    scope.manifest = MANIFEST;
+    scope.manifest = *original.manifest_digest.as_bytes();
     scope.provider = *lost.as_bytes();
     policy.copies = [(scope.manifest, scope.provider)].into();
     policy.valid_from_unix_ms = now - 9_000;
@@ -302,22 +324,15 @@ fn certified_failure() -> Fixture {
 }
 
 fn grant(chain: &mut CertifiedTestChain, scope: &Scope, granted: bool) {
-    let now = wall_ms().unwrap();
-    chain.setup_world_at(now, |tx| {
-        let permission = Permission::from(CanIssueSorafsReplicationOrder);
-        if granted {
-            assert!(
-                !tx.world_mut_for_testing()
-                    .add_account_permission(&scope.authority, permission)
-            );
-        } else {
-            assert!(
-                tx.world_mut_for_testing()
-                    .remove_account_permission(&scope.authority, &permission)
-            );
-        }
-    });
-    chain.commit_at(now, Vec::new());
+    let permission = Permission::from(CanIssueSorafsReplicationOrder);
+    let instruction = if granted {
+        Grant::account_permission(permission, scope.authority.clone()).into()
+    } else {
+        Revoke::account_permission(permission, scope.authority.clone()).into()
+    };
+    let (_, last_ms) = certified_tip(&chain.state().view()).unwrap();
+    let signed = chain.sign(&key(5), [instruction], wall_ms().unwrap().max(last_ms));
+    assert_eq!(chain.commit(vec![signed]), [true]);
 }
 
 #[test]
@@ -348,7 +363,7 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
         let slot = Slot::open_under(&worker.root, &scope).unwrap();
         let attempt = slot.read().unwrap().unwrap();
         assert!(slot.dispatched(&attempt).unwrap());
-        assert!(!slot.applied(&attempt).unwrap());
+        assert!(slot.application(&attempt).unwrap().is_none());
         attempt
     };
     assert_eq!(attempt.height, chain.height());
@@ -378,12 +393,14 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
     worker.cursor = None;
     assert_eq!(worker.tick().unwrap(), Outcome::Idle);
     let slot = Slot::open_under(&worker.root, &scope).unwrap();
-    assert!(slot.applied(&attempt).unwrap());
+    let application = slot.application(&attempt).unwrap().unwrap();
+    let queued_after_issuance = worker.queue.queued_len();
     assert_eq!(slot.read().unwrap().unwrap(), attempt);
+    drop(slot);
     let view = chain.state().view();
     let orders = view.world().replication_orders();
     assert_eq!(orders.get(&original.order_id), Some(&original));
-    let id = ReplicationOrderId::new(ReplicationOrderV1::recovery_id(&MANIFEST, TICKET));
+    let id = ReplicationOrderId::new(ReplicationOrderV1::recovery_id(&scope.manifest, TICKET));
     let replacement = orders.get(&id).unwrap();
     assert_eq!(replacement.issued_by, scope.authority);
     assert_eq!(replacement.status, ReplicationOrderStatus::Pending);
@@ -392,6 +409,42 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
     assert_eq!(payload.recovery_ticket(), Some(TICKET));
     assert_eq!(payload.assignments.len(), 1);
     assert_eq!(payload.assignments[0].provider_id, *spare.as_bytes());
+    let deadline = replacement.deadline_epoch;
+    drop(view);
+    let wrong_receipt = RepairFinalizedCursorV1 {
+        block_hash: [0; 32],
+        ..application
+    };
+    assert!(
+        worker
+            .observe_replacement(&scope, &attempt, wrong_receipt, deadline + 1)
+            .is_err()
+    );
+    assert_eq!(
+        worker
+            .observe_replacement(&scope, &attempt, application, deadline)
+            .unwrap(),
+        Outcome::Idle
+    );
+    assert_eq!(
+        worker
+            .observe_replacement(&scope, &attempt, application, deadline + 1)
+            .unwrap(),
+        Outcome::ReplicaOverdue(*id.as_bytes())
+    );
+    assert_eq!(
+        worker
+            .observe_replacement(&scope, &attempt, application, deadline + 2)
+            .unwrap(),
+        Outcome::Idle
+    );
+    native::complete_replacement(&mut chain, &original, id, spare);
+    assert_eq!(
+        worker.tick().unwrap(),
+        Outcome::ReplicaCompleted(*id.as_bytes())
+    );
+    assert_eq!(worker.tick().unwrap(), Outcome::Idle);
+    assert_eq!(worker.queue.queued_len(), queued_after_issuance);
 }
 
 #[test]
@@ -437,6 +490,6 @@ fn revoked_preparation_cannot_dispatch_and_a_certified_rejection_never_counts_as
     assert!(worker.tick().is_err());
     let slot = Slot::open_under(&worker.root, &scope).unwrap();
     assert!(slot.dispatched(&attempt).unwrap());
-    assert!(!slot.applied(&attempt).unwrap());
+    assert!(slot.application(&attempt).unwrap().is_none());
     assert_eq!(slot.read().unwrap().unwrap(), attempt);
 }

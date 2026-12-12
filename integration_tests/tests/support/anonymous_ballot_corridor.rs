@@ -33,7 +33,9 @@ use iroha_data_model::{
         Parameter,
         system::{SumeragiNposParameters, SumeragiParameter},
     },
+    runtime::lifecycle::RuntimeUpgradeActionV1,
     sumeragi_finality::SumeragiFinalityVerifier,
+    transaction::error::TransactionRejectionReason,
 };
 use iroha_fs::{PrivateDirectory, PublishMode};
 use iroha_test_network::{Network, NetworkBuilder, NetworkPeer};
@@ -167,14 +169,32 @@ fn transition(
     id: GovernanceAttemptId,
     transition: AnonymousParliamentTransitionV1,
 ) -> Result<()> {
-    harness::submit_applied(
-        c,
-        SubmitAnonymousParliamentTransitionV1 {
+    let instruction = c.client().post_anonymous_parliament_transition_draft(
+        &SubmitAnonymousParliamentTransitionV1 {
             governance_attempt_id: id,
             transition,
-        }
-        .into(),
+        },
     )?;
+    harness::submit_applied(c, instruction)?;
+    Ok(())
+}
+
+/// A timeout, unrelated validation error or HTTP failure is never a credential verdict.
+fn check_registration_refusal(result: Result<u64>, expected: &str) -> Result<()> {
+    use iroha_data_model::isi::error::InstructionExecutionError;
+    let error = result
+        .err()
+        .ok_or_else(|| eyre!("invalid registration was applied"))?;
+    let Some(TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+        InstructionExecutionError::InvariantViolation(message),
+    ))) = error.downcast_ref::<TransactionRejectionReason>()
+    else {
+        return Err(eyre!("missing typed Parliament registration rejection"));
+    };
+    ensure!(
+        message.as_ref() == format!("anonymous Parliament step refused: {expected}"),
+        "registration failed for a different reason"
+    );
     Ok(())
 }
 
@@ -244,14 +264,16 @@ fn invitations(
     citizens: &BTreeMap<AccountId, Client>,
     root: &Path,
     examples: &Path,
-) -> Result<(PathBuf, BallotBodyContextV1)> {
+) -> Result<(Vec<PathBuf>, BallotBodyContextV1)> {
     let peer = &network.peers()[0];
     let state = read(peer, id)?;
     let generation = state
         .generations()
         .first()
         .ok_or_else(|| eyre!("initial sortition is missing"))?;
+    let mut wallets = Vec::new();
     let mut voter = None;
+    let mut first_registration = None;
     for election in generation.elections() {
         ensure!(
             election.primaries().len() == 3,
@@ -273,7 +295,7 @@ fn invitations(
                     "parliament_credential_draft",
                     &[
                         network.network_id().to_string().as_ref(),
-                        seat.member.to_string().as_ref(),
+                        seat.member.to_i105_for_discriminant(0x02f1)?.as_ref(),
                         wallet.join("body.nrt").as_os_str(),
                         assignment.as_ref(),
                         wallet.as_os_str(),
@@ -287,9 +309,43 @@ fn invitations(
                         && registration.election_attempt_id == election.id(),
                     "registration draft differs from the invitation"
                 );
-                harness::submit_applied(signer, registration.into())?;
-                if election.body() == POLICY && voter.is_none() {
-                    voter = Some((wallet, body));
+                let instruction = signer
+                    .client()
+                    .post_parliament_credential_draft(&registration)?;
+                if election.body() == POLICY && wallets.len() < 2 {
+                    let before = read(peer, id)?;
+                    if let Some(first) = first_registration.as_ref() {
+                        // A different invited signer cannot reuse the first commitment.
+                        check_registration_refusal(
+                            harness::submit_applied(
+                                signer,
+                                signer.client().post_parliament_credential_draft(first)?,
+                            ),
+                            "the commitment is already registered for a seat of this election attempt",
+                        )?;
+                    } else {
+                        let mut forged = registration.clone();
+                        let mut auth = forged.registration.authorization.into_bytes();
+                        auth[0] ^= 1;
+                        forged.registration.authorization = RegistrationAuthorizationV1::new(auth);
+                        check_registration_refusal(
+                            harness::submit_applied(
+                                signer,
+                                signer.client().post_parliament_credential_draft(&forged)?,
+                            ),
+                            "the registration proof is rejected",
+                        )?;
+                        first_registration = Some(registration);
+                    }
+                    ensure!(
+                        read(peer, id)? == before,
+                        "rejected proof changed the attempt"
+                    );
+                }
+                harness::submit_applied(signer, instruction)?;
+                if election.body() == POLICY {
+                    voter = Some(body);
+                    wallets.push(wallet);
                 }
             } else {
                 transition(
@@ -306,7 +362,11 @@ fn invitations(
             }
         }
     }
-    voter.ok_or_else(|| eyre!("no Policy Jury voter registered a credential"))
+    ensure!(wallets.len() == 3, "unexpected Policy Jury size");
+    Ok((
+        wallets,
+        voter.ok_or_else(|| eyre!("no Policy Jury credential"))?,
+    ))
 }
 
 fn unix_ms() -> Result<u64> {
@@ -417,6 +477,7 @@ fn authenticated_opening(
     let mut opened = None;
     for h in 2..=harness::tip(&client)? {
         let block = verifier.verify(&proof(h)?)?;
+        verifier.retain_recent_decisions(3);
         for output in block.block().execution_outputs() {
             let ExecutionOutputV1::GovernanceBlockStart(row) = output else {
                 break;
@@ -518,11 +579,12 @@ fn closed_reads(
                 closed.aye,
                 closed.nay,
                 closed.abstain
-            ) == (1, 1, 0, 0)
+            ) == (2, 1, 1, 0)
                 && closed.scope == opened.scope
                 && closed.outcome == BallotOutcomeV1::NoQuorum
-                && parsed.entries.len() == 1,
-            "the closed corpus or one-voter outcome differs"
+                && parsed.entries.len() == 2
+                && parsed.entries[0].nullifier != parsed.entries[1].nullifier,
+            "the closed corpus or two-voter outcome differs"
         );
         let state = read(peer, id)?;
         ensure!(
@@ -565,22 +627,38 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
     let root = private.path();
     let clients = fund_citizens(network)?;
     let admin = network.client();
-    let proposed = harness::propose(
+    let draft = harness::draft_on_every_validator(
         network,
-        &admin,
-        harness::draft_on_every_validator(
-            network,
-            harness::NATIVE_GAME_CAPTURE,
-            harness::tip(&admin)? + 100_000,
-            [0x54; 32],
-        )?,
+        "iroha.runtime.ivm_c10.v1",
+        harness::tip(&admin)? + 100_000,
+        [0x54; 32],
     )?;
-    let create = CreateAnonymousParliamentAttemptV1 {
-        proposal: proposed.proposal.clone(),
-        attempt_sequence: 0,
+    // Runtime admission freezes the notice and timestamp in the source-bound creator.
+    // A generic creator cannot supply runtime proposal metadata.
+    let creator = CreateAnonymousRuntimeUpgradeAttemptV1 {
+        request: AnonymousRuntimeUpgradeRequestV1::Initial {
+            action: RuntimeUpgradeActionV1::Schedule(draft.change_set.clone()),
+            provenance: Vec::new(),
+        },
     };
-    let id = create.governance_attempt_id();
-    harness::submit_applied(&admin, create.into())?;
+    let height = harness::submit_applied(&admin, creator.into())?;
+    harness::await_height_on_every_peer(network, height)?;
+    let proposal = harness::runtime_upgrade_proposal(
+        admin.client().account(),
+        &draft.change_set,
+        harness::NOTICE,
+        harness::block_time_ms(network, &admin, height)?,
+    );
+    let id = checked_anonymous_governance_attempt_id_v1(
+        iroha_data_model::governance::types::ProposalContentId::derive_checked_v1(&proposal)?,
+        0,
+    )?;
+    for peer in network.validators() {
+        ensure!(
+            read(peer, id)?.proposal() == &proposal,
+            "stored proposal differs from the admitted change"
+        );
+    }
     for _ in 0..3 {
         carry(network)?;
     }
@@ -597,43 +675,60 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
         AnonymousParliamentTransitionV1::RegisterInitialSortition,
     )?;
     let state = read(&network.peers()[0], id)?;
-    let slot = *state
-        .awaiting_slots()
+    // A keepalive may already have carried the chain through the draw.
+    let slot = state
+        .generations()
         .first()
-        .ok_or_else(|| eyre!("no future native sortition pulse"))?;
+        .ok_or_else(|| eyre!("missing sortition generation"))?
+        .slot();
     harness::carry_to_height(network, &admin, slot, "native Parliament draw")?;
-    let (wallet, voter) = invitations(network, id, &clients, root, &examples)?;
+    let (wallets, voter) = invitations(network, id, &clients, root, &examples)?;
     govern_to_opening(network, id, &clients)?;
-    let opened = authenticated_opening(network, voter, &proposed.proposal)?;
-    let pre = PrivateDirectory::open(&wallet)?;
-    store(
-        &pre,
-        "sealed-board.nrt",
-        &norito::encode_canonical(&opened.board)?,
-    )?;
-    vote_config(&pre, network, &network.peers()[0], "client.toml")?;
-    let config = wallet.join("client.toml");
-    public_example(
-        &examples,
-        "parliament_ballot_wallet",
-        &[config.as_os_str(), wallet.as_os_str()],
-        Some(b"aye\nsubmit\n"),
-    )?;
-
-    // A 202 is admission only. Require the signed carrier to appear on the complete public board.
-    let deadline = Instant::now() + Duration::from_secs(240);
-    loop {
-        carry(network)?;
-        let bytes = admin.client().anonymous_ballot_board(&opened.scope)?;
-        let board: ParliamentBallotBoardRecordV1 = norito::decode_canonical(&bytes)?;
-        if board.entries.len() == 1 {
-            break;
+    let opened = authenticated_opening(network, voter, &proposal)?;
+    let mut entries = Vec::new();
+    // Two of three reaches ceil(2S/3), but turnout is below the absolute floor of three.
+    // Retry the first wallet through another peer with a fresh proof and the same choice.
+    for (peer, index, choice) in [(0, 0, "aye"), (1, 1, "nay"), (2, 0, "aye")] {
+        let wallet = &wallets[index];
+        let directory = PrivateDirectory::open(wallet)?;
+        if peer < 2 {
+            store(
+                &directory,
+                "sealed-board.nrt",
+                &norito::encode_canonical(&opened.board)?,
+            )?;
         }
-        ensure!(
-            Instant::now() < deadline,
-            "admitted ballot did not reach the public corpus"
-        );
+        let name = format!("peer-{peer}.toml");
+        vote_config(&directory, network, &network.peers()[peer], &name)?;
+        public_example(
+            &examples,
+            "parliament_ballot_wallet",
+            &[wallet.join(name).as_os_str(), wallet.as_os_str()],
+            Some(format!("{choice}\nsubmit\n").as_bytes()),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(240);
+        loop {
+            carry(network)?;
+            let bytes = admin.client().anonymous_ballot_board(&opened.scope)?;
+            let board: ParliamentBallotBoardRecordV1 = norito::decode_canonical(&bytes)?;
+            let expected = (peer + 1).min(2);
+            ensure!(
+                board.entries.starts_with(&entries) && board.entries.len() <= expected,
+                "a duplicate or changed corpus entry was committed"
+            );
+            if board.entries.len() == expected {
+                entries = board.entries;
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "admitted ballot did not reach the public corpus"
+            );
+        }
     }
+    let wallet = &wallets[0];
+    let pre = PrivateDirectory::open(wallet)?;
+    let config = wallet.join("peer-0.toml");
     let closing = opened
         .board
         .casting_clock
@@ -677,9 +772,26 @@ pub(super) fn exercise(network: &Network, runtime: &tokio::runtime::Runtime) -> 
     vote_config(&pre, network, &network.peers()[3], "restored.toml")?;
     verify(&wallet.join("restored.toml"))?;
     eprintln!(
-        "ANONYMOUS_PARLIAMENT_BALLOT validators=4 accepted=1 aye=1 quorum=false closed=true restarted=4 genesis={} scope={}",
+        "ANONYMOUS_PARLIAMENT_BALLOT validators=4 accepted=2 aye=1 nay=1 quorum=false closed=true restarted=4 genesis={} scope={}",
         network.network_id(),
         hex::encode(opened.scope.as_bytes())
     );
     Ok(())
+}
+
+#[test]
+fn registration_rejections_require_the_exact_committed_verdict() {
+    use iroha_data_model::isi::error::InstructionExecutionError;
+    let rejection = || {
+        Err(eyre::Report::new(TransactionRejectionReason::Validation(
+            ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(
+                "anonymous Parliament step refused: the registration proof is rejected".into(),
+            )),
+        )))
+    };
+    let reason = "the registration proof is rejected";
+    check_registration_refusal(rejection(), reason).unwrap();
+    assert!(check_registration_refusal(rejection(), "the assignment already responded").is_err());
+    assert!(check_registration_refusal(Err(eyre!("timeout")), reason).is_err());
+    assert!(check_registration_refusal(Ok(42), reason).is_err());
 }

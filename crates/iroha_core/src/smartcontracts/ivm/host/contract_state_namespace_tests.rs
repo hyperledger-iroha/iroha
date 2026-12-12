@@ -753,6 +753,21 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
 }
 
 #[test]
+fn native_payment_return_allowance_rejects_durable_artifacts_and_generic_calls() {
+    for text in [
+        "sc/native/payment_return_v1",
+        "sc/native/payment_return_v1/paid",
+    ] {
+        let path: StatePath = text.parse().unwrap();
+        assert!(validate_reserve_durable_state_path(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_read_allowed(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_write_allowed(&path).is_err());
+    }
+    let other: StatePath = "sc/native/payment_return_v1x/paid".parse().unwrap();
+    assert!(validate_reserve_durable_state_path(&other).is_ok());
+}
+
+#[test]
 fn escrow_scope_rejects_forged_generic_durable_writes_and_deletes() {
     for text in [
         "sc/native/asset_escrow_scope_v1",

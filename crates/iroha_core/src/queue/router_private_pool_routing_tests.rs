@@ -97,3 +97,31 @@ fn private_pool_single_dataspace_stays_local_with_repeated_pool_instructions() {
         );
     }
 }
+
+#[test]
+fn private_settlement_padded_pool_uses_its_route_before_and_after_state_lookup() {
+    use iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1;
+    let (sponsor, signer) = gen_account_in("padded-route");
+    let router = private_pool_route_fixture_router();
+    let mut state = blank_state();
+    install_router_nexus(&mut state, &router);
+    let activation = private_pool_route_fixture_instruction(2)
+        .as_any()
+        .downcast_ref::<ActivatePrivateSettlementPoolV1>()
+        .unwrap()
+        .clone();
+    let instruction = ActivatePaddedPrivateSettlementPoolV1 {
+        activation,
+        capsule_padding: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1::KiB16,
+    };
+    let tx = sample_transaction(&sponsor, signer.private_key(), vec![instruction.into()]);
+    let expected = RoutingPlan::single(RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2)));
+    assert_eq!(
+        router.try_route_plan_without_state(&tx).unwrap(),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        router.try_route_plan_with_view(&tx, &state.view()).unwrap(),
+        expected
+    );
+}

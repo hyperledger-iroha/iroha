@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from iroha_python import NetworkId
+from iroha_python import NetworkId, ToriiClient
 from iroha_python.address import AccountAddress, CurveId, MultisigMember
 from iroha_python.connect import ConnectUri, build_connect_uri, generate_connect_sid
 from iroha_python.nexus_app import (
@@ -21,6 +21,13 @@ from iroha_python.nexus_app import (
     NexusSignableTransaction,
     NexusTransferInput,
     NexusWalletSignature,
+)
+
+from .helpers import (
+    RecordingSession,
+    StubResponse,
+    signed_transaction_fixture,
+    transaction_receipt_fixture,
 )
 
 FIXTURE = json.loads(
@@ -215,7 +222,6 @@ class FakeTorii:
     def __init__(
         self,
         *,
-        submit_hash_hex=None,
         submit_result=None,
         submit_error=None,
         wait_error=None,
@@ -223,7 +229,6 @@ class FakeTorii:
         self.submitted = []
         self.waited = []
         self.wait_options = []
-        self.submit_hash_hex = submit_hash_hex
         self.submit_result = submit_result
         self.submit_error = submit_error
         self.wait_error = wait_error
@@ -232,16 +237,7 @@ class FakeTorii:
         if self.submit_error is not None:
             raise self.submit_error
         self.submitted.append(payload)
-        if self.submit_result is not None:
-            return self.submit_result
-        return (
-            {
-                "accepted": True,
-                "payload": {"entrypoint_hash": self.submit_hash_hex},
-            }
-            if self.submit_hash_hex
-            else {"accepted": True}
-        )
+        return self.submit_result
 
     def wait_for_transaction_status(self, hash_hex, **_options):
         if self.wait_error is not None:
@@ -1002,18 +998,11 @@ def test_nexus_app_rejects_retired_custom_finalizer_camel_case_fields():
     assert torii.submitted == []
 
 
-def test_nexus_app_separates_canonical_and_signed_wire_submission_hashes():
-    canonical_hash = "b" * 64
-    signed_wire_hash = "d" * 64
-    submission = {
-        "payload": {
-            "entrypoint_hash": canonical_hash,
-            "signed_transaction_hash": signed_wire_hash,
-        }
-    }
+def test_nexus_app_accepts_the_checked_transaction_receipt():
+    wire, hash_hex = signed_transaction_fixture()
+    submission = transaction_receipt_fixture()["receipt"]
     client, draft, torii = _client_for_finalized_result(
-        {"signed_transaction": b"signed", "hash_hex": canonical_hash},
-        submit_result=submission,
+        {"signed_transaction": wire, "hash_hex": hash_hex}, submit_result=submission
     )
 
     receipt = client.finalize_and_submit(
@@ -1022,9 +1011,25 @@ def test_nexus_app_separates_canonical_and_signed_wire_submission_hashes():
     )
 
     assert receipt.submission is submission
-    assert receipt.submission["payload"]["signed_transaction_hash"] == signed_wire_hash
-    assert receipt.signed_transaction_hash_hex == canonical_hash
-    assert torii.waited == [canonical_hash]
+    assert receipt.signed_transaction_hash_hex == hash_hex
+    assert torii.waited == [hash_hex]
+
+
+def test_nexus_app_rejects_finalizer_hash_mismatch_before_signed_submission():
+    wire, hash_hex = signed_transaction_fixture()
+    client, draft, _ = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": "ab" * 32}
+    )
+    response = StubResponse(202)
+    response.headers["x-iroha-entrypoint-hash"] = hash_hex
+    response.headers["x-iroha-signed-transaction-hash"] = hash_hex
+    session = RecordingSession(response)
+    client.torii_client = ToriiClient("https://torii.example", session=session, chain_discriminant=753)
+    with pytest.raises(NexusAppError, match="envelope hash"):
+        client.finalize_and_submit(
+            draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
+        )
+    assert session.calls == []
 
 
 @pytest.mark.parametrize(
@@ -1049,31 +1054,18 @@ def test_nexus_app_rejects_retired_submission_hash_aliases(entrypoint_alias):
     assert torii.waited == []
 
 
-def test_nexus_app_ignores_signed_wire_only_submission_hash_and_uses_local_hash():
-    canonical_hash = "b" * 64
-    signed_wire_hash = "d" * 64
-    submission = {"payload": {"signed_transaction_hash": signed_wire_hash}}
+@pytest.mark.parametrize("invalid", ["signed_only", "different_hash", "bare_hash"])
+def test_nexus_app_rejects_unbound_signed_receipt_hash(invalid):
+    wire, hash_hex = signed_transaction_fixture()
+    submission = transaction_receipt_fixture()["receipt"]
+    if invalid == "signed_only":
+        del submission["payload"]["entrypoint_hash"]
+    elif invalid == "different_hash":
+        submission["payload"]["signed_transaction_hash"] = "hash:" + "AB" * 32 + "#B99E"
+    else:
+        submission["payload"]["signed_transaction_hash"] = hash_hex
     client, draft, torii = _client_for_finalized_result(
-        {"signed_transaction": b"signed", "hash_hex": canonical_hash},
-        submit_result=submission,
-    )
-
-    receipt = client.finalize_and_submit(
-        draft.signable,
-        NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
-    )
-
-    assert receipt.submission is submission
-    assert receipt.signed_transaction_hash_hex == canonical_hash
-    assert torii.waited == [canonical_hash]
-
-
-def test_nexus_app_rejects_noncanonical_signed_wire_receipt_hash():
-    canonical_hash = "b" * 64
-    submission = {"payload": {"signed_transaction_hash": "c" * 64}}
-    client, draft, torii = _client_for_finalized_result(
-        {"signed_transaction": b"signed", "hash_hex": canonical_hash},
-        submit_result=submission,
+        {"signed_transaction": wire, "hash_hex": hash_hex}, submit_result=submission
     )
 
     with pytest.raises(NexusAppError) as excinfo:
@@ -1222,7 +1214,7 @@ def test_nexus_app_rejects_torii_hash_mismatch_and_maps_failures():
             expected_signature=FIXTURE_SIGNATURE,
             expected_signing_public_key=FIXTURE_PUBLIC_KEY,
         ),
-        torii_client=FakeTorii(submit_hash_hex="f" * 64),
+        torii_client=FakeTorii(submit_result=transaction_receipt_fixture()["receipt"]),
     )
     draft = client.build_transfer_draft(
         NexusTransferInput(
@@ -1281,7 +1273,7 @@ def test_nexus_app_rejects_torii_hash_mismatch_and_maps_failures():
             expected_signature=FIXTURE_SIGNATURE,
             expected_signing_public_key=FIXTURE_PUBLIC_KEY,
         ),
-        torii_client=FakeTorii(submit_hash_hex=hash_hex, wait_error=RuntimeError("timeout")),
+        torii_client=FakeTorii(wait_error=RuntimeError("timeout")),
     )
     draft = status_failure.build_transfer_draft(
         NexusTransferInput(

@@ -28,6 +28,14 @@ a proposal can be drafted. `release_stranded` uses the native account codec for
 its recipient. The node still authenticates live network identity, authority,
 committee/bootstrap evidence and committed state at admission and enactment.
 
+`HttpClientTransport.draftAnonymousParliamentInstructionV1` takes a
+`ParliamentApiV1.AnonymousDraft` kind, public instruction JSON, the corresponding
+compact Norito frame from the wallet (for enrollment, `registration.nrt`) and
+canonical account authentication. The SDK checks the wire ID and the exact
+bytes before returning a draft. Runtime upgrades use their own signed creator.
+Keep voter secrets local. Choices and tallies are public, and the network
+origin may be visible.
+
 `AnonymousBallotToriiClientV1` (from `HttpClientTransport.newAnonymousBallotToriiClientV1()`)
 covers the three anonymous Parliament routes
 (`specs/parliament_private_ballot_design.md` sections 6 and 12.3).

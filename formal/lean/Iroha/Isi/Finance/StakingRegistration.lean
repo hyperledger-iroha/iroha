@@ -68,11 +68,11 @@ def registrationDelta (s : State) (l : Ledger) (auth : Authz) (a : AccountId)
   | none => peerRegistered s x.key.1 x.peer h
   check (x.amount > 0)
   let _ ← delegationTerms s x.metadata
+  let m ← s.monetary.read
+  networkAsset s l m.asset
   if x.key.1 == 0 then check (x.amount >= (← admissionPolicy s).minSelf)
   let m ← s.monetary.read
   check (x.amount >= m.minimum)
-  let m ← s.monetary.read
-  networkAsset s l m.asset
   let sp ← get (l.spec m.asset)
   check (sp.admits x.amount) .spec
   registrationRows s x

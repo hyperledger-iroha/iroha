@@ -399,8 +399,8 @@ fn payload_decode_refusal_retains_available_owner_without_negative_cache() {
             assert_eq!(std::ptr::from_ref(block.source()), source);
             assert_eq!(block.payload().as_slice().as_ptr(), payload);
             assert!(block.admitted_to(&budget));
-            // Every refusal retains both original workspace controls. Only
-            // a completed leaf owns the additional exact signature control.
+            // Every refusal retains both original workspace controls. A completed
+            // leaf also owns its signature control and original refund route.
             let attempt = worker.signature_decode.as_ref().unwrap();
             assert_eq!(attempt.block_hash, hash);
             assert_eq!(attempt.source, block);
@@ -436,7 +436,11 @@ fn payload_decode_refusal_retains_available_owner_without_negative_cache() {
             }
             assert_eq!(
                 budget.reserved_bytes(),
-                retained + decoder_controls + usize::from(signatures_completed) * signature_control
+                retained
+                    + decoder_controls
+                    + usize::from(signatures_completed)
+                        * (signature_control
+                            + iroha_allocation::RetainedAttemptCredits::allocation_layout().size())
             );
         }
         drop(epoch);
@@ -1181,6 +1185,63 @@ fn prepared_block_moves_original_graph_and_rejects_replaced_shared_control() {
     });
 }
 
+fn changed_execution_metadata(original: &SignedBlock) -> SignedBlock {
+    let mut changed = original.clone();
+    changed
+        .set_execution_outputs(
+            changed.execution_outputs().to_vec(),
+            changed.committed_fragment_count().unwrap() + 1,
+            changed.fastpq_transcripts().clone(),
+            changed.axt_envelopes().unwrap_or_default().to_vec(),
+            changed.axt_policy_snapshot().cloned().unwrap_or_default(),
+            changed
+                .axt_transitioned_dataspaces()
+                .cloned()
+                .unwrap_or_default(),
+            &iroha_data_model::block::output_budget::ExecutionOutputLimits {
+                max_outputs: u32::MAX,
+                max_output_bytes: u64::MAX,
+                max_total_output_bytes: u64::MAX,
+                max_executed_wire_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+    changed
+}
+
+#[test]
+fn publication_refuses_durable_substitution_with_identical_header_and_certificate() {
+    use iroha_data_model::block::SharedSignedBlock;
+
+    with_worker(|chain, worker, _, events| {
+        let (body, qc) = executed(chain, worker);
+        let overlay = original_overlay(worker);
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let staged = worker.context.staging.get(&qc.block_hash).unwrap();
+        let changed = changed_execution_metadata(staged.executed.as_ref());
+        assert_eq!(changed.header(), staged.executed.header());
+        assert_eq!(
+            changed.commit_certificate(),
+            staged.executed.commit_certificate()
+        );
+        assert_ne!(
+            changed.executed_block_wire_identity().unwrap(),
+            staged.executed.executed_block_wire_identity().unwrap()
+        );
+        let substitute = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(changed);
+        chain.kura().store_block(substitute).unwrap();
+        let error = worker
+            .commit(&body, &qc)
+            .expect_err("durable output substitution");
+        assert!(error.to_string().contains("durable block"), "{error}");
+        assert_eq!(original_overlay(worker), overlay);
+        assert_eq!(worker.state.committed_height(), 1);
+        assert!(events.try_recv().is_err());
+    });
+}
+
 #[test]
 fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append() {
     use iroha_data_model::block::SharedSignedBlock;
@@ -1227,26 +1288,7 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
 
         // Only the wire identity distinguishes this change to result metadata:
         // the signed proposal, certificate and both Merkle commitments still match.
-        let mut changed = staged.executed.as_ref().clone();
-        changed
-            .set_execution_outputs(
-                changed.execution_outputs().to_vec(),
-                changed.committed_fragment_count().unwrap() + 1,
-                changed.fastpq_transcripts().clone(),
-                changed.axt_envelopes().unwrap_or_default().to_vec(),
-                changed.axt_policy_snapshot().cloned().unwrap_or_default(),
-                changed
-                    .axt_transitioned_dataspaces()
-                    .cloned()
-                    .unwrap_or_default(),
-                &iroha_data_model::block::output_budget::ExecutionOutputLimits {
-                    max_outputs: u32::MAX,
-                    max_output_bytes: u64::MAX,
-                    max_total_output_bytes: u64::MAX,
-                    max_executed_wire_bytes: u64::MAX,
-                },
-            )
-            .unwrap();
+        let changed = changed_execution_metadata(staged.executed.as_ref());
         assert_eq!(
             changed.commit_certificate(),
             staged.executed.commit_certificate()
@@ -1293,6 +1335,15 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
             durable.measurement().0,
             &restored.executed
         ));
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        assert_eq!(
+            staging
+                .appended_identity(&restored)
+                .unwrap()
+                .measurement()
+                .1,
+            measured
+        );
         worker.commit(&body, &qc).unwrap();
         assert_eq!(worker.state.committed_height(), 2);
     });
@@ -2190,11 +2241,11 @@ fn assert_certificate_allocation_retry(
                         availability_pointer = Some(bytes.as_slice().as_ptr());
                     }
                     if encoded == occupy_after_part {
-                        // The immutable block shell is admitted before consuming any original
-                        // certificate parts. Leave exactly its real layout available when this
-                        // fixture targets the later certificate-control admission boundary.
+                        // Leave room for the one signed input and block shell when
+                        // targeting the later certificate-control admission boundary.
                         let block_control = if occupy_after_part == 3 {
                             iroha_data_model::block::SharedSignedBlock::allocation_layout().size()
+                                + size_of::<iroha_crypto::HashOf<TransactionEntrypoint>>()
                         } else {
                             0
                         };
@@ -3707,7 +3758,7 @@ fn native_context_archive_failure_preserves_original_bytes_until_durable_acknowl
         assert_eq!(worker.applied.0, 1);
         assert!(worker.live.as_ref().unwrap().overlay.is_none());
         let pending = worker.pending_commit.as_ref().unwrap();
-        let event_count = pending.events.len();
+        let event_count = pending.event_count();
         assert!(event_count > 0);
         assert_eq!(pending.native_contexts.canonical_bytes().as_ptr(), pointer);
         assert_eq!(pending.native_contexts.canonical_bytes(), bytes);

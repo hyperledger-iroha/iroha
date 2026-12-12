@@ -133,6 +133,70 @@ fn committed_restriction(state: &State, definition: &DefinitionId) -> Option<Res
 }
 
 #[test]
+fn sccp_containment_can_stop_deposits_but_must_leave_settlement_available() {
+    use crate::{
+        runtime::{activate_additions_for_testing, catalog::additions::SCCP_RISK},
+        smartcontracts::isi::sccp::test_support::install_value_route,
+    };
+    use iroha_data_model::{
+        bridge::SccpNetworkV1,
+        isi::{
+            sccp::{RecordSccpMessage, SettleSccpV1},
+            wire_id_of,
+        },
+        sccp::registry::SccpRouteActivationV1,
+    };
+
+    let primary = members(1..8);
+    let state = state_with(Some(&panel(&primary, &members(21..28))));
+    activate_additions_for_testing(&state.world, SCCP_RISK.module).unwrap();
+    let mut block = state.block(header(2, NOW_MS));
+    let mut tx = block.transaction();
+    install_value_route(
+        &mut tx,
+        SccpNetworkV1::EthereumMainnet,
+        1,
+        SccpRouteActivationV1::InboundOnly,
+        100,
+    );
+    let original = tx.world.runtime_selection.canonical().clone();
+    let network = tx.network_id;
+    let signed = |wire: &str, incident| {
+        let target = original
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == wire)
+            .unwrap()
+            .interface;
+        let value = ContainmentV1 {
+            network,
+            root: RootScopeV1::Universal,
+            incident: [incident; 32],
+            targets: vec![target],
+            kind: ContainmentKindV1::AdmissionClosed,
+            lease_until_ms: NOW_MS + 72 * HOUR_MS,
+        };
+        ContainRuntimeV1 {
+            endorsements: endorse(&value, &primary[..6], NOW_MS),
+            containment: value,
+        }
+    };
+    let settlement = signed(wire_id_of::<SettleSccpV1>().unwrap(), 0x51);
+    let error = contain(&mut tx, settlement).unwrap_err();
+    assert!(error.to_string().contains("SCCP obligations"), "{error}");
+    assert_eq!(tx.world.runtime_selection.canonical(), &original);
+    assert!(tx.world.runtime_containments.iter().next().is_none());
+
+    let deposits = signed(wire_id_of::<RecordSccpMessage>().unwrap(), 0x52);
+    let target = deposits.containment.targets[0];
+    contain(&mut tx, deposits).unwrap();
+    assert_eq!(
+        restriction_of(tx.world.runtime_selection.canonical(), &target),
+        Some(RestrictionV1::AdmissionClosed(3)),
+    );
+}
+
+#[test]
 fn selected_orderbook_containment_keeps_terminal_parents_open_until_custody_drains() {
     use crate::runtime::{
         activate_additions_for_testing, catalog::additions::NATIVE_ESCROW_CAPTURE,

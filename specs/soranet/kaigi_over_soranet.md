@@ -27,11 +27,22 @@ The reader supports original, registered single-key signers. After account
 rekeying, a missing original row stops delivery because these proofs alone
 cannot establish the complete successor lineage.
 
-Keep one reader per call. Starting `refresh` invalidates its previous view.
-If any read fails, a proof is missing, or the tip moves between batches,
-discard the sessions and refresh against current certified state. A successful
-read only establishes membership at that block. The application tracks
-finality and restores its trusted checkpoint across restarts.
+Keep one reader per local endpoint and call. Use the verified view's
+`host_signer()` and `signers()` to obtain the host key and the full set of
+active signer keys. A successful read establishes membership at that block.
+The application tracks finality and restores its checkpoint across restarts.
+
+Polling `refresh` invalidates the previous view. A successful refresh with
+unchanged membership preserves the local sessions. A failed or cancelled
+refresh breaks continuity, including when the second batch fails after the
+domain proof succeeds. Discard pending offers, pairwise channels and group
+keys and start fresh handshakes. A different reader or an independently
+constructed view cannot resume those channels. The local binding stays off
+the wire so each endpoint can authenticate membership independently.
+
+Permission revocation stops subsequent reads. It cannot erase keys already
+delivered to a listener. To remove a listener, commit the eviction, revoke
+unneeded read grants and distribute fresh group keys to the remaining signers.
 
 ## Membership and media keys
 

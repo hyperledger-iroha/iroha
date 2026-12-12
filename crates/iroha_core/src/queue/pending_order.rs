@@ -117,26 +117,34 @@ impl PendingOrderIndex {
         let start = self
             .scan_from
             .take()
-            .filter(|first| self.fifo.range(*first..).next().is_some());
-        let range = match start {
-            Some(first) => self.fifo.range(first..),
-            None => self.fifo.range(..),
-        };
-        let mut window = Vec::with_capacity(max.min(self.fifo.len()));
-        let mut next = None;
-        for (&incarnation, entry) in range {
-            if window.len() == max {
-                next = Some(incarnation);
-                break;
-            }
-            window.push((incarnation, entry.hash));
-        }
+            .filter(|first| self.fifo.range(*first..).next().is_some())
+            .unwrap_or_default();
+        let (window, next) = self.window_from(start.., max);
         self.scan_from = next.or_else(|| {
             window
                 .last()
                 .and_then(|(incarnation, _)| incarnation.checked_add(1))
         });
         (window, next.is_some())
+    }
+
+    /// Inspect a caller's FIFO suffix without moving another builder's cursor.
+    /// Removal of the first requested admission naturally advances to its successor.
+    pub(super) fn window_from(
+        &self,
+        range: impl core::ops::RangeBounds<u64>,
+        max: usize,
+    ) -> (Vec<(u64, EntrypointHash)>, Option<u64>) {
+        let mut window = Vec::with_capacity(max.min(self.fifo.len()));
+        let mut next = None;
+        for (&incarnation, entry) in self.fifo.range(range) {
+            if window.len() == max {
+                next = Some(incarnation);
+                break;
+            }
+            window.push((incarnation, entry.hash));
+        }
+        (window, next)
     }
 
     /// Resident inputs whose expiry deadline is not after `now`, earliest deadline first.
@@ -293,6 +301,23 @@ mod tests {
         }
         assert!(index.is_empty());
         assert_eq!((index.expiry_len(), index.frame_len()), (0, 0));
+    }
+
+    #[test]
+    fn independent_scans_keep_their_position_through_competing_reads_and_removal() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1..=5 {
+            assert!(index.insert(u64::from(seed), entry(seed, None)));
+        }
+        assert_eq!(hashes(&index.next_window(2).0), [1, 2]);
+        let (first, next) = index.window_from(0..=5, 2);
+        assert_eq!((hashes(&first), next), (vec![1, 2], Some(3)));
+        assert_eq!(hashes(&index.next_window(2).0), [3, 4]);
+        assert!(index.remove(3).is_some());
+        assert!(index.insert(6, entry(6, None)));
+        let (rest, next) = index.window_from(next.unwrap()..=5, 2);
+        assert_eq!((hashes(&rest), next), (vec![4, 5], None));
+        assert_eq!(hashes(&index.next_window(2).0), [1, 2]);
     }
 
     #[test]

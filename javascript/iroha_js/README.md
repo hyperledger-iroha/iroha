@@ -886,6 +886,22 @@ NetworkId or authority differs from the session or the payload has more than
 through `sanitizeReviewText`, which escapes control, format (bidirectional) and
 line-separator characters as `\u{...}` and bounds the length.
 
+For a single external transaction, `submitTransaction` requires HTTP 202 and
+both `x-iroha-entrypoint-hash` and `x-iroha-signed-transaction-hash` equal to
+the locally computed lowercase hash. A nonempty receipt carries these same
+identities as checksummed Norito `hash:…#…` literals. Node accepts JSON or
+Norito and the browser requests JSON. The SDK checks the receipt's shape and
+transaction identity. Authenticating its signer requires a trusted key.
+An empty acknowledgement yields `null` or, in Node, any available routing
+metadata. If a response is lost or inconsistent, check the local hash before
+resubmitting. Admission alone does not establish finality.
+
+Node's `submitTransactionBatch` requires an empty HTTP 202 response with the
+full accepted count for an all-accepted batch. On HTTP 207 it checks the
+count and each outcome's hash against the input at the same position and
+returns `signed_transaction_hash` as lowercase hex for status lookups. A batch
+can be partially accepted. Reconcile each transaction independently.
+
 `ToriiClient.submitTransactionAndWait` and its browser counterpart validate
 polling options before submission. An HTTP 409 envelope naming `already_committed`
 or `already_enqueued` lets the client continue polling the locally derived hash.
@@ -2044,7 +2060,7 @@ const registerAccountInstruction = buildRegisterAccountInstruction({
 });
 console.log(noritoDecodeInstruction(registerAccountInstruction, networkPrefix).Register.Account.id);
 
-const { signedTransaction } = buildTransaction({
+const { signedTransaction, hash } = buildTransaction({
   networkId,
   authority,
   instructions: [instruction],
@@ -2052,14 +2068,12 @@ const { signedTransaction } = buildTransaction({
   privateKey,
 });
 const receipt = await torii.submitTransaction(signedTransaction);
-const sampleHashHex =
-  receipt?.payload?.tx_hash ?? "ab".repeat(32); // marked 32-byte Iroha hash as lowercase hex
+const sampleHashHex = hash.toString("hex");
 const status = await torii.getTransactionStatus(sampleHashHex);
 console.log(status?.status.kind); // e.g. "Applied"
 
-// A 204 or empty response has no receipt. A non-empty application/x-norito
-// response must decode successfully; missing native support, malformed bytes,
-// and invalid decoder JSON reject the submission promise instead of returning null.
+// Keep the local hash even when the 202 acknowledgement has no receipt body.
+console.log(receipt?.payload?.submitted_at_height);
 
 // Node submission accepts only the exact canonical VersionedSignedTransaction
 // V1 wire emitted by the native builders. Framed, bare, headerless, alternate-
@@ -4267,6 +4281,15 @@ types. Complete artifacts are capped at 4 MiB (`IVM_ARTIFACT_MAX_BYTES`) before
 copying or hashing; SharedArrayBuffer-backed inputs are rejected.
 
 ## Governance Proposal and Ballot Helpers
+
+For anonymous Parliament,
+`client.draftAnonymousParliamentInstructionV1(kind, instruction, expectedFrame, { canonicalAuth })`
+accepts `attempts`, `transitions` and `credentials`. Pass only the public instruction
+JSON and a trusted compact Norito frame from the wallet (for enrollment,
+`registration.nrt`). The SDK checks the exact wire ID and bytes before returning
+the draft. Runtime upgrades require their own signed creator. Keep voter secrets
+local and send a wallet-produced ballot only through `AnonymousBallotClientV1`.
+The choice and tally are public. The network origin may be visible.
 
 The governance ISI builders mirror the first-release Torii DTOs. Proposal
 builders contain immutable proposal content only; Parliament derives lifecycle

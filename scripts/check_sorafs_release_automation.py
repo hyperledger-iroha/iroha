@@ -2428,6 +2428,16 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
     if relative == ".github/workflows/sorafs-cli-release.yml":
         pull_request_path_entries = _pull_request_path_entries(source)
         pull_request_paths = _pull_request_paths(source)
+        for path in (
+            "scripts/release_artifact_windows.py",
+            "scripts/workspace_source_keeper_windows.py",
+            "scripts/tests/release_artifact_windows_test.py",
+            "scripts/tests/package_iroha_cli_windows_test.py",
+        ):
+            if (pull_request_path_entries or ()).count(path) != 1:
+                errors.append(
+                    f"{relative}: Windows packaging requires exactly one trigger for {path}"
+                )
         if any((pull_request_path_entries or ()).count(path) != 1
                for path in SORAFS_JAVASCRIPT_CONTENT_PATHS):
             errors.append(
@@ -3395,7 +3405,28 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                     "source evidence, platform SBOM, scan, checksum, and upload "
                     "steps are out of order"
                 )
-        if source.count("python3 scripts/package_sorafs_cli_candidate.py") != 2:
+        # Bind the two actual package commands, including their distinct output
+        # directories. A comment, echoed command or invocation elsewhere cannot
+        # stand in for a replay in the platform package step.
+        package_job = _workflow_job(source, "package") or ""
+        command = "python scripts/package_sorafs_cli_candidate.py"
+        candidate_step = (
+            "\n      - name: Rebuild deterministic platform archive and run clean-consumer smoke\n"
+            "        shell: bash\n        run: |\n"
+            '          version="${{ needs.release-gate.outputs.version }}"\n'
+            '          target="${{ matrix.target }}"\n'
+            '          first_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-first.XXXXXX")"\n'
+            '          replay_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-replay.XXXXXX")"\n'
+        ) + "".join(
+            f"          {command} \\\n"
+            "            --input-dir artifacts/sorafs-cli \\\n"
+            f'            --out-dir "${run}_out" \\\n'
+            '            --version "$version" \\\n'
+            '            --target "$target" \\\n'
+            f"            | tee candidate-package-{run}.json\n"
+            for run in ("first", "replay")
+        )
+        if source.count(command) != 2 or package_job.count(candidate_step) != 1:
             errors.append(
                 f"{relative}: deterministic platform candidate must be built "
                 "exactly twice for byte-identical replay"

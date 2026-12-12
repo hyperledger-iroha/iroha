@@ -1136,3 +1136,83 @@ fn fresh_commit_marker_reuses_its_synced_temporary_and_a_retry_resyncs() {
     assert!(store.write_commit_marker(1).is_err());
     FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(0));
 }
+
+impl BlockStore {
+    /// Reopen the possible disk images of a signed H2 append, including torn journal
+    /// writes. Both images come from the real writer. The stable marker alone chooses
+    /// the execution to recover, even if all other bytes reached disk before a crash.
+    pub(crate) fn check_canonical_append_crash_cuts(
+        genesis: &iroha_data_model::block::SignedBlock,
+        successor: &iroha_data_model::block::SignedBlock,
+    ) {
+        assert_eq!(genesis.header().height().get(), 1);
+        assert_eq!(successor.header().height().get(), 2);
+        assert_eq!(successor.header().prev_block_hash(), Some(genesis.hash()));
+        let source = TempDir::new().unwrap();
+        let root = primary_blocks_dir(&source);
+        let mut writer = Self::with_fsync(&root, FsyncMode::Always, FSYNC_INTERVAL);
+        writer.create_files_if_they_do_not_exist().unwrap();
+        let files = [
+            DATA_FILE_NAME,
+            HASHES_FILE_NAME,
+            INDEX_FILE_NAME,
+            COUNT_FILE_NAME,
+        ];
+        let image = || files.map(|name| fs::read(root.join(name)).unwrap());
+        writer.append_block_to_chain(genesis).unwrap();
+        let before = image();
+        writer.append_block_to_chain(successor).unwrap();
+        let after = image();
+        drop(writer);
+
+        // A crash may leave any journal unflushed. Cover each independently, with a
+        // partial write between the two complete lengths, then the marker temp/rename.
+        for (data, hashes, index, temporary, renamed) in [
+            (0, 0, 0, 0, false),
+            (1, 0, 0, 0, false),
+            (2, 0, 0, 0, false),
+            (2, 1, 0, 0, false),
+            (2, 2, 0, 0, false),
+            (2, 2, 1, 0, false),
+            (2, 2, 2, 0, false),
+            (2, 2, 2, 1, false),
+            (2, 2, 2, 2, false),
+            (2, 2, 2, 0, true),
+        ] {
+            let disk = TempDir::new().unwrap();
+            let directory = primary_blocks_dir(&disk);
+            fs::create_dir_all(&directory).unwrap();
+            for (slot, stage) in [data, hashes, index].into_iter().enumerate() {
+                assert!(after[slot].starts_with(&before[slot]));
+                let end = before[slot].len() + (after[slot].len() - before[slot].len()) * stage / 2;
+                fs::write(directory.join(files[slot]), &after[slot][..end]).unwrap();
+            }
+            let marker = directory.join(COUNT_FILE_NAME);
+            fs::write(&marker, if renamed { &after[3] } else { &before[3] }).unwrap();
+            let temp = marker.with_extension("norito.tmp");
+            if temporary > 0 {
+                fs::write(&temp, &after[3][..after[3].len() * temporary / 2]).unwrap();
+            }
+
+            let mut recovered = Self::with_fsync(&directory, FsyncMode::Always, FSYNC_INTERVAL);
+            recovered.prepare_strict_journals(true).unwrap();
+            assert_eq!(recovered.commit_marker_count, if renamed { 2 } else { 1 });
+            assert!(!temp.exists());
+            let selected = if renamed { &after } else { &before };
+            for (name, expected) in files.iter().zip(selected) {
+                assert_eq!(&fs::read(directory.join(name)).unwrap(), expected, "{name}");
+            }
+            if !renamed {
+                recovered.append_block_to_chain(successor).unwrap();
+            }
+            drop(recovered);
+            let mut reopened = Self::new(&directory);
+            reopened.prepare_strict_journals(true).unwrap();
+            assert_eq!(reopened.read_durable_index_count().unwrap(), 2);
+            assert_eq!(reopened.read_block_hash(1).unwrap(), successor.hash());
+            for (name, expected) in files.iter().zip(&after) {
+                assert_eq!(&fs::read(directory.join(name)).unwrap(), expected, "{name}");
+            }
+        }
+    }
+}

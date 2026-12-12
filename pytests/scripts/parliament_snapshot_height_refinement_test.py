@@ -55,6 +55,7 @@ def test_removed_ceiling_or_bypassed_world_call_is_rejected(gate, items, item, b
     ("cut", "attempt.validate(network_id).map_err(refuse)?;", ""),
     ("cut", "attempt.validate(network_id).map_err(refuse)?;", "let _ = attempt.validate(network_id);"),
     ("cut", "attempt.validate(network_id)", "attempt.validate(&NetworkId::default())"),
+    ("cut", ".validate_restored_retry_v1(|previous| attempts.get(previous))", ".validate_restored_retry_v1(|_| Some(attempt))"),
     ("cut", "for (id, attempt) in attempts.iter() {\n        let refuse", "for (id, attempt) in attempts.iter().skip(1) {\n        let refuse"),
     ("cut", "boards.remove(id).unwrap_or_default()", "boards.remove(&Default::default()).unwrap_or_default()"),
     ("cut", "election_credentials(registrations, accepted)", "election_credentials(registrations, &Default::default())"),

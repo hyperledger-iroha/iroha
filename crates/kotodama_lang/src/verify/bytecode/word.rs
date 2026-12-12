@@ -62,8 +62,18 @@ pub(super) enum Word {
     Unsigned(Poly),
     /// An address; never zero.
     Address(Space, i64),
+    /// A temporary stack base beyond the top. Its bits could be zero.
+    /// Only a checked displacement back into the stack can access memory.
+    DisplacedStack(i64),
     /// A typed pointer; never zero.
     Handle(Rc<Handle>),
+    /// A register with two different machine representations after a
+    /// conditional read. Resolve the decision before observing this word.
+    Choice {
+        yes: FormulaId,
+        no: FormulaId,
+        arms: Rc<(Word, Word)>,
+    },
     /// The address after a call instruction, or the end of the root invocation.
     Return(Option<usize>),
     /// A value the model does not know, such as a register nobody has written.
@@ -71,6 +81,22 @@ pub(super) enum Word {
 }
 
 impl Word {
+    /// Reading a conditional representation requires a path decision. A
+    /// caller can overwrite the register without forcing that decision.
+    pub(super) fn resolve(&self, forks: &[FormulaId]) -> Result<&Self, FormulaId> {
+        let mut word = self;
+        while let Word::Choice { yes, no, arms } = word {
+            word = if forks.contains(yes) {
+                &arms.0
+            } else if forks.contains(no) {
+                &arms.1
+            } else {
+                return Err(*yes);
+            };
+        }
+        Ok(word)
+    }
+
     pub(super) fn handle(handle: Handle) -> Self {
         Self::Handle(Rc::new(handle))
     }
@@ -99,7 +125,7 @@ pub(super) enum Access {
 }
 
 /// One allocation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Region {
     pub(super) access: Access,
     pub(super) bytes: i64,
@@ -131,7 +157,7 @@ impl Table {
 }
 
 /// One activation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Frame {
     /// Position in the callable table.
     pub(super) callable: usize,
@@ -152,6 +178,7 @@ pub(super) struct Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kotodama_verify::term::Arena;
 
     #[test]
     fn tables_contain_their_words_only() {
@@ -180,5 +207,22 @@ mod tests {
         assert!(Word::Return(None).is_pointer());
         assert!(!Word::Const(0).is_pointer());
         assert!(!Word::Unspecified.is_pointer());
+    }
+
+    #[test]
+    fn conditional_pointer_requires_the_correct_decision() {
+        let mut arena = Arena::new();
+        let yes = arena.truth();
+        let no = arena.falsity();
+        let pointer = Word::Address(Space::Region(3), 8);
+        let absent = Word::Const(0);
+        let word = Word::Choice {
+            yes,
+            no,
+            arms: Rc::new((pointer.clone(), absent.clone())),
+        };
+        assert_eq!(word.resolve(&[]), Err(yes));
+        assert_eq!(word.resolve(&[yes]), Ok(&pointer));
+        assert_eq!(word.resolve(&[no]), Ok(&absent));
     }
 }

@@ -13,7 +13,7 @@ pub mod retry;
 type DecodeError = OwnedPreparedDecodeError<AssetUidBindingDecodeError>;
 
 /// Preserve each original leaf/control refusal before formatting malformed State.
-fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
+pub(super) fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
     match error {
         OwnedPreparedDecodeError::Admission(original) => {
             ExecutionAttemptError::Deferred(original.into())
@@ -42,6 +42,12 @@ fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
                 .expect("matched physical UID binding control refusal")
                 .into(),
         ),
+        OwnedPreparedDecodeError::Decode(
+            PreparedDecodeError::Scope(_)
+            | PreparedDecodeError::Destination(AssetUidBindingDecodeError::Invariant(_)),
+        ) => ExecutionAttemptError::Deferred(
+            ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+        ),
         error => {
             ExecutionAttemptError::Rejected(reject(format!("invalid asset UID state: {error}")))
         }
@@ -57,8 +63,8 @@ pub(super) fn binding_uid_with_owner(
     let Some(owner) = owner else {
         return binding(world, definition, account).map(|value| value.map(|value| value.uid));
     };
-    let path = binding_key(definition, account);
-    let bytes = world.smart_contract_state().get(&path);
+    let path = super::super::asset_context_keys::uid_binding_text(definition, account);
+    let bytes = world.smart_contract_state().get(path.as_ref());
     let budget = owner.sccp_committee_generations.allocation_budget();
     if let Some(original) = owner.uid_binding_execution.as_ref() {
         return original
@@ -82,7 +88,7 @@ pub(super) fn binding_uid_with_owner(
     )
     .map_err(|error| owner.attempt_error_to_instruction_error(decode_attempt(error)))?;
     // Only this fixed-size commitment escapes; the actual account drops while its
-    // original charges are still retained. Roster/key/map ownership remains open.
+    // original charges are still retained.
     validate_binding(binding.canonical(), definition, account).map(Some)
 }
 

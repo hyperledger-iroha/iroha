@@ -159,7 +159,7 @@ fn disjoint_genesis(
 fn ready_frontiers(network: &Network, peers: &[&NetworkPeer]) -> Result<[u64; 2]> {
     ensure!(!peers.is_empty(), "no peers selected for lane progress");
     let mut minimum = [u64::MAX; 2];
-    let mut maximum = [0; 2];
+    let mut expected_records = [None, None];
     for peer in peers {
         let key = peer
             .bls_public_key()
@@ -196,14 +196,19 @@ fn ready_frontiers(network: &Network, peers: &[&NetworkPeer]) -> Result<[u64; 2]
                 instance.signer.as_ref() == is_member.then_some(key),
                 "wrong lane signer ownership"
             );
+            ensure!(
+                status.record.dataspace == DataSpaceId::UNIVERSAL
+                    && status.record.closing.is_none(),
+                "disjoint route changed scope or closed"
+            );
+            ensure!(
+                *expected_records[ordinal].get_or_insert_with(|| status.record.clone())
+                    == status.record,
+                "peers disagree on lane {lane} incarnation or certified frontier"
+            );
             minimum[ordinal] = minimum[ordinal].min(status.record.merged.height);
-            maximum[ordinal] = maximum[ordinal].max(status.record.merged.height);
         }
     }
-    ensure!(
-        minimum == maximum,
-        "peers have not converged on lane frontiers"
-    );
     Ok(minimum)
 }
 
@@ -277,7 +282,10 @@ fn submit_lane_work(
     // Enter through a global validator outside both lane committees. The production queue,
     // gossip, lane consensus and global merge must carry the original signed transaction.
     // Admission remains separate from finality so stopped-lane work can remain pending.
-    client.submit_transaction(&transaction)?;
+    ensure!(
+        client.submit_transaction(&transaction)? == transaction.hash(),
+        "admission acknowledged a different transaction"
+    );
     eprintln!(
         "admitted lane {} transaction {} ({message}), created {} ms, lifetime {} ms",
         LANES[ordinal],
@@ -302,6 +310,30 @@ fn sign_quoted_lane_work(
     Ok(TransactionBuilder::from_payload(payload)?.sign(key))
 }
 
+/// A larger frontier alone cannot establish that a particular paid transaction executed.
+/// Require the same original transaction to be StateApplied at one height on every reader.
+fn applied_on<'a>(
+    peers: impl Iterator<Item = &'a NetworkPeer>,
+    transaction: &SignedTransaction,
+) -> Result<u64> {
+    let mut height = None;
+    for peer in peers {
+        let outcome = peer.client().wait_for_transaction_applied_local(
+            transaction.hash(),
+            iroha::client::TransactionWaitOptions::default(),
+        )?;
+        let observed = outcome
+            .block_height
+            .ok_or_else(|| eyre!("missing applied height on {}", peer.id()))?;
+        ensure!(
+            observed > 0 && observed == *height.get_or_insert(observed),
+            "peers disagree on application height for {}",
+            transaction.hash()
+        );
+    }
+    height.ok_or_else(|| eyre!("no peers checked for {}", transaction.hash()))
+}
+
 #[test]
 fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Result<()> {
     init_instruction_registry();
@@ -321,19 +353,21 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         register_account_everywhere(&network)?;
         register_account_everywhere(&network)?;
         wait_frontiers(&network, [0, 0])?;
-        submit_lane_work(
+        let first = submit_lane_work(
             &network,
             0,
             "first disjoint lane",
             DEFAULT_TRANSACTION_TIME_TO_LIVE,
         )?;
-        submit_lane_work(
+        let second = submit_lane_work(
             &network,
             1,
             "second disjoint lane",
             DEFAULT_TRANSACTION_TIME_TO_LIVE,
         )?;
         let before = wait_frontiers(&network, [1, 1])?;
+        let first_height = applied_on(network.all_peers(), &first)?;
+        let second_height = applied_on(network.all_peers(), &second)?;
         for peer in &network.committee_validators()[..MEMBERS] {
             rt.block_on(peer.shutdown());
         }
@@ -343,7 +377,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             "retained while its entire committee is stopped",
             RESTART_CARRIER_TTL,
         )?;
-        submit_lane_work(
+        let independent = submit_lane_work(
             &network,
             1,
             "continues with the other lane stopped",
@@ -353,6 +387,13 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             &network,
             [before[0], before[1] + 1],
             &network.committee_validators()[..MEMBERS],
+        )?;
+        let independent_height = applied_on(
+            network
+                .validators()
+                .iter()
+                .chain(&network.committee_validators()[MEMBERS..]),
+            &independent,
         )?;
         // Already certified lane blocks may still merge after shutdown. The new carrier
         // submitted after every member stopped must remain pending while the other lane runs.
@@ -382,6 +423,11 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
                 stalled.hash(),
                 iroha::client::TransactionWaitOptions::default(),
             )?;
+        let stalled_height = applied_on(network.all_peers(), &stalled)?;
+        ensure!(
+            stalled_height > independent_height,
+            "stopped-lane work did not wait for recovery"
+        );
         let height = committed_height(&network)?;
         for peer in network.all_peers() {
             rt.block_on(peer.shutdown());
@@ -395,19 +441,32 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             wait_frontiers(&network, recovered)? == recovered,
             "restart changed a certified lane frontier"
         );
-        submit_lane_work(
+        for (transaction, original_height) in [
+            (&first, first_height),
+            (&second, second_height),
+            (&independent, independent_height),
+            (&stalled, stalled_height),
+        ] {
+            ensure!(
+                applied_on(network.all_peers(), transaction)? == original_height,
+                "restart moved original paid application"
+            );
+        }
+        let new_first = submit_lane_work(
             &network,
             0,
             "first lane after all-seat restart",
             DEFAULT_TRANSACTION_TIME_TO_LIVE,
         )?;
-        submit_lane_work(
+        let new_second = submit_lane_work(
             &network,
             1,
             "second lane after all-seat restart",
             DEFAULT_TRANSACTION_TIME_TO_LIVE,
         )?;
         wait_frontiers(&network, [recovered[0] + 1, recovered[1] + 1])?;
+        applied_on(network.all_peers(), &new_first)?;
+        applied_on(network.all_peers(), &new_second)?;
         Ok(())
     })();
     rt.block_on(network.shutdown());

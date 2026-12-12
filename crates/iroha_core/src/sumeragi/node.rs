@@ -780,6 +780,13 @@ fn prepare_with_checkpoint_writer_inner(
         // baseline stays invalid so the next publication captures the full World.
         iroha_logger::warn!(%error, "tiered-state: failed to persist final startup snapshot");
     }
+    // No runner or incoming request can open a new lane store on this private owner.
+    // Missing proof or a busy reader postpones cleanup without impeding startup.
+    if let Err(error) =
+        super::lanes::store::retirement::reclaim_after_restore(state, lane_stores, restored)
+    {
+        iroha_logger::warn!(%error, "retaining lane history until the next verified restore");
+    }
     iroha_logger::info!(
         stored_height = stored,
         restored_height = restored,

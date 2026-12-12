@@ -17,6 +17,7 @@ opening hash distinguishes streams with identical names. See the
 | `iroha app taikai ingest edge` | Repeats a local payload to exercise fragment discovery and drift reporting. This is a rehearsal fixture. |
 | `iroha app taikai ingest watch --source-dir DIR` | Consumes completed CMAF files, prepares a canonical manifest, CAR and envelope, and journals the DA sequence across renditions. |
 | `--stream-transaction-hash HASH --operator-public-key KEY --publish-da` | Signs the media, authenticates the operator receipt and confirms the exact local pin. Without a transaction the watcher creates offline drafts. |
+| `--mirror PUBLIC_KEY=ORIGIN` | Repeats the pin exchange with another Torii operator on the same network. Reuse the same opening and signed media for every copy. |
 | `--checkpoint-segments COUNT --checkpoint-renditions main,low` | Seals a routing manifest after each named rendition finishes the same window. Without an explicit list, the window covers only the current rendition. |
 | `/v1/da/ingest` and `/v1/da/ingest/parts` | Check the payment reference and authenticated owner. The final request binds all metadata, payload, SSM and optional TRM. |
 | Anchor worker | Sends bounded batches, checks signed acknowledgements and seals complete routing windows. A receipt proves acknowledgement by the configured endpoint. |
@@ -24,11 +25,21 @@ opening hash distinguishes streams with identical names. See the
 
 A failed publication retains its exact pending request. Resume it before
 assigning the next DA nonce. All rendition watchers for one stream share the
-journal selected by `--da-journal-dir` and use the same Torii endpoint.
-The journal persists the pin witness before the second HTTP submission.
+journal selected by `--da-journal-dir` and use the same ordered Torii endpoints.
+The journal persists each pin witness before the second HTTP submission.
+It retains one payload and the proofs for completed targets. Each target must
+acknowledge the same ticket, manifest, erasure layout, rent and retention.
+Receipt keys and origins must be distinct. The watcher never forwards the
+configured listener credentials to a different origin.
 The watcher advances only after saving the completed artifacts and any
 requested summary entry. Supply immutable filenames in increasing order.
 Media sequence and presentation timestamps advance separately per rendition.
+
+Mirroring is optional. Each additional target consumes a full copy's upload
+and storage budget. A failed target stalls the next sequence until recovery.
+Successful earlier pins can already be visible. The watcher makes no atomic
+commit across operators. Separate signatures alone cannot establish physical
+independence, continued availability or the negotiated SoraFS replica count.
 
 Routing windows begin at media sequence zero and cover 1 to 120 consecutive
 segments per rendition. Use one fixed list of up to 32 unique renditions
@@ -76,6 +87,11 @@ manifests, receipts, replay records and pending anchor evidence.
   reaches disk. It checks that the peer restores the rendition before a
   client retry, rejects a checkpoint that omits it and refuses a late
   signature for a different rendition after the window closes.
+- The two-operator fixture uses one paid opening and separate receipt keys
+  and stores for three two-rendition checkpoints. It stops the first peer,
+  fetches every manifest over HTTP from the second peer and withholds one
+  data shard per fragment. It uses only the second peer's private shard
+  directory for parity repair and compares the results with the signed inputs.
 - The full-spool fixture shortens the example windows to one and three
   seconds. It fills a two-ticket quota with two renditions,
   checks refusal before finality and retries the identical signed request

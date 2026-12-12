@@ -271,12 +271,22 @@ impl ValidatorCommitteePreparationV1 {
     /// Commit to every frozen input, without a certificate or a self-referential context hash.
     ///
     /// # Errors
-    /// Returns an error when the preparation is not canonical.
+    /// Returns an error when the preparation is invalid or its V1 payload cannot be encoded.
     pub fn transition_id(&self) -> Result<[u8; 32], String> {
         self.validate()?;
-        let mut bytes = b"iroha:validator-committee-preparation:v1".to_vec();
-        bytes.extend(self.encode());
-        Ok(Hash::new(bytes).into())
+        // The transcript commits to the bare V1 payload. Stream the same fixed
+        // layout as Encode::encode without materializing the roster or preimage.
+        Hash::new_from_writer(|mut writer| {
+            writer.write_all(b"iroha:validator-committee-preparation:v1")?;
+            if cfg!(all(test, sumeragi_model_mutation = "DM55")) {
+                return writer.write_all(&self.encode());
+            }
+            norito::codec::encode_adaptive_into(self, &mut writer)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        })
+        .map(Into::into)
+        .map_err(|error| error.to_string())
     }
 
     /// Unique DKG session for this immutable preparation attempt.
@@ -970,6 +980,51 @@ mod tests {
     }
 
     #[test]
+    fn transition_id_streams_the_exact_bare_preparation_without_output_scratch() {
+        use crate::amx_prepare_streaming_allocations::measured;
+        use norito::core::{WireLayout, WireLayoutGuard};
+
+        for size in [4, 7, 10, 31] {
+            let mut original = preparation();
+            original.committee = members(1..=size);
+            original.eligibility.max_validators = u32::from(size);
+            original.eligibility.min_self_bond = "1000.000000001".parse().unwrap();
+            original.validate().unwrap();
+            let payload = original.encode();
+            let expected: [u8; 32] =
+                Hash::new_from_chunks(&[b"iroha:validator-committee-preparation:v1", &payload])
+                    .into();
+            let frame = norito::encode_canonical(&original).unwrap();
+            let decoded: ValidatorCommitteePreparationV1 =
+                norito::decode_canonical(&frame).unwrap();
+            assert_eq!(decoded, original);
+            assert_eq!(decoded.transition_id().unwrap(), expected);
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let _layout = WireLayoutGuard::enter(layout);
+                // Permit only the serializer's own work and validation of the
+                // original signed roster. Observe all three allocator routes.
+                let (written, required) = measured(|| {
+                    original.validate().unwrap();
+                    norito::codec::encode_adaptive_into(&original, &mut std::io::sink()).unwrap()
+                });
+                assert_eq!(written, payload.len());
+                let (actual, requests) = measured(|| original.transition_id());
+                assert_eq!(actual.unwrap(), expected);
+                assert_eq!(norito::core::effective_layout(), layout);
+                assert_eq!(
+                    requests, required,
+                    "transition identity must stream the original preparation without an output buffer"
+                );
+            }
+            original.committee[0].proof_of_possession[0] ^= 1;
+            assert_eq!(
+                original.transition_id().unwrap_err(),
+                original.validate().unwrap_err()
+            );
+        }
+    }
+
+    #[test]
     fn frozen_preparation_binds_policy_and_verifies_every_real_pop() {
         let preparation = preparation();
         let original_id = preparation.transition_id().unwrap();
@@ -1288,7 +1343,11 @@ mod tests {
         });
         assert_eq!(transcripts.0.unwrap(), credentials.beacon.session_id);
         assert_eq!(transcripts.1.unwrap(), expected_transition);
-        assert!(required_requests.iter().any(|count| *count != 0));
+        // Streaming may leave no transcript allocations. Calibrate the observer
+        // against the independently owned wire before comparing both paths.
+        let (owned, owned_requests) = measured(|| original.encode());
+        assert_eq!(owned, original_wire);
+        assert!(owned_requests.iter().any(|count| *count != 0));
         let (actual, actual_requests) = measured(|| original.readiness_context(0));
         let actual = actual.unwrap();
         assert_eq!(actual, expected);

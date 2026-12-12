@@ -1,7 +1,7 @@
 //! P2P lane soak (`specs/sumeragi_lanes.md`, `specs/sumeragi.md` §13.5), a module of the
 //! `sumeragi_lanes` test crate: four validators run the global chain, a fixed lane and an
-//! elastic lane over real P2P under sustained load while validators are killed with `SIGKILL`
-//! and restarted, one at a time.
+//! elastic lane over real P2P under sustained load while the test network shuts down and
+//! restarts its own validators, one at a time.
 //!
 //! Load: a dedicated account's `Log` transactions are routed to the fixed lane by an account
 //! route; Alice's and a second-shard account's `Log` transactions take the default route, whose
@@ -10,14 +10,16 @@
 //!
 //! Assertions: the global chain, the fixed lane's merged frontier and its merge height advance
 //! in every check window; the elastic lane opens and carries merged blocks; at the end every
-//! peer holds the same global block hashes and the same lane records.
+//! peer holds the same global block hashes and the same lane records. After the timed load
+//! the test drives scale-in with fixed-lane work, restarts during closing, then reopens
+//! the same elastic ID and requires a new certified frontier.
 //!
 //! The soak is `#[ignore]`d, so the default suite stays fast:
 //! `cargo test -p integration_tests --test sumeragi_lanes -- --ignored soak`. Its length comes
 //! from the test-only knob `SUMERAGI_LANES_SOAK_SECS` (default 300). With
 //! `SUMERAGI_LANES_SOAK_OUT=<dir>` it also writes the run, passed or failed (a failed restart is
 //! an exited lifetime), in the layout of `scripts/sumeragi_soak.py` (per-boot JSON node logs with
-//! the driver's audit lines, the timeline of kills and restarts, load and thresholds), so that
+//! the driver's audit lines, the timeline of restarts, load and thresholds), so that
 //! `python3 scripts/sumeragi_soak.py --analyze <dir>` computes O-AGR, O-SIGN, O-LIVE and O-PERF
 //! from the nodes' logs.
 
@@ -25,7 +27,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -34,7 +35,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use eyre::{Result, WrapErr, bail, eyre};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
 use integration_tests::sandbox::{self, SerializedNetwork};
 use iroha::data_model::{
     account::{Account, AccountId},
@@ -64,7 +65,7 @@ const DEFAULT_DURATION: Duration = Duration::from_secs(300);
 const MIN_DURATION: Duration = Duration::from_secs(120);
 /// Every check window must show progress of the global chain and the fixed lane.
 const CHECK_WINDOW: Duration = Duration::from_secs(45);
-/// How long a killed validator stays down before its restart.
+/// How long a stopped validator stays down before its restart.
 const DOWNTIME: Duration = Duration::from_secs(8);
 /// Filter that enables the driver's audit lines (the durable-record line is DEBUG).
 const AUDIT_LOG_FILTER: &str = "info,iroha_core::sumeragi::driver::audit=debug";
@@ -134,8 +135,12 @@ fn lane_policy(topology: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
         }],
         routes: vec![SumeragiLaneRoute {
             lane: FIXED_LANE,
-            // The router matches the account's literal (or its encoded form).
-            account: Some(fixed_lane_account().0.to_string()),
+            account: Some(
+                fixed_lane_account()
+                    .0
+                    .canonical_i105()
+                    .expect("fixed account"),
+            ),
             instruction: None,
         }],
         autoscale: Some(SumeragiLaneAutoscale {
@@ -198,19 +203,10 @@ fn now_ms() -> f64 {
         .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0)
 }
 
-fn running(network: &Network) -> Vec<NetworkPeer> {
-    network
-        .peers()
-        .iter()
-        .filter(|peer| peer.is_running())
-        .cloned()
-        .collect()
-}
-
-/// The lowest committed global height of the running peers, failing on a halted peer.
+/// Observe every configured validator. Checks only run outside scheduled downtime.
 fn min_committed_height(network: &Network) -> Result<u64> {
     let mut lowest = u64::MAX;
-    for peer in running(network) {
+    for peer in network.peers() {
         let status = peer.client().client().get_sumeragi_status()?;
         if let Some(halted) = status.halted {
             bail!("peer {} halted: {halted:?}", peer.id());
@@ -225,13 +221,15 @@ fn min_committed_height(network: &Network) -> Result<u64> {
 
 /// One running peer's lane records by lane.
 fn lane_records(peer: &NetworkPeer) -> Result<BTreeMap<LaneId, SumeragiLaneRecord>> {
-    Ok(peer
-        .client()
-        .client()
-        .get_sumeragi_lanes()?
-        .into_iter()
-        .map(|status| (status.record.lane, status.record))
-        .collect())
+    let mut records = BTreeMap::new();
+    for status in peer.client().client().get_sumeragi_lanes()? {
+        ensure!(
+            records.insert(status.record.lane, status.record).is_none(),
+            "duplicate live lane ID on {}",
+            peer.id()
+        );
+    }
+    Ok(records)
 }
 
 /// Wait until `condition` holds, polling every 250 ms.
@@ -362,7 +360,7 @@ impl Progress {
             );
         }
         self.height = height;
-        let peers = running(network);
+        let peers = network.peers();
         let peer = peers.first().ok_or_else(|| eyre!("no peer is running"))?;
         let records = lane_records(peer)?;
         let fixed = records
@@ -412,22 +410,6 @@ struct BootRecord {
     log: Option<PathBuf>,
 }
 
-/// Kill a peer's process with `SIGKILL` and reap it.
-fn kill_hard(rt: &Runtime, peer: &NetworkPeer) -> Result<()> {
-    let pid = rt
-        .block_on(peer.process_id())
-        .ok_or_else(|| eyre!("peer {} has no process", peer.id()))?;
-    let status = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .wrap_err("run kill -9")?;
-    if !status.success() {
-        bail!("kill -9 {pid} failed: {status}");
-    }
-    rt.block_on(peer.shutdown());
-    Ok(())
-}
-
 #[test]
 #[ignore = "long-running P2P lane soak; length from SUMERAGI_LANES_SOAK_SECS"]
 fn lanes_progress_merge_and_agree_under_load_and_restarts() -> Result<()> {
@@ -441,7 +423,8 @@ fn lanes_progress_merge_and_agree_under_load_and_restarts() -> Result<()> {
         return Ok(());
     };
     let started_ms = now_ms();
-    let result = soak(&network, &rt, duration, started_ms);
+    let result =
+        soak(&network, &rt, duration, started_ms).and_then(|()| drain_and_recreate(&network, &rt));
     rt.block_on(async { network.shutdown().await });
     result
 }
@@ -481,7 +464,7 @@ fn soak(
         Duration::from_secs(90),
         "not every peer runs the fixed lane",
         || {
-            Ok(running(network).iter().all(|peer| {
+            Ok(network.peers().iter().all(|peer| {
                 peer.client()
                     .client()
                     .get_sumeragi_lanes()
@@ -519,7 +502,7 @@ fn soak(
     let outcome = (|| -> Result<()> {
         let deadline = Instant::now() + duration;
         let mut progress = Progress::new(min_committed_height(network)?);
-        // A fault-free window first, then cycles of one kill -9 and restart followed by two
+        // A fault-free window first, then cycles of one managed restart followed by two
         // windows that must each show progress.
         progress.check_after(network, deadline)?;
         let mut victim = 0usize;
@@ -527,11 +510,16 @@ fn soak(
             victim = (victim + 1) % peers.len();
             let peer = &peers[victim];
             let log = peer.latest_stdout_log_path();
-            let kill_ms = now_ms();
-            kill_hard(rt, peer)?;
+            ensure!(
+                peer.is_running(),
+                "peer {} exited before its restart",
+                peer.id()
+            );
+            let stop_ms = now_ms();
+            rt.block_on(peer.shutdown());
             if let Some(boot) = boots.iter_mut().rev().find(|boot| boot.peer == victim) {
-                boot.end_ms = Some(kill_ms);
-                boot.ended = "killed";
+                boot.end_ms = Some(stop_ms);
+                boot.ended = "stopped";
                 boot.log = log;
             }
             thread::sleep(DOWNTIME);
@@ -539,7 +527,7 @@ fn soak(
             let restart_begin_ms = now_ms();
             let started = rt.block_on(peer.start_checked(layers.iter(), None));
             let restart_ms = now_ms();
-            windows.push((kill_ms, restart_ms, victim));
+            windows.push((stop_ms, restart_ms, victim));
             let index = boots.iter().filter(|boot| boot.peer == victim).count();
             // A restart that fails is an exited lifetime of the peer (O-LIVE `unexpected-exit`
             // in the exported run), with the log that says why.
@@ -563,13 +551,16 @@ fn soak(
                 }
             }
         }
+        ensure!(!windows.is_empty(), "no validator was restarted under load");
         progress.require_elastic_lane()
     })();
     stop.store(true, Ordering::Relaxed);
+    let mut workers_ok = true;
     for handle in handles {
-        let _ = handle.join();
+        workers_ok &= handle.join().is_ok();
     }
     let result = outcome.and_then(|()| {
+        ensure!(workers_ok, "a load worker panicked");
         for submitter in &submitters {
             if submitter.submitted.load(Ordering::Relaxed) == 0 {
                 bail!("the {} load never committed a transaction", submitter.name);
@@ -619,7 +610,139 @@ fn soak(
     result
 }
 
-/// Agreement: once idle, every running peer holds the same global blocks and lane records.
+/// Exercise committed autoscale decisions with real work after the timed load. No worker is
+/// submitting concurrently, so each new carrier can be checked at its exact applied height.
+fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<()> {
+    let peers = network.peers();
+    let source = &peers[0];
+    let (account, key) = fixed_lane_account();
+    let fixed = source.client_for(&account, key.private_key().clone());
+    let (account, key) = elastic_lane_account();
+    let elastic = source.client_for(&account, key.private_key().clone());
+    let submit = |on_fixed: bool, sequence: u64| -> Result<u64> {
+        let client = if on_fixed { &fixed } else { &elastic };
+        let hash = client.submit(
+            Log::new(Level::INFO, format!("lane lifecycle {on_fixed} {sequence}")),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )?;
+        client
+            .wait_for_transaction_applied_local(hash, Default::default())?
+            .block_height
+            .ok_or_else(|| eyre!("missing applied height for {hash}"))
+    };
+    let restart = |peer: &NetworkPeer| -> Result<()> {
+        let records = lane_records(peer)?;
+        let height = min_committed_height(network)?;
+        rt.block_on(peer.shutdown());
+        let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
+        rt.block_on(peer.start_checked(layers.iter(), None))?;
+        // No successor traffic may help this peer replay its original certified history.
+        agree(network)?;
+        ensure!(
+            min_committed_height(network)? == height && lane_records(peer)? == records,
+            "restart changed the applied tip or the original lane records"
+        );
+        Ok(())
+    };
+    let mut records = lane_records(source)?;
+    let original = records
+        .get(&ELASTIC_LANE)
+        .ok_or_else(|| eyre!("missing elastic lane at drain"))?;
+    ensure!(
+        original.merged.height > 0,
+        "drain must include a globally merged lane dependency"
+    );
+    let incarnation = original.incarnation;
+    let fixed_before = records[&FIXED_LANE].merged.height;
+    let mut height = min_committed_height(network)?;
+    // Fixed-lane inputs advance G but do not contribute to default-route utilization.
+    // More than one full sample window and cooldown are available for a close decision.
+    for _ in 0..8 {
+        if records[&ELASTIC_LANE].closing.is_some() {
+            break;
+        }
+        height = submit(true, height)?;
+        records = lane_records(source)?;
+        ensure!(
+            records
+                .get(&ELASTIC_LANE)
+                .is_some_and(|record| record.incarnation == incarnation),
+            "elastic lane replaced before close"
+        );
+    }
+    let closing = &records[&ELASTIC_LANE];
+    let retirement = closing
+        .retirement_height()
+        .ok_or_else(|| eyre!("idle elastic lane did not close"))?;
+    ensure!(height < retirement, "missed the closing interval");
+    agree(network)?;
+    restart(&peers[1])?;
+    while height < retirement {
+        let applied = submit(true, height)?;
+        ensure!(applied == height + 1, "skipped a height during retirement");
+        height = applied;
+        let current = lane_records(source)?;
+        if height < retirement {
+            ensure!(
+                current
+                    .get(&ELASTIC_LANE)
+                    .is_some_and(|record| record.incarnation == incarnation
+                        && record.closing == closing.closing
+                        && record.anchor_freshness == closing.anchor_freshness
+                        && record.merged.height >= closing.merged.height),
+                "lost or rebound closing lane at {height}"
+            );
+        } else {
+            ensure!(
+                !current.contains_key(&ELASTIC_LANE),
+                "lane still present at {retirement}"
+            );
+            ensure!(
+                current[&FIXED_LANE].merged.height > fixed_before,
+                "independent fixed lane stopped merging while draining"
+            );
+        }
+    }
+    agree(network)?;
+    restart(&peers[2])?;
+    // Load returns on the second shard. The original ID must acquire a new genesis,
+    // become active and actually merge a certified block on all four validators.
+    let mut replacement = None;
+    for _ in 0..16 {
+        height = submit(false, height)?;
+        let current = lane_records(source)?;
+        let Some(record) = current.get(&ELASTIC_LANE) else {
+            ensure!(
+                replacement.is_none(),
+                "replacement disappeared before its first merge"
+            );
+            continue;
+        };
+        ensure!(
+            record.incarnation != incarnation
+                && record.created_at > retirement
+                && record.active_from == record.created_at + 2
+                && record.closing.is_none(),
+            "invalid recreated lane"
+        );
+        ensure!(
+            record.incarnation == *replacement.get_or_insert(record.incarnation),
+            "replacement changed before its first merge"
+        );
+        if record.merged.height == 0 {
+            continue;
+        }
+        ensure!(
+            record.merged_at > record.active_from && record.merged_at <= height,
+            "replacement inherited a frontier before activation"
+        );
+        agree(network)?;
+        return restart(&peers[3]);
+    }
+    bail!("renewed load never merged through a recreated elastic lane")
+}
+
+/// Agreement after stopping submissions includes every configured peer and its applied tip.
 fn agree(network: &Network) -> Result<()> {
     /// One peer's committed header chain and its lane records.
     type PeerView = (Vec<(u64, String)>, BTreeMap<LaneId, SumeragiLaneRecord>);
@@ -628,22 +751,23 @@ fn agree(network: &Network) -> Result<()> {
         Duration::from_secs(120),
         "the peers did not converge on one height",
         || {
-            let heights = running(network)
+            let heights = network
+                .peers()
                 .iter()
                 .map(|peer| {
-                    Ok(peer
-                        .client()
-                        .client()
-                        .get_sumeragi_status()?
-                        .committed_height)
+                    let status = peer.client().client().get_sumeragi_status()?;
+                    ensure!(
+                        status.halted.is_none() && status.applied_height == status.committed_height
+                    );
+                    Ok(status.applied_height)
                 })
                 .collect::<Result<Vec<_>>>()?;
             target = heights.iter().copied().max().unwrap_or(0);
-            Ok(heights.iter().all(|height| *height == target))
+            Ok(target > 0 && heights.len() == 4 && heights.iter().all(|height| *height == target))
         },
     )?;
     let mut reference: Option<PeerView> = None;
-    for peer in running(network) {
+    for peer in network.peers() {
         let mut headers: Vec<(u64, String)> = peer
             .client()
             .client()
@@ -654,7 +778,16 @@ fn agree(network: &Network) -> Result<()> {
             .filter(|(height, _)| *height <= target)
             .collect();
         headers.sort();
-        let lanes = lane_records(&peer)?;
+        ensure!(
+            u64::try_from(headers.len())? == target
+                && headers
+                    .iter()
+                    .enumerate()
+                    .all(|(index, (height, _))| usize::try_from(*height) == Ok(index + 1)),
+            "peer {} returned an incomplete global history at {target}",
+            peer.id()
+        );
+        let lanes = lane_records(peer)?;
         match &reference {
             None => reference = Some((headers, lanes)),
             Some((expected_headers, expected_lanes)) => {
@@ -718,7 +851,7 @@ fn export(
                         object(vec![
                             ("start_ms", Value::from(*start)),
                             ("end_ms", Value::from(*end)),
-                            ("kind", Value::from("kill")),
+                            ("kind", Value::from("restart")),
                             ("nodes", peer_names(&mut std::iter::once(*peer))),
                         ])
                     })
@@ -753,7 +886,7 @@ fn export(
             Value::from("integration_tests/tests/sumeragi_lanes_soak.rs"),
         ),
         ("validators", Value::from(4u32)),
-        ("faults", Value::from(vec![Value::from("kill")])),
+        ("faults", Value::from(vec![Value::from("restart")])),
         ("net_mode", Value::from("off")),
         ("platform", Value::from(std::env::consts::OS)),
         ("duration_s", Value::from((end_ms - started_ms) / 1000.0)),
@@ -761,7 +894,7 @@ fn export(
             "thresholds",
             object(vec![
                 // The soak's own bound: every running peer advances in every check window. It
-                // is shorter than the fault-free intervals (two windows between kills), so
+                // is shorter than the fault-free intervals (two windows between restarts), so
                 // O-LIVE can judge them.
                 (
                     "live_bound_ms",

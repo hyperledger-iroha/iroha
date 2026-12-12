@@ -90,8 +90,8 @@ def hash_literal(number: int, *, mark: bool = True) -> str:
     return f"hash:{body}#{crc:04X}"
 
 
-def observation(peer: int, finalized: bool, *, staged: bool = False, local_only: bool = False, baseline_height: int = 302,
-                finalized_height: int = 306) -> dict:
+def observation(peer: int, finalized: bool, *, staged: bool = False, local_only: bool = False,
+                registered: bool = False, baseline_height: int = 302, finalized_height: int = 306) -> dict:
     """Build bound synthetic raw state bytes with the current two-input/three-output counts."""
     counts = {name: 0 for name in M.release_runner.FAULT_STATE_COUNT_FIELDS}
     counts.update(governance=3, pools=3, roots=3, commitments=6)
@@ -99,13 +99,16 @@ def observation(peer: int, finalized: bool, *, staged: bool = False, local_only:
         for name, delta in {"roots": 3, "nullifiers": 6, "commitments": 9, "encrypted_outputs": 9,
                             "replay_markers": 1, "receipts": 1}.items():
             counts[name] += delta
+    replicated = registered or (staged and not local_only)
+    if replicated:
+        counts["replicated_staged_locks"] = 28
     if staged:
         counts.update(staged_pool_heads=1, staged_nullifiers=2, staged_output_commitments=3,
-                      staged_locks=6, replicated_staged_locks=0 if local_only else 28)
+                      staged_locks=6)
     response = {"format_version": 1, "height": finalized_height if finalized else baseline_height,
                 "commitment": hash_literal(24 if finalized else 23),
                 "ledger_commitment": hash_literal(12 if finalized else 11),
-                "replicated_staged_lock_commitment": hash_literal(14 if staged and not local_only else 13),
+                "replicated_staged_lock_commitment": hash_literal(14 if replicated else 13),
                 "staged_lock_commitment": hash_literal(16 if staged else 15), "counts": counts}
     raw = M.canonical(response)
     return {"peer_index": peer, "response_sha256": M.sha(raw), "response_hex": raw.hex(),
@@ -264,8 +267,11 @@ def evidence_fixture(index: int, validator_sha: str, *, authority_height: int = 
         "restarts.json": [{"peer_index": peer, "before_pid": 100+peer, "after_pid": 200+peer} for peer in range(16)]}
     evidence.update(size_evidence())
     for phase in M.STATE_PHASES:
+        registered = phase in ("registered", "commit-certified")
         evidence[f"state-{phase}.json"] = {"label": "after-finalized-retry" if phase == "replay" else f"smoke-{phase}",
-            "validators": [observation(peer, phase in ("finalized", "replay"), baseline_height=authority_height, finalized_height=finalized_height)
+            "validators": [observation(peer, phase in ("finalized", "replay"), baseline_height=authority_height,
+                                       finalized_height=finalized_height, registered=registered,
+                                       staged=registered and peer >= 4 and peer % 4 != 3)
                            for peer in range(16)]}
     for peer in range(16):
         evidence[f"state-restarted-{peer:02}.json"] = {"label": "smoke-restarted",
@@ -855,6 +861,33 @@ class SmokeEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(M.CampaignError, "predates finality|restart changed"):
             self.validate()
 
+    def test_registered_map_must_reach_every_peer_and_persist_through_commit(self) -> None:
+        # The fourth participant need not have local Prepare custody. All peers
+        # must nevertheless agree on the sponsor's exact replicated reservation.
+        for phase in ("registered", "commit-certified"):
+            for peer in (0, 15):
+                for change in ("missing", "different", "empty_commitment"):
+                    with self.subTest(phase=phase, peer=peer, change=change):
+                        self.evidence, self.result = evidence_fixture(0, self.sha)
+                        validators = self.evidence[f"state-{phase}.json"]["validators"]
+                        if change == "missing":
+                            validators[peer] = observation(peer, False)
+                        else:
+                            row = validators[peer]
+                            raw = M.release_runner.strict_json_loads(bytes.fromhex(row["response_hex"]).decode(), "state")
+                            commitment = hash_literal(99 if change == "different" else 13)
+                            raw["replicated_staged_lock_commitment"] = commitment
+                            encoded = M.canonical(raw)
+                            row.update(replicated_staged_lock_commitment=commitment,
+                                       response_hex=encoded.hex(), response_sha256=M.sha(encoded))
+                        with self.assertRaisesRegex(M.CampaignError, "replicated Prepare"):
+                            self.validate()
+
+    def test_replicated_map_cannot_precede_registration(self) -> None:
+        self.evidence["state-prepared.json"]["validators"][0] = observation(0, False, registered=True)
+        with self.assertRaisesRegex(M.CampaignError, "replicated Prepare"):
+            self.validate()
+
     def test_process_identity_pid_config_and_executable_substitutions(self) -> None:
         mutations = (
             lambda e: e["processes-before.json"][8].update(peer_id=e["processes-before.json"][0]["peer_id"]),
@@ -1437,7 +1470,7 @@ class SerialCampaignTests(unittest.TestCase):
         (self.repo / "scripts").mkdir()
         self.driver = self.repo / "scripts" / SCRIPT.name
         self.driver.write_text("# Synthetic signed source path; never executed.\n")
-        self.target = self.repo / "target" / "synthetic"
+        self.target = self.root / "target" / "synthetic"
         self.validator = self.target / "release" / "iroha3d"
         self.integration = self.target / "release" / "deps" / "nexus_and_streaming-synthetic"
         self.output = self.root / "campaign"
@@ -1651,6 +1684,17 @@ class SerialCampaignTests(unittest.TestCase):
         with self.assertRaisesRegex(M.CampaignError, "fresh build target"):
             self.run_driver()
         self.assertEqual(self.invocations, [])
+
+    def test_checkout_build_target_refused_at_launch_and_retained_replay(self) -> None:
+        inside = self.repo / "target" / "fresh"
+        with self.assertRaisesRegex(M.CampaignError, "outside the repository"):
+            M.run_campaign(self.repo, self.output, inside, COMMIT)
+        self.assertEqual(self.invocations, [])
+        campaign = self.run_driver()
+        campaign["target"] = str(inside)
+        put(self.output / "campaign.json", campaign)
+        with self.assertRaisesRegex(M.CampaignError, "outside the repository"):
+            M.validate_campaign(self.output, expected_commit=COMMIT)
 
 
 if __name__ == "__main__":

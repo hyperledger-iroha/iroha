@@ -194,8 +194,11 @@ lane_id:u64be || payload_len:u16be || delivery:u64be || ack:u64be || payload
   further 48-tick wait without acknowledgement. A receiver with a known gap
   closes after 304 fresh arrivals without delivery progress.
 - There are no extra transmissions, unscheduled stream retries or automatic
-  downgrades. Queue exhaustion, missed send deadlines, invalid authentication
-  and sustained silence still close the connection. A gap can delay all mux
+  downgrades. The relay checks the send deadline before sealing and again
+  before handing the cell to Quinn. A full tick of lateness at either check
+  closes the connection. After sealing, the nonce stays spent even when the
+  cell is discarded. Queue exhaustion, invalid authentication and sustained
+  silence also close the connection. A gap can delay all mux
   channels. Transport qualification must measure this delay, timer jitter
   and throughput under burst loss and reordering before enabling strict mode.
 
@@ -210,11 +213,27 @@ retains at most 64 transitions, and sealing fails at slot 240 after repairs
 at slots 48, 96, 144 and 192. Other cases check deadline expiry and batch
 rejection with an invalid lane transition or insufficient queue capacity.
 
-The [Quinn loopback regression](../../tools/soranet-relay/src/runtime/tests.rs)
-uses a 150 ms test tick to exercise payload loss, delayed originals, replay
-and repeated acknowledgements over real DATAGRAMs. The logical-slot and
-loopback cases leave real 5 ms pacing, network jitter and sustained throughput
-unqualified. Production QUIC and strict negotiation remain disabled.
+The [duplex Quinn tests](../../tools/soranet-relay/src/runtime/strict_datagram_tests/quic.rs)
+use address-validated loopback QUIC with TLS 1.3, a fixture trust root, SNI
+and the SoraNet ALPN. A local hybrid handshake binds the fixture's signed
+relay certificate, TLS leaf pin, suite and strict capabilities. It supplies
+record keys independently of the live admission path. The tests assert that
+production preflight still rejects the matching strict offer.
+
+Both directions run the relay's slot sender and receiver with logical 5 ms
+timestamps. Each DATAGRAM crosses the socket before the test applies loss,
+delay or replay at the receiving side. A 320-slot case checks reordering,
+unequal bursts, lost repairs, asymmetric ACK loss and exact ordered delivery
+across all three traffic classes. Separate cases check that the transport
+supervisor closes the peer with the strict error code at repair exhaustion
+and when sealing overruns its slot. They check the DATAGRAM counts and
+absence of QUIC stream frames.
+
+A [wall-clock loopback regression](../../tools/soranet-relay/src/runtime/tests.rs)
+uses the normal timer loop at a 150 ms test tick. These local checks leave
+real 5 ms pacing, loss inside QUIC, network jitter, sustained throughput,
+vendor interoperability and production admission unqualified. Production
+QUIC and strict negotiation remain disabled.
 
 ## MTU and padding guidance
 

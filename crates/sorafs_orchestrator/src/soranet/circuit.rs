@@ -4,6 +4,8 @@
 use super::*;
 mod admission;
 mod public_reads;
+#[cfg(any(test, feature = "private-read-quic"))]
+pub mod quic;
 use admission::Opening;
 pub use admission::{ReadPuzzle, ReadRelay};
 use iroha_crypto::{
@@ -112,13 +114,42 @@ impl ReadRequest {
         )
         .map_err(|_| refused())
     }
+    fn permits_size(self, size: usize) -> bool {
+        let limit = match self {
+            Self::Manifest(_) => sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES,
+            Self::Chunk { .. } => MAX_READ_BYTES,
+        };
+        (1..=limit).contains(&size)
+    }
     fn matches(self, bytes: &[u8]) -> bool {
         let digest = match self {
             Self::Manifest(id) => id,
             Self::Chunk { digest, .. } => digest,
         };
-        bytes.len() <= MAX_READ_BYTES && *blake3::hash(bytes).as_bytes() == digest
+        self.permits_size(bytes.len()) && *blake3::hash(bytes).as_bytes() == digest
     }
+    fn response_buffer(self, size: usize, limit: usize) -> io::Result<Vec<u8>> {
+        if !self.permits_size(size) {
+            return Err(refused());
+        }
+        let padded = padded_size(size, limit)?;
+        // Reserve the final bucket once. Growing an object-sized copy to add
+        // padding can otherwise double its capacity at the exit.
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(padded).map_err(|_| refused())?;
+        bytes.resize(padded, 0);
+        Ok(bytes)
+    }
+}
+fn padded_size(size: usize, limit: usize) -> io::Result<usize> {
+    if size > MAX_READ_BYTES {
+        return Err(refused());
+    }
+    let padded = size.max(1).next_multiple_of(RESPONSE_BUCKET);
+    if padded > limit {
+        return Err(refused());
+    }
+    Ok(padded)
 }
 trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
@@ -251,11 +282,21 @@ pub struct RelayTarget {
     /// Certified Ed25519 identity of this hop.
     pub relay_id: RelayId,
     endpoint: RelayEndpointV2,
+    deadline: ReadDeadline,
 }
 impl RelayTarget {
     /// Address, TLS name and SPKI pin for the selected endpoint.
     pub fn endpoint(&self) -> &RelayEndpointV2 {
         &self.endpoint
+    }
+
+    /// Recheck the enclosing circuit and certificate lifetimes after resolution
+    /// and before making a connection.
+    ///
+    /// # Errors
+    /// Returns an error if either lifetime has ended or the clock is invalid.
+    pub fn check_deadline(&self) -> io::Result<()> {
+        self.deadline.check()
     }
 
     /// Check the negotiated protocol and leaf key after the transport has
@@ -348,10 +389,11 @@ impl DirectoryChain {
     }
 }
 impl Target {
-    fn destination(&self) -> RelayTarget {
+    fn destination(&self, deadline: ReadDeadline) -> RelayTarget {
         RelayTarget {
             relay_id: self.relay_id,
             endpoint: self.endpoint.clone(),
+            deadline,
         }
     }
     fn params(&self) -> io::Result<RuntimeParams<'_>> {
@@ -523,7 +565,7 @@ impl DirectoryChain {
                 proof.check_window(entry.puzzle, current)?;
             }
             deadline.check()?;
-            let admitted = connect(entry.destination()).await?;
+            let admitted = connect(entry.destination(deadline)).await?;
             let mut stream = entry.establish(Box::new(admitted), first, deadline).await?;
             for (hop, opening) in [(middle, second), (exit, last)] {
                 deadline.check()?;
@@ -555,35 +597,59 @@ impl EstablishedCircuit<'_> {
     /// # Errors
     /// Returns an error on expiry, protocol failure, excessive size or a wrong digest.
     pub async fn read(self, request: ReadRequest) -> io::Result<Vec<u8>> {
-        self.read_bounded(request, MAX_READ_BYTES).await
+        self.read_bounded(request, MAX_READ_BYTES, None).await
     }
 
-    async fn read_bounded(mut self, request: ReadRequest, max_bytes: usize) -> io::Result<Vec<u8>> {
+    async fn read_bounded(
+        mut self,
+        request: ReadRequest,
+        buffer_limit: usize,
+        expected_size: Option<usize>,
+    ) -> io::Result<Vec<u8>> {
         self.deadline.check()?;
         timeout_at(self.deadline.at, async {
             let mut writer = self.deadline.writer(&mut self.stream);
             writer.write_all(&request.encode_frame()?).await?;
             writer.shutdown().await?;
-            let size = self.stream.read_u32().await? as usize;
-            if size > max_bytes.min(MAX_READ_BYTES) {
-                return Err(refused());
-            }
-            let mut bytes = vec![0; size.max(1).next_multiple_of(RESPONSE_BUCKET)];
-            self.stream.read_exact(&mut bytes).await?;
-            require_end(&mut self.stream).await?;
-            if bytes[size..].iter().any(|&b| b != 0) {
-                return Err(refused());
-            }
-            bytes.truncate(size);
-            if !request.matches(&bytes) {
-                return Err(refused());
-            }
-            self.deadline.check()?;
-            Ok(bytes)
+            read_response(
+                &mut self.stream,
+                request,
+                buffer_limit,
+                expected_size,
+                self.deadline,
+            )
+            .await
         })
         .await?
     }
 }
+
+async fn read_response(
+    stream: &mut (impl AsyncRead + Unpin),
+    request: ReadRequest,
+    buffer_limit: usize,
+    expected_size: Option<usize>,
+    deadline: ReadDeadline,
+) -> io::Result<Vec<u8>> {
+    let size = stream.read_u32().await? as usize;
+    deadline.check()?;
+    if expected_size.is_some_and(|expected| size != expected) {
+        return Err(refused());
+    }
+    let mut bytes = request.response_buffer(size, buffer_limit)?;
+    stream.read_exact(&mut bytes).await?;
+    require_end(stream).await?;
+    if bytes[size..].iter().any(|&b| b != 0) {
+        return Err(refused());
+    }
+    bytes.truncate(size);
+    if !request.matches(&bytes) {
+        return Err(refused());
+    }
+    deadline.check()?;
+    Ok(bytes)
+}
+
 impl DirectoryChain {
     /// Serve one already admitted stream. The connector can only be asked for
     /// the next certified relay. The exit reader selects an operator-approved
@@ -631,7 +697,7 @@ impl DirectoryChain {
                     ReadDeadline::new(target.expires.min(deadline.expires), deadline.at)?;
                 timeout_at(next_deadline.at, async {
                     next_deadline.check()?;
-                    let outbound = connect(target.destination()).await?;
+                    let outbound = connect(target.destination(next_deadline)).await?;
                     next_deadline.check()?;
                     // Propagate each FIN independently. The uplink completes
                     // first, while the client is still waiting for the reply.
@@ -658,9 +724,9 @@ impl DirectoryChain {
                 require_end(&mut inbound).await?;
                 let request = ReadRequest::decode_frame(&frame)?;
                 deadline.check()?;
-                let mut bytes = read(request).await?.into_bytes(request)?;
-                let size = bytes.len();
-                bytes.resize(size.max(1).next_multiple_of(RESPONSE_BUCKET), 0);
+                let response = read(request).await?;
+                deadline.check()?;
+                let (size, bytes) = response.into_response(request)?;
                 let mut writer = deadline.writer(inbound);
                 writer.write_u32(size as u32).await?;
                 writer.write_all(&bytes).await?;
@@ -712,19 +778,16 @@ impl DirectoryChain {
                 .reason()
                 .is_some()
             || plan.content_length > sorafs_car::multi_fetch::MAX_EAGER_PAYLOAD_BYTES
-            || config.fetch.max_buffered_bytes < RESPONSE_BUCKET
         {
             return Err(refused());
         }
         let limits = crate::bounded_fetch_options(&config.fetch).map_err(|_| refused())?;
         let deadline = started + limits.session_timeout;
         limits.validate_plan_limits(plan).map_err(|_| refused())?;
-        plan.validate().map_err(|_| refused())?;
-        let limit =
-            limits.max_buffered_bytes.min(MAX_READ_BYTES) / RESPONSE_BUCKET * RESPONSE_BUCKET;
-        if plan.chunks.iter().any(|c| c.length as usize > limit) {
-            return Err(refused());
-        }
+        let geometry = plan.validate().map_err(|_| refused())?;
+        let limit = limits.max_buffered_bytes;
+        // Even an empty payload requires one bucket for its manifest.
+        padded_size(geometry.max_chunk_len(), limit)?;
         tokio::time::timeout_at(deadline, async {
             // Tokio checks the timer at yield points. Validate the clock on
             // both sides of synchronous plan, manifest and CAR verification.
@@ -732,10 +795,11 @@ impl DirectoryChain {
             let raw = self
                 .establish_until(manager, id, deadline, &mut connect)
                 .await?
-                .read_bounded(ReadRequest::Manifest(manifest_id), limit)
+                .read_bounded(ReadRequest::Manifest(manifest_id), limit, None)
                 .await?;
             let manifest = PinnedManifest::decode(manifest_id, &raw, plan)?;
             drop(raw);
+            check_deadline(deadline)?;
             let mut payload = Vec::new();
             payload
                 .try_reserve_exact(plan.content_length as usize)
@@ -755,12 +819,10 @@ impl DirectoryChain {
                             manifest: manifest_id,
                             digest: chunk.digest,
                         },
-                        chunk.length as usize,
+                        limit,
+                        Some(chunk.length as usize),
                     )
                     .await?;
-                if bytes.len() != chunk.length as usize {
-                    return Err(refused());
-                }
                 payload.extend_from_slice(&bytes);
             }
             check_deadline(deadline)?;
@@ -775,6 +837,64 @@ impl DirectoryChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn response_limits_reject_invalid_headers_before_reading_the_body() {
+        let deadline = ReadDeadline::new(u64::MAX, Instant::now() + MAX_LIFETIME).unwrap();
+        let manifest = ReadRequest::Manifest([1; 32]);
+        let chunk = ReadRequest::Chunk {
+            manifest: [1; 32],
+            digest: [2; 32],
+        };
+        let bucket = RESPONSE_BUCKET;
+        let manifest_limit = sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES;
+        assert!(manifest.permits_size(manifest_limit));
+        assert!(chunk.permits_size(MAX_READ_BYTES));
+        for (request, size, limit, expected) in [
+            (manifest, manifest_limit + 1, MAX_READ_BYTES, None),
+            (manifest, bucket + 1, bucket + 1, None),
+            (chunk, MAX_READ_BYTES + 1, usize::MAX, None),
+            (chunk, 0, bucket, None),
+            (chunk, bucket - 1, bucket, Some(bucket)),
+            (chunk, bucket, bucket, Some(bucket - 1)),
+            (chunk, bucket + 1, bucket + 1, Some(bucket + 1)),
+        ] {
+            let mut wire = (size as u32).to_be_bytes().to_vec();
+            wire.push(42);
+            let mut stream = wire.as_slice();
+            let error = read_response(&mut stream, request, limit, expected, deadline)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(stream, &[42]);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_requires_exact_padding_digest_and_eof() {
+        let deadline = ReadDeadline::new(u64::MAX, Instant::now() + MAX_LIFETIME).unwrap();
+        let request = ReadRequest::Chunk {
+            manifest: [1; 32],
+            digest: *blake3::hash(b"x").as_bytes(),
+        };
+        let mut wire = 1_u32.to_be_bytes().to_vec();
+        wire.push(b'x');
+        wire.resize(4 + RESPONSE_BUCKET, 0);
+        let read = async |bytes: &[u8]| {
+            let mut stream = bytes;
+            read_response(&mut stream, request, RESPONSE_BUCKET, Some(1), deadline).await
+        };
+        assert_eq!(read(&wire).await.unwrap(), b"x");
+        assert!(read(&wire[..wire.len() - 1]).await.is_err());
+        wire[4] ^= 1;
+        assert!(read(&wire).await.is_err());
+        wire[4] ^= 1;
+        wire[5] = 1;
+        assert!(read(&wire).await.is_err());
+        wire[5] = 0;
+        wire.push(0);
+        assert!(read(&wire).await.is_err());
+    }
 
     #[test]
     fn read_deadlines_never_extend_a_parent_or_outlive_a_certificate() {

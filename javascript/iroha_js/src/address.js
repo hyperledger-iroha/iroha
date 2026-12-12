@@ -109,7 +109,7 @@ function validatePublicKeyForCurve(curveId, keyBytes, context = "public key") {
 
 // Local checks provide precise input errors. Only the Rust codec admits a key
 // or complete controller; these checks never authorize an account on their own.
-function validatePublicKeyShapeForCurve(curveId, keyBytes, context = "public key") {
+export function validatePublicKeyShapeForCurve(curveId, keyBytes, context = "public key") {
   const entry = ensureCurveIdEnabled(curveId, context);
   if (entry.id === CurveId.SM2) {
     const rawSm2Length = entry.publicKeyLength;

@@ -49,6 +49,8 @@ from iroha_torii_client._strict_json_response import (
     expect_status_without_body,
     read_bounded_identity_response,
 )
+from iroha_torii_client.orderbook_submission import response_header as _submission_header
+from iroha_torii_client.transaction_submission import TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1
 from iroha_torii_client.canonical_request_v1 import (
     require_zero_retry_adapter as _require_zero_retry_adapter,
 )
@@ -300,6 +302,7 @@ from .torii_client_iso20022 import (
 from .torii_client_pipeline_status import (
     _extract_pipeline_status_kind,
     _normalize_transaction_status_scope,
+    _transaction_receipt_hash_hex,
     _validate_transaction_wait_options,
 )
 from .torii_client_runtime_auth import (
@@ -11658,7 +11661,6 @@ class DataModelMismatchError(RuntimeError):
         self.actual = actual
 
 _ToriiClientStreamingQueryMixin: type[Any] = create_torii_client_streaming_query_mixin(
-    require_crypto=_require_crypto,
     expect_sorafs_reputation_status=expect_status_without_body,
 )
 
@@ -12170,14 +12172,28 @@ class ToriiClient(
     def submit_transaction(self, payload: bytes) -> Optional[Any]:
         """Submit a Norito-encoded transaction payload to `/v1/pipeline/transactions`.
 
-        Dispatch once even when POST retries are configured. If the response is
-        lost, check the signed transaction's status by hash.
+        Authenticate the exact signed bytes, dispatch once and bind the HTTP 202
+        headers and any receipt to their hash. An empty acknowledgment returns
+        None. If the response is lost, check the signed transaction's status by hash.
 
         Raises :class:`DataModelMismatchError` when the node data model version mismatches.
         A failure carrying Torii's canonical error envelope raises a ``ToriiError``
         whose ``code`` and ``message`` are the envelope's.
         """
 
+        return self._submit_signed_transaction(payload)
+
+    def _submit_signed_transaction(
+        self, payload: bytes, expected_hash: Optional[str] = None
+    ) -> Optional[Any]:
+        if type(payload) is not bytes:
+            raise TypeError("signed transaction must be exact immutable bytes")
+        crypto = _require_crypto()
+        hash_hex = _require_exact_pipeline_transaction_hash(
+            crypto.canonical_signed_transaction_hash_v1(payload).hex(), "signed transaction hash"
+        )
+        if expected_hash is not None and not hmac.compare_digest(hash_hex, expected_hash):
+            raise ValueError("signed transaction hash does not match the supplied envelope hash")
         self._ensure_data_model_validation()
         response = self._request(
             "POST",
@@ -12188,16 +12204,33 @@ class ToriiClient(
                 "Accept": "application/x-norito, application/json",
             },
             allow_retry=False,
+            stream=True,
         )
         self._expect_status(
             response,
-            {200, 201, 202, 204},
+            {202},
             decode_error_envelope=decode_typed_error_envelope_v1,
         )
-        receipt = type(self)._maybe_transaction_receipt(response)
-        if receipt is not None:
-            return receipt
-        return type(self)._maybe_json(response)
+        context = "transaction submission"
+        limit = TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1
+        body = _read_bounded_response_body(response, limit, context)
+        if _submission_header(response, "x-iroha-reject-code", context) is not None:
+            raise RuntimeError("transaction HTTP 202 contains contradictory rejection evidence")
+        for name in ("x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"):
+            if _submission_header(response, name, context) != hash_hex:
+                raise RuntimeError(f"{context} {name} does not match the signed transaction")
+        if not body:
+            # A proxy can preserve admission even when it cannot sign a receipt.
+            return None
+        content_type = _submission_header(response, "Content-Type", context)
+        if content_type and content_type.strip(" \t").lower() == "application/x-norito":
+            body = crypto.decode_transaction_receipt_json(body).encode("utf-8")
+        else:
+            self._require_application_json_media_type(response, context)
+        receipt = decode_exact_json_bytes(body.strip(b" \t\r\n"), context, maximum_bytes=limit)
+        if _transaction_receipt_hash_hex(receipt) != hash_hex:
+            raise RuntimeError("transaction receipt does not match the signed transaction")
+        return receipt
 
     @staticmethod
     def _native_query_signing_key(
@@ -12546,8 +12579,9 @@ class ToriiClient(
     def submit_transaction_envelope(self, envelope: "SignedTransactionEnvelope") -> Optional[Any]:
         """Submit a transaction using a :class:`SignedTransactionEnvelope`."""
 
-        payload = envelope.signed_transaction_versioned
-        return self.submit_transaction(bytes(payload))
+        return self._submit_signed_transaction(
+            envelope.signed_transaction_versioned, self._envelope_hash_hex(envelope)
+        )
 
     def submit_transaction_draft(
         self,
@@ -12664,7 +12698,7 @@ class ToriiClient(
         _validate_transaction_wait_options(
             interval=interval, timeout=timeout, max_attempts=max_attempts, on_status=on_status
         )
-        self.submit_transaction_envelope(envelope)
+        self._submit_signed_transaction(envelope.signed_transaction_versioned, hash_hex)
 
         return self.wait_for_transaction_status(
             hash_hex,
@@ -16338,7 +16372,7 @@ class ToriiClient(
         )
         hash_hex = self._envelope_hash_hex(envelope)
         try:
-            status = self.submit_transaction_envelope(envelope)
+            status = self._submit_signed_transaction(envelope.signed_transaction_versioned, hash_hex)
         except (requests.RequestException, TimeoutError) as exc:
             if wait:
                 raise

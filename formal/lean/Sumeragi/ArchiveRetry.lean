@@ -20,7 +20,7 @@ visible. The live slot has retired the overlay and retains its published QC. -/
 def pending (x : Session) (h : Head) : ExecutorPrepare.State :=
   let o := x.owner h.qc
   let d := o.original
-  ⟨false,some ⟨d.header,d.availability,d.source,d.qc,o.historical⟩,
+  ⟨false,some ⟨o.committed,o.historical⟩,
     some {x.live with overlay := none, origin := some o.historical,
                       phase := .ready d.qc o.frame true}⟩
 
@@ -66,7 +66,7 @@ theorem effects {x h early reason} (ok : Ready x h)
   unfold pending
   dsimp only
   rw [ExecutorPrepare.pendingRetry _ _ _ _ _ ok.execution.admitted]
-  simp [Session.owner,ok.execution.header,
+  simp [ExecutorPrepare.pendingMatches,ExecutorPrepare.sameBody,Session.owner,ok.execution.header,
     ok.execution.availability,ok.execution.source]
 
 private theorem replies {x h early reason} (ok : Ready x h) (e : Effects x h early reason) :
@@ -266,7 +266,8 @@ private theorem pendingFailure {x h early reason} (ok : Ready x h)
       (ExecutorPublication.decision (x.bodyOf h.body) h.qc) =
       {phase := .pending,reply := (failure reason).reply} := by
     rw [← matched.2]
-    simp [ExecutorPublication.commit,ExecutorPublication.finish,first,blocked]
+    have shared : (x.owner h.qc).committed = (x.owner h.qc).frame.id := rfl
+    simp [ExecutorPublication.commit,ExecutorPublication.finish,first,blocked,shared]
     rfl
   refine ⟨refused,?_⟩
   have reply : ExecutorPublication.publish (x.owner h.qc) .pending (first x early) true

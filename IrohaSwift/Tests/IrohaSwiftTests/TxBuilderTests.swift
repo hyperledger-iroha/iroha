@@ -37,7 +37,6 @@ private final class PipelineURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var statuses: [(kind: String, resolvedFrom: String)] = []
     private static var submitStatusCode: Int = 202
-    private static var submitBody: Data = PipelineURLProtocol.defaultSubmitBody
     private static var submitResponses: [(Int, Data)] = []
     private static var observedPaths: [String] = []
     private static var observedIdempotencyKeys: [String?] = []
@@ -67,11 +66,17 @@ private final class PipelineURLProtocol: URLProtocol {
     override func stopLoading() { }
 
     private func sendResponse(code: Int, body: Data) {
+        var headers = ["Content-Type": "application/json"]
+        // These SDK tests use the default idempotency key, the envelope's exact hash.
+        if code == 202, let hash = request.value(forHTTPHeaderField: "Idempotency-Key") {
+            headers["x-iroha-entrypoint-hash"] = hash
+            headers["x-iroha-signed-transaction-hash"] = hash
+        }
         guard let client = client, let url = request.url,
               let response = HTTPURLResponse(url: url,
                                               statusCode: code,
                                               httpVersion: "HTTP/1.1",
-                                              headerFields: ["Content-Type": "application/json"]) else {
+                                              headerFields: headers) else {
             return
         }
         client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -96,7 +101,7 @@ private final class PipelineURLProtocol: URLProtocol {
 
     static func configureSubmissions(responses: [(Int, Data?)] = []) {
         lock.lock()
-        submitResponses = responses.map { ($0.0, $0.1 ?? defaultSubmitBody) }
+        submitResponses = responses.map { ($0.0, $0.1 ?? Data()) }
         lock.unlock()
     }
 
@@ -104,7 +109,6 @@ private final class PipelineURLProtocol: URLProtocol {
         lock.lock()
         statuses = []
         submitStatusCode = 202
-        submitBody = defaultSubmitBody
         submitResponses = []
         observedPaths = []
         observedIdempotencyKeys = []
@@ -147,7 +151,7 @@ private final class PipelineURLProtocol: URLProtocol {
         if !submitResponses.isEmpty {
             return submitResponses.removeFirst()
         }
-        return (submitStatusCode, submitBody)
+        return (submitStatusCode, Data())
     }
 
     private static func makeStatusBody(hash: String, kind: String, resolvedFrom: String) -> Data {
@@ -164,20 +168,6 @@ private final class PipelineURLProtocol: URLProtocol {
             "resolved_from": resolvedFrom
         ]
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
-    }
-
-    private static var defaultSubmitBody: Data {
-        let body: [String: Any] = [
-            "payload": [
-                "entrypoint_hash": String(repeating: "d", count: 64),
-                "signed_transaction_hash": NSNull(),
-                "submitted_at_ms": 1,
-                "submitted_at_height": 2,
-                "signer": "signer"
-            ],
-            "signature": "deadbeef"
-        ]
-        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
     }
 
     private static func recordRequest(_ request: URLRequest) {

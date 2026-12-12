@@ -54,12 +54,18 @@ enum FixtureOutcome {
 }
 
 fn fixture(outcome: FixtureOutcome, charged: bool, pipeline_gas: bool, composite: bool) -> Fixture {
-    fixture_with_transaction_network(outcome, charged, pipeline_gas, composite, None)
+    fixture_with_transaction_network(
+        outcome,
+        if charged { 2 } else { 0 },
+        pipeline_gas,
+        composite,
+        None,
+    )
 }
 
 fn fixture_with_transaction_network(
     outcome: FixtureOutcome,
-    charged: bool,
+    base_fee: u32,
     pipeline_gas: bool,
     composite: bool,
     transaction_network: Option<NetworkId>,
@@ -92,7 +98,7 @@ fn fixture_with_transaction_network(
         metadata,
     );
     let mut fee_limits = Vec::new();
-    if charged {
+    if base_fee > 0 {
         fee_limits.push(FeeChargeLimit::new(
             FeeChargeKind::Nexus,
             asset.clone(),
@@ -124,7 +130,29 @@ fn fixture_with_transaction_network(
     let mut builder = BlockBuilder::new(header);
     builder.push_transaction(transaction.clone());
     let mut block = builder.build(BlockSignatures::default());
-    let mut result = TransactionResult::new(if matches!(outcome, FixtureOutcome::Rejected) {
+    install_payment_output_for_testing(
+        &mut block,
+        &transaction,
+        matches!(outcome, FixtureOutcome::Rejected),
+        base_fee,
+    );
+    let proof = native.certify(block);
+    let verified = authenticator.verify(&proof).unwrap();
+    Fixture {
+        native,
+        verified,
+        intent,
+        transaction,
+    }
+}
+
+pub(in crate::client) fn install_payment_output_for_testing(
+    block: &mut SignedBlock,
+    transaction: &SignedTransaction,
+    rejected: bool,
+    base_fee: u32,
+) {
+    let mut result = TransactionResult::new(if rejected {
         Err(TransactionRejectionReason::LimitCheck(
             TransactionLimitError {
                 reason: "rejected payment fixture".into(),
@@ -133,24 +161,26 @@ fn fixture_with_transaction_network(
     } else {
         Ok(Vec::new())
     });
-    if charged {
+    if base_fee > 0 {
         result.set_nexus_fee_receipt(Some(NexusFeeReceipt {
             version: NexusFeeReceipt::VERSION,
             source_id: *Hash::from(transaction.hash_as_entrypoint()).as_ref(),
             dataspace_id: DataSpaceId::new(0),
             lane_id: LaneId::new(0),
-            block_height: header.height().get(),
-            debit_source: FeeDebitSource::Account(authority),
-            fee_asset_id: asset,
+            block_height: block.header().height().get(),
+            debit_source: FeeDebitSource::Account(transaction.authority().clone()),
+            fee_asset_id: transaction.fee_payment_intent().charge_limits()[0]
+                .asset_definition_id
+                .clone(),
             program_revision: None,
             lease_id: None,
-            fee_amount: Quantity::from(2_u32),
+            fee_amount: Quantity::from(base_fee),
             settlement: NexusFeeSettlementV1::Burn,
             schedule: NexusFeeScheduleInputs {
                 tx_bytes_len: norito::canonical_frame_len(transaction.payload()).unwrap() as u64,
                 instruction_count: 1,
                 gas_used: 0,
-                base_fee: Quantity::from(2_u32),
+                base_fee: Quantity::from(base_fee),
                 per_byte_fee: Quantity::zero(),
                 per_instruction_fee: Quantity::zero(),
                 per_gas_unit_fee: Quantity::zero(),
@@ -177,14 +207,6 @@ fn fixture_with_transaction_network(
             },
         )
         .unwrap();
-    let proof = native.certify(block);
-    let verified = authenticator.verify(&proof).unwrap();
-    Fixture {
-        native,
-        verified,
-        intent,
-        transaction,
-    }
 }
 
 fn evidence(block: &SignedBlock) -> CommittedTransaction {
@@ -537,7 +559,7 @@ pub(super) fn payment_operation_fixture(
     } else {
         FixtureOutcome::Applied
     };
-    let fixture = fixture(outcome, true, false, false);
+    let fixture = fixture_with_transaction_network(outcome, 1, false, false, None);
     (fixture.native, fixture.intent, fixture.transaction)
 }
 
@@ -591,7 +613,7 @@ fn payment_execution_does_not_close_a_foreign_network_carrier() {
     ));
     let fixture = fixture_with_transaction_network(
         FixtureOutcome::Rejected,
-        false,
+        0,
         false,
         false,
         Some(transaction_network),

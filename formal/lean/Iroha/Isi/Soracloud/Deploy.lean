@@ -110,6 +110,7 @@ isi "soracloud::DeploySoracloudService" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_bundle_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn insert_admitted_bundle(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_data_model/src/soracloud/schema.rs::fn minimum_hosted_runtime_prepaid(",
     "crates/iroha_data_model/src/soracloud/schema.rs::fn validate_execution_plane_requirements(",

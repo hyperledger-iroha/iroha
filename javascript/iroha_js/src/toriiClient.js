@@ -214,6 +214,12 @@ import {
   PIPELINE_STATUS_MISS_MAX_BYTES,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
+import {
+  parseSubmissionReceiptJson,
+  requireSubmissionReceiptHeaders,
+  submissionHashLiteral,
+  validateSubmissionReceipt,
+} from "./transactionSubmissionReceipt.js";
 import { createToriiCollections } from "./query/collections.js";
 import { decodeAssetMovementRow } from "./query/assetMovements.js";
 import { decodePage, decodePageText, stringifyRequestJson } from "./query/page.js";
@@ -547,7 +553,7 @@ function decodeTransactionReceiptPayload(payload, nativeRuntime) {
     });
   }
   try {
-    return JSON.parse(json);
+    return parseStrictLosslessIntegerJson(json, "native transaction receipt");
   } catch (cause) {
     rejectError("native transaction receipt decoder returned invalid JSON", {
       cause,
@@ -703,7 +709,7 @@ function responseBodyWithoutUserGetter(response) {
     }
   }
   const descriptor = objectGetOwnPropertyDescriptor(response, "body");
-  return descriptor && "value" in descriptor ? descriptor.value : null;
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
 function responseHeadersWithoutUserGetter(response) {
@@ -768,7 +774,7 @@ function responseStatusTextWithoutUserGetter(response) {
     : null;
 }
 
-function responseUrlWithoutUserGetter(response) {
+function responseUrlWithoutUserGetter(response, { optional = false } = {}) {
   let url;
   if (responseUrlGetter !== null) {
     try {
@@ -779,11 +785,13 @@ function responseUrlWithoutUserGetter(response) {
   }
   if (url === undefined) {
     const descriptor = objectGetOwnPropertyDescriptor(response, "url");
+    if (optional && !descriptor) return null;
     if (!descriptor || !("value" in descriptor)) {
       rejectType("Torii response URL must be an own data property");
     }
     url = descriptor.value;
   }
+  if (optional && url === "") return null;
   if (typeof url !== JS_TYPE_STRING || url.length === 0) {
     rejectType("Torii response URL must be a non-empty string");
   }
@@ -5104,7 +5112,8 @@ export class ToriiClient {
    * `ToriiHttpError` that exposes the envelope's code and exact message.
    * @param {ArrayBufferView | ArrayBuffer | Buffer} payload
    * @param {{signal?: AbortSignal}} [options]
-   * @returns {Promise<any>} Submission receipt (decoded from Norito) or JSON when present; otherwise null.
+   * @returns {Promise<any>} Identity-matched receipt with optional routing metadata.
+   * An empty acceptance returns the route alone or null. Admission does not prove finality.
    */
   async submitTransaction(payload, options = {}) {
     const { signal } = normalizeSignalOnlyOption(options, "submitTransaction");
@@ -5114,6 +5123,7 @@ export class ToriiClient {
       rawPayload,
       this._nativeRuntime,
     );
+    const expectedHash = this.#signedTransactionHashHex(pipelinePayload);
     await waitForPromiseWithSignal(this._ensureDataModelValidation(), signal);
     throwIfAborted(signal);
     const requestOptions = {
@@ -5126,61 +5136,50 @@ export class ToriiClient {
       redirect: "error",
       signal,
     };
-    const response = await this._request(
-      "POST",
-      "/v1/pipeline/transactions",
-      requestOptions,
-    );
-    await this._expectStatus(response, [200, 201, 202, 204], {
+    const path = "/v1/pipeline/transactions";
+    const response = await this._request("POST", path, requestOptions);
+    await this._expectStatus(response, [202], {
       signal,
       decodeErrorEnvelope: decodeNegotiatedToriiErrorEnvelope,
     });
-    return this._decodeTransactionIngressResponse(response, signal);
+    try {
+      const url = responseUrlWithoutUserGetter(response, { optional: true });
+      if (url !== null && url !== resolveBaseRelativeUrl(this._baseUrl, path).href) {
+        rejectType("transaction receipt URL differs from the configured pipeline endpoint");
+      }
+      requireSubmissionReceiptHeaders((name) => this._getHeader(response, name), expectedHash);
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, "invalid transaction acknowledgement");
+      throw error;
+    }
+    return this._decodeTransactionIngressResponse(response, signal, expectedHash);
   }
 
-  async _decodeTransactionIngressResponse(response, signal) {
+  async _decodeTransactionIngressResponse(response, signal, expectedHash) {
     const route = this._extractSubmissionRoute(response);
     const contentType = this._getHeader(response, "content-type");
-    const enrichSubmission = (value) => {
-      if (!route) {
-        return value;
-      }
-      if (value === null || value === undefined) {
-        return { route };
-      }
-      if (typeof value === JS_TYPE_OBJECT && !arrayIsArray(value)) {
-        return { ...value, route };
-      }
-      return { value, route };
-    };
-    if (response.status === 204) {
-      cancelResponseBodyBestEffort(
-        response,
-        "discarding empty transaction submission response body",
-      );
-      return enrichSubmission(null);
-    }
-    if (contentType && contentType.toLowerCase().includes("application/x-norito")) {
-      const { bytes } = await this._readBoundedResponseBytes(
-        response,
-        PIPELINE_RECEIPT_MAX_BYTES,
-        "transaction submission receipt",
-        { signal },
-      );
-      const body = Buffer.from(bytes);
-      if (body.length === 0) {
-        return enrichSubmission(null);
-      }
-      return enrichSubmission(decodeTransactionReceiptPayload(body, this._nativeRuntime));
-    }
-    return enrichSubmission(
-      await this._maybeBoundedJson(
-        response,
-        PIPELINE_RECEIPT_MAX_BYTES,
-        "transaction submission receipt",
-        { signal },
-      ),
+    const { bytes } = await this.#readBoundedResponseBytes(
+      response,
+      PIPELINE_RECEIPT_MAX_BYTES,
+      "transaction submission receipt",
+      { signal, allowEmptyBody: true },
     );
+    if (bytes.byteLength === 0) return route ? { route } : null;
+    let receipt;
+    if (/^[ \t]*application\/x-norito[ \t]*$/iu.test(contentType ?? "")) {
+      const decoded = validateSubmissionReceipt(
+        decodeTransactionReceiptPayload(Buffer.from(bytes), this._nativeRuntime),
+        expectedHash,
+      );
+      receipt = { payload: { ...decoded.payload }, signature: decoded.signature };
+    } else {
+      receipt = parseSubmissionReceiptJson(
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+        contentType,
+        expectedHash,
+      );
+    }
+    return route ? { ...receipt, route } : receipt;
   }
 
   /**
@@ -5211,11 +5210,12 @@ export class ToriiClient {
       versionedPayloads,
       this._nativeRuntime,
     );
+    const path = "/v1/pipeline/transactions/batch";
     let response;
     try {
       response = await this._request(
         "POST",
-        "/v1/pipeline/transactions/batch",
+        path,
         {
           headers: {
             "Content-Type": "application/x-norito",
@@ -5236,11 +5236,17 @@ export class ToriiClient {
       );
     }
     await this._expectStatus(response, [202, 207], { signal });
-    const acceptedHeader = this._getHeader(response, "x-iroha-transactions-accepted");
-    const acceptedText = acceptedHeader == null ? "" : String(acceptedHeader);
     let acceptedCount = null;
     try {
-      if (!/^(?:0|[1-9][0-9]*)$/u.test(acceptedText)) {
+      const url = responseUrlWithoutUserGetter(response, { optional: true });
+      if (url !== null && url !== resolveBaseRelativeUrl(this._baseUrl, path).href) {
+        rejectType("transaction batch response URL differs from the configured pipeline endpoint");
+      }
+      if (this._getHeader(response, "x-iroha-reject-code") !== null) {
+        rejectType("transaction batch acknowledgement contains an aggregate rejection code");
+      }
+      const acceptedText = this._getHeader(response, "x-iroha-transactions-accepted");
+      if (typeof acceptedText !== "string" || !/^(?:0|[1-9][0-9]*)$/u.test(acceptedText)) {
         rejectType("submitTransactionBatch.acceptedCount must be a canonical non-negative decimal integer");
       }
       acceptedCount = ToriiClient._normalizeUnsignedInteger(
@@ -5254,7 +5260,7 @@ export class ToriiClient {
         "discarding transaction batch response with ambiguous admission header",
       );
       throw new TransactionBatchAdmissionAmbiguousError(
-        `Torii transaction batch admission returned a missing, malformed, or out-of-range x-iroha-transactions-accepted header (submitTransactionBatch.acceptedCount) for ${versionedPayloads.length} prepared transaction(s); do not resubmit until every prepared transaction hash has been reconciled.`,
+        `Torii returned an inconsistent batch acknowledgement or invalid x-iroha-transactions-accepted header (submitTransactionBatch.acceptedCount) for ${versionedPayloads.length} prepared transaction(s); do not resubmit until every prepared transaction hash has been reconciled.`,
         versionedPayloads.length,
         null,
         cause,
@@ -5262,24 +5268,31 @@ export class ToriiClient {
     }
     if (response.status === 207) {
       try {
-        const native = resolveNativeRuntimeBinding(this._nativeRuntime);
-        if (typeof native.hashSignedTransaction !== JS_TYPE_FUNCTION) {
-          throw new TypeError("native transaction identity computation is unavailable");
-        }
-        const hashes = versionedPayloads.map((payload) => Buffer.from(native.hashSignedTransaction(payload)).toString("hex"));
-        const outcomes = await this._maybeBoundedJson(
+        const entries = await this._readBoundedLosslessIntegerJson(
           response, 1024 * 1024, "transaction batch outcomes", { signal },
         );
-        if (!arrayIsArray(outcomes) || outcomes.length !== versionedPayloads.length ||
-            outcomes.some((entry, index) => !entry || typeof entry.signed_transaction_hash !== JS_TYPE_STRING ||
-              entry.signed_transaction_hash.toLowerCase() !== hashes[index] ||
-              !/^[a-fA-F0-9]{64}$/u.test(entry.signed_transaction_hash) ||
+        if (!arrayIsArray(entries) || entries.length !== versionedPayloads.length ||
+            acceptedCount === versionedPayloads.length) {
+          throw new TypeError("transaction batch outcome count is inconsistent");
+        }
+        let accepted = 0;
+        const outcomes = entries.map((entry, index) => {
+          const hash = this.#signedTransactionHashHex(versionedPayloads[index]);
+          // Torii serializes HashOf as a checksummed literal. Expose the local
+          // lowercase hash for status lookups only after binding its position.
+          if (!isPlainObject(entry) || objectKeys(entry).length !== 3 ||
+              entry.signed_transaction_hash !== submissionHashLiteral(hash) ||
               !numberIsInteger(entry.status) ||
               !(entry.status === 202 || (entry.status >= 400 && entry.status <= 599)) ||
-              !(entry.reject_code === null || typeof entry.reject_code === JS_TYPE_STRING)) ||
-            outcomes.filter((entry) => entry.status === 202).length !== acceptedCount ||
-            acceptedCount === versionedPayloads.length) {
-          throw new TypeError("transaction batch outcome identities/statuses/count are malformed");
+              !(entry.reject_code === null || typeof entry.reject_code === JS_TYPE_STRING) ||
+              (entry.status === 202 && entry.reject_code !== null)) {
+            throw new TypeError(`invalid transaction batch outcome at index ${index}`);
+          }
+          if (entry.status === 202) accepted += 1;
+          return { signed_transaction_hash: hash, status: entry.status, reject_code: entry.reject_code };
+        });
+        if (accepted !== acceptedCount) {
+          throw new TypeError("transaction batch outcomes disagree with the accepted count");
         }
         return { acceptedCount, outcomes };
       } catch (cause) {
@@ -5296,11 +5309,19 @@ export class ToriiClient {
         versionedPayloads.length, acceptedCount,
       );
     }
+    // An all-accepted batch has no per-entry outcomes. Any body contradicts
+    // that acknowledgement and must be reconciled before retrying.
+    try {
+      await this.#readBoundedResponseBytes(response, 0, "transaction batch acknowledgement", {
+        signal, allowEmptyBody: true,
+      });
+    } catch (cause) {
+      throw new TransactionBatchAdmissionAmbiguousError(
+        "Torii returned an invalid all-accepted batch response; reconcile every submitted hash.",
+        versionedPayloads.length, acceptedCount, cause,
+      );
+    }
     const route = this._extractSubmissionRoute(response);
-    cancelResponseBodyBestEffort(
-      response,
-      "discarding transaction batch submission response body",
-    );
     return route ? { acceptedCount, route } : { acceptedCount };
   }
 
@@ -5313,6 +5334,7 @@ export class ToriiClient {
         laneId = ToriiClient._normalizeUnsignedInteger(
           laneRaw,
           "submitTransaction.route.laneId",
+          { allowZero: true },
         );
       } catch {
         laneId = null;
@@ -5324,6 +5346,7 @@ export class ToriiClient {
         dataspaceId = ToriiClient._normalizeUnsignedInteger(
           dataspaceRaw,
           "submitTransaction.route.dataspaceId",
+          { allowZero: true },
         );
       } catch {
         dataspaceId = null;
@@ -6830,6 +6853,32 @@ export class ToriiClient {
       rejectError("governance unlock stats endpoint returned no payload");
     }
     return parseGovernanceUnlockStats(payload);
+  }
+
+  /** Compare one authenticated public instruction draft with the trusted local wallet frame. */
+  async draftAnonymousParliamentInstructionV1(kind, instruction, expectedFrame, options) {
+    const context = "draftAnonymousParliamentInstructionV1";
+    const { signal, canonicalAuth } = normalizeVpnSessionOptions(options, context);
+    if (!(expectedFrame instanceof Uint8Array) || expectedFrame.byteLength > 16 * 1024 * 1024) {
+      rejectType("Expected a bounded local Norito instruction frame");
+    }
+    const frame = Buffer.from(expectedFrame);
+    const body = stringifyStrictLosslessIntegerJson(instruction, context);
+    if (Buffer.byteLength(body) > 16 * 1024 * 1024) rejectRange("Anonymous Parliament request exceeds its bound");
+    const { checkAnonymousParliamentDraft } = await loadToriiOptionalModule();
+    const draft = checkAnonymousParliamentDraft(kind, parseStrictLosslessIntegerJson(body, context), frame);
+    const response = await this._request("POST", draft.path, {
+      headers: JSON_REQUEST_HEADERS, body, signal, canonicalAuth,
+    });
+    await this._expectStatus(response, [200]);
+    const payload = await this._readBoundedLosslessIntegerJson(
+      response, draft.payload_hex.length + 4096, context, { signal },
+    );
+    if (payload?.wire_id !== draft.wire_id || payload?.payload_hex !== draft.payload_hex ||
+        Object.keys(payload).length !== 2) {
+      rejectError("Anonymous Parliament draft differs from the local instruction");
+    }
+    return { wire_id: draft.wire_id, payload_hex: draft.payload_hex };
   }
 
   /**
@@ -10358,6 +10407,9 @@ export class ToriiClient {
     }
 
     const body = responseBodyWithoutUserGetter(response);
+    if (options.allowEmptyBody && body === null && (contentLength === null || contentLength === "0")) {
+      return { bytes: new Uint8Array(), body };
+    }
     if (!body) {
       rejectResponse(
         new TypeError(

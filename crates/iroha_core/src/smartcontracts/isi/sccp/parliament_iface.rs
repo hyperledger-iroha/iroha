@@ -20,8 +20,8 @@ pub(crate) use crate::governance::parliament_anonymous::{
 
 /// Return whether the qualified post-quantum binding ballot is active on the chain (§10.2).
 ///
-/// While it is false the SCCP launch gate is closed: no route is registered and the genesis
-/// parameters hold, with no interim governance.
+/// While it is false no Parliament attempt or route registration is authorized. The
+/// genesis-fixed test operator has no ballot authority (§4.14.8).
 ///
 /// TODO: Parliament workstream (design §12.3 slices 4 and 5): this stays `false` until the
 /// ballot profile is qualified, signerless execution exists and a production attempt can be
@@ -38,8 +38,8 @@ pub const fn parliament_binding_ballot_available() -> bool {
 ///
 /// `None` never means zero: the lower bound of `fast_pause_hold_ms` is deferred, not met.
 ///
-/// TODO: Parliament workstream (`iroha_core::governance::parliament::sccp_interface`): the
-/// stub returns `None` until the committed ballot windows give a qualified bound.
+/// TODO: Parliament must qualify a finite service bound including draws, retries,
+/// pulse availability, useful blocks, clock margins and the shared pass (ballot §11).
 #[must_use]
 pub const fn parliament_sccp_attempt_latency_ms() -> Option<u64> {
     None

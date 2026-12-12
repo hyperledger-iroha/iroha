@@ -1996,7 +1996,10 @@ impl RawGenesisTransaction {
         Self::from_json_slice_at_path(&contents, json_path)
     }
     /// Revert to builder to add modifications.
-    pub fn into_builder(self) -> GenesisBuilder {
+    ///
+    /// Preserve the original fee declaration unless the author explicitly replaces it.
+    /// Opening an incomplete manifest never supplies a new network's default policy.
+    pub fn into_builder(mut self) -> GenesisBuilder {
         let block_cadence_ms = self
             .transactions
             .iter()
@@ -2006,6 +2009,18 @@ impl RawGenesisTransaction {
                     .map(|parameters| parameters.sumeragi.block_cadence_ms)
             })
             .unwrap_or_else(|| Parameters::default().sumeragi.block_cadence_ms);
+        // An unsigned deployment recipe may replace the original policy once, but
+        // absent or multiple snapshots must never be repaired by fresh defaults.
+        let mut snapshots = self
+            .transactions
+            .iter_mut()
+            .filter_map(|tx| tx.parameters.as_mut());
+        let fees = match (snapshots.next(), snapshots.next()) {
+            (Some(parameters), None) => parameters
+                .custom
+                .remove(&iroha_data_model::block::consensus::RootFeePolicy::parameter_id()),
+            _ => None,
+        };
         let transactions = self
             .transactions
             .into_iter()
@@ -2019,6 +2034,7 @@ impl RawGenesisTransaction {
             })
             .collect();
         GenesisBuilder {
+            fee_source: GenesisFeeSource::Manifest(fees),
             chain: self.chain,
             executor: self.executor,
             ivm_dir: self.ivm_dir.0,
@@ -2411,6 +2427,7 @@ impl norito::json::JsonDeserialize for RawGenesisTransaction {
 /// No guarantee of validity of the built genesis transactions and block.
 #[must_use]
 pub struct GenesisBuilder {
+    fee_source: GenesisFeeSource,
     chain: ChainId,
     executor: Option<IvmPath>,
     ivm_dir: PathBuf,
@@ -2426,6 +2443,7 @@ pub struct GenesisBuilder {
 /// Domain editing mode of the [`GenesisBuilder`] to register accounts and assets under the domain.
 #[must_use]
 pub struct GenesisDomainBuilder {
+    fee_source: GenesisFeeSource,
     chain: ChainId,
     executor: Option<IvmPath>,
     ivm_dir: PathBuf,
@@ -2438,6 +2456,11 @@ pub struct GenesisDomainBuilder {
     wire_protocol_version: u32,
     consensus_fingerprint: Option<ConsensusFingerprint>,
     sumeragi_context: Option<SumeragiGenesisContextParameters>,
+}
+// Fresh recipes author defaults. An imported snapshot already owns its declaration.
+enum GenesisFeeSource {
+    Recipe,
+    Manifest(Option<CustomParameter>),
 }
 #[derive(Default)]
 struct GenesisTxBuilder {
@@ -2463,6 +2486,7 @@ impl GenesisBuilder {
             executor: Some(executor.into().into()),
             ivm_dir: ivm_dir.into(),
             transactions: vec![GenesisTxBuilder::default()],
+            fee_source: GenesisFeeSource::Recipe,
             crypto_admission_policy,
             da_proof_policies: None,
             block_cadence_ms: SumeragiParameters::default().block_cadence_ms,
@@ -2487,6 +2511,7 @@ impl GenesisBuilder {
             executor: None,
             ivm_dir: ivm_dir.into(),
             transactions: vec![GenesisTxBuilder::default()],
+            fee_source: GenesisFeeSource::Recipe,
             crypto_admission_policy,
             da_proof_policies: None,
             block_cadence_ms: SumeragiParameters::default().block_cadence_ms,
@@ -2547,6 +2572,7 @@ impl GenesisBuilder {
             executor: self.executor,
             ivm_dir: self.ivm_dir,
             transactions: self.transactions,
+            fee_source: self.fee_source,
             domain_id,
             crypto_admission_policy: self.crypto_admission_policy,
             da_proof_policies: self.da_proof_policies,
@@ -2662,12 +2688,24 @@ impl GenesisBuilder {
     /// # Errors
     ///
     /// Fails unless the signed Sumeragi context and one valid explicit staking
-    /// policy have been supplied. Repeated staking assignments are invalid.
+    /// policy have been supplied. Repeated staking or fee assignments are invalid.
+    /// Fresh recipes author a default fee declaration if no override was provided.
+    /// Imported parameter snapshots must already contain a fee declaration.
     pub fn build_raw(self) -> Result<RawGenesisTransaction> {
         self.crypto_admission_policy.validate()?;
         let mut parameter_snapshot = Parameters::default();
         let mut source_transactions = self.transactions;
         let mut staking_policy_seen = false;
+        let inherited_fees = match self.fee_source {
+            GenesisFeeSource::Recipe => None,
+            GenesisFeeSource::Manifest(Some(original)) => Some(original),
+            GenesisFeeSource::Manifest(None) => {
+                return Err(eyre!(
+                    "genesis manifest requires exactly one root_fees_v1 declaration"
+                ));
+            }
+        };
+        let fee_id = iroha_data_model::block::consensus::RootFeePolicy::parameter_id();
         for tx in &mut source_transactions {
             for parameter in std::mem::take(&mut tx.parameters) {
                 if matches!(&parameter, Parameter::Custom(custom) if custom.id() == &CryptoAdmissionPolicyV1::parameter_id())
@@ -2686,16 +2724,22 @@ impl GenesisBuilder {
                     }
                     staking_policy_seen = true;
                 }
+                if matches!(&parameter, Parameter::Custom(custom) if custom.id() == &fee_id)
+                    && parameter_snapshot.custom().contains_key(&fee_id)
+                {
+                    return Err(eyre!("genesis contains repeated root_fees_v1 assignments"));
+                }
                 parameter_snapshot.set_parameter(parameter);
             }
         }
         iroha_data_model::block::consensus::PublicLaneStakingPolicy::from_parameters(
             &parameter_snapshot,
         )?;
-        if !parameter_snapshot
-            .custom()
-            .contains_key(&iroha_data_model::block::consensus::RootFeePolicy::parameter_id())
-        {
+        if let Some(original) = inherited_fees {
+            if !parameter_snapshot.custom().contains_key(&fee_id) {
+                parameter_snapshot.set_parameter(Parameter::Custom(original));
+            }
+        } else if !parameter_snapshot.custom().contains_key(&fee_id) {
             let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
             if let Some(npos) = parameter_snapshot
                 .custom()
@@ -2743,6 +2787,7 @@ impl GenesisDomainBuilder {
     /// Finish this domain and return to genesis block building.
     pub fn finish_domain(self) -> GenesisBuilder {
         GenesisBuilder {
+            fee_source: self.fee_source,
             chain: self.chain,
             executor: self.executor,
             ivm_dir: self.ivm_dir,

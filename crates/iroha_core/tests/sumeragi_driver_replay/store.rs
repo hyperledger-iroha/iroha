@@ -5,7 +5,7 @@ use std::{io, num::NonZeroUsize, sync::Arc, time::Duration};
 use iroha_core::{
     execution_attempt::ExecutionAttemptError,
     kura::{BlockIndex, BlockStore, Kura},
-    state::{State, StateViewError, World},
+    state::{State, StateViewError},
     sumeragi::{
         crypto::BlsCrypto,
         driver::{
@@ -13,12 +13,15 @@ use iroha_core::{
             exec::{Commit, ExecDone, ExecOp},
             traits::{BlockStore as _, PublicationDeferral},
         },
-        test_chain::{CertifiedTestChain, TestChainConfig},
+        test_chain::{
+            CertifiedTestChain,
+            native_payment::{QueuedPayment, assert_single_payment_replay, queued_payment},
+        },
     },
 };
 use iroha_crypto::Hash;
 use iroha_data_model::block::SignedBlock;
-use iroha_sumeragi::{message::Qc, types::ControlWitness};
+use iroha_sumeragi::message::Qc;
 
 fn frame_identity(block: &SignedBlock, wire: &[u8]) -> String {
     let certificate = block.commit_certificate().expect("original certificate");
@@ -138,11 +141,15 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
     };
     use iroha_sumeragi::api::{Event, ExecOutcome};
 
-    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    let QueuedPayment {
+        mut chain,
+        queue,
+        original,
+        body,
+        admission: _admission,
+    } = queued_payment();
     let state = Arc::clone(chain.state());
     let kura = Arc::clone(chain.kura());
-    let proposal = chain.proposal(None, Vec::new());
-    let body = chain.author_proposal(proposal, ControlWitness::default());
     let height = usize::try_from(body.header().height).unwrap();
     let block_hash = body.hash(&BlsCrypto::new());
     let ExecDone::Executed(Ok(Some(ExecOutcome::Valid { result, .. }))) =
@@ -224,6 +231,7 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
                         ExecOp::Append(ref job) if !refused => {
                             assert!(wire.is_some());
                             refuse_while_busy(&mut chain, &state, &mut kernel, job);
+                            assert_eq!(queue.queued_len(), 1);
                             refused = true;
                             joined.push(format!("refused {height}"));
                             store.push(observation(
@@ -271,6 +279,7 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
                                 height,
                                 wire.as_deref(),
                             ));
+                            assert_eq!(queue.queued_len(), 1);
                             durable = true;
                             joined.push(format!("append {height}"));
                             done
@@ -312,6 +321,9 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
     assert!(published);
     assert_eq!(kernel.exec().applied(), qc.height);
     assert_eq!(kernel.core().status().applied_height, qc.height - 1);
+    assert_eq!(queue.queued_len(), 0);
+    drop((staging, state, queue, _admission));
+    assert_single_payment_replay(chain, &original);
     let event = kernel
         .next_input(0)
         .expect("published worker fills the feedback queue");

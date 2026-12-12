@@ -503,16 +503,19 @@ pub(crate) fn signed_fixture_ballot(
             .collect(),
     )
     .unwrap();
+    let instance = iroha_data_model::governance::anonymous_ballot::anonymous_body_instance_id_v1(
+        body.election_attempt_id,
+        &Digest512::new([0x0a; 64]),
+    );
     let context = Arc::new(
-        ScopedBallotContextV1::build(body, proposal_digest(), body_instance_id(), &list, policy())
-            .unwrap(),
+        ScopedBallotContextV1::build(body, proposal_digest(), instance, &list, policy()).unwrap(),
     );
     let authorization =
         fixture_authorization_v1(&context, &secret_bytes(0), BallotChoiceV1::Aye, &tape(0x15))
             .unwrap();
     let target =
         stamp_payload_digest_encoded_v1(&authorization, context.encoded_context()).unwrap();
-    let envelope = fixture_envelope_v1(&authorization, offset_nonce(53_285_805)).unwrap();
+    let envelope = fixture_envelope_v1(&authorization, offset_nonce(402_357_515)).unwrap();
     assert!(
         iroha_data_model::governance::anonymous_ballot::digests::verify_stamp_encoded_v1(
             &authorization,

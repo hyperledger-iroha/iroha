@@ -3,7 +3,8 @@
 use super::*;
 use crate::{
     isi::private_settlement::{
-        AbortAtomicPrivateSettlementV1, RegisterAtomicPrivateSettlementPrepareV1,
+        AbortAtomicPrivateSettlementV1, FinalizeAtomicPrivateSettlementV1,
+        RegisterAtomicPrivateSettlementPrepareV1,
     },
     privacy::{
         PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
@@ -148,16 +149,35 @@ fn prepared_barrier(
     barrier
 }
 
-fn builder(barrier: &PrivateSettlementPrepareBarrierV1, abort: bool) -> TransactionBuilder {
-    let instruction: crate::isi::InstructionBox = if abort {
-        AbortAtomicPrivateSettlementV1::new(
-            barrier.manifest.clone(),
-            PrivateSettlementAbortReasonV1::Expired,
-        )
-        .into()
-    } else {
-        RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()).into()
-    };
+// The phase certificates have the measured wire shape. The sponsor signs the complete
+// Finalize independently of Register's continuation projection.
+fn commit_bundle(barrier: &PrivateSettlementPrepareBarrierV1) -> PrivateSettlementCommitBundleV1 {
+    PrivateSettlementCommitBundleV1 {
+        version: barrier.version,
+        manifest: barrier.manifest.clone(),
+        authority_catalog: barrier.authority_catalog.clone(),
+        legs: barrier
+            .deltas
+            .iter()
+            .zip(&barrier.prepare_certificates)
+            .map(|(delta, prepare)| {
+                let mut commit = prepare.clone();
+                commit.body.phase = PrivateSettlementPhaseV1::Commit;
+                commit.body.prepared_bundle_digest = barrier.prepared_bundle_digest;
+                PrivateSettlementLegReceiptV1 {
+                    delta: delta.clone(),
+                    prepare: prepare.clone(),
+                    commit,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn builder(
+    barrier: &PrivateSettlementPrepareBarrierV1,
+    instruction: impl Into<crate::isi::InstructionBox>,
+) -> TransactionBuilder {
     let mut metadata = iroha_model_base::metadata::Metadata::default();
     for name in ["tx_sequence", "expires_at_height"] {
         metadata.insert(
@@ -171,7 +191,7 @@ fn builder(barrier: &PrivateSettlementPrepareBarrierV1, abort: bool) -> Transact
         barrier.manifest.public_fee_intent.clone(),
     )
     .with_metadata(metadata)
-    .with_instructions([instruction]);
+    .with_instructions([instruction.into()]);
     builder.set_nonce(NonZeroU32::MAX);
     builder.set_creation_time(Duration::from_millis(u64::MAX - 1_000));
     builder.set_ttl(Duration::from_millis(1_000));
@@ -240,13 +260,19 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
     };
     let sponsor = |additional: usize| AccountId::new_multisig(policy(additional));
     let initial = original_barrier(sponsor(0), ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1);
-    let signed = builder(&initial, false)
+    let register_builder = |barrier: &PrivateSettlementPrepareBarrierV1| {
+        builder(
+            barrier,
+            RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()),
+        )
+    };
+    let signed = register_builder(&initial)
         .try_sign_multisig_with_policy(&policy(0), signers.iter().map(KeyPair::private_key))
         .unwrap();
     signed.verify_signature().unwrap();
     let limit = usize::try_from(PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1).unwrap();
     assert!(bytes(&signed) < limit);
-    let required = |transaction: &SignedTransaction| {
+    let continuation_bytes = |transaction: &SignedTransaction| {
         let crate::transaction::Executable::Instructions(instructions) = transaction.instructions()
         else {
             panic!("expected a direct Register");
@@ -257,18 +283,18 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
             .unwrap();
         let continuation = private_settlement_required_continuation_bytes_v1(transaction, register)
             .expect("reserve the original Finalize and Abort frames");
-        bytes(transaction).max(usize::try_from(continuation).unwrap())
+        usize::try_from(continuation).unwrap()
     };
-    assert!(required(&signed) <= limit);
+    assert!(continuation_bytes(&signed) <= limit);
 
     // Counting reuses fixed-width signature encodings only as a transport probe. It never
     // verifies or submits these substituted messages. The selected originals are signed below.
     let measured = |additional| {
         let barrier = original_barrier(sponsor(additional), ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1);
-        let probe = builder(&barrier, false)
+        let probe = register_builder(&barrier)
             .with_multisig_signatures(signed.multisig_signatures().unwrap().clone())
             .build_with_signature(signed.signature().payload().clone());
-        required(&probe)
+        bytes(&probe).max(continuation_bytes(&probe))
     };
     assert!(measured(extra.len()) > limit);
     let (mut fitting, mut refused) = (0, extra.len());
@@ -287,36 +313,47 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
         "the account retains many original non-signing members"
     );
     let fitting_policy = policy(fitting);
-    let register = builder(&barrier, false)
-        .try_sign_multisig_with_policy(&fitting_policy, signers.iter().map(KeyPair::private_key))
-        .unwrap();
-    let abort = builder(&barrier, true)
-        .try_sign_multisig_with_policy(&fitting_policy, signers.iter().map(KeyPair::private_key))
-        .unwrap();
-    register.verify_signature().unwrap();
-    abort.verify_signature().unwrap();
-    assert_eq!(register.signature_count(), count);
-    assert_eq!(abort.signature_count(), count);
-    assert_eq!(register.authority(), abort.authority());
-    assert_eq!(register.fee_payment_intent(), abort.fee_payment_intent());
-    assert!(bytes(&register) <= limit);
-    assert!(required(&register) <= limit);
-    assert!(measured(fitting + 1) > limit);
-    assert!(bytes(&abort) < bytes(&register));
+    let sign = |builder: TransactionBuilder| {
+        let tx = builder
+            .try_sign_multisig_with_policy(
+                &fitting_policy,
+                signers.iter().map(KeyPair::private_key),
+            )
+            .unwrap();
+        tx.verify_signature().unwrap();
+        assert_eq!(tx.signature_count(), count);
+        assert_eq!(tx.authority(), &barrier.manifest.sponsor);
+        assert_eq!(tx.fee_payment_intent(), &barrier.manifest.public_fee_intent);
+        tx
+    };
+    let register = sign(register_builder(&barrier));
+    let finalize = sign(builder(
+        &barrier,
+        FinalizeAtomicPrivateSettlementV1::new(commit_bundle(&barrier)),
+    ));
+    let abort = sign(builder(
+        &barrier,
+        AbortAtomicPrivateSettlementV1::new(
+            barrier.manifest.clone(),
+            PrivateSettlementAbortReasonV1::Expired,
+        ),
+    ));
+    let reserved = continuation_bytes(&register);
+    let next = measured(fitting + 1);
+    let (register, finalize, abort) = (bytes(&register), bytes(&finalize), bytes(&abort));
+    assert!(register <= limit);
+    assert!(finalize <= reserved && abort <= reserved);
+    assert!(reserved <= limit && next > limit);
+    assert!(abort < register && register < finalize);
     eprintln!(
-        "PRIVATE_CLEANUP_ENVELOPE signers={count} original_members={} legs={} register={} abort={} reserved={} next_member_reserved={} ceiling={limit}",
+        "PRIVATE_CLEANUP_ENVELOPE signers={count} original_members={} legs={} register={register} finalize={finalize} abort={abort} reserved={reserved} next_member_reserved={next} ceiling={limit}",
         count + fitting,
         ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1,
-        bytes(&register),
-        bytes(&abort),
-        required(&register),
-        measured(fitting + 1),
     );
 }
 
 #[test]
 fn account_bridge_register_reserves_the_finalize_with_its_exact_account_plan() {
-    use crate::isi::private_settlement::FinalizeAtomicPrivateSettlementV1;
     let key = KeyPair::from_seed(vec![0x5a; 32], Algorithm::Ed25519);
     let sponsor = AccountId::new(key.public_key().clone());
     let legs = 3;
@@ -349,26 +386,7 @@ fn account_bridge_register_reserves_the_finalize_with_its_exact_account_plan() {
     );
 
     // The real Finalize of this bundle fits what Register reserved.
-    let bundle = PrivateSettlementCommitBundleV1 {
-        version: barrier.version,
-        manifest: barrier.manifest.clone(),
-        authority_catalog: barrier.authority_catalog.clone(),
-        legs: barrier
-            .deltas
-            .iter()
-            .zip(&barrier.prepare_certificates)
-            .map(|(delta, prepare)| {
-                let mut commit = prepare.clone();
-                commit.body.phase = PrivateSettlementPhaseV1::Commit;
-                commit.body.prepared_bundle_digest = barrier.prepared_bundle_digest;
-                PrivateSettlementLegReceiptV1 {
-                    delta: delta.clone(),
-                    prepare: prepare.clone(),
-                    commit,
-                }
-            })
-            .collect(),
-    };
+    let bundle = commit_bundle(&barrier);
     let finalize = FinalizeAtomicPrivateSettlementV1::for_accounts(bundle, batch.clone()).unwrap();
     assert!(bytes(&signed(&barrier, finalize, &key)) as u64 <= reserved);
 
@@ -405,7 +423,6 @@ fn account_bridge_register_reserves_the_finalize_with_its_exact_account_plan() {
 
 #[test]
 fn account_bridge_finalize_requires_the_plan_its_certified_deltas_authorize() {
-    use crate::isi::private_settlement::FinalizeAtomicPrivateSettlementV1;
     let (receipt, batch) = account_receipt(3);
     let bundle = PrivateSettlementCommitBundleV1 {
         version: receipt.version,

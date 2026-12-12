@@ -122,19 +122,22 @@ def measured_run(tmp_path, monkeypatch):
         if Path(command[1]).name == "check_cargo_target_owner.py":
             owner.check_lane_role(Path(kwargs["env"]["CARGO_TARGET_DIR"]), root)
         else:
-            assert Path(command[0]).name == "cargo_fast.sh"
+            assert Path(command[0]).name in ("cargo_fast.sh", "cargo")
             state.on_cargo()
             for message in state.messages:
                 kwargs["stdout"].write(json.dumps(message) + "\n")
-            kwargs["stderr"].write(local.TIMING_PREFIX + json.dumps(state.phases) + "\n")
+            if Path(command[0]).name == "cargo_fast.sh":
+                kwargs["stderr"].write(local.TIMING_PREFIX + json.dumps(state.phases) + "\n")
+            else:
+                kwargs["stderr"].write("    Blocking waiting for file lock on build directory\n")
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(local.subprocess, "check_output", check_output)
     monkeypatch.setattr(local.subprocess, "run", run)
 
-    def invoke():
+    def invoke(*options):
         result = local.run(["--root", str(root), "--target-dir", str(state.target),
-                            "--out", str(state.out), "--", "check", "--lib"], api)
+                            "--out", str(state.out), *options, "--", "check", "--lib"], api)
         return result, json.loads(state.out.read_text())
 
     state.invoke = invoke
@@ -158,7 +161,8 @@ def test_rejected_release_target_has_no_profiler_state_writes(measured_run):
     assert len(case.calls) == 1
 
 
-@pytest.mark.parametrize("kind", ["empty", "unknown", "incomplete", "failed", "duplicate-finish"])
+@pytest.mark.parametrize("kind", ["empty", "unknown", "incomplete", "failed", "duplicate-finish",
+                                  "mixed", "string-fresh", "missing-fresh"])
 def test_invalid_cargo_evidence_cannot_claim_a_fresh_success(measured_run, kind):
     case = measured_run
     if kind == "empty":
@@ -167,6 +171,12 @@ def test_invalid_cargo_evidence_cannot_claim_a_fresh_success(measured_run, kind)
         case.messages[0] = {"reason": "unknown-artifact", "fresh": True}
     elif kind == "incomplete":
         case.messages[0] = {"reason": "compiler-artifact", "fresh": True}
+    elif kind == "mixed":
+        case.messages.insert(1, {"reason": "compiler-artifact", "fresh": False})
+    elif kind == "string-fresh":
+        case.messages[0]["fresh"] = "false"
+    elif kind == "missing-fresh":
+        del case.messages[0]["fresh"]
     elif kind == "failed":
         case.messages[1]["success"] = False
     else:
@@ -224,12 +234,25 @@ def test_source_or_toolchain_drift_invalidates_saved_report(measured_run, change
         assert report["source_unchanged"] is False
 
 
-def test_command_and_report_use_pinned_toolchain_paths_and_bytes(measured_run, monkeypatch):
+@pytest.mark.parametrize("options", [(), ("--direct",)])
+def test_command_and_report_use_pinned_toolchain_paths_and_bytes(measured_run, monkeypatch, options):
     case = measured_run
     monkeypatch.setenv("PATH", "/caller/custom/path:/usr/bin:/bin")
-    result, report = case.invoke()
+    monkeypatch.setenv("VERGEN_GIT_SHA", "inherited")
+    monkeypatch.setenv("CARGO_INCREMENTAL", "0")
+    monkeypatch.setenv("CARGO_BUILD_JOBS", "1")
+    monkeypatch.setenv("CMAKE_BUILD_PARALLEL_LEVEL", "1")
+    for profile in ("DEV", "TEST", "RELEASE", "BENCH"):
+        for override in ("", "BUILD_OVERRIDE_"):
+            monkeypatch.setenv(f"CARGO_PROFILE_{profile}_{override}CODEGEN_UNITS", "1")
+    result, report = case.invoke(*options)
     assert result == 0 and report["valid"]
-    for _, environment in case.calls:
+    for environment in [report["command_environment"], *(env for _, env in case.calls)]:
+        assert environment["CARGO_BUILD_JOBS"] == environment["CMAKE_BUILD_PARALLEL_LEVEL"] == "1"
+        assert environment["CARGO_PROFILE_DEV_CODEGEN_UNITS"] == "1"
+        assert environment["CARGO_INCREMENTAL"] == "1"
+        assert environment["VERGEN_GIT_SHA"] == "local-fast-build"
+        assert environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
         assert environment["RUSTC"] == str(case.compiler)
         assert environment["PATH"].split(os.pathsep)[0] == str(case.cargo.parent)
         assert environment["CARGO_TARGET_DIR"] == str(case.target)
@@ -239,6 +262,42 @@ def test_command_and_report_use_pinned_toolchain_paths_and_bytes(measured_run, m
         assert report["toolchain"][name]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert report["summary"]["zero_rebuilt_artifacts"]
     assert report["samples"][0]["fresh"] == 1
+
+
+def test_direct_cargo_keeps_lane_checks_and_times_only_cargo(measured_run):
+    case = measured_run
+    result, report = case.invoke("--direct", "--warmup", "1", "--repeat", "2")
+    assert result == 0 and report["valid"]
+    assert len(case.calls) == 7
+    for guard, call in zip(case.calls[1::2], case.calls[2::2], strict=True):
+        assert Path(guard[0][1]).name == "check_cargo_target_owner.py"
+        assert call[0] == [str(case.cargo), "check", "--lib", "--locked", "--offline",
+                           "--message-format=json", "--timings"]
+        assert call[1]["VERGEN_GIT_SHA"] == "local-fast-build"
+        assert call[1]["CARGO_INCREMENTAL"] == "1"
+    assert report["profiler_lock_wait_seconds"] >= 0
+    assert report["source_check_seconds"].keys() == {"before", "after"}
+    assert min(report["source_check_seconds"].values()) >= 0
+    for sample in report["warmup"] + report["samples"]:
+        assert sample["cargo_seconds"] == sample["elapsed_seconds"]
+        assert sample["cargo_lock_notices"] == 1
+
+
+@pytest.mark.parametrize("options", [(), ("--direct",)])
+def test_stable_metadata_refuses_even_an_empty_sealed_marker(measured_run, monkeypatch, options):
+    monkeypatch.setenv("IROHA_GIT_COMMIT_HASH", "")
+    result, report = measured_run.invoke(*options)
+    assert result == 3 and "IROHA_GIT_COMMIT_HASH" in report["error"]
+    assert not measured_run.calls and not measured_run.target.exists()
+
+
+def test_unchanged_bytes_with_a_new_revision_refuse_comparison(measured_run, monkeypatch):
+    revisions = iter(["old", "new"])
+    monkeypatch.setattr(api, "closed_git_revision", lambda *_: next(revisions))
+    result, report = measured_run.invoke()
+    assert result == 3 and not report["valid"]
+    assert report["source_before"] == report["source_after"]
+    assert not report["source_unchanged"]
 
 
 @pytest.mark.parametrize("key", ["RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"])
@@ -482,3 +541,14 @@ def test_real_local_profile_reuses_compiler_and_target_and_refuses_report_overwr
     second = json.loads(out.with_name("second.json").read_text())
     assert second["warmup"][0]["compiled"] == 0
     assert second["instrumentation"] == report["instrumentation"]
+    direct = out.with_name("direct.json")
+    arguments[arguments.index("--out") + 1] = str(direct)
+    arguments.insert(1, "--direct")
+    assert api.main(arguments) == 0
+    comparison = json.loads(direct.read_text())
+    assert comparison["command"][0] == report["toolchain"]["cargo"]["path"]
+    assert comparison["instrumentation"] == report["instrumentation"]
+    assert comparison["source_before"] == report["source_after"]
+    assert comparison["warmup"][0]["compiled"] == 0
+    assert comparison["summary"]["zero_rebuilt_artifacts"]
+    assert comparison["samples"][0]["units"] == report["samples"][0]["units"]

@@ -91,8 +91,13 @@ replacement payment.
 `NativePaymentFullReturnRequest` derives one receiver-owned reverse payment
 from a verified original. It preserves the original receipt and requires
 separate authorization, fees and successful execution evidence for the return.
-Partial returns are unsupported until consensus enforces a cumulative return
-allowance. An ISO return report alone does not authorize a reverse movement.
+For a partial return, use `NativePaymentPartialReturnRequest::new` with the
+verified original, a stable nonzero part number, the exact amount, expiry and fee
+authorization. Reuse that part number across gateways and restarts for one
+return. Changing the amount under the same part changes the signed intent and
+prevents recovery of the old receipt under the new terms. Consensus enforces
+the original principal as the combined ceiling for full and partial returns.
+An ISO return report alone never authorizes a reverse movement.
 
 `PaymentInbox` demonstrates the durable bank boundary over the existing
 `WorkflowStorage` compare-and-store contract. Use a dedicated
@@ -417,13 +422,25 @@ the SDK retains request signing, protocol checks, deadlines and typed decoding.
 
 ## Kaigi media
 
-`iroha::kaigi` encrypts pairwise frames over an application-provided transport.
-Use `KaigiMediaRoster::from_committed` with independently authenticated network,
-call, membership change counter and account rekey lineages. Refresh the snapshot
-on every change, including billing updates. A public Torii call summary cannot
-supply these inputs. Pass current committed time via `roster.at(ledger_ms)` for
-every operation. Revoke on loss of trusted state, then perform a fresh handshake
-before resuming.
+`iroha::kaigi` encrypts pairwise and group frames over an application-provided
+transport. Each endpoint needs an authenticated roster and current committed
+time for every operation. A public Torii summary lacks those inputs.
+
+For private rooms on native keyed State, keep one
+[`CertifiedKaigiMediaRoster`](src/kaigi/certified.rs) per endpoint and call.
+Pass a fresh independently verified Global block and the trusted selected
+schema to `refresh`. The reader needs signed access to the entire domain row
+and each active original signer's account row. Joining grants no read access.
+Use the returned view's `host_signer()` and `signers()` to discover the keys.
+After a failed or cancelled read, discard all offers and sessions. A later
+successful read requires new handshakes even if the same members return.
+
+With independent membership evidence, use `KaigiMediaRoster::from_private_record`
+for private rooms or `from_committed` with an authenticated membership change
+counter for transparent rooms. Resolve each original account to its current
+signer. Refresh the snapshot on every change, including billing updates, and
+pass current committed time via `roster.at(ledger_ms)`. Revoke on loss of
+trusted state.
 
 The publisher sends the bytes from `KaigiMediaOffer::start`. The viewer returns
 the answer from `KaigiMediaSession::accept`. The publisher calls `finish` and
@@ -438,6 +455,13 @@ five minutes, measured by both committed time and a local monotonic clock.
 `KaigiMediaError::Rekey` requires a fresh handshake. Derive a separate
 session for each pair of participants.
 
+For [group media](src/kaigi/group.rs), each speaker establishes a fresh,
+unused pairwise session with every other signer. `KaigiGroupPublisher::start`
+consumes these sessions and returns one key packet per listener. Each listener
+installs its own packet with `KaigiGroupReceiver::accept`. The speaker can
+then send one signed ciphertext to all listeners. After eviction, stop sending
+on the old stream and distribute a new key to the remaining members.
+
 For a host-published stream, the viewer can call `acknowledge_usage` after
 authenticating new frames. The host calls `verify_usage_receipt` with its own
 measured duration and cumulative spending limit. Refresh committed meter state
@@ -448,7 +472,7 @@ Account signatures authenticate ephemeral X25519 key exchange. Media uses
 ChaCha20-Poly1305 with a separate key per direction and frame. ML-DSA account
 signatures do not make this encryption post-quantum. Transport addresses,
 timing, frame sizes and ledger-visible membership remain observable. This
-module provides no relay service, group key distribution or media codec.
+module provides no relay service or media codec.
 
 ## Subscription drafts
 
@@ -556,13 +580,14 @@ grant no monetary authority. See
 [`specs/zk_durable_workflow.md`](../../specs/zk_durable_workflow.md) for the exact
 first-release layout, scope and online recovery contract.
 
-`NativePaymentFullReturnRequest` derives one receiver-owned ID from an opaque
-verified original and prepares its exact full reverse payment.
+`NativePaymentFullReturnRequest` and `NativePaymentPartialReturnRequest`
+derive receiver-owned identities from a verified original. A partial return
+also binds the receiver's part number.
 `AccountClient::native_payment_return` uses separate finality custody for the
 reverse payment, reuses the same durable operation and
 exposes the same `submit`, `resume` and read-only `recover` boundary. It returns
-`VerifiedPaymentReturn`, retaining both successful receipts. Partial
-returns require a future consensus-owned cumulative allowance.
+`VerifiedPaymentReturn`, retaining both successful receipts. A return needs
+its own explicit authorization and cannot serve as another return's original.
 
 `AccountClient::private_settlement` accepts already prepared confidential
 settlement materials, durable workflow storage, caller-key

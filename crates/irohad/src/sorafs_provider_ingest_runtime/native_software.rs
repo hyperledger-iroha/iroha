@@ -19,6 +19,27 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Bind the native transport to a certified in-process fixture and its loopback origins.
+#[cfg(test)]
+pub(crate) fn assigned_source_for_testing(
+    state: Arc<State>,
+    provider: ProviderId,
+    key: KeyPair,
+    origins: std::collections::BTreeMap<String, String>,
+) -> impl ProviderIngestAuthenticatedSourceFetchV1<Fetched = VerifiedProviderIngestPayloadV1> {
+    let mut config = super::tests::native_attestation_test_config();
+    config.native_source_origins = origins;
+    config.completion_signer_public_key = key.public_key().clone();
+    let resolver = Arc::new(NativeResolverV1 {
+        config,
+        provider,
+        completion_signer: AccountId::new(key.public_key().clone()),
+        key: Arc::new(key),
+        state: Arc::new(OnceLock::from(state)),
+    });
+    NativeAssignedSourceV1::new(resolver).unwrap()
+}
+
 /// Prepared credential custody; State is bound once after authenticated replay and before work starts.
 pub struct NativeProducerV1 {
     resolver: Arc<NativeResolverV1>,

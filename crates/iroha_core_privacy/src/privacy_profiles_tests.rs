@@ -1852,6 +1852,19 @@ mod tests {
         let valid = profile.snapshot();
         validate_compiled_privacy_profile_against_profile_v1(&valid, &profile)
             .expect("exact compiled profile");
+        // Even an exact snapshot must reselect the consensus implementation.
+        assert_eq!(
+            validate_compiled_privacy_profile_v1(&valid),
+            Err(CompiledPrivacyProfileValidationErrorV1::Profile(
+                CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete { protocol_id }
+            ))
+        );
+        assert_eq!(
+            compiled_privacy_profile_snapshot_result_v1(protocol_id),
+            PrivacyCompiledProfileResultV1::Unavailable(
+                PrivacyCompiledProfileUnavailableReasonV1::JointSecurityReductionIncomplete
+            )
+        );
         let mutations: [ProfileMutation; 8] = [
             (
                 CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,

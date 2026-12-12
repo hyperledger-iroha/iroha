@@ -113,12 +113,14 @@ authors 256 shares and 8 pending requests per share, bounding one validator to
 2,048 pending requests; execution requires the committed values.
 
 `PublicLaneUnbonding` holds the deterministic withdrawal schedule (`amount`, `lots`,
-`release_at_ms`, `slashable_through_height`, and `liability_release_height`). Torii
-now exposes the live shares and pending withdrawals via
-`GET /v1/nexus/public-lanes/{lane}/stake` so wallets can show timers without
-bespoke RPCs. There is no withdrawal-expiry window: after the timestamp and
-liability-height gates pass, the request remains claimable until it is
-finalised.
+`release_at_ms`, `slashable_through_height`, and `liability_release_height`).
+`GET /v1/nexus/public-lanes/{lane}/stake` returns `lots` on both the bonded
+share and each pending withdrawal, in increasing `liability_start_height` order.
+Each lot has a positive decimal `amount` string. Its height is the inclusive
+first root height at which the principal is liable. Wallets can rebuild the
+ordered height-to-quantity map and compare `public_lane_unbonding_commitment`
+with the request hash of the prepared withdrawal. A matured request remains
+claimable until finalisation.
 
 `slashable_through_height` is inclusive. At schedule time the canonical
 liability high-water is
@@ -169,6 +171,8 @@ units. Pay the validator `floor(cohort_units * operator_commission_bps / 10000)`
 first. Split the balance between self-stake and nominations using complete exact
 `Quantity` values: floor each exact ratio, then assign remaining minor units by
 largest fractional remainder, with canonical account order breaking ties.
+The operator's self-stake and commission use the same original beneficiary
+after account recovery and count once against the 256-recipient page limit.
 Beneficiary amounts are merged across cohorts and validators. Constant eligible
 stakes of 20 / 30 / 50 receive
 20 / 30 / 50 from 100 XOR at a zero rate. At 1,000 bps the operator with 20%
@@ -185,10 +189,13 @@ identities. Funded rewards remain separate from staking principal and never
 implicitly mint XOR. Replayed finalized service and conversion allocations do
 not create a second credit.
 
-After complete parent service capture, settlement moves at most one closed
-month without authenticated service per binding per block out of the conversion
-queue. Its SBD remains reserved under that earning month, including late
-credits. It cannot fund other months or prevent them from converting.
+All fee credits and service summaries use the UTC instant of midnight on the
+first day of the Honiara earning month. After complete parent service capture,
+settlement inspects only the earliest queued month per binding per block.
+If the calendar month has ended without authenticated service, settlement moves
+its SBD from `Pending` to `Unserved` without changing the treasury reserve.
+Late credits join that same row until the wallet frontier seals the month.
+These funds cannot pay another month's validators or block later conversions.
 
 Conversion reserves its entire funded XOR output and enqueues one durable
 allocation cursor. Before customer instructions, each committed block advances
@@ -224,10 +231,16 @@ Admission checks the binary evidence budget and canonical JSON parameter limit
 independently. Parameter encoding is fallible: an oversized append is rejected
 atomically, while a local resource refusal retains its original deferral.
 
-The sole reward claim ledger uses authenticated beneficiary history and signed
-receipt sequences. No public instruction accepts arbitrary-recipient reward
-publication. Restart reconciliation and additive reserve checks cover staking
-principal and validation-fee custody together.
+An allocation stays live while its cursor needs it and through the block that
+credits the last page. That page's entitlement still needs the allocation for
+verification after the cursor disappears. The next compaction retires both.
+Restart checks the retained allocation against these references and requires
+the full service summary and exposure heads for every unfinished allocation.
+
+The reward ledger verifies the signed sequence of the original beneficiary
+and assigns a global receipt number at execution. No public instruction accepts
+arbitrary-recipient reward publication. Restart reconciliation and additive
+reserve checks cover staking principal and validation-fee custody together.
 
 The public [staking rewards guide](https://docs.iroha.tech/blockchain/staking-rewards.html)
 describes earning, automatic accrual and authenticated withdrawal.
@@ -366,7 +379,11 @@ integers. `delegation_limit_xor_minor` is a positive u64 ceiling in 10⁻⁹ XOR
 on all nominated principal, including pending unbonds. `operator_commission_bps`
 ranges from 0 through 9,999. Omission of both at registration permits self-bonds
 only. Partial terms, quoted numbers and mismatched terms fail. The contract
-stays fixed for that registration. Every nonzero nomination after a voluntary
+stays fixed for that registration. On `register`, `register-candidate` and
+`bond`, the CLI encodes `--delegation-limit-xor 250 --operator-commission-bps 500`
+as an integer cap of 250,000,000,000 minor units and a 5% commission.
+The CLI rejects supplying the same terms through both flags and metadata.
+Every nonzero nomination after a voluntary
 bond or withdrawal must meet `min_nomination_bond`. A full exit remains possible
 after a penalty or a floor increase.
 New stake is accepted only for `PendingActivation` and `Active` validators;

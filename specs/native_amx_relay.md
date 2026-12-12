@@ -83,7 +83,16 @@ accepts an already successful exact source delivery under its original signed fe
 intent. A pending carrier with incompatible current fees remains unresolved until
 its authenticated outcome is known or the operator restores its authorization.
 
-A status response selects a destination height only. Each pending obligation's
+When the last pending checkpoint was published before the workflow recorded its
+outcome, recovery first reopens it under the original genesis and rechecks the exact
+external input and its execution. A certified success or rejection takes precedence
+over a missing or changed status response and suppresses another dispatch. A tip
+that lacks this identity permits a corrected locator. A matching input with an
+invalid payload or execution proof fails closed.
+
+A status response supplies a destination height hint only. If the walk finds
+the exact input earlier, the same publication saves its proof and actual height,
+including on the last permitted read. Each pending obligation's
 genesis-rooted verifier authenticates the certified block and exact transaction input/output.
 The signed authority and original instruction digest must also match the freshly
 authenticated source intent. Membership with rejected execution never confirms
@@ -119,6 +128,11 @@ with fixed zero-length locks. The maximum payload reservation is therefore
 defers fresh carriers before signing, while admitted updates remain possible.
 The dedicated handoff carrier and effect scan are admitted together, so a cold
 route with full ordinary custody can still verify the authority needed to resume it.
+On a cold sweep an older boundary can encounter the pair already reserved for a
+later handoff. Only the handoff matching that authenticated reservation may resume
+through this capacity barrier. It still requires the original certified source,
+route and workflow checks. A verified success proves the preceding authority
+chain. A refusal keeps fresh work blocked and preserves the pair for retry.
 The relay signs the canonical custody body, including the original checkpoint bytes.
 For larger records it can store that body and its signature in a compressed Norito
 envelope when the envelope saves bytes and fits the reader's limits. Compare-and-swap
@@ -273,6 +287,9 @@ synthetic execution outputs, including rejected execution, substituted history,
 source-intent and resumed-payload substitution before signing or dispatch,
 proof-read refusal, no successor block, and durable
 ambiguous-submit restart with one signature and identical retransmission.
+The file-backed interruption test reopens the workflow at ten publication
+boundaries, from planning through the last outcome write. The checkpoint controls
+cover a pruned locator, an incorrect target and both terminal execution results.
 The handoff catch-up control additionally executes real native Global boundaries, delivers
 them through different funded participant accounts, replays the participant from signed
 genesis, and recovers both effects with a fresh verifier at the final tip. Its DKG sessions

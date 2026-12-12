@@ -140,6 +140,20 @@ def test_every_registered_mutation_has_a_current_source_switch_and_named_test():
             assert test.rsplit("::", 1)[-1] in functions, (mutation.id, test)
 
 
+def test_superset_mutation_keeps_named_control_and_genuine_attack():
+    rule = gate.BY_ID["MS39"]
+    assert rule.tests == ("det_s39_qc_exact_signer_count",)
+    assert rule.scenarios == ("exact-quorum",)
+    assert gate.SCENARIOS["exact-quorum"] == "sim::tests::exact_quorum_under_genuine_superset_attack"
+
+
+def test_all_fault_scenarios_have_distinct_libtest_selectors():
+    names = {"exact-quorum" if n == 37 else f"f{n:02d}" for n in range(1, 40)}
+    assert names.issubset(gate.SCENARIOS)
+    assert len({gate.SCENARIOS[name] for name in names}) == len(names)
+    assert gate.SCENARIOS["f38"] == "sim::tests::f38_lane_next_to_global"
+
+
 def test_actual_availability_boundaries_have_separate_strict_kill_tests():
     expected = {
         "MS20": "acquisition_rejects_corrupt_actual_row_before_counting_custody",
@@ -3088,6 +3102,7 @@ MODEL_NAMES = {
     "DM52": "block::prepared_signatures::tests::parent_service_tests::field5_parent_service_survives_later_action_refusal_with_exact_original_cut_and_retry",
     "DM53": "consensus::parent_service::prepared::tests::producer_copy_binds_actual_parent_control_pool_and_unchanged_vec_wire",
     "DM54": "block::prepared_signatures::tests::prepared_block_counter_physical_refusals_keep_original_charges_prefix_source_and_retry",
+    "DM55": "nexus::committee::tests::transition_id_streams_the_exact_bare_preparation_without_output_scratch",
 }
 MODEL_ALLOCATION_OBSERVER = "amx_prepare_streaming_allocations::observer_counts_all_three_allocation_routes_and_resets_after_unwind"
 

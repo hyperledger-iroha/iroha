@@ -51,6 +51,7 @@ use iroha_data_model::runtime::{
 };
 use mv::storage::Storage;
 
+pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
 pub use catalog::{CatalogError, ReleaseCatalog, release_catalog};
 pub use retirement::source_ownership;
 
@@ -117,6 +118,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::MULTISIG_REGISTRATION.module
         || through == catalog::additions::SCCP_RISK.module
         || through == catalog::additions::PRIVATE_SWAP.module
+        || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
         || through == catalog::additions::SORAFS_RELIABILITY.module
     {
         &catalog.additions[last..=last]
@@ -125,6 +127,11 @@ pub fn activate_additions_for_testing(
     };
     for addition in additions {
         let current = block.runtime_selection.get().clone();
+        if addition.module == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
+            && private_settlement_padding_enabled(&current).map_err(|error| error.to_string())?
+        {
+            continue;
+        }
         if current.active.contains(&addition.implementation)
             || (addition.module == catalog::additions::PARLIAMENT_ANONYMOUS.module
                 && parliament_anonymous_installed(&current)?)
@@ -152,6 +159,8 @@ pub fn activate_additions_for_testing(
             .map_err(|error| error.to_string())?;
         let applied = change
             .apply(&current, &published)
+            .map_err(|error| error.to_string())?;
+        catalog::private_settlement_padding::check_transition(&block, &current, &applied.selection)
             .map_err(|error| error.to_string())?;
         if addition.module == catalog::additions::SORAFS_RELIABILITY.module {
             for (key, value) in
@@ -429,6 +438,11 @@ fn draft_addition_for_selection(
             module: module.into(),
             reason: error.to_string(),
         })?;
+    catalog::private_settlement_padding::check_transition(
+        world,
+        world.runtime_selection(),
+        &successor.selection,
+    )?;
     if catalog::unqualified_native_activation(
         world.runtime_selection(),
         &successor.selection,
@@ -751,7 +765,7 @@ pub(crate) fn validate_privacy_world_storage_v1(
 ///
 /// Deprecation never stops execution. [`resolve`] still lets a live obligation's continuations or
 /// completions through admission closure and completion-only ([`obligations::Step::runs_under`]).
-fn blocking_restriction(
+pub(crate) fn blocking_restriction(
     selection: &RootSelectionV1,
     definition: &DefinitionId,
     height: u64,

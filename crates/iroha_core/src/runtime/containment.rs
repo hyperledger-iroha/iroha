@@ -343,6 +343,16 @@ pub fn contain(
         {
             return Err(invalid(&reason));
         }
+        // The same completion instructions must remain executable under an emergency
+        // restriction as under an ordinary change to the root's selection.
+        if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(
+            &*state_transaction.world,
+            &selection,
+        ) {
+            return Err(invalid(
+                "containment would block outstanding SCCP obligations",
+            ));
+        }
         *state_transaction.world.runtime_selection.get_mut() = selection;
         (contained, None)
     };

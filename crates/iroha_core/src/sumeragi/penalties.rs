@@ -5,8 +5,8 @@
 //! Action ordering and quantity comparisons use no allocator scratch.
 //! Pristine penalty preparation retains the complete action graph through apply.
 //! TODO(S8): slash planning/application storage and exposure arithmetic still need
-//! complete original-pool owners. The proposal effects handoff still copies into
-//! untrusted data-model transport and requires a coordinated immutable carrier migration.
+//! complete original-pool owners. Proposal actions retain their original allocations
+//! while the evidence list still copies into untrusted data-model transport.
 //! Evidence and history ownership is tracked by their respective modules.
 #[cfg(test)]
 use crate::smartcontracts::isi::staking::max_slash_amount;
@@ -665,14 +665,12 @@ impl<'a> PenaltyApplier<'a> {
             self.derive_from_stable_parent(block_header, true)?;
         Ok(NposConsensusEffects {
             parent_service_commit_qc: None,
-            // TODO(S8): replace both independently owned wire copies with the
-            // shared admitted carrier in the coordinated proposal/block migration.
+            // TODO(S8): extend the immutable proposal carrier to the evidence list.
             // This transport remains untrusted; never extract the funded vector
             // and refund its ledger before its canonical allocations retire.
             evidence_admissions: wire_evidence_admissions(evidence_admissions.as_slice())?,
-            penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
-                penalty_actions.as_slice().to_vec(),
-            ),
+            penalty_actions: penalty_actions
+                .into_proposal(self.state.evidence_preparation_budget())?,
         })
     }
     /// Derive deterministic parent-state actions and retain their original funded
@@ -3429,13 +3427,24 @@ mod tests {
             assert_eq!(parent.hash(), original_parent);
             drop(registration);
             if !state_admission {
-                assert_eq!(budget.reserved_bytes(), 0);
+                assert!(
+                    proposal
+                        .npos_consensus_effects()
+                        .unwrap()
+                        .penalty_actions
+                        .admitted_to(&budget)
+                );
+                assert!(budget.reserved_bytes() > 0);
             }
             assert_eq!(
                 payload::encode(&proposal).unwrap(),
                 payload::encode(&payload::assemble(&state, assembly, &transactions).unwrap())
                     .unwrap()
             );
+            drop(proposal);
+            if !state_admission {
+                assert_eq!(budget.reserved_bytes(), 0);
+            }
         }
     }
 

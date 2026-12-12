@@ -680,6 +680,11 @@ fn f09r_vote_blackout_until_gst() {
             }
         },
     );
+    eprintln!(
+        "F9r: {} seeds passed, {} failed",
+        failures.passed,
+        failures.failed()
+    );
     failures.finish("F9r");
     assert!(lost > 0, "the blackout dropped votes");
 }

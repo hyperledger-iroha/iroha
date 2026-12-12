@@ -495,8 +495,8 @@ mod tests {
     }
     #[test]
     fn source_has_one_bounded_typed_codec_registration_inventory() {
-        // 410 frozen assignments and 50 additions with tolerant decoding.
-        const EXPECTED_TYPED_CODEC_REGISTRARS: usize = 460;
+        // 410 frozen assignments and 54 additions with tolerant decoding.
+        const EXPECTED_TYPED_CODEC_REGISTRARS: usize = 464;
         let registry_source = include_str!("registry.rs");
         let production = registry_source
             .split("\n#[cfg(test)]\nmod tests")
@@ -658,6 +658,8 @@ mod tests {
                 privacy::BootstrapPrivacyIronwoodPoolV1::WIRE_ID,
                 privacy::SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID,
                 privacy::SubmitPrivacyIronwoodProofV1::WIRE_ID,
+                crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1::WIRE_ID,
+                crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1::WIRE_ID,
                 crate::isi::private_swap::RecordPricedSettlementCommitV1::WIRE_ID,
                 crate::isi::private_swap::RegisterPrivateSwapPoolV1::WIRE_ID,
                 crate::isi::private_swap::RegisterPricedSettlementPrepareV1::WIRE_ID,

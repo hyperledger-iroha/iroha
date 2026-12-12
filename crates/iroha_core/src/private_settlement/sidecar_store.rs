@@ -120,15 +120,10 @@ pub const PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1: u64 =
         * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1 as u64;
 /// Canonical bytes reserved at admission for the later growth of one live record.
 ///
-/// Promotion adds the aggregate availability certificate; the certified
-/// lifecycle adds at most one approval per governed auditor (at most 32), one
-/// verified leg, two phase certificates and two evidence digests. The reserve
-/// is sized for ordinary auditor identities; an approval set with very large
-/// auditor identities (for example multisig controllers) is not proven to fit
-/// it. Growth beyond the reserve is still accepted against the configured
-/// byte total, but never past the hard per-record bound.
-// TODO: bound the worst-case legal growth of a specific record at admission
-// (auditor roster encoding included) and test it with a maximal fixture.
+/// Before taking a reservation or verifying the proof, admission bounds
+/// promotion, all approvals under this policy, verified-leg staging, phase
+/// certificates and terminal evidence. The record keeps its original roster
+/// and delta through every transition.
 pub const PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1: u64 = 1024 * 1024;
 /// Maximum canonical bytes of one newly admitted record.
 ///
@@ -2070,6 +2065,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 u64::try_from(len)
                     .map_err(|_| PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
             })?;
+        // Account for the actual governed material outside the store lock.
+        // Only a new admission spends capacity. An exact retry keeps its slot.
+        let growth = lifecycle_growth_bound_v1(material)?;
         let mut state = self
             .state
             .lock()
@@ -2107,6 +2105,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 .any(|pending| pending.leg_key == leg_key)
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+        }
+        if growth > PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1 {
+            return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
         admit_new_record_v1(&state, self.config, &material.manifest.sponsor, encoded_len)?;
         let ticket = state.next_pending_ticket;
@@ -4111,6 +4112,48 @@ pub fn private_settlement_empty_store_admission_bytes_for_tests_v1(
     u64::try_from(norito::canonical_frame_len(&candidate).expect("canonical provisional frame"))
         .expect("frame length fits u64")
         + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1
+}
+
+/// Upper bound on the canonical bytes added to a provisional record.
+///
+/// Promotion preserves the whole manifest, policy, committee, statement,
+/// proof, delta and capsule. Certificate digests replace fixed-size digests.
+/// The verified leg adds one copy of the delta. Every approval can repeat
+/// one controller, including its entire multisig roster, and one signature.
+/// Count the full framed sizes of those variable fields, even though the
+/// nested encodings omit their headers. Each auditor can contribute once.
+///
+/// The remaining fixed geometry uses at most 2 KiB per approval (fewer
+/// than 32 fixed fields including the route, each at most a digest plus
+/// length framing). The other 64 KiB covers three compressed BLS signatures,
+/// the phase bodies, evidence, outer framing and the verified leg including
+/// its frontier (at most one 32-byte sibling per bit of a u64 tree size).
+fn lifecycle_growth_bound_v1(
+    material: &PrivateSettlementProvisionalLegMaterialV1,
+) -> Result<u64, PrivateSettlementSidecarStoreErrorV1> {
+    use PrivateSettlementSidecarStoreErrorV1::{CapacityExceeded, InvalidSidecar};
+
+    let delta = norito::canonical_frame_len(&material.delta).map_err(|_| InvalidSidecar)?;
+    let mut growth = delta.checked_add(64 * 1024).ok_or(CapacityExceeded)?;
+    for auditor in &material.audit_policy.body.auditors {
+        let identity =
+            norito::canonical_frame_len(&auditor.auditor_id).map_err(|_| InvalidSidecar)?;
+        let algorithm = auditor
+            .signing_key
+            .try_algorithm()
+            .map_err(|_| InvalidSidecar)?;
+        // Measure the actual signature encoding. No approval is constructed
+        // and no signature bytes from this calculation leave the store.
+        let signature =
+            iroha_crypto::Signature::from_bytes(&vec![0; algorithm.signature_payload_len()]);
+        let signature = norito::canonical_frame_len(&signature).map_err(|_| InvalidSidecar)?;
+        growth = growth
+            .checked_add(2 * 1024)
+            .and_then(|size| size.checked_add(identity))
+            .and_then(|size| size.checked_add(signature))
+            .ok_or(CapacityExceeded)?;
+    }
+    u64::try_from(growth).map_err(|_| CapacityExceeded)
 }
 
 /// Decide whether one new record of `encoded_len` bytes may enter the store.
@@ -8447,6 +8490,97 @@ pub(crate) mod tests {
         let successor_policy =
             PrivateSettlementAuditPolicyV1::new(body).expect("successor policy of another class");
         let successor_governance = successor_governance_projection(&fixture, &successor_policy);
+        // A retained ciphertext and current credentials still require the exact
+        // archived class when the governed addition is active.
+        {
+            use crate::{
+                kura::Kura,
+                private_settlement::fetch_private_settlement_auditor_view_v1,
+                query::store::LiveQueryStore,
+                state::{State, World},
+            };
+            use iroha_data_model::nexus::{
+                PrivateSettlementPaddingKeyV1 as Key, PrivateSettlementPaddingRevisionV1 as Row,
+                PrivateSettlementPoolKeyV1,
+            };
+            let state = State::new_with_chain_and_network_id_for_testing(
+                World::default(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+                iroha_model_base::chain::ChainId::from("padding-history"),
+                fixture.sidecar.manifest.network_id,
+            );
+            crate::runtime::activate_additions_for_testing(
+                &state.world,
+                "iroha.private_settlement.padding.v1",
+            )
+            .unwrap();
+            let mut hashes = state.block_hashes.block();
+            for height in 1_u64..=500 {
+                hashes.push_for_tests(iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
+                    height.to_le_bytes(),
+                )));
+            }
+            hashes.commit_for_tests();
+            let pool = PrivateSettlementPoolKeyV1 {
+                route: successor_governance.route,
+                pool_id: successor_governance.pool_id,
+            };
+            let archived = successor_governance.prior_revisions[0];
+            let current = successor_governance.current_public_revision();
+            let mut block = state.world.block();
+            block
+                .private_settlement_governance
+                .insert(pool, successor_governance.clone());
+            block.private_settlement_padding.insert(
+                Key {
+                    pool,
+                    revision: current.lifecycle.governance_revision,
+                },
+                Row {
+                    governance: current,
+                    capsule_padding: successor_class,
+                },
+            );
+            block.commit();
+            let recover = || {
+                fetch_private_settlement_auditor_view_v1(
+                    &state.view(),
+                    &store,
+                    digest,
+                    &successor_policy,
+                    successor_signing.public_key(),
+                )
+            };
+            assert!(matches!(
+                recover(),
+                Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+            ));
+            for class in [successor_class, original_class] {
+                let mut block = state.world.private_settlement_padding.block();
+                block.insert(
+                    Key {
+                        pool,
+                        revision: archived.lifecycle.governance_revision,
+                    },
+                    Row {
+                        governance: archived,
+                        capsule_padding: class,
+                    },
+                );
+                block.commit();
+                if class == original_class {
+                    let read = recover().expect("original class and current authority");
+                    assert_eq!(read.view.audit_capsule.padding, original_class);
+                    assert_eq!(read.access_policy, successor_policy);
+                } else {
+                    assert!(matches!(
+                        recover(),
+                        Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+                    ));
+                }
+            }
+        }
         let historical_view = store
             .auditor_material_v1(digest, 500)
             .expect("retained historical capsule");

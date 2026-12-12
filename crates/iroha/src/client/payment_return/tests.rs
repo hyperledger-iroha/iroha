@@ -1,15 +1,12 @@
-//! Exact linked full-return controls with independent native certificates.
+//! Exact linked full and partial return controls with independent native certificates.
 
 use super::*;
-use iroha_crypto::{Algorithm, KeyPair};
+use iroha_crypto::{Algorithm, HashOf, KeyPair};
 use iroha_data_model::{
     block::{BlockSignatures, builder::BlockBuilder},
     query::CommittedTransaction,
     sumeragi_finality::test_fixtures::NativeFinalityFixture,
-    transaction::{
-        TransactionBuilder,
-        error::{TransactionLimitError, TransactionRejectionReason},
-    },
+    transaction::{FeeChargeKind, FeeChargeLimit, TransactionBuilder},
 };
 use std::time::Duration;
 
@@ -44,17 +41,37 @@ fn original() -> (NativeFinalityFixture, VerifiedPaymentReceipt) {
     .unwrap();
     (native, receipt)
 }
+fn return_fee() -> FeePaymentIntent {
+    FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            "66owaQmAQMuHxPzxUN3bqZ6FJfDa".parse().unwrap(),
+            Quantity::one(),
+        )],
+        None,
+    )
+}
+
 fn certified_reverse(
     native: &mut NativeFinalityFixture,
     intent: &SettleAtomic,
     rejected: bool,
 ) -> Result<VerifiedPaymentReceipt, super::super::PaymentReceiptVerificationError> {
-    let key = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    certified_carrier(native, intent, rejected, 42)
+}
+
+fn certified_carrier(
+    native: &mut NativeFinalityFixture,
+    intent: &SettleAtomic,
+    rejected: bool,
+    signer: u8,
+) -> Result<VerifiedPaymentReceipt, super::super::PaymentReceiptVerificationError> {
+    let key = KeyPair::from_seed(vec![signer; 32], Algorithm::Ed25519);
     let header = native.next_header();
     let mut builder = TransactionBuilder::new(
         native.network_id(),
-        intent.settlement_id.owner().clone(),
-        FeePaymentIntent::authority(Vec::new(), None),
+        iroha_data_model::account::AccountId::new(key.public_key().clone()),
+        return_fee(),
     )
     .with_instructions([iroha_data_model::isi::SettlementInstructionBox::Atomic(
         intent.clone(),
@@ -64,17 +81,11 @@ fn certified_reverse(
     let mut builder = BlockBuilder::new(header);
     builder.push_transaction(transaction.clone());
     let mut block = builder.build(BlockSignatures::default());
-    NativeFinalityFixture::install_network_results(
+    super::super::verified_payment::install_payment_output_for_testing(
         &mut block,
-        vec![if rejected {
-            Err(TransactionRejectionReason::LimitCheck(
-                TransactionLimitError {
-                    reason: "reverse rejected".into(),
-                },
-            ))
-        } else {
-            Ok(Vec::new())
-        }],
+        &transaction,
+        rejected,
+        1,
     );
     let proof = native.certify(block);
     let verified = native.verifier().verify_retained_decision(&proof).unwrap();
@@ -87,12 +98,8 @@ fn certified_reverse(
     )
 }
 fn request(original: VerifiedPaymentReceipt) -> NativePaymentFullReturnRequest {
-    NativePaymentFullReturnRequest::new(
-        original,
-        NonZeroU64::new(100).unwrap(),
-        FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .unwrap()
+    NativePaymentFullReturnRequest::new(original, NonZeroU64::new(100).unwrap(), return_fee())
+        .unwrap()
 }
 #[test]
 fn native_payment_full_return_identity_is_canonical_and_original_stays_successful() {
@@ -183,4 +190,181 @@ fn native_payment_full_return_requires_independently_successful_reverse_executio
     let expected = request(original);
     assert!(certified_reverse(&mut native, expected.payment().intent(), true).is_err());
     assert!(expected.verify_return(expected.original().clone()).is_err());
+}
+
+fn partial(
+    original: VerifiedPaymentReceipt,
+    part: u64,
+    amount: u32,
+) -> Result<NativePaymentPartialReturnRequest, NativePaymentError> {
+    NativePaymentPartialReturnRequest::new(
+        original,
+        NonZeroU64::new(part).unwrap(),
+        amount.into(),
+        NonZeroU64::new(100).unwrap(),
+        return_fee(),
+    )
+}
+
+#[test]
+fn native_payment_partial_return_requires_an_exact_part_amount_and_paid_reverse() {
+    let (mut native, original) = original();
+    for invalid in [0, 250_000, 250_001] {
+        assert!(partial(original.clone(), 1, invalid).is_err());
+    }
+    let first = partial(original.clone(), 1, 100_000).unwrap();
+    let changed = partial(original.clone(), 1, 99_999).unwrap();
+    let next = partial(original.clone(), 2, 100_000).unwrap();
+    let full = request(original.clone());
+    assert_eq!(first.settlement_id(), changed.settlement_id());
+    assert_ne!(first.settlement_id(), next.settlement_id());
+    assert_ne!(first.settlement_id(), full.settlement_id());
+    let intent = first.payment().intent();
+    let (name, metadata) = intent.metadata.iter().next().unwrap();
+    assert_eq!(name.as_ref(), "native_payment_partial_return");
+    let signed = metadata
+        .try_into_any_norito::<NativePaymentPartialReturnLink>()
+        .unwrap();
+    assert_eq!(signed.original, *first.link());
+    assert_eq!(signed.part.get(), 1);
+    let reverse = certified_reverse(&mut native, intent, false).unwrap();
+    assert!(changed.verify_return(reverse.clone()).is_err());
+    assert!(next.verify_return(reverse.clone()).is_err());
+    assert!(full.verify_return(reverse.clone()).is_err());
+    let linked = first.verify_return(reverse).unwrap();
+    assert_eq!(linked.original().settlement(), original.settlement());
+    assert_eq!(
+        linked.reverse().nexus_fee_receipt().unwrap().fee_amount,
+        Quantity::one()
+    );
+    assert_eq!(
+        linked
+            .reverse()
+            .settlement()
+            .details
+            .movements()
+            .next()
+            .unwrap()
+            .quantity,
+        100_000_u32.into()
+    );
+    assert!(certified_reverse(&mut native, next.payment().intent(), true).is_err());
+}
+
+#[test]
+fn native_payment_returns_refuse_reverse_and_delegated_originals() {
+    let (mut native, payment) = original();
+    let full = request(payment.clone());
+    let part = partial(payment, 1, 100_000).unwrap();
+    for reverse in [full.payment().intent(), part.payment().intent()] {
+        let linked = certified_reverse(&mut native, reverse, false).unwrap();
+        assert!(partial(linked.clone(), 1, 100).is_err());
+        assert!(
+            NativePaymentFullReturnRequest::new(
+                linked,
+                NonZeroU64::new(100).unwrap(),
+                return_fee(),
+            )
+            .is_err()
+        );
+    }
+    let mut delegated = full.payment().intent().clone();
+    delegated.metadata = Metadata::default();
+    let delegated = certified_carrier(&mut native, &delegated, false, 49).unwrap();
+    assert!(partial(delegated, 2, 50_000).is_err());
+}
+
+const VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/sdk/native_payment_v1.json"
+);
+
+// Rust owns every Norito preimage. Consumers independently reproduce the hashes and
+// payment effects. These synthetic certified outputs do not establish World execution.
+fn effect_vector(intent: &SettleAtomic, receipt: &VerifiedPaymentReceipt) -> norito::json::Value {
+    let movement = receipt.settlement().details.movements().next().unwrap();
+    let fee = receipt.nexus_fee_receipt().unwrap();
+    assert_eq!(movement.source.scope(), &AssetBalanceScope::Global);
+    assert_eq!(movement.destination.scope(), &AssetBalanceScope::Global);
+    assert_eq!(fee.source_id, *receipt.transaction_hash().as_ref());
+    assert_eq!(fee.fee_amount, Quantity::one());
+    assert_eq!(
+        fee.settlement,
+        iroha_data_model::block::consensus::NexusFeeSettlementV1::Burn
+    );
+    norito::json!({
+        "network": (hex::encode(receipt.network().as_bytes())),
+        "transaction": (hex::encode(receipt.transaction_hash().as_ref())),
+        "reference": (receipt.settlement_id().reference().to_string()),
+        "source": (movement.source.account().to_string()),
+        "recipient": (movement.destination.account().to_string()),
+        "asset": (movement.source.definition().to_string()),
+        "scope": "Global",
+        "quantity": (movement.quantity.to_string()),
+        "fee_asset": (fee.fee_asset_id.to_string()),
+        "burn": (fee.fee_amount.to_string()),
+        "intent_frame_hex": (hex::encode(norito::encode_canonical(intent).unwrap())),
+        "intent_hash": (hex::encode(intent.intent_hash().unwrap().as_ref())),
+        "receipt_frame_hex": (hex::encode(norito::encode_canonical(receipt.settlement()).unwrap())),
+        "fee_frame_hex": (hex::encode(norito::encode_canonical(fee).unwrap()))
+    })
+}
+
+fn return_vector(
+    native: &mut NativeFinalityFixture,
+    request: NativePaymentReturnRequest,
+    part: Option<NonZeroU64>,
+) -> norito::json::Value {
+    let link = request.link();
+    let id = link.original_settlement_id.clone();
+    let identity = if let Some(part) = part {
+        norito::encode_canonical(&(link.network, id, link.original_transaction, part))
+    } else {
+        norito::encode_canonical(&(link.network, id, link.original_transaction))
+    }
+    .unwrap();
+    let intent = request.payment().intent();
+    let reverse = certified_reverse(native, intent, false).unwrap();
+    let checked = request.verify_return(reverse).unwrap();
+    norito::json!({
+        "part": (part.map(NonZeroU64::get)),
+        "identity_frame_hex": (hex::encode(identity)),
+        "effect": (effect_vector(intent, checked.reverse()))
+    })
+}
+
+fn payment_vectors() -> String {
+    let (mut full_chain, payment) = original();
+    let (mut partial_chain, same_payment) = original();
+    assert_eq!(payment.transaction_hash(), same_payment.transaction_hash());
+    let (_, intent, _) =
+        super::super::verified_payment::payment_operation_fixture_for_testing(false);
+    let full = return_vector(&mut full_chain, request(payment.clone()).into(), None);
+    let mut parts = Vec::new();
+    for (part, amount) in [(1, 150_000), (2, 100_000)] {
+        let request = partial(same_payment.clone(), part, amount).unwrap();
+        parts.push(return_vector(
+            &mut partial_chain,
+            request.into(),
+            NonZeroU64::new(part),
+        ));
+    }
+    let vectors = norito::json!({
+        "version": 1,
+        "payment": (effect_vector(&intent, &payment)),
+        "full_return": full,
+        "partial_returns": parts
+    });
+    format!("{}\n", norito::json::to_string_pretty(&vectors).unwrap())
+}
+
+#[test]
+fn native_payment_sdk_vectors_bind_certified_effects_and_return_identities() {
+    assert_eq!(std::fs::read_to_string(VECTORS).unwrap(), payment_vectors());
+}
+
+#[test]
+#[ignore = "explicit regeneration of the shared native payment SDK vectors"]
+fn write_native_payment_sdk_vectors() {
+    std::fs::write(VECTORS, payment_vectors()).unwrap();
 }

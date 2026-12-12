@@ -136,8 +136,8 @@ fn main() -> Result<()> {
         bail!("usage: parliament_ballot_wallet CLIENT.toml WALLET_DIR");
     };
     let config = Config::load_file(config_path)?;
-    // The SDK's public board read inherits generic headers. Begin with a fresh transport
-    // and discard every configured credential on both this read and the ballot POST.
+    // Isolate the connection pool from seat registration. The SDK also omits all
+    // configured headers on both whole-record reads and the ballot POST.
     let mut builder = Client::builder(config).api_token(None);
     builder.headers.clear();
     let client = builder.build()?;

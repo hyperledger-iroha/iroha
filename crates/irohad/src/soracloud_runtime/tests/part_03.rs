@@ -2105,6 +2105,233 @@ fn reconcile_once_stamps_snapshot_with_local_peer_identity() -> Result<()> {
 }
 
 #[cfg(unix)]
+fn inrou_handoff_fixture(
+    temp: &tempfile::TempDir,
+    sink: Arc<RecordingRuntimeMutationSink>,
+) -> Result<(SoracloudRuntimeManager, SoraDeploymentBundleV1)> {
+    let payload = b"qualified application";
+    let store = test_operator_preseed_store(temp);
+    let (plan, manifest) = build_sorafs_manifest(payload)?;
+    ingest_operator_preseed_payload(&store, &plan, &manifest, payload)?;
+    let peer = canonical_inrou_test_peer_id();
+    let isa = current_host_inrou_guest_isa().expect("fixture guest ISA");
+    let mut bundle = sample_inrou_test_bundle()?;
+    bundle.container.bundle_hash = Hash::new(payload);
+    bundle.service.container.manifest_hash = bundle.container_manifest_hash();
+    let mut state = test_state();
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique state").world;
+        insert_service_revision_fixture(world, &bundle);
+        insert_service_deployment_fixture(world, &bundle, sample_deployment_state(&bundle));
+    }
+    insert_local_inrou_service_placement_fixture(&mut state, &bundle, peer, isa);
+    insert_local_inrou_host_capability_fixture(&mut state, &bundle, peer, isa);
+    push_committed_test_block_hash(&mut state, 1)?;
+    let config = test_runtime_manager_config_with_trusted_guest(
+        canonical_test_runtime_state_dir(temp)?,
+        bundle.container.inrou.as_ref().unwrap().guest_images[&isa]
+            .published_artifact
+            .clone(),
+    )
+    .with_local_host_identity(ALICE_ID.clone(), peer);
+    let manager = inrou_capability_unit_test_manager(config, state)
+        .with_operator_preseed_store(
+            Arc::clone(&store),
+            qualified_test_operator_preseed_manifests(&store),
+        )?
+        .with_mutation_sink(sink);
+    Ok((manager, bundle))
+}
+
+#[cfg(unix)]
+#[test]
+fn inrou_handoff_reprojects_hydrated_artifacts_across_unrelated_blocks() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (mut manager, bundle) = inrou_handoff_fixture(&temp, sink.clone())?;
+    let name = bundle.service.service_name.to_string();
+    let version = &bundle.service.service_version;
+    let prepared = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
+    assert_eq!(prepared.targets.len(), 1);
+    let before = &prepared.snapshot.services[&name][version];
+    assert!(!before.bundle_available_locally);
+    let directory = PathBuf::from(&before.materialization_dir);
+    let retired = directory.parent().unwrap().join("retired");
+    fs::create_dir_all(&retired)?;
+    manager.hydrate_missing_artifacts(&manager.state.view(), &prepared.snapshot)?;
+    push_committed_test_block_hash(&mut manager.state, 2)?;
+    assert!(
+        manager
+            .desired_hosted_http_worker_keys(&manager.state.view(), &prepared.snapshot)
+            .is_err()
+    );
+    let targets = manager
+        .reconcile_hydrated_workers(prepared, true)?
+        .expect("an unrelated block must retain a qualified assignment");
+    let materialized: SoracloudRuntimeServicePlan = read_json_optional(
+        &directory.join("runtime_plan.json"),
+        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+        "test runtime plan",
+    )?
+    .unwrap();
+    assert!(
+        materialized.bundle_available_locally,
+        "no extra tick after hydration"
+    );
+    assert!(!targets[0].checkpoint_open);
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    assert!(retired.is_dir(), "pruning must wait for publication checks");
+
+    push_committed_test_block_hash(&mut manager.state, 3)?;
+    assert!(manager.publish_reconciled_runtime(&targets, true)?);
+    let snapshot = manager.snapshot.read();
+    assert_eq!(snapshot.observed_height, 3);
+    assert_eq!(
+        snapshot.observed_block_hash,
+        manager
+            .state
+            .view()
+            .latest_block_hash()
+            .map(|hash| hash.to_string())
+    );
+    let plan = &snapshot.services[&name][version];
+    assert!(plan.bundle_available_locally);
+    assert_eq!(plan.health_status, SoraServiceHealthStatusV1::Hydrating);
+    assert!(plan.local_replicas[0].listen_base_url.is_none());
+    assert_eq!(sink.submitted_inrou_host_withdrawals(), 0);
+    assert!(!retired.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn inrou_handoff_rejects_stale_health_and_replans_superseded_revisions() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (mut manager, mut bundle) = inrou_handoff_fixture(&temp, sink.clone())?;
+    let name = bundle.service.service_name.to_string();
+    let version = bundle.service.service_version.clone();
+    let prepared = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
+    manager.hydrate_missing_artifacts(&manager.state.view(), &prepared.snapshot)?;
+    let reconciled = manager.reconcile_hydrated_workers(prepared, true)?.unwrap();
+    let mut deployment = sample_deployment_state(&bundle);
+    let isa = current_host_inrou_guest_isa().unwrap();
+    let mut checkpoint = sample_lease_egress_checkpoint(
+        (1, 1),
+        version.clone(),
+        1,
+        Hash::new(b"placement-1"),
+        ALICE_ID.clone(),
+        0,
+        false,
+    );
+    checkpoint.assignment.placement.selected_guest_isa = isa;
+    deployment
+        .service_lease
+        .as_mut()
+        .unwrap()
+        .egress_reporter_checkpoints
+        .push(checkpoint);
+    insert_service_deployment_fixture(
+        &mut Arc::get_mut(&mut manager.state).unwrap().world,
+        &bundle,
+        deployment,
+    );
+    push_committed_test_block_hash(&mut manager.state, 2)?;
+    assert!(!manager.publish_reconciled_runtime(&reconciled, true)?);
+    let prepared = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
+    assert!(prepared.targets[0].checkpoint_open);
+    let old = &prepared.snapshot.services[&name][&version];
+    let old_dir = PathBuf::from(&old.materialization_dir);
+    let mut stale = read_hosted_http_runtime_state(&old_dir)?.unwrap();
+    stale.health_status = SoraServiceHealthStatusV1::Healthy;
+    stale.replicas[0].health_status = SoraServiceHealthStatusV1::Healthy;
+    stale.replicas[0].pid = Some(123);
+    stale.replicas[0].listen_base_url = Some("http://127.0.0.1:1/".to_owned());
+    write_hosted_http_runtime_state_document(&old_dir, &stale)?;
+    assert!(
+        !manager.publish_reconciled_runtime(&prepared.targets, true)?,
+        "an open reporter and stale metadata do not prove a running worker"
+    );
+
+    bundle.service.service_version = "2026.03.0".to_owned();
+    bundle.container.bundle_hash = Hash::new(b"not qualified");
+    bundle.service.container.manifest_hash = bundle.container_manifest_hash();
+    {
+        let world = &mut Arc::get_mut(&mut manager.state).unwrap().world;
+        insert_service_revision_fixture(world, &bundle);
+        insert_service_deployment_fixture(world, &bundle, sample_deployment_state(&bundle));
+        *world.soracloud_inrou_service_placements_mut_for_testing() = Default::default();
+    }
+    insert_local_inrou_service_placement_fixture(
+        &mut manager.state,
+        &bundle,
+        canonical_inrou_test_peer_id(),
+        isa,
+    );
+    push_committed_test_block_hash(&mut manager.state, 3)?;
+    assert!(!manager.publish_reconciled_runtime(&prepared.targets, true)?);
+    assert!(
+        manager
+            .reconcile_hydrated_workers(prepared, true)?
+            .is_none()
+    );
+    assert!(
+        old_dir.is_dir(),
+        "superseded work must not prune materializations"
+    );
+    let next = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
+    assert!(
+        manager
+            .hydrate_missing_artifacts(&manager.state.view(), &next.snapshot)
+            .expect_err("a successor must pass its own exact preseed check")
+            .is::<AssignedInrouHydrationFailure>()
+    );
+    assert!(!manager.runtime_snapshot_path().exists());
+    assert!(sink.submitted_inrou_replica_runtime_states().is_empty());
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn inrou_handoff_scrubs_persisted_health_even_after_failed_retry() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (manager, bundle) = inrou_handoff_fixture(&temp, sink)?;
+    let mut published = manager
+        .runtime_reconcile_plan(&manager.state.view(), true)?
+        .snapshot;
+    let plan = published
+        .services
+        .get_mut(bundle.service.service_name.as_ref())
+        .and_then(|versions| versions.get_mut(&bundle.service.service_version))
+        .expect("local Inrou plan");
+    plan.health_status = SoraServiceHealthStatusV1::Healthy;
+    plan.local_replicas[0].health_status = SoraServiceHealthStatusV1::Healthy;
+    plan.local_replicas[0].pid = Some(123);
+    plan.local_replicas[0].listen_base_url = Some("http://127.0.0.1:1/".to_owned());
+    let path = manager.runtime_snapshot_path();
+    write_json_atomic(&path, &published)?;
+
+    // The previous attempt withdrew its in-memory endpoints when authority
+    // changed, but its disk update did not complete. Force the retry to fail.
+    assert!(strip_inrou_runtime_plans(&mut published));
+    *manager.snapshot.write() = published.clone();
+    fs::write(manager.journals_root(), b"blocked retry")?;
+    manager.reconcile_once().expect_err("retry must fail");
+    let persisted = read_json_optional::<SoracloudRuntimeSnapshot>(
+        &path,
+        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+        "test Soracloud runtime snapshot",
+    )?
+    .expect("scrubbed runtime snapshot");
+    assert_eq!(persisted, published);
+    assert_eq!(*manager.snapshot.read(), published);
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn reconcile_error_quarantines_existing_inrou_worker_and_snapshot_plan() -> Result<()> {
     let mut state = test_state();

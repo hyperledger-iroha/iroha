@@ -811,6 +811,10 @@ pub struct ProviderIngestSourceClaimV1 {
     authorization: FinalizedProviderIngestAuthorizationV1,
 }
 impl ProviderIngestSourceClaimV1 {
+    /// One-based durable claim generation. Lease renewal retains the same generation.
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
     /// Stable job identity.
     #[must_use]
     pub const fn job_id(&self) -> [u8; 32] {

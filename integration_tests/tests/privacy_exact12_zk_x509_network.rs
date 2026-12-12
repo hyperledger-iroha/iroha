@@ -15,6 +15,9 @@
 //! privacy_exact12_zk_x509_network::canonical_zk_x509_action_survives_four_peer_activation_replay_and_restart \
 //! -- --exact --nocapture --test-threads=1
 //! ```
+#[path = "common/transaction_details.rs"]
+mod transaction_details;
+
 use eyre::{Result, WrapErr as _, ensure, eyre};
 use integration_tests::{sandbox, sync::rebind_blocking_client};
 use iroha::{
@@ -511,12 +514,12 @@ fn signed_zk_x509_transport_binds_the_proof_slot_and_ordered_intent() -> Result<
             .statement_digest
             .as_bytes(),
     );
-    let (ordered, proof) = signed_zk_x509_transport(&canonical, &statement, &sample.profile)?;
+    let frame = norito::encode_canonical(&canonical)?;
+    assert_eq!(canonical.canonical_frame_len()?, frame.len());
+    let decoded: SignedTransaction = norito::decode_canonical(&frame)?;
+    assert_eq!(decoded.encode_wire_v1()?, canonical.encode_wire_v1()?);
+    let (ordered, proof) = signed_zk_x509_transport(&decoded, &statement, &sample.profile)?;
     assert_eq!(proof.len(), proof_cap);
-    assert_eq!(
-        canonical.canonical_frame_len()?,
-        norito::encode_canonical(&canonical)?.len()
-    );
     let mut changed = proof.to_vec();
     changed[0] ^= 0x80;
     let malformed = sign(50_002, changed)?;
@@ -1409,8 +1412,10 @@ async fn canonical_zk_x509_action_survives_four_peer_activation_replay_and_resta
         eyre!("initialize exact authenticated X.509 release worker pool: {error}")
     })?;
     init_instruction_registry();
-    // Keep the shipped committed limits and the standard four-peer network budgets.
+    // The certified reader fetches full proof-bearing transactions after restart.
+    // Give it the same local query budget as the 10 MiB resource-policy test.
     let builder = NetworkBuilder::new()
+        .with_config_layer(transaction_details::maximum_frame_budget)
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_block_cadence(TEST_BLOCK_CADENCE)

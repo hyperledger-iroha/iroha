@@ -1,161 +1,19 @@
 //! Loopback-only ordered QUIC streams for the three-hop private read contract.
 
 use super::{
-    DirectoryChain, Hop, PublicReadSource, ReadRelay, ReadRequest, RelayTarget, ReplayLedgerLimits,
-    install, now, plan, publication_with_endpoints,
+    DirectoryChain, Hop, PublicReadSource, ReadRelay, ReadRequest, ReplayLedgerLimits, install,
+    now, plan, publication_with_endpoints,
 };
-use crate::{OrchestratorConfig, TransportPolicy};
+use crate::{
+    OrchestratorConfig, TransportPolicy,
+    soranet::circuit::quic::loopback::{Leaf, Listener, outbound},
+};
 use futures::future::{BoxFuture, join_all};
-use iroha_crypto::{sha256, soranet::handshake::SORANET_QUIC_ALPN};
-use quinn::{
-    Connection, Endpoint, RecvStream, SendStream, TransportConfig,
-    crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig},
-};
-use rcgen::PublicKeyData;
-use std::{cell::RefCell, io, net::Ipv4Addr, num::NonZeroUsize, sync::Arc, time::Duration};
-use tokio_rustls::rustls::{
-    self,
-    pki_types::{CertificateDer, PrivateKeyDer},
-};
-
-fn ordered_transport(local: quinn::Side) -> Arc<TransportConfig> {
-    let mut config = TransportConfig::default();
-    config
-        .max_concurrent_bidi_streams(u32::from(local == quinn::Side::Server).into())
-        .max_concurrent_uni_streams(0_u32.into())
-        .datagram_receive_buffer_size(None)
-        .datagram_send_buffer_size(0);
-    Arc::new(config)
-}
-
-struct Leaf {
-    server: quinn::ServerConfig,
-    certificate: CertificateDer<'static>,
-    pin: [u8; 32],
-}
-
-impl Leaf {
-    fn new(name: &str) -> Self {
-        let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
-        let pin = sha256(signing_key.subject_public_key_info());
-        let certificate = cert.der().clone();
-        let key = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate.clone()], key)
-        .unwrap();
-        tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
-        tls.max_early_data_size = 0;
-        tls.send_tls13_tickets = 0;
-        let mut server =
-            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-        server
-            .migration(false)
-            .transport_config(ordered_transport(quinn::Side::Server));
-        Self {
-            server,
-            certificate,
-            pin,
-        }
-    }
-
-    fn client(&self) -> quinn::ClientConfig {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(self.certificate.clone()).unwrap();
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
-        tls.enable_early_data = false;
-        tls.resumption = rustls::client::Resumption::disabled();
-        let mut client =
-            quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-        client.transport_config(ordered_transport(quinn::Side::Client));
-        client
-    }
-}
-
-struct Listener {
-    name: String,
-    leaf: Leaf,
-    socket: Endpoint,
-}
+use iroha_crypto::soranet::handshake::SORANET_QUIC_ALPN;
+use quinn::{Connection, Endpoint, RecvStream, SendStream, crypto::rustls::HandshakeData};
+use std::{cell::RefCell, io, num::NonZeroUsize, time::Duration};
 
 impl Listener {
-    fn new(index: u8) -> Self {
-        let name = format!("relay{index}.example");
-        let leaf = Leaf::new(&name);
-        let socket =
-            Endpoint::server(leaf.server.clone(), (Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        Self { name, leaf, socket }
-    }
-
-    // Only this fixture maps the exact signed DNS name and UDP port to loopback.
-    fn address(&self) -> String {
-        format!(
-            "/dns/{}/udp/{}/quic",
-            self.name,
-            self.socket.local_addr().unwrap().port()
-        )
-    }
-
-    async fn dial(
-        &self,
-        from: &Endpoint,
-        target: RelayTarget,
-        drains: &Drains,
-    ) -> io::Result<Stream> {
-        assert_eq!(target.endpoint().quic_multiaddr, self.address());
-        assert_eq!(target.endpoint().tls_server_name, self.name);
-        let connection = from
-            .connect_with(
-                self.leaf.client(),
-                self.socket.local_addr()?,
-                &target.endpoint().tls_server_name,
-            )
-            .map_err(io::Error::other)?
-            .await
-            .map_err(io::Error::other)?;
-        check_handshake(&connection, None);
-        let peer = connection
-            .peer_identity()
-            .unwrap()
-            .downcast::<Vec<CertificateDer<'static>>>()
-            .unwrap();
-        assert_eq!(
-            peer.as_slice(),
-            std::slice::from_ref(&self.leaf.certificate)
-        );
-        let handshake = connection
-            .handshake_data()
-            .unwrap()
-            .downcast::<HandshakeData>()
-            .unwrap();
-        assert!(target.verify_tls_peer(b"h3", peer[0].as_ref()).is_err());
-        assert!(
-            target
-                .verify_tls_peer(SORANET_QUIC_ALPN, b"invalid")
-                .is_err()
-        );
-        if let Err(err) =
-            target.verify_tls_peer(handshake.protocol.as_deref().unwrap(), peer[0].as_ref())
-        {
-            connection.close(1_u32.into(), b"pin mismatch");
-            return Err(err);
-        }
-        let streams = connection.open_bi().await.map_err(io::Error::other)?;
-        Ok(drains.track(connection, streams))
-    }
-
     async fn accept(&self, drains: &Drains) -> Stream {
         let connection = self.socket.accept().await.unwrap().await.unwrap();
         check_handshake(&connection, Some(&self.name));
@@ -192,7 +50,16 @@ impl Drains {
         assert!(!recv.is_0rtt());
         let acknowledged = send.stopped();
         self.0.borrow_mut().push(Box::pin(async move {
-            assert_eq!(acknowledged.await.unwrap(), None, "stream stopped early");
+            // The last receiver may send its completion close before the
+            // response FIN's transport ACK reaches this end.
+            match acknowledged.await {
+                Ok(None) => {},
+                Err(quinn::StoppedError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(close))) if close.error_code == 0_u32.into() => {},
+                other => panic!("stream stopped early: {other:?}"),
+            }
+            assert!(matches!(connection.closed().await,
+                quinn::ConnectionError::ApplicationClosed(close) if close.error_code == 0_u32.into() && close.reason.is_empty()
+            ));
             assert_eq!(connection.stats().frame_tx.datagram, 0);
             connection
         }));
@@ -249,7 +116,7 @@ async fn private_fetch_quic_chunk_reset_aborts_and_releases_all_hop_slots() {
 
 async fn exercise_private_fetch(fault: Fault) {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let client = Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let [client, entry_out, middle_out] = std::array::from_fn(|_| outbound());
         let listeners = [1, 2, 3].map(Listener::new);
         let (head, bytes, keys) = publication_with_endpoints(now() - 60, |i, cert| {
             let listener = &listeners[usize::from(i - 1)];
@@ -310,16 +177,15 @@ async fn exercise_private_fetch(fault: Fault) {
         let config =
             OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetStrict);
         if matches!(fault, Fault::SubstitutedLeaf) {
-            let drains = Drains::default();
-
             // Even a TLS-trusted replacement for the same DNS name and port must
             // fail the signed SPKI check before an application stream is opened.
             let original = std::mem::replace(&mut entry.leaf, Leaf::new(&entry.name));
             entry
                 .socket
                 .set_server_config(Some(entry.leaf.server.clone()));
+            let substituted = entry.leaf.connector(&client);
             let rejected = chain.fetch_private(&manager, route.id, &config, &car, id, |d| {
-                entry.dial(&client, d, &drains)
+                entry.dial(&substituted, d)
             });
             let reject_peer = async {
                 if let Ok(connection) = entry.socket.accept().await.unwrap().await {
@@ -328,16 +194,17 @@ async fn exercise_private_fetch(fault: Fault) {
             };
             let (result, ()) = tokio::join!(rejected, reject_peer);
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-            assert!(drains.0.borrow().is_empty());
             entry.leaf = original;
             entry
                 .socket
                 .set_server_config(Some(entry.leaf.server.clone()));
         }
 
+        let to_entry = entry.leaf.connector(&client);
+        let to_middle = middle.leaf.connector(&entry_out);
+        let to_exit = exit.leaf.connector(&middle_out);
         let mut interrupt = matches!(fault, Fault::ResetFirstChunk);
         loop {
-            let drains = Drains::default();
             // Retain this sender's connection until the middle observes RESET_STREAM.
             // The only stream exempted from the normal FIN/ACK check is the reset one.
             let reset_stream = Drains::default();
@@ -347,10 +214,11 @@ async fn exercise_private_fetch(fault: Fault) {
                 dials += 1;
                 assert!(dials <= circuits, "unexpected retry after chunk failure");
                 assert_eq!(d.relay_id, route.entry.relay_id);
-                entry.dial(&client, d, &drains)
+                entry.dial(&to_entry, d)
             });
             let relays = async {
                 for index in 0..circuits {
+                    let drains = Drains::default();
                     let reset = interrupt && index == 1;
                     let transit = |_| async { panic!("content request reached a transit hop") };
                     let first = async {
@@ -361,7 +229,7 @@ async fn exercise_private_fetch(fault: Fault) {
                                 entry.accept(&drains).await,
                                 |d| {
                                     assert_eq!(d.relay_id, route.middle.relay_id);
-                                    middle.dial(&entry.socket, d, &drains)
+                                    middle.dial(&to_middle, d)
                                 },
                                 transit,
                             )
@@ -376,7 +244,7 @@ async fn exercise_private_fetch(fault: Fault) {
                                 middle.accept(&drains).await,
                                 |d| {
                                     assert_eq!(d.relay_id, route.exit.relay_id);
-                                    exit.dial(&middle.socket, d, &drains)
+                                    exit.dial(&to_exit, d)
                                 },
                                 transit,
                             )
@@ -423,13 +291,13 @@ async fn exercise_private_fetch(fault: Fault) {
                     } else {
                         middle_result.unwrap();
                     }
+                    let closed = join_all(drains.0.into_inner()).await;
+                    assert_eq!(closed.len(), 3 - usize::from(reset));
                 }
             };
             let (received, ()) = tokio::join!(exchange, relays);
             assert_eq!(dials, circuits);
-            let connections = join_all(drains.0.into_inner()).await;
             assert_eq!(reset_stream.0.borrow().len(), usize::from(interrupt));
-            assert_eq!(connections.len(), 2 * 3 * circuits - usize::from(interrupt));
             if interrupt {
                 // The entry may see an ordinary FIN when the middle drops its
                 // sender. A missing authenticated response still fails the read.
@@ -440,7 +308,14 @@ async fn exercise_private_fetch(fault: Fault) {
                 break;
             }
         }
-        let endpoints = [&client, &entry.socket, &middle.socket, &exit.socket];
+        let endpoints = [
+            &client,
+            &entry_out,
+            &middle_out,
+            &entry.socket,
+            &middle.socket,
+            &exit.socket,
+        ];
         for endpoint in endpoints {
             endpoint.close(0_u32.into(), b"test complete");
         }

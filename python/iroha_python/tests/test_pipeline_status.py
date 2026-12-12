@@ -9,7 +9,7 @@ from iroha_torii_client.errors import ToriiUnavailableError
 
 from iroha_python import ToriiClient
 
-from .helpers import RecordingSession, StubResponse
+from .helpers import RecordingSession, StubResponse, signed_transaction_fixture
 
 TRANSACTION_HASH = "ab" * 32
 ABSENCE_CODE = "pipeline_transaction_status_not_found"
@@ -68,7 +68,7 @@ def test_transaction_submission_dispatches_once_under_post_retry_policy(
     )
     monkeypatch.setattr(client, "_ensure_data_model_validation", lambda: None)
     with pytest.raises(requests.ReadTimeout if timeout else ToriiUnavailableError):
-        client.submit_transaction(b"\x01signed-transaction")
+        client.submit_transaction(signed_transaction_fixture()[0])
 
     request.assert_called_once()
     assert request.call_args.args == ("POST", "https://torii.example/v1/pipeline/transactions")
@@ -81,7 +81,7 @@ def test_transaction_submission_rejects_retrying_adapter(monkeypatch: pytest.Mon
     monkeypatch.setattr(client, "_ensure_data_model_validation", lambda: None)
     session.mount("https://", requests.adapters.HTTPAdapter(max_retries=1))
     with pytest.raises(ValueError, match="adapter retries"):
-        client.submit_transaction(b"\x01signed-transaction")
+        client.submit_transaction(signed_transaction_fixture()[0])
     assert session.calls == []
 
 

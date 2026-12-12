@@ -214,9 +214,10 @@ keys and pending beacon transcript. Authenticate those attachments against signe
 genesis and the native chain before provisioning or signing.
 `iroha app nexus public-lane committee-submit --file operation.json` accepts one
 strict `ValidatorCommitteeOperationV1` and uses the normal transaction signing and
-explicit fee-selection flow. Its only operations publish candidate keys, prepare
-credentials and admit a target seat. Activation and cancellation remain certified
-boundary decisions; the command cannot force them or modify a frozen roster.
+explicit fee-selection flow. For an attempt with target first height `H`, submit
+`PrepareCredentials` in time for inclusion by `H−3` and `AdmitSeat` by `H−2`.
+The certified boundary at `H−1` decides activation or cancellation. Submitting a
+command cannot force that decision or modify the frozen roster.
 
 `iroha app staking register-candidate` atomically registers a fresh consensus peer
 and bonds the validator's initial stake on a stake-elected lane, including global
@@ -620,7 +621,7 @@ iroha app taikai ingest watch --source-dir ./cmaf/main \
 
 Publish closed, immutable files under increasing names such as `000001.m4s`.
 Start one watcher per rendition. Give them the same durable journal, transaction
-and Torii endpoint. The journal assigns one DA sequence across all renditions
+and ordered Torii targets. The journal assigns one DA sequence across all renditions
 and tracks media sequence and timestamps separately for each. On interruption,
 restart with the same arguments to retry the saved signed request and continue
 after the last completed filename. A pending rendition must finish first.
@@ -630,10 +631,22 @@ resends the exact witnessed bytes. Once it records that response, it can
 rebuild missing output files locally even if the encoder removed the source.
 Files removed before their first capture consume no sequence number.
 
+To keep another copy, add `--mirror "${BACKUP_RECEIPT_KEY}=https://backup.example.org"`
+to every watcher from the first fragment. Repeat for up to eight mirrors.
+Each target needs a distinct operator key and HTTP(S) origin on the same
+network with matching storage terms. The watcher sends listener credentials
+only to the configured origin. Every target receives the same signed media
+under the same paid opening. Each operator returns a separate receipt.
+Publication waits for every requested pin, in order. If a target is down,
+restart with the same targets to resume there. Earlier successful pins
+remain in place. The journal binds the endpoints and keys for the stream.
+
 Keep one summary file per stream. The watcher reserves its append position
 before publication. It can finish a partially written entry on restart.
 Replacing or truncating this file while a fragment is pending stops recovery.
 Keep the original file, output root and journal together until recovery ends.
+The summary retains the original input path and uses absolute artifact paths
+so a retry can finish the same entry after the encoder rotates its directory.
 
 For a multi-rendition checkpoint, add the same list such as
 `--checkpoint-renditions main,low` to all watchers. Each waits at its boundary
@@ -646,6 +659,15 @@ The summary links to each CAR, envelope, DA manifest, signed segment manifest
 request binds the exact binary `da_manifest` bytes. The watcher also derives
 `da_manifest_json` from that manifest for inspection and capacity planning.
 It regenerates this JSON on retry and never uses it to authorize publication.
+With mirrors, each `da_mirrors` entry records the operator public key and
+paths to a Norito receipt and pin authorization. The primary request contains
+the common media and the primary witness. For a mirror, use its own witness
+from `pin_authorization` in place of the primary witness.
+The summary and each mirror entry report `source_expires_at_unix` in seconds.
+This is the earliest finalized timestamp at which Torii may reclaim that copy.
+Receipts establish past acknowledgements. After a prolonged interruption,
+the first copy may already have expired when the last target acknowledges.
+
 A `published` response confirms local Torii custody. Use `--da-rent-policy` and
 the DA retention flags when the endpoint uses custom settings. Omit
 `--publish-da` for local packaging. Without a stream transaction this creates

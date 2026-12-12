@@ -84,11 +84,13 @@ impl BitWriter {
 }
 
 /// FSE consumes fields in reverse order, retaining the bit order within each field.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) struct ReverseBitReader<'a> {
     data: &'a [u8],
     remaining: u32,
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 impl<'a> ReverseBitReader<'a> {
     pub(crate) fn new(data: &'a [u8], bit_len: u32) -> Self {
         Self {
@@ -118,46 +120,6 @@ impl<'a> ReverseBitReader<'a> {
     }
 }
 
-pub(crate) struct BitReader<'a> {
-    buffer: u64,
-    bit_count: u32,
-    data: &'a [u8],
-    pos: usize,
-}
-impl<'a> BitReader<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self {
-            buffer: 0,
-            bit_count: 0,
-            data,
-            pos: 0,
-        }
-    }
-    pub(crate) fn read_bits(&mut self, bits: u32) -> Result<u64, BitstreamError> {
-        let mask = bit_mask(bits)?;
-        if bits == 0 {
-            return Ok(0);
-        }
-        while self.bit_count < bits {
-            if self.pos >= self.data.len() {
-                return Err(BitstreamError::UnexpectedEof);
-            }
-            self.buffer |= (self.data[self.pos] as u64) << self.bit_count;
-            self.bit_count += 8;
-            self.pos += 1;
-        }
-        let value = self.buffer & mask;
-        self.buffer >>= bits;
-        self.bit_count -= bits;
-        Ok(value)
-    }
-    #[cfg(test)]
-    pub(crate) fn align_to_byte(&mut self) {
-        let skip = self.bit_count & 7;
-        self.buffer >>= skip;
-        self.bit_count -= skip;
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,12 +143,11 @@ mod tests {
     }
     #[test]
     fn bitreader_roundtrips_golden() {
-        let mut reader = BitReader::new(&GOLDEN_BYTES);
-        for (value, bits) in GOLDEN_STEPS {
+        let mut reader = ReverseBitReader::new(&GOLDEN_BYTES, 35);
+        for (value, bits) in GOLDEN_STEPS.iter().rev() {
             let got = reader.read_bits(*bits).expect("read bits");
             assert_eq!(got, *value);
         }
-        reader.align_to_byte();
         assert_eq!(reader.read_bits(1), Err(BitstreamError::UnexpectedEof));
     }
     #[test]
@@ -250,7 +211,7 @@ mod tests {
     }
     #[test]
     fn bitreader_reports_unexpected_eof() {
-        let mut reader = BitReader::new(&[0xaa]);
+        let mut reader = ReverseBitReader::new(&[0xaa], 8);
         assert_eq!(reader.read_bits(9), Err(BitstreamError::UnexpectedEof));
     }
 }

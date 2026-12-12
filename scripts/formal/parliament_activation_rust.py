@@ -186,6 +186,7 @@ RULES = {
                 let Some(mut record) = wtx.runtime_change_sets.get(&id).cloned() else { continue; };
                 let current = wtx.runtime_selection.get().clone();
                 let mut support_refusal = None;
+                let mut replication_index = std::collections::BTreeMap::new();
                 let applied = if ready(@call_ready@) {
                     record.change_set.apply(&current, &PublishedDefinitions(&wtx.runtime_definitions))
                         .ok().filter(|applied| { @common@ }).filter(|applied| {
@@ -202,6 +203,9 @@ RULES = {
                 } else { None };
                 if let Some(original) = support_refusal { return Err(original.into_block_start(height)); }
                 let event = if let Some(applied) = applied {
+                    for (key, value) in replication_index {
+                        wtx.smart_contract_state.insert(key, value);
+                    }
                     for (definition, descriptor) in applied.published {
                         wtx.runtime_definitions.insert(definition, descriptor);
                     }
@@ -251,6 +255,10 @@ COMMON = """
     if let Some(reason) = super::migration::blocked(wtx, &record.change_set, &current,
         &Staged {published: &PublishedDefinitions(&wtx.runtime_definitions), added: &applied.published,},) {
         iroha_logger::warn!(change_set = %id, %reason, $migration_log:literal); return false; }
+    if !super::catalog::sccp::retains_profiles(&*wtx, &applied.selection) {
+        iroha_logger::warn!(change_set = %id, $sccp_verifier_log:literal); return false; }
+    if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(&*wtx, &applied.selection) {
+        iroha_logger::warn!(change_set = %id, $sccp_accounting_log:literal); return false; }
     let stranded = super::obligations::stranded(&current, &applied.selection,
         &PublishedDefinitions(&wtx.runtime_definitions), &live,);
     if let Some(reason) = &stranded { iroha_logger::warn!(change_set = %id, %reason, $stranded_log:literal); }
@@ -270,9 +278,7 @@ def native_checks():
             && super::state_scope_permission::revocation_executable(&current)
             && !super::state_scope_permission::revocation_executable(&applied.selection);
     """
-    parts = [bindings]
-    names = ["scopeBefore", "scopeAfter", "keyed", "revokeBefore", "revokeAfter"]
-    guards = ["(!n .scopeAfter || n .keyed)"]
+    parts, names, guards = [], [], []
 
     def check(label, condition, success):
         names.append(label)
@@ -280,6 +286,11 @@ def native_checks():
                      + f"${label}_log:literal); return false; }}")
         guards.append(success)
 
+    check("soracloud", "let Err(reason) = super::soracloud_service_permission::check_transition("
+          "&*wtx, &current, &applied.selection,)", "n .soracloud")
+    parts.append(bindings)
+    names.extend(["scopeBefore", "scopeAfter", "keyed", "revokeBefore", "revokeAfter"])
+    guards.append("(!n .scopeAfter || n .keyed)")
     check("scopeInventory", "(scoped_before != scoped_after || loses_revoke) && let Err(reason) = "
           "super::state_scope_permission::validate_activation_inventory(&*wtx)",
           "(!(n .scopeBefore != n .scopeAfter || (n .scopeBefore && n .scopeAfter && n .revokeBefore && !n .revokeAfter)) || n .scopeInventory)")
@@ -302,6 +313,22 @@ def native_checks():
     for label, module, method in [
         ("parliament", "catalog::parliament_runtime_enactment", "check_transition"),
         ("consent", "deferred_consent", "check_transition"),
+        ("padding", "catalog::private_settlement_padding", "check_transition"),
+    ]:
+        check(label, f"let Err(reason) = super::{module}::{method}(&*wtx, &current, &applied.selection $(,)?)", f"n .{label}")
+    # The complete enclosing rule pins the index writes to the activated branch.
+    # These writes are outside the projection of the definition store.
+    parts.append("""replication_index = match super::sorafs_reliability::check_transition(
+        &*wtx, &current, &applied.selection, now_ms) {
+        Ok(index) => index,
+        Err(reason) => {
+            iroha_logger::warn!(change_set = %id, %reason, $replication_log:literal);
+            return false;
+        }
+    };""")
+    names.append("replication")
+    guards.append("n .replication")
+    for label, module, method in [
         ("amx", "native_amx_capture", "check_transition"),
         ("game", "native_game_capture", "check_transition"),
         ("retirement", "retirement", "check_transition"),
@@ -562,6 +589,8 @@ structure Observations where
   capacity : Bool
   transitions : Bool
   migration : Bool
+  sccpVerifiers : Bool
+  sccpAccounting : Bool
   stranded : Option Nat
   support : Support
   native : NativeCheck → Bool
@@ -588,7 +617,8 @@ def apply (s : Store) (r : Record) (x : Observations) : Option Candidate := do
     if resolved {convert("succ_op", equality)} r.changeSet.successor then none else return ⟨resolved, added⟩
 
 def common (x : Observations) : Bool :=
-  x.capacity && x.transitions && x.migration && x.stranded.{convert("absence", option)}
+  x.capacity && x.transitions && x.migration && x.sccpVerifiers && x.sccpAccounting &&
+  x.stranded.{convert("absence", option)}
 
 /-- The callback returns true immediately for a missing definition. An encoding refusal
 escapes the row before any of its writes. The supported case runs the native filter. -/

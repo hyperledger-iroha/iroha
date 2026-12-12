@@ -1502,11 +1502,18 @@ pair = Ed25519KeyPair.from_private_key(bytes([1] * 32))
 envelope, fee_quote = draft.quote_and_sign(client, pair.private_key)
 receipt = client.submit_transaction_envelope(envelope)
 if isinstance(receipt, dict):
-    print("Submitted tx:", receipt.get("payload", {}).get("tx_hash"))
+    print(receipt["payload"]["entrypoint_hash"])
 ```
 
-The client sends each signed transaction POST once, even when the retry policy includes
-POST. If the response is lost, check the signed transaction hash before submitting again.
+The client authenticates the signed transaction bytes and checks any envelope hash
+before sending the POST once. HTTP `202` must include exactly one
+`x-iroha-entrypoint-hash` and one `x-iroha-signed-transaction-hash` matching the local
+lowercase hash. An empty acknowledgment returns `None`. JSON and Norito receipts
+must carry that same identity in both checksummed `hash:…#…` fields. The client
+checks the receipt structure and transaction identity. To verify a receipt against
+a trusted signer, use `verify_transaction_submission_receipt_v1` with its Norito bytes.
+If the response is lost or invalid, check global status by the local hash before
+submitting again.
 
 Public pipeline status is metadata-only. `get_transaction_status(...)` returns exactly the
 canonical hash, closed status kind, optional committed height, scope, and resolution source;
@@ -1528,8 +1535,8 @@ before dispatch. The wait times out if a status read or callback finishes at or 
 the deadline, even for `Applied`. Each `on_status` callback receives a separate copy of
 the response so its edits cannot affect finality or the result returned to the caller.
 Nexus submission-and-wait bindings accept only the finalizer's exact `signed_transaction` and
-`hash_hex` fields and the canonical receipt fields `payload.entrypoint_hash` and
-`payload.signed_transaction_hash`; camel-case and alternate hash aliases are rejected.
+`hash_hex` fields. Both `payload.entrypoint_hash` and `payload.signed_transaction_hash`
+in a receipt must identify the finalized transaction.
 An involved account or operator can
 request the committed transaction and trigger completions with a canonical signed query:
 

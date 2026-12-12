@@ -98,6 +98,7 @@ fn rotated_pool_world_from_base_replays() {
         added,
         [
             "priced_settlement_bundles",
+            "private_settlement_padding",
             "private_swap_head_locks",
             "private_swap_pools",
             "private_swap_transitions",

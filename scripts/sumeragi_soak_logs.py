@@ -1235,10 +1235,10 @@ def live_bound_ms(params: LiveBoundParams) -> float:
 def missing_requested_faults(requested: object, observed: Iterable[str]) -> list[str]:
     """Missing kinds of an explicit fault contract; malformed contracts are refused."""
     if not isinstance(requested, (list, tuple)) or any(
-        not isinstance(kind, str) or kind not in ("kill", "disk", "net")
+        not isinstance(kind, str) or kind not in ("kill", "disk", "net", "restart")
         for kind in requested
     ) or len(set(requested)) != len(requested):
-        raise ValueError("faults must be a list of distinct kill, disk or net kinds")
+        raise ValueError("faults must be a list of distinct kill, disk, net or restart kinds")
     return sorted(set(requested) - set(observed))
 
 

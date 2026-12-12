@@ -3,6 +3,80 @@
 type CapturedChange = (&'static str, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 #[test]
+fn storage_rows_encode_each_present_value_twice_across_capture_modes() {
+    let state = state();
+    let untouched = path("rows/untouched");
+    let removed = path("rows/removed");
+    let added = path("rows/added");
+    {
+        let mut seed = state.world.smart_contract_state.block();
+        seed.insert(untouched.clone(), vec![0]);
+        seed.insert(removed.clone(), vec![1]);
+        seed.commit();
+    }
+    let mut block = state.block(header(1));
+    block.world.smart_contract_state.remove(removed.clone());
+    block
+        .world
+        .smart_contract_state
+        .insert(added.clone(), vec![2]);
+
+    let check_row = |rows: &[Row], key: &StatePath, expected: Option<u8>| {
+        let key = norito::codec::encode_adaptive(key);
+        let row = rows.iter().find(|row| row.key.bytes() == key).unwrap();
+        let bytes = expected.map(|byte| norito::codec::encode_adaptive(&vec![byte]));
+        assert_eq!(row.value.as_ref().map(Frame::bytes), bytes.as_deref());
+    };
+    for executing in [true, false] {
+        if !executing {
+            freeze(&mut block);
+        }
+        for intent in [CaptureIntent::Complete, CaptureIntent::Changes] {
+            let mut output =
+                Collector::new(state.ivm_execution_budget(), limits(), intent).unwrap();
+            output.executing = executing;
+            let calls: [std::cell::Cell<usize>; 3] = Default::default();
+            output
+                .storage(
+                    "world.smart_contract_state",
+                    &block.world.smart_contract_state,
+                    &block.state_ref.world.smart_contract_state,
+                    block.world.parameters.mode(),
+                    |value, writer| {
+                        let count = &calls[usize::from(value[0])];
+                        count.set(count.get() + 1);
+                        bare(value, writer)
+                    },
+                )
+                .unwrap();
+
+            let field = find(&output, "world.smart_contract_state");
+            let current = field.current.as_slice();
+            let undo = field.undo.as_slice();
+            let complete = intent == CaptureIntent::Complete;
+            assert_eq!(current.len(), 2);
+            check_row(current, &added, Some(2));
+            if complete {
+                check_row(current, &untouched, Some(0));
+            } else {
+                check_row(current, &removed, None);
+            }
+            // A complete executing image has no undo traversal.
+            let has_undo = !executing || !complete;
+            assert_eq!(undo.len(), 2 * usize::from(has_undo));
+            if has_undo {
+                check_row(undo, &added, None);
+                check_row(undo, &removed, Some(1));
+            }
+            assert_eq!(
+                calls.map(std::cell::Cell::into_inner),
+                [2 * usize::from(complete), 2 * usize::from(has_undo), 2]
+            );
+        }
+    }
+}
+
+#[test]
 fn change_intent_ignores_untouched_native_rows_and_replays_exact_original_changes() {
     let state = state();
     let changed = path("delta/changed");

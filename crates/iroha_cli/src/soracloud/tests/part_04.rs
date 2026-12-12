@@ -2705,6 +2705,7 @@ fn deploy_returns_manifest_backed_service_projection() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/deploy",
         &deploy_response,
         &status_payload,
@@ -2800,6 +2801,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,
@@ -2855,6 +2857,7 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,
@@ -2901,6 +2904,7 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,

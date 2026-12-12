@@ -176,7 +176,7 @@ class _MockState:
             attachment_id = path.split("/")[-1]
             return self._attachment_delete(attachment_id)
         if method == "POST" and path == "/v1/pipeline/transactions":
-            return self._pipeline_submit(body)
+            return self._pipeline_submit(headers)
         if method == "GET" and path == "/v1/pipeline/transactions/status":
             return self._pipeline_status(params)
         if method == "GET" and path == "/v1/pipeline/preflight":
@@ -806,7 +806,7 @@ class _MockState:
     # ------------------------------------------------------------------
     # Pipeline endpoints
     # ------------------------------------------------------------------
-    def _pipeline_submit(self, body: bytes) -> _Response:  # noqa: ARG002 - future body inspection
+    def _pipeline_submit(self, headers: Mapping[str, str]) -> _Response:
         plan = self._make_pipeline_plan()
         statuses = [dict(entry) for entry in plan["statuses"]]
         with self._lock:
@@ -817,17 +817,34 @@ class _MockState:
                 "last": None,
             }
             self.pipeline_sequences[hash_value] = sequence
+        identities = {
+            "x-iroha-entrypoint-hash": hash_value,
+            "x-iroha-signed-transaction-hash": hash_value,
+        }
+        if any(
+            part.strip().lower() == "return=minimal"
+            for name, value in headers.items() if name.lower() == "prefer"
+            for part in value.split(",")
+        ):
+            return _Response(plan["submit_status"], headers={
+                **identities, "Preference-Applied": "return=minimal",
+            })
+        body = f"hash:{hash_value.upper()}"
+        literal = f"{body}#{binascii.crc_hqx(body.encode('ascii'), 0xFFFF):04X}"
+        # A synthetic transport fixture does not authenticate the receipt signer.
         response_body = {
             "payload": {
-                "entrypoint_hash": hash_value,
-                "signed_transaction_hash": None,
+                "entrypoint_hash": literal,
+                "signed_transaction_hash": literal,
                 "submitted_at_ms": 0,
                 "submitted_at_height": 0,
-                "signer": "mock-signer",
+                "signer": "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A",
             },
-            "signature": "mock-signature",
+            "signature": "11" * 64,
         }
-        return _json_response(plan["submit_status"], response_body)
+        response = _json_response(plan["submit_status"], response_body)
+        response.headers.update(identities)
+        return response
 
     def _pipeline_status(self, params: Mapping[str, List[str]]) -> _Response:
         hashes = params.get("hash")
@@ -1076,7 +1093,7 @@ class _MockState:
 
     def _next_pipeline_hash_locked(self) -> str:
         self._pipeline_submit_seq += 1
-        return f"{self._pipeline_submit_seq:064x}"
+        return f"{2 * self._pipeline_submit_seq - 1:064x}"
 
     # ------------------------------------------------------------------
     # Attachments

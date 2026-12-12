@@ -7,6 +7,7 @@ import test from "node:test";
 
 import { NexusAppClient } from "../src/nexusApp.js";
 import { NetworkId } from "../src/networkId.js";
+import { finalizeBrowserSignedTransaction } from "../src/transactionCodec.js";
 
 const HASH_HEX = "ab".repeat(32);
 const fixture = JSON.parse(
@@ -17,12 +18,49 @@ const fixture = JSON.parse(
 );
 const fixtureNetworkId = NetworkId.parse(fixture.transfer_input.network_id);
 const fixtureChainDiscriminant = fixture.transfer_input.account_chain_discriminant;
+const fixtureTransactionHash = fixture.expected.signed_transaction_hash_hex;
+const receiptHeaders = {
+  "x-iroha-entrypoint-hash": fixtureTransactionHash,
+  "x-iroha-signed-transaction-hash": fixtureTransactionHash,
+};
+// Rust TransactionSubmissionReceipt::sign for nexus_connect_transfer_v1.
+const signedReceipt = {
+  payload: {
+    entrypoint_hash: "hash:EF1E1042FB07356FA96D6D51898837F5D2030B8E6286ACB1C31076501360AAD5#3A25",
+    signed_transaction_hash: "hash:EF1E1042FB07356FA96D6D51898837F5D2030B8E6286ACB1C31076501360AAD5#3A25",
+    submitted_at_ms: 1234567890,
+    submitted_at_height: 7,
+    signer: "ed01200D7550754E0800A5D237EEF5826035766B9B3E5A15868A940AB289958788E3B0",
+  },
+  signature: "1DF5779782D33C52220EEB64FBF194C41D95083A18CA43AD4A6E08A0C7BD7E8BFB092E07D968FCFEA4F30682D5A166365D642E1AA2AEADA3A10BB2EB00420800",
+};
 
 function hexBytes(value) {
   return Uint8Array.from(
     value.match(/../gu),
     (octet) => Number.parseInt(octet, 16),
   );
+}
+
+function fixtureSignable() {
+  return {
+    networkId: fixtureNetworkId,
+    networkPrefix: fixtureChainDiscriminant,
+    payloadBytes: hexBytes(fixture.expected.payload_bytes_hex),
+    payloadHashHex: fixture.expected.payload_hash_hex,
+    authority: fixture.transfer_input.authority,
+    signingPublicKey: hexBytes(fixture.connect.approval_frame.signing_public_key_hex),
+    signatureAlgorithm: "ed25519",
+  };
+}
+
+function fixtureSignedTransaction() {
+  const signable = fixtureSignable();
+  return finalizeBrowserSignedTransaction(
+    signable,
+    hexBytes(fixture.expected.wallet_signature_hex),
+    signable.signingPublicKey,
+  ).signedTransaction;
 }
 
 function fixtureFeePayment() {
@@ -91,6 +129,7 @@ function statusMiss(hash = HASH_HEX, scope = "global") {
 }
 
 test("browser Nexus runtime does not depend on a global Buffer shim", async () => {
+  const signed = Uint8Array.from(fixtureSignedTransaction());
   const originalBuffer = globalThis.Buffer;
   let digest;
   let submittedBody;
@@ -105,15 +144,15 @@ test("browser Nexus runtime does not depend on a global Buffer shim", async () =
       toriiBaseUrl: "https://torii.example",
       async fetchImpl(_url, init) {
         submittedBody = Uint8Array.from(init.body);
-        return mockResponse(204);
+        return mockResponse(202, "", receiptHeaders);
       },
     });
-    await client.toriiClient.submitTransaction(Uint8Array.from([1, 2]));
+    assert.equal(await client.toriiClient.submitTransaction(signed), null);
   } finally {
     globalThis.Buffer = originalBuffer;
   }
   assert.match(digest, /^[0-9a-f]{64}$/u);
-  assert.deepEqual(submittedBody, Uint8Array.from([1, 2]));
+  assert.deepEqual(submittedBody, signed);
 });
 
 test("browser Nexus default Torii transport submits exact signed bytes", async () => {
@@ -125,15 +164,16 @@ test("browser Nexus default Torii transport submits exact signed bytes", async (
       calls.push({ url, init, body: Buffer.from(init.body) });
       return mockResponse(
         202,
-        JSON.stringify({ hashHex: HASH_HEX }),
-        { "content-type": "application/json" },
+        JSON.stringify(signedReceipt),
+        { ...receiptHeaders, "content-type": "application/json" },
       );
     },
   });
-  const signed = Uint8Array.from([1, 2, 3, 4]);
+  const signed = Uint8Array.from(fixtureSignedTransaction());
+  const original = Buffer.from(signed);
   const receipt = await client.toriiClient.submitTransaction(signed);
 
-  assert.deepEqual(receipt, { hashHex: HASH_HEX });
+  assert.deepEqual(receipt, signedReceipt);
   assert.equal(calls.length, 1);
   assert.equal(
     calls[0].url,
@@ -141,13 +181,70 @@ test("browser Nexus default Torii transport submits exact signed bytes", async (
   );
   assert.equal(calls[0].init.method, "POST");
   assert.equal(calls[0].init.headers["Content-Type"], "application/x-norito");
+  assert.equal(calls[0].init.headers.Accept, "application/json");
   assert.equal(calls[0].init.credentials, "omit");
   assert.equal(calls[0].init.redirect, "error");
   assert.equal(calls[0].init.referrerPolicy, "no-referrer");
   assert.equal(calls[0].init.signal.aborted, true);
   assert.deepEqual(calls[0].body, Buffer.from(signed));
   signed.fill(0xff);
-  assert.deepEqual(calls[0].body, Buffer.from([1, 2, 3, 4]));
+  assert.deepEqual(calls[0].body, original);
+  assert.deepEqual(Buffer.from(calls[0].init.body), original);
+});
+
+test("browser Nexus checks admission status, URL and both identities before accepting receipts", async () => {
+  const signed = fixtureSignedTransaction();
+  const json = { ...receiptHeaders, "content-type": "application/json" };
+  const other = "hash:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB#B99E";
+  for (const response of [
+    ...[200, 201, 204].map((status) => mockResponse(status, "", receiptHeaders)),
+    { ...mockResponse(202, "", receiptHeaders), url: "https://other.example/v1/pipeline/transactions" },
+    mockResponse(202),
+    mockResponse(202, "", { ...receiptHeaders, "x-iroha-entrypoint-hash": HASH_HEX }),
+    mockResponse(202, "", { ...receiptHeaders, "x-iroha-signed-transaction-hash": HASH_HEX }),
+    mockResponse(202, JSON.stringify({ hashHex: fixtureTransactionHash }), json),
+    mockResponse(202, JSON.stringify(signedReceipt), { ...json, "content-type": "application/x-norito" }),
+    mockResponse(202, JSON.stringify({
+      ...signedReceipt, payload: { ...signedReceipt.payload, signed_transaction_hash: other },
+    }), json),
+  ]) {
+    let posts = 0;
+    const client = new NexusAppClient({
+      chainDiscriminant: fixtureChainDiscriminant,
+      toriiBaseUrl: "https://torii.example",
+      fetchImpl: async () => {
+        posts += 1;
+        return response;
+      },
+    });
+    await assert.rejects(client.toriiClient.submitTransaction(signed));
+    assert.equal(posts, 1);
+  }
+});
+
+test("browser Nexus distinguishes empty acknowledgements from nonempty and truncated bodies", async () => {
+  const signed = fixtureSignedTransaction();
+  const headers = { ...receiptHeaders, "content-type": "application/json" };
+  const truncated = { ...headers, "content-length": "1" };
+  const bomOnly = Uint8Array.of(0xef, 0xbb, 0xbf);
+  const responses = [
+    new Response(bomOnly, { status: 202, headers }),
+    mockResponse(202, "\uFEFF", headers),
+    new Response(null, { status: 202, headers: truncated }),
+    new Response(JSON.stringify(signedReceipt), { status: 202, headers: truncated }),
+    { status: 202, headers: new Headers(truncated), text: async () => "" },
+    mockResponse(202, "", { ...headers, "content-length": "0" }),
+  ];
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    toriiBaseUrl: "https://torii.example",
+    fetchImpl: async () => responses.shift(),
+  });
+  const submit = () => client.toriiClient.submitTransaction(signed);
+  await assert.rejects(submit(), /receipt/iu);
+  await assert.rejects(submit(), /receipt/iu);
+  for (let i = 0; i < 3; i += 1) await assert.rejects(submit(), /Content-Length/u);
+  assert.equal(await submit(), null);
 });
 
 test("browser Nexus defaults build, finalize, and submit the shared canonical transfer", async () => {
@@ -162,7 +259,10 @@ test("browser Nexus defaults build, finalize, and submit the shared canonical tr
     toriiBaseUrl: "https://torii.example",
     async fetchImpl(_url, init) {
       submittedBody = Uint8Array.from(init.body);
-      return mockResponse(204);
+      return mockResponse(202, JSON.stringify(signedReceipt), {
+        ...receiptHeaders,
+        "content-type": "application/json",
+      });
     },
   });
   const draft = client.buildTransferDraft({
@@ -187,6 +287,34 @@ test("browser Nexus defaults build, finalize, and submit the shared canonical tr
   );
   assert.deepEqual(submittedBody, Uint8Array.from(receipt.signedTransaction));
   assert.equal(submittedBody[0], 1);
+  assert.deepEqual(receipt.submission, signedReceipt);
+});
+
+test("browser Nexus reconciles delegated signed receipts with separate routing metadata", async () => {
+  const route = { lane_id: 1 };
+  const submission = { ...structuredClone(signedReceipt), route };
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    toriiClient: { submitTransaction: async () => submission },
+  });
+  const submit = () => client.finalizeAndSubmit(
+    fixtureSignable(),
+    hexBytes(fixture.expected.wallet_signature_hex),
+    { wait: false },
+  );
+  const result = await submit();
+  submission.payload.entrypoint_hash = HASH_HEX;
+  assert.deepEqual(result.submission, { ...signedReceipt, route });
+  await assert.rejects(submit(), { code: "invalid_submission_response" });
+  let reads = 0;
+  Object.defineProperty(submission.payload, "entrypoint_hash", {
+    get() {
+      reads += 1;
+      return signedReceipt.payload.entrypoint_hash;
+    },
+  });
+  await assert.rejects(submit(), { code: "invalid_submission_response" });
+  assert.equal(reads, 0);
 });
 
 test("browser Nexus classifies rejected and timed-out post-submit status waits", async () => {
@@ -203,7 +331,9 @@ test("browser Nexus classifies rejected and timed-out post-submit status waits",
       ),
       toriiBaseUrl: "https://torii.example",
       async fetchImpl(_url, init) {
-        if (init.method === "POST") return mockResponse(204);
+        if (init.method === "POST") {
+          return mockResponse(202, "", { ...receiptHeaders, "preference-applied": "return=minimal" });
+        }
         return mockResponse(
           200,
           JSON.stringify(
@@ -461,7 +591,7 @@ test("browser Nexus Torii responses are bounded and canonical JSON objects", asy
     toriiBaseUrl: "https://torii.example",
     async fetchImpl() {
       return {
-        ...mockResponse(202, "{}", { "content-length": "65537" }),
+        ...mockResponse(202, "{}", { ...receiptHeaders, "content-length": "65537" }),
         body: {
           async cancel() {
             oversizedCancelled += 1;
@@ -471,7 +601,7 @@ test("browser Nexus Torii responses are bounded and canonical JSON objects", asy
     },
   });
   await assert.rejects(
-    oversized.toriiClient.submitTransaction(Uint8Array.from([1, 2])),
+    oversized.toriiClient.submitTransaction(fixtureSignedTransaction()),
     /exceeds 65536 response bytes/u,
   );
   assert.equal(oversizedCancelled, 1);
@@ -480,12 +610,14 @@ test("browser Nexus Torii responses are bounded and canonical JSON objects", asy
     chainDiscriminant: fixtureChainDiscriminant,
     toriiBaseUrl: "https://torii.example",
     async fetchImpl() {
-      return mockResponse(202, JSON.stringify("not-an-object"));
+      return mockResponse(202, JSON.stringify("not-an-object"), {
+        ...receiptHeaders, "content-type": "application/json",
+      });
     },
   });
   await assert.rejects(
-    scalar.toriiClient.submitTransaction(Uint8Array.from([1, 2])),
-    /JSON object or null/u,
+    scalar.toriiClient.submitTransaction(fixtureSignedTransaction()),
+    /receipt/iu,
   );
 });
 
@@ -507,7 +639,7 @@ test("browser Nexus cancels rejected Torii response streams", async () => {
     },
   });
   await assert.rejects(
-    submissionClient.toriiClient.submitTransaction(Uint8Array.from([1, 2])),
+    submissionClient.toriiClient.submitTransaction(fixtureSignedTransaction()),
     /submission returned HTTP 500/u,
   );
   assert.equal(submissionCancelled, 1);

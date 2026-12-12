@@ -359,7 +359,7 @@ pub fn preverify(
     super::reconciliation::check_cutoff(
         world,
         (submit.network, submit.revision),
-        verified.finality_height,
+        verified.finality,
         view.committed_time_ms(),
         overlay
             .light_client(submit.network)

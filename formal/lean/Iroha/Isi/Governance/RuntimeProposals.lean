@@ -248,10 +248,14 @@ variable {R : Type}
 def permission : Perm := ⟨"CanProposeSccpRouteGovernance", []⟩
 
 /-- Only a route registration reserves a destination word. Only releasing stranded funds may
-register a recipient or move escrow and its settlement charges. Payloads bind the action fields. -/
+register a recipient or move escrow and its settlement charges. Client changes project every
+action with a LightClient subject, and attestations project their deployment's source network.
+The remaining table actions include quarantine. Payloads bind the other action fields. -/
 inductive Action where
   | registerRoute (word payload : Nat)
   | releaseStranded (payload : Nat)
+  | changeClient (network payload : Nat)
+  | attestProgress (network payload : Nat)
   | updateTables (payload : Nat)
   deriving DecidableEq
 
@@ -300,6 +304,15 @@ def words (i : Input) : List Nat := i.actions.filterMap fun
   | .registerRoute word _ => some word
   | _ => none
 
+/-- `mixed_client_progress`: revisions advance after the entire batch, so either
+ordering of an attestation and a change to its own client is inadmissible. -/
+def mixedClientProgress (i : Input) : Bool :=
+  i.actions.any fun
+    | .attestProgress n _ => i.actions.any fun
+      | .changeClient m _ => m == n
+      | _ => false
+    | _ => false
+
 def staticValid (e : Env) (i : Input) (network : Nat) : Bool :=
   let heads := i.bases.map Prod.fst
   let subjects := i.actions.map e.subject
@@ -327,7 +340,8 @@ def runActions (e : Env) (b : Binding) :
     let (last, finalLedger, later) ← runActions e b rest next nextLedger
     return (last, finalLedger, ops ++ later)
 
-/-- Preflight compares every base head and rejects any previously used destination word.
+/-- Preflight compares every base head and rejects any previously used destination word
+and any attestation batched with changes to the verifier for the same network.
 Enactment checks the native cause and escrow balance, applies actions in order and increments
 each distinct subject exactly once. Static validation binds the canonical base keys to the
 action subjects before preflight reads the live revision of each key. -/
@@ -335,7 +349,8 @@ def prepare (e : Env) (a : AccountId) (i : Input) (w : World (State R)) :
     Except Err (SccpGovernanceState × List ValueEffect) := do
   let s := w.fam.sccp
   unless staticValid e i w.fam.network do throw .malformed
-  unless i.bases.all (fun p => s.revision p.1 == p.2) && !(words i).any s.wordUsed do throw .policy
+  unless i.bases.all (fun p => s.revision p.1 == p.2) && !(words i).any s.wordUsed &&
+      !mixedClientProgress i do throw .policy
   let proposal := e.fingerprint i
   let cert := e.operatorCertificate a w.fam.height proposal
   if cert == 0 || proposal == 0 then throw .verification
@@ -404,6 +419,14 @@ theorem authority {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok
     w.fam.sccp.initialized = true ∧ w.fam.sccp.operator = some (some a) := by
   simpa [selected] using ((ok_iff ..).1 h).1
 
+theorem separate_progress {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok ((), w')) :
+    mixedClientProgress i = false := by
+  obtain ⟨_, _, _, _, hp, _⟩ := (ok_iff ..).1 h
+  cases hm : mixedClientProgress i with
+  | false => rfl
+  | true =>
+    cases hs : staticValid e i w.fam.network <;> simp [prepare, hs, hm] at hp <;> cases hp
+
 /-- On the ordinary Parliament route the first failure or the closed ballot always refuses. -/
 theorem parliament_refuses (e : Env) (a : AccountId) (i : Input) (w : World (State R))
     (h : selected w.fam.sccp a = false) :
@@ -448,9 +471,11 @@ isi "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeSccpRouteGovernance",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sccp_route_governance_proposer(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn require_parliament_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn is_test_network_operator(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn enact_as_operator(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(super) fn preflight_rejection_in(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn mixed_client_progress(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn enact_as(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn apply_action(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
@@ -462,7 +487,7 @@ isi "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" where
   authority := [authority]
   effects := [within]
   conservation := [supply_kept]
-  invariant := [keeps_register]
+  invariant := [keeps_register, separate_progress]
   property := [parliament_refuses]
 
 end ProposeSccpRouteGovernance

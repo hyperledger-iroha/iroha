@@ -32,7 +32,8 @@ use crate::{
     config::{Config, HttpTransportPolicy},
     http::{HttpTransport, Response, TransportFuture, TransportRequest},
     kaigi::{
-        NetworkId,
+        KaigiMediaOffer, KaigiMediaSession, NetworkId,
+        group::{KaigiGroupPublisher, KaigiGroupReceiver},
         tests::{account, connect, key, network, room},
     },
 };
@@ -116,14 +117,25 @@ fn evidence(
         key: record.id.domain_id.encode(),
     };
     tree.replace(&domain, Some(&domain_bytes(record))).unwrap();
-    let mut accounts = [1, 2].map(|seed| StateKeyV1 {
-        table: ACCOUNTS.into(),
-        key: account(&key(seed)).encode(),
-    });
+    let mut accounts = std::iter::once(&record.host)
+        .chain(
+            record
+                .private_participation
+                .entries()
+                .iter()
+                .filter(|seat| seat.active_commitment().is_some())
+                .map(|seat| seat.original_account()),
+        )
+        .map(|id| StateKeyV1 {
+            table: ACCOUNTS.into(),
+            key: id.encode(),
+        })
+        .collect::<Vec<_>>();
     let value = AccountValue::new(Default::default()).encode();
-    tree.replace(&accounts[0], Some(&value)).unwrap();
-    if member_registered {
-        tree.replace(&accounts[1], Some(&value)).unwrap();
+    for (index, selector) in accounts.iter().enumerate() {
+        if index == 0 || member_registered {
+            tree.replace(selector, Some(&value)).unwrap();
+        }
     }
     accounts.sort_unstable();
     let block = chain.block_with_submitted_work(chain.next_header());
@@ -147,14 +159,14 @@ fn evidence(
 }
 
 #[derive(Debug, Default)]
-struct Gateway(Mutex<VecDeque<Vec<u8>>>);
+struct Gateway(Mutex<VecDeque<Option<Vec<u8>>>>);
 
 impl Gateway {
     fn push(&self, rows: &KeyedStateRowsV1) {
         self.0
             .lock()
             .unwrap()
-            .push_back(norito::encode_canonical(rows).unwrap());
+            .push_back(Some(norito::encode_canonical(rows).unwrap()));
     }
 }
 
@@ -176,6 +188,9 @@ impl HttpTransport for Gateway {
                 .unwrap()
                 .pop_front()
                 .expect("unexpected proof request");
+            let Some(payload) = payload else {
+                return std::future::pending().await;
+            };
             Ok(Response::builder()
                 .status(200)
                 .header("content-type", "application/x-norito")
@@ -241,7 +256,13 @@ async fn certified_signers_allow_media_and_any_failed_refresh_revokes_the_view()
     gateway.push(&accounts);
     let view = reader.refresh(&first, &schema).await.unwrap();
     assert_eq!(view.ledger_ms, first.header().creation_time_ms);
-    let (mut tx, mut rx) = connect(view, &key(1), &key(2));
+    let (host, member) = (key(1), key(2));
+    assert_eq!(view.host_signer(), host.public_key());
+    assert_eq!(view.signers().len(), 2);
+    assert!(view.signers().any(|k| k == member.public_key()));
+    let (mut tx, mut rx) = connect(view, &host, &member);
+    let (pending, offer) = KaigiMediaOffer::start(view, &host, member.public_key()).unwrap();
+    let (_, answer) = KaigiMediaSession::accept(view, &member, host.public_key(), &offer).unwrap();
     let packet = tx.seal(view, b"verified").unwrap();
     assert_eq!(
         rx.open(reader.view().unwrap(), &packet).unwrap(),
@@ -263,7 +284,13 @@ async fn certified_signers_allow_media_and_any_failed_refresh_revokes_the_view()
 
     gateway.push(&domain);
     gateway.push(&accounts);
-    reader.refresh(&first, &schema).await.unwrap();
+    let recovered = reader.refresh(&first, &schema).await.unwrap();
+    assert_eq!(tx.seal(recovered, b"old"), Err(KaigiMediaError::Rekey));
+    assert_eq!(rx.open(recovered, &packet), Err(KaigiMediaError::Rekey));
+    assert!(matches!(
+        pending.finish(recovered, &answer),
+        Err(KaigiMediaError::Rekey)
+    ));
     let (second, [new_domain, absence]) = evidence(&mut chain, &schema, &record, false);
     gateway.push(&new_domain);
     gateway.push(&absence);
@@ -280,6 +307,154 @@ async fn certified_signers_allow_media_and_any_failed_refresh_revokes_the_view()
         Err(CertifiedRosterError::Unavailable)
     ));
     assert!(gateway.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn last_signer_batch_must_match_the_same_decision_as_the_first() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-batches", 10));
+    let schema = schema();
+    let mut call = private_room();
+    // Host and 32 seats cross the 32-row request boundary by one signer.
+    for seed in 3..=u8::try_from(MAX_STATE_PROOF_ROWS_V1 + 1).unwrap() {
+        let mut bytes = [0; 32];
+        bytes[0] = seed;
+        let commitment = KaigiAuthorizationScalarV1::from_le_bytes(bytes).unwrap();
+        call.private_participation
+            .commit_join(&account(&key(seed)), 1, commitment)
+            .unwrap();
+        call.push_commitment(KaigiParticipantCommitment { commitment });
+        bytes[1] = 1;
+        call.push_nullifier(KaigiParticipantNullifier {
+            digest: KaigiAuthorizationScalarV1::from_le_bytes(bytes).unwrap(),
+        });
+    }
+    let gateway = Arc::new(Gateway::default());
+    let bound = client(chain.chain_id(), chain.network_id(), gateway.clone());
+    let mut reader = CertifiedKaigiMediaRoster::new(&bound, call.id.clone());
+    let (first, [domain, mut batch]) = evidence(&mut chain, &schema, &call, true);
+    let mut last = batch.clone();
+    last.rows = batch.rows.split_off(MAX_STATE_PROOF_ROWS_V1);
+    assert_eq!(last.rows.len(), 1);
+    for row in [&domain, &batch, &last] {
+        gateway.push(row);
+    }
+    let view = reader.refresh(&first, &schema).await.unwrap();
+    assert_eq!(view.signers().len(), MAX_STATE_PROOF_ROWS_V1 + 1);
+    let (mut tx, _) = connect(view, &key(1), &key(2));
+
+    let (next, [domain, mut batch]) = evidence(&mut chain, &schema, &call, true);
+    let mut current = batch.clone();
+    current.rows = batch.rows.split_off(MAX_STATE_PROOF_ROWS_V1);
+    // Even when both roots match, relabelling the old batch's height cannot
+    // make its old certified block hash belong to the new decision.
+    last.height = next.height();
+    for row in [&domain, &batch, &last] {
+        gateway.push(row);
+    }
+    assert!(matches!(
+        reader.refresh(&next, &schema).await,
+        Err(CertifiedRosterError::Proof(_))
+    ));
+    assert!(matches!(
+        reader.view(),
+        Err(CertifiedRosterError::Unavailable)
+    ));
+    for row in [&domain, &batch, &current] {
+        gateway.push(row);
+    }
+    let restored = reader.refresh(&next, &schema).await.unwrap();
+    assert_eq!(tx.seal(restored, b"old"), Err(KaigiMediaError::Rekey));
+    assert!(gateway.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_signer_read_breaks_group_continuity_even_at_the_same_tip() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-cancel", 10));
+    let schema = schema();
+    let call = private_room();
+    let gateway = Arc::new(Gateway::default());
+    let bound = client(chain.chain_id(), chain.network_id(), gateway.clone());
+    let mut reader = CertifiedKaigiMediaRoster::new(&bound, call.id.clone());
+    let (first, [domain, accounts]) = evidence(&mut chain, &schema, &call, true);
+    gateway.push(&domain);
+    gateway.push(&accounts);
+    let view = reader.refresh(&first, &schema).await.unwrap();
+    let (host, member) = (key(1), key(2));
+    let (tx, mut rx) = connect(view, &host, &member);
+    let (mut speaker, updates) =
+        KaigiGroupPublisher::start(view, &host, vec![(member.public_key().clone(), tx)]).unwrap();
+    let mut listener = KaigiGroupReceiver::accept(
+        view,
+        host.public_key(),
+        member.public_key(),
+        &mut rx,
+        &updates[0].wire,
+    )
+    .unwrap();
+
+    // An ordinary height change with an identical roster preserves the stream.
+    let (next, [domain, accounts]) = evidence(&mut chain, &schema, &call, true);
+    gateway.push(&domain);
+    gateway.push(&accounts);
+    let view = reader.refresh(&next, &schema).await.unwrap();
+    let frame = speaker.seal(view, b"continuous").unwrap();
+    assert_eq!(listener.open(view, &frame).unwrap(), b"continuous");
+    let delayed = speaker.seal(view, b"queued").unwrap();
+
+    gateway.push(&domain);
+    gateway.0.lock().unwrap().push_back(None);
+    tokio::select! {
+        biased;
+        _ = reader.refresh(&next, &schema) => panic!("missing signer proof returned"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(gateway.0.lock().unwrap().is_empty());
+    assert!(matches!(
+        reader.view(),
+        Err(CertifiedRosterError::Unavailable)
+    ));
+    gateway.push(&domain);
+    gateway.push(&accounts);
+    let view = reader.refresh(&next, &schema).await.unwrap();
+    assert_eq!(speaker.seal(view, b"old"), Err(KaigiMediaError::Rekey));
+    assert_eq!(listener.open(view, &delayed), Err(KaigiMediaError::Rekey));
+    let (mut fresh, mut receiver) = connect(view, &host, &member);
+    let frame = fresh.seal(view, b"fresh").unwrap();
+    assert_eq!(receiver.open(view, &frame).unwrap(), b"fresh");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn certified_channels_cannot_switch_readers_or_use_an_unchecked_view() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-reader", 10));
+    let schema = schema();
+    let call = private_room();
+    let gateway = Arc::new(Gateway::default());
+    let bound = client(chain.chain_id(), chain.network_id(), gateway.clone());
+    let mut publisher = CertifiedKaigiMediaRoster::new(&bound, call.id.clone());
+    let mut listener = CertifiedKaigiMediaRoster::new(&bound, call.id.clone());
+    let (tip, [domain, accounts]) = evidence(&mut chain, &schema, &call, true);
+    for reader in [&mut publisher, &mut listener] {
+        gateway.push(&domain);
+        gateway.push(&accounts);
+        reader.refresh(&tip, &schema).await.unwrap();
+    }
+    let a = publisher.view().unwrap();
+    let b = listener.view().unwrap();
+    let (host, member) = (key(1), key(2));
+    let (pending, offer) = KaigiMediaOffer::start(a, &host, member.public_key()).unwrap();
+    let (mut rx, answer) =
+        KaigiMediaSession::accept(b, &member, host.public_key(), &offer).unwrap();
+    let mut tx = pending.finish(a, &answer).unwrap();
+    let frame = tx.seal(a, b"separate endpoints").unwrap();
+    assert_eq!(rx.open(b, &frame).unwrap(), b"separate endpoints");
+    assert_eq!(tx.seal(b, b"wrong reader"), Err(KaigiMediaError::Rekey));
+    let other =
+        KaigiMediaRoster::from_private_record(chain.network_id(), &call, |id| Some(id.clone()))
+            .unwrap();
+    assert_eq!(
+        rx.open(other.at(b.ledger_ms), &frame),
+        Err(KaigiMediaError::Rekey)
+    );
 }
 
 #[test]

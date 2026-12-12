@@ -72,6 +72,12 @@ fn run_historical_reward_lifecycle() {
     let deployer = account(55);
     let genesis_policy = SumeragiNposParameters::default();
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
+    // Deliberately disagree with the paid H1 below. Neither preparing the two
+    // deployments nor charging the prefix may infer exemption from local rates.
+    nexus.fees.base_fee = Quantity::zero();
+    nexus.fees.per_byte_fee = Quantity::zero();
+    nexus.fees.per_instruction_fee = Quantity::zero();
+    nexus.fees.per_gas_unit_fee = Quantity::zero();
     nexus.lane_catalog = staking_test_lane_catalog();
     nexus.lane_config =
         iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);

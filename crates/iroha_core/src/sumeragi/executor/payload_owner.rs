@@ -584,6 +584,45 @@ mod tests {
     }
 
     #[test]
+    fn cached_proposal_admission_rechecks_original_queue_input_before_publication() {
+        super::super::publication_tests::with_worker(|chain, worker, _blocks, _events| {
+            let (queue, _clock, time) = attach_queue(chain, worker);
+            let original = worker.build(2, 0, 1 << 20, 100).unwrap().unwrap();
+            let hash = payload::decode(original.payload.as_slice())
+                .unwrap()
+                .network_entrypoints()
+                .next()
+                .unwrap()
+                .hash();
+            // Removal and readmission occur after the builder lends its output
+            // but before the Worker hands the receipt to Core.
+            assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+            assert_eq!(queue_work(chain, 2_000, &queue, &time), hash);
+            assert!(
+                matches!(
+                    worker.admit_built_payload(original.payload.clone(), 2, 0),
+                    Err(PublicationError::Retryable(_))
+                ),
+                "cached publication must recheck the original Queue admission"
+            );
+            assert!(worker.completed_payload.is_none());
+            assert_eq!(queue.queued_len(), 1);
+            let fresh = worker.build(2, 0, 1 << 20, 100).unwrap().unwrap();
+            assert_eq!(fresh.payload.as_slice(), original.payload.as_slice());
+            assert!(!std::ptr::eq(
+                fresh.payload.as_slice(),
+                original.payload.as_slice()
+            ));
+            assert!(matches!(
+                worker.admit_built_payload(original.payload, 2, 0),
+                Err(PublicationError::Retryable(_))
+            ));
+            let repeated = worker.build(2, 0, 1 << 20, 100).unwrap().unwrap();
+            assert_eq!(repeated.admission, fresh.admission);
+        });
+    }
+
+    #[test]
     fn fresh_view_refreshes_authenticated_block_time_without_replacing_signed_input() {
         let (clock, time) =
             iroha_primitives::time::TimeSource::new_mock(Duration::from_millis(2_001));
@@ -2429,6 +2468,57 @@ mod tests {
                         worker.retire_completed_payload(height);
                         assert!(worker.payload_build.is_none());
                         drop((retry, original));
+                    },
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn mixed_proposal_admission_rechecks_original_queue_input_after_encoding() {
+        lanes::merge::with_original_lane_merge_fixture(
+            |chain, lane_blocks, certify, [first, _]| {
+                super::super::publication_tests::with_worker_chain(
+                    chain,
+                    ConsensusMode::Permissioned,
+                    lane_blocks,
+                    |chain, worker, _blocks, _events| {
+                        let height = chain.height() + 1;
+                        let (queue, _clock, time) = attach_queue(chain, worker);
+                        let lane_hash = certify(1, chain.height(), vec![first]);
+                        advance_custody_fixture_clock(chain, worker, time.now());
+                        let budget = worker.state.ivm_execution_budget();
+                        budget.with_deferred_refund_notifications(|_| {
+                            let encoded = worker
+                                .build_with_original_refund_scope(height, 0, 1 << 20, 100)
+                                .unwrap()
+                                .unwrap();
+                            let source = worker.payload_build.as_ref().unwrap();
+                            assert!(source.proposal_admission.is_none());
+                            let hash = source
+                                .job
+                                .source()
+                                .block
+                                .network_entrypoints()
+                                .next()
+                                .unwrap()
+                                .hash();
+                            assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+                            assert_eq!(queue_work(chain, 2_000, &queue, &time), hash);
+                            assert!(
+                                matches!(
+                                    worker.admit_built_payload(encoded, height, 0),
+                                    Err(PublicationError::Retryable(_))
+                                ),
+                                "mixed publication must recheck the original Queue admission"
+                            );
+                        });
+                        assert!(worker.payload_build.is_none());
+                        assert_eq!(queue.queued_len(), 1);
+                        let fresh = worker.build(height, 0, 1 << 20, 100).unwrap().unwrap();
+                        let block = payload::decode(fresh.payload.as_slice()).unwrap();
+                        assert_eq!(block.network_entrypoint_count(), 1);
+                        assert_eq!(block.lane_merge().unwrap().merges[0].tip_hash, lane_hash.0);
                     },
                 );
             },

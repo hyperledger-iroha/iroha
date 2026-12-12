@@ -584,6 +584,9 @@ pub struct IngestWatchArgs {
     /// Trusted Torii receipt public key for DA publication.
     #[arg(long, value_name = "PUBLIC_KEY", required_if_eq("publish_da", "true"))]
     pub operator_public_key: Option<iroha_crypto::PublicKey>,
+    /// Also pin every fragment at this Torii origin. Repeat for up to eight distinct operators.
+    #[arg(long, value_name = "PUBLIC_KEY=ORIGIN", requires = "publish_da")]
+    pub mirror: Vec<String>,
 }
 impl Run for IngestWatchArgs {
     #[allow(clippy::too_many_lines)]
@@ -628,17 +631,11 @@ impl Run for IngestWatchArgs {
             .as_deref()
             .map(IngestSummaryLog::create)
             .transpose()?;
-        let publisher = if self.publish_da {
-            Some(DaPublisher::new(
-                context.config(),
-                self.da_endpoint.as_deref(),
-                self.operator_public_key
-                    .as_ref()
-                    .ok_or_else(|| eyre!("--publish-da requires --operator-public-key"))?,
-            )?)
-        } else {
-            None
-        };
+        let clients = journal.publishers(context.config())?;
+        let publishers: Vec<&dyn publication::PublicationSink> = clients
+            .iter()
+            .map(|client| client as &dyn publication::PublicationSink)
+            .collect();
         let poll_interval = Duration::from_millis(self.poll_interval_ms.max(10));
         let matcher = ExtensionMatcher::new(&self.match_ext)?;
         let anchors = DriftAnchors::new(anchor_pts)?;
@@ -707,15 +704,13 @@ impl Run for IngestWatchArgs {
                     &output_layout,
                     &options,
                     context.config(),
-                    publisher
-                        .as_ref()
-                        .map(|sink| -> &dyn publication::PublicationSink { sink }),
+                    &publishers,
                     &anchors,
                     summary_writer.as_mut(),
                 )?;
                 if let Some(summary) = summary {
                     last = Some(name);
-                    emit_ingest_summary(context, &path, &summary, processed, self.drift_warn_ms)?;
+                    emit_ingest_summary(context, &summary, processed, self.drift_warn_ms)?;
                     processed = processed
                         .checked_add(1)
                         .ok_or_else(|| eyre!("processed segment counter overflowed"))?;
@@ -2296,7 +2291,13 @@ struct IngestOutputLayout {
 }
 impl IngestOutputLayout {
     fn new(explicit: Option<PathBuf>) -> Result<Self> {
-        let root = default_ingest_root(explicit)?;
+        let requested = default_ingest_root(explicit)?;
+        // A retry may spell the same output directory differently. Use the
+        // retained absolute path so the reserved summary entry is reproducible.
+        let root = iroha_fs::OwnerDirectory::open_or_create(&requested)
+            .wrap_err_with(|| format!("failed to create `{}`", requested.display()))?
+            .path()
+            .to_owned();
         let car_dir = root.join("car");
         let envelope_dir = root.join("envelopes");
         let indexes_dir = root.join("indexes");
@@ -2304,7 +2305,6 @@ impl IngestOutputLayout {
         let da_request_dir = root.join("da_requests");
         let da_receipt_dir = root.join("da_receipts");
         for dir in [
-            &root,
             &car_dir,
             &envelope_dir,
             &indexes_dir,
@@ -2423,6 +2423,7 @@ impl DriftAnchors {
     }
 }
 struct IngestSummary {
+    payload_path: PathBuf,
     bundle: BundleSummary,
     drift_ms: i128,
     live_edge_drift_ms: i32,
@@ -2434,6 +2435,8 @@ struct IngestSummary {
     da_sequence: u64,
     stream_transaction: Option<HashOf<SignedTransaction>>,
     da_receipt_path: Option<PathBuf>,
+    source_expires_at_unix: Option<u64>,
+    mirrors: Vec<Value>,
     slug: String,
     manifest_hash: BlobDigest,
     storage_ticket: StorageTicketId,
@@ -2507,13 +2510,8 @@ impl IngestSummaryLog {
         Ok(position)
     }
 
-    fn write_entry(
-        &mut self,
-        source: &Path,
-        summary: &IngestSummary,
-        position: &SummaryPosition,
-    ) -> Result<()> {
-        let value = build_ingest_summary_value(source, summary);
+    fn write_entry(&mut self, summary: &IngestSummary, position: &SummaryPosition) -> Result<()> {
+        let value = build_ingest_summary_value(summary);
         let mut line = norito::json::to_vec(&value)?;
         line.push(b'\n');
         self.file.lock()?;
@@ -2545,9 +2543,12 @@ impl IngestSummaryLog {
         Ok(())
     }
 }
-fn build_ingest_summary_value(source: &Path, summary: &IngestSummary) -> Value {
+fn build_ingest_summary_value(summary: &IngestSummary) -> Value {
     let mut map = Map::new();
-    map.insert("payload".into(), Value::from(path_to_string(source)));
+    map.insert(
+        "payload".into(),
+        Value::from(path_to_string(&summary.payload_path)),
+    );
     map.insert("slug".into(), Value::from(summary.slug.clone()));
     map.insert("da_sequence".into(), Value::from(summary.da_sequence));
     map.insert(
@@ -2614,6 +2615,12 @@ fn build_ingest_summary_value(source: &Path, summary: &IngestSummary) -> Value {
         "da_receipt".into(),
         optional_path_value(summary.da_receipt_path.as_deref()),
     );
+    if let Some(deadline) = summary.source_expires_at_unix {
+        map.insert("source_expires_at_unix".into(), Value::from(deadline));
+    }
+    if !summary.mirrors.is_empty() {
+        map.insert("da_mirrors".into(), Value::Array(summary.mirrors.clone()));
+    }
     map.insert(
         "manifest_hash".into(),
         Value::from(hex::encode(summary.manifest_hash.as_bytes())),
@@ -2869,6 +2876,7 @@ mod summary_tests {
     fn build_ingest_summary_value_tracks_core_fields() {
         let bundle = sample_bundle_summary();
         let summary = IngestSummary {
+            payload_path: PathBuf::from("/tmp/source.m4s"),
             bundle,
             drift_ms: 33,
             live_edge_drift_ms: -7,
@@ -2880,6 +2888,8 @@ mod summary_tests {
             da_sequence: 8,
             stream_transaction: None,
             da_receipt_path: Some(PathBuf::from("/tmp/out.receipt.norito")),
+            source_expires_at_unix: None,
+            mirrors: Vec::new(),
             slug: "segment_00000000000000000000".to_string(),
             manifest_hash: BlobDigest::new([0x33; 32]),
             storage_ticket: StorageTicketId::new([0x44; 32]),
@@ -2890,7 +2900,7 @@ mod summary_tests {
             ingest_latency_ms: Some(99),
             ingest_node_id: Some("node-a".to_string()),
         };
-        let value = build_ingest_summary_value(Path::new("/tmp/source.m4s"), &summary);
+        let value = build_ingest_summary_value(&summary);
         let map = value
             .as_object()
             .expect("summary value should be a JSON object");
@@ -3021,7 +3031,6 @@ mod summary_tests {
 }
 fn emit_ingest_summary<C: RunContext>(
     context: &mut C,
-    source: &Path,
     summary: &IngestSummary,
     processed: u64,
     warn_threshold_ms: u64,
@@ -3033,13 +3042,13 @@ fn emit_ingest_summary<C: RunContext>(
         .unwrap_or_default();
     match context.output_format() {
         CliOutputFormat::Json => {
-            let summary_value = build_ingest_summary_value(source, summary);
+            let summary_value = build_ingest_summary_value(summary);
             context.print_data(&summary_value)?;
         }
         CliOutputFormat::Text => {
             context.println(format_args!(
                 "[{processed}] bundled `{}` -> car=`{}` envelope=`{}` chunks={} drift={:+}ms da_request=`{}`{receipt_blurb}",
-                source.display(),
+                summary.payload_path.display(),
                 summary.bundle.car_out.display(),
                 summary.bundle.envelope_out.display(),
                 summary.bundle.chunk_count,

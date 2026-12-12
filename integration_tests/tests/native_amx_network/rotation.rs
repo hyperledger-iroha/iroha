@@ -737,8 +737,12 @@ fn release_original_rotation_payment(
         .block_on(exchange.roots[0].restart_service())?;
     let recovered = exchange.observe(transaction, approvals, AmxOutcomeV1::Commit, [true; 2])?;
     ensure!(
-        recovered.deliveries[1].is_some_and(|(_, hash)| hash == original_pending.hash()),
-        "funding must recover the exact original signed Settle rather than manufacture a new carrier"
+        recovered.preparations[1].is_some_and(|receipt| receipt.hash == original_prepare.hash()
+            && receipt.wire == iroha_crypto::Hash::new(&original_prepare.bytes))
+            && recovered.deliveries[1]
+                .is_some_and(|receipt| receipt.hash == original_pending.hash()
+                    && receipt.wire == iroha_crypto::Hash::new(&original_pending.bytes)),
+        "funding must recover the exact signed Prepare and Settle, including their authorization proofs"
     );
     ensure!(
         recovered.decisions[1].as_ref() == Some(old_decision),
@@ -812,10 +816,7 @@ fn assert_same_original_receipts(
     actual: &amx::ExchangeReceipt,
 ) -> Result<()> {
     ensure!(
-        actual.deliveries == expected.deliveries
-            && actual.decisions == expected.decisions
-            && actual.results == expected.results
-            && actual.fees == expected.fees,
+        actual == expected,
         "replay and cold bank restart must retain the exact original successful carrier, execution output, fee receipt and certified Decision"
     );
     Ok(())

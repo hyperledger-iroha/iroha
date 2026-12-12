@@ -2369,6 +2369,70 @@ fn authoritative_lease_egress_rejects_cross_placement_u64_overflow() -> Result<(
 }
 
 #[test]
+fn reporter_target_epoch_reserves_the_full_roster_before_the_first_report() -> Result<()> {
+    let mut bundle = sample_inrou_test_bundle()?;
+    bundle.service.replicas = std::num::NonZeroU16::new(3).unwrap();
+    bundle.service.rollout.max_unavailable_replicas = 3;
+    for seed in [0x41, 0x42] {
+        let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+        bundle.service.placement_targets.insert(
+            iroha_data_model::soracloud::SoraInrouPlacementTargetV1 {
+                validator_account_id: AccountId::new(key.public_key().clone()),
+                peer_id: key.public_key().to_string(),
+            },
+        );
+    }
+    bundle.validate_for_admission()?;
+    let mut deployment = sample_deployment_state(&bundle);
+    let lease = deployment.service_lease.as_mut().expect("service lease");
+    let epoch = lease.reporting_epoch;
+    let started = lease.lease_started_height;
+    let mut retired = sample_lease_egress_checkpoint(
+        (epoch, started),
+        "retired".to_owned(),
+        1,
+        Hash::new(b"placement-1"),
+        ALICE_ID.clone(),
+        0,
+        true,
+    );
+    lease.egress_reporter_checkpoints = (0..SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1 - 1)
+        .map(|index| {
+            let mut row = retired.clone();
+            row.assignment.service_version = format!("retired-{index:04}");
+            row
+        })
+        .collect();
+    let mut state = test_state();
+    let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+    insert_service_deployment_fixture(world, &bundle, deployment);
+    let fixture = RuntimeFixture::configured(&state, |config| {
+        config.with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id())
+    })?;
+    let view = state.view();
+    let target = |version: &str, slot: u16| {
+        fixture.manager.authoritative_service_lease_reporter_target_epoch(
+            &view,
+            bundle.service.service_name.as_ref(),
+            started,
+            version,
+            slot,
+            Hash::new(format!("placement-{slot}")),
+        )
+    };
+    assert_eq!(
+        target(&bundle.service.service_version, 1), epoch.checked_add(1),
+        "a 4095-checkpoint epoch cannot admit the first of three new reporters"
+    );
+    assert_eq!(target("retired-0000", 1), Some(epoch), "exact identity reopens");
+    assert_eq!(
+        target("retired-0000", 2), Some(epoch),
+        "a partially admitted revision can use its last free checkpoint"
+    );
+    Ok(())
+}
+
+#[test]
 fn reporter_target_epoch_advances_only_for_a_missing_identity_at_the_exact_cap() -> Result<()> {
     let bundle = sample_inrou_test_bundle()?;
     let mut deployment = sample_deployment_state(&bundle);

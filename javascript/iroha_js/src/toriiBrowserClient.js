@@ -44,6 +44,10 @@ import {
   noritoDecodeBlockProofs,
 } from "./norito.js";
 import { browserSignedTransactionHashHex } from "./transactionCodec.js";
+import {
+  parseSubmissionReceiptJson,
+  requireSubmissionReceiptHeaders,
+} from "./transactionSubmissionReceipt.js";
 import { buildCanonicalJsonRequest } from "./canonicalRequest.js";
 import { requireCanonicalAuthAccount } from "./canonicalAccount.js";
 import { rejectPrecomputedCanonicalHeaders } from "./applicationPostAuth.js";
@@ -515,16 +519,6 @@ function requireExactHashHex(value, context) {
     rejectType(`${context}${TEXT_MUST_BE_AN}exact canonical lowercase 32-byte Iroha hash`);
   }
   return value;
-}
-
-function requireMatchingReceiptHashHeader(response, name, expectedHash) {
-  const value = response.headers.get(name);
-  if (typeof value !== "string" || !/^[0-9a-f]{63}[13579bdf]$/u.test(value)) {
-    rejectError(`${name} must occur exactly once as a canonical lowercase Iroha hash`);
-  }
-  if (value !== expectedHash) {
-    rejectError(`${name}${TEXT_DOES_NOT_MATCH_THE}locally signed transaction`);
-  }
 }
 
 function requireTransactionBytes(value, context) {
@@ -1633,10 +1627,10 @@ function abortReasonOf(signal) {
   return error;
 }
 
-async function readBoundedResponseText(response, maximumBodyBytes, context, signal) {
+async function readBoundedResponseText(response, maximumBodyBytes, context, signal, preserveBom = false) {
   const bytes = await readBoundedResponseBytes(response, maximumBodyBytes, context, signal);
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: preserveBom }).decode(bytes);
   } catch (error) {
     rejectType(`${context} must be valid UTF-8`, { cause: error });
   }
@@ -2156,6 +2150,7 @@ export class ToriiBrowserClient {
         normalizedOptions.maximumBodyBytes ?? DEFAULT_JSON_RESPONSE_MAX_BYTES,
         `${method} ${path}`,
         signal,
+        normalizedOptions.preserveBom,
       );
       if (text === "" && normalizedOptions.jsonParser === undefined) return null;
       return jsonParser(text);
@@ -2254,31 +2249,31 @@ export class ToriiBrowserClient {
       "submitTransaction signedTransaction",
     );
     const expectedEntrypointHash = browserSignedTransactionHashHex(body, this.#networkPrefix);
+    let receiptContentType;
     return this._json("POST", "/v1/pipeline/transactions", {
       rawBody: body,
       contentType: FIELD_APPLICATION_X_NORITO,
       headers: {
-        Accept: FIELD_APPLICATION_JSON,
         ...(opts.headers ?? {}),
+        Accept: FIELD_APPLICATION_JSON,
       },
       oneShot: true,
       signal: signalFrom(opts),
       successStatuses: TRANSACTION_ADMISSION_SUCCESS_STATUSES,
+      // A header-only acknowledgement must have zero body bytes.
+      preserveBom: true,
       responseObserver: (response) => {
         if (response.url && response.url !== this.#baseUrl + "/v1/pipeline/transactions") {
           rejectType("transaction receipt URL differs from the configured pipeline endpoint");
         }
-        requireMatchingReceiptHashHeader(
-          response,
-          "x-iroha-entrypoint-hash",
+        requireSubmissionReceiptHeaders(
+          (name) => response.headers.get(name),
           expectedEntrypointHash,
         );
-        requireMatchingReceiptHashHeader(
-          response,
-          "x-iroha-signed-transaction-hash",
-          expectedEntrypointHash,
-        );
+        receiptContentType = response.headers.get(FIELD_CONTENT_TYPE);
       },
+      jsonParser: (text) =>
+        parseSubmissionReceiptJson(text, receiptContentType, expectedEntrypointHash),
     });
   }
 

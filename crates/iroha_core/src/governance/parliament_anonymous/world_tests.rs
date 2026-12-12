@@ -300,6 +300,66 @@ fn refused(
 }
 
 #[test]
+fn restore_checks_each_retry_against_its_terminal_predecessor() {
+    use super::test_driver::{attempt, candidate, lifecycle_parameters, policy, policy_with};
+    use iroha_data_model::governance::types::RiskTierV1;
+
+    // Two capacity records spend one redraw. The retry may be created in the same
+    // block whose positioned pass rejects the first attempt, never beforehand.
+    let tier = RiskTierV1::Standard;
+    let mut params = lifecycle_parameters();
+    params.sortition.max_sortition_retries = 1;
+    let mut first = Driver::with(candidate(), attempt(0, tier), policy_with(&params), 0, 2);
+    first.qualify();
+    first.register_initial();
+    first.block(1_000);
+    first.register_retry().expect("last sortition retry");
+    first.step();
+    assert!(first.state.is_terminal());
+    assert_eq!(first.state.randomness_redraws_used(), Ok(1));
+    first.assert_restores();
+
+    let retry = |prefix, created_at_ms| {
+        let mut next = Driver::with(candidate(), attempt(1, tier), policy(), prefix, 2);
+        next.state.qualification.created_at_ms = created_at_ms;
+        next.height = first.height;
+        next.now_ms = created_at_ms;
+        next.assert_restores(); // Each row in isolation is valid.
+        next
+    };
+    let check = |previous: Option<&Driver>, next: &Driver| {
+        let world = activated_world();
+        if let Some(previous) = previous {
+            fill(&world, previous, &[], &[]);
+        }
+        fill(&world, next, &[], &[]);
+        validate_cut(&world.view(), &chain(), &network(), next.height)
+    };
+    let mut valid = retry(1, first.now_ms);
+    check(Some(&first), &valid).expect("same-block successor inherits the redraw");
+    let active = Driver::new(tier, 2);
+    for result in [
+        check(None, &valid),
+        check(Some(&active), &valid),
+        check(Some(&first), &retry(0, first.now_ms)),
+        check(Some(&first), &retry(2, first.now_ms)),
+        check(Some(&first), &retry(1, first.now_ms - 1)),
+    ] {
+        assert!(
+            matches!(result, Err(AnonymousTablesRestoreError::Invalid(reason))
+            if reason.contains("lineage"))
+        );
+    }
+    valid.block(1_000);
+    check(Some(&first), &valid).expect("the first pass is at the next height");
+    valid.state.qualification.started.as_mut().unwrap().height = first.height;
+    assert!(matches!(
+        check(Some(&first), &valid),
+        Err(AnonymousTablesRestoreError::Invalid(reason)) if reason.contains("lineage")
+    ));
+}
+
+#[test]
 fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     let mut driver = drawn_small_jury();
     let mut records = Vec::new();

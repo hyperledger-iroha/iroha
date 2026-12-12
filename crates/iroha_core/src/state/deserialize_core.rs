@@ -173,6 +173,37 @@ fn validate_resource_policy_versions(
     Ok(())
 }
 
+/// Check both stake ledgers at the heights of their actual World cuts. A
+/// pre-genesis snapshot has no earlier height, but can still retain undo.
+fn validate_staking_versions(
+    world: &World,
+    committed_height: u64,
+    execution_budget: &iroha_allocation::AllocationBudget,
+) -> Result<(), StateRestoreError> {
+    fn validate(
+        cut: &impl WorldReadOnly,
+        height: u64,
+        field: &str,
+    ) -> Result<(), StateRestoreError> {
+        validate_public_lane_stake_reserves_for_restore(cut).map_err(|error| {
+            error.map_rejection(|message| json::Error::InvalidField {
+                field: format!("public_lane_stake_reserves.{field}"),
+                message,
+            })
+        })?;
+        stake_reserves::validate_stake_lot_heights_at_cut(cut, height).map_err(|message| {
+            json::Error::InvalidField {
+                field: format!("public_lane_stake_shares.{field}"),
+                message,
+            }
+        })?;
+        Ok(())
+    }
+    validate(&world.view(), committed_height, "blocks")?;
+    let previous = world.try_block_and_revert(execution_budget)?;
+    validate(&previous, committed_height.saturating_sub(1), "revert")
+}
+
 /// Apply L1 to the committed monetary policy of each complete original World cut.
 /// Current and undo generations each retain their own policy; replay configuration
 /// is not monetary authority and cannot substitute for a missing committed owner.
@@ -207,7 +238,10 @@ impl From<mv::storage::AdmittedStorageError> for StateRestoreError {
 impl From<storage_transactions::MembershipRestoreError> for StateRestoreError {
     fn from(error: storage_transactions::MembershipRestoreError) -> Self {
         match error {
-            storage_transactions::MembershipRestoreError::Json(error) => Self::Serialization(error),
+            storage_transactions::MembershipRestoreError::Json(error) => {
+                crate::execution_attempt::json_decode_attempt_error(error, std::convert::identity)
+                    .into()
+            }
             storage_transactions::MembershipRestoreError::Admission(error) => {
                 Self::Admission(StateAdmissionError::Membership(error))
             }
@@ -306,10 +340,14 @@ impl<'a> SnapshotJsonField<'a> {
         let decoded: Result<TransactionsStorage, StateRestoreError> = (|| match self {
             Self::Borrowed { raw } => {
                 let value = TransactionsStorage::from_json_with_budget(raw, budget)?;
-                // As for other snapshot fields, the snapshot owner retains this
-                // comparison buffer. It is not a transaction-history allocation.
-                // TODO: Compare through a bounded Norito serialization sink.
-                if json::to_json(&value)?.as_bytes() != raw.as_bytes() {
+                // Stream the restored pair against the original bytes without a second
+                // history map or a transaction-history-sized comparison string.
+                if !snapshot_json_matches(&value, raw).map_err(|error| {
+                    crate::execution_attempt::norito_decode_attempt_error(
+                        error.into_core_error(),
+                        |error| json::Error::Message(error.to_string()),
+                    )
+                })? {
                     return Err(json::Error::Message(
                         "snapshot field is not canonically encoded".to_owned(),
                     )
@@ -1671,21 +1709,13 @@ impl KuraSeed {
             "public_lane_stake_reserves",
             |_: &AssetId, value: &Quantity| !value.is_zero(),
         )?;
-        validate_public_lane_stake_reserves_for_restore(&world.view()).map_err(|error| {
-            error.map_rejection(|message| json::Error::InvalidField {
-                field: "public_lane_stake_reserves.blocks".to_owned(),
-                message,
-            })
-        })?;
-        {
-            let previous_world = world.try_block_and_revert(&self.execution_budget)?;
-            validate_public_lane_stake_reserves_for_restore(&previous_world).map_err(|error| {
-                error.map_rejection(|message| json::Error::InvalidField {
-                    field: "public_lane_stake_reserves.revert".to_owned(),
-                    message,
-                })
+        let block_hashes: Vec<HashOf<BlockHeader>> = take_required(&mut map, "block_hashes")?;
+        let committed_height =
+            u64::try_from(block_hashes.hash_count()).map_err(|_| json::Error::InvalidField {
+                field: "state.block_hashes".to_owned(),
+                message: "committed height does not fit u64".to_owned(),
             })?;
-        }
+        validate_staking_versions(&world, committed_height, &self.execution_budget)?;
 
         world.space_directory_manifests = take_required::<snapshot_storage::SnapshotStorage>(
             &mut map,
@@ -1725,12 +1755,6 @@ impl KuraSeed {
         let snapshot_nexus_runtime = canonical_runtime.view().get().clone();
         let chain_id: ChainId = take_required(&mut map, "chain_id")?;
         let network_id: NetworkId = take_required(&mut map, "network_id")?;
-        let block_hashes: Vec<HashOf<BlockHeader>> = take_required(&mut map, "block_hashes")?;
-        let committed_height =
-            u64::try_from(block_hashes.hash_count()).map_err(|_| json::Error::InvalidField {
-                field: "state.block_hashes".to_owned(),
-                message: "committed height does not fit u64".to_owned(),
-            })?;
         // Committee progress of this World and of its predecessor is checked against the
         // same certified walk as the native tip. Revert the original World rather than
         // reconstructing H-1 from the current lane policy. A no-op Cell legitimately has no
@@ -2424,21 +2448,11 @@ pub(in crate::state) fn decode_world_snapshot_projection_for_testing(
             "public_lane_stake_reserves",
             |_: &AssetId, value: &Quantity| !value.is_zero(),
         )?;
-        validate_public_lane_stake_reserves_for_restore(&world.view()).map_err(|error| {
-            error.map_rejection(|message| json::Error::InvalidField {
-                field: "public_lane_stake_reserves.blocks".to_owned(),
-                message,
-            })
-        })?;
-        {
-            let previous_world = world.try_block_and_revert(execution_budget)?;
-            validate_public_lane_stake_reserves_for_restore(&previous_world).map_err(|error| {
-                error.map_rejection(|message| json::Error::InvalidField {
-                    field: "public_lane_stake_reserves.revert".to_owned(),
-                    message,
-                })
-            })?;
-        }
+        validate_staking_versions(
+            &world,
+            u64::try_from(reference_block_hashes.len()).expect("test history fits u64"),
+            execution_budget,
+        )?;
 
         validate_replication_order_completion_anchors(&world, reference_block_hashes)?;
         validate_musubi_resolver_checkpoint_anchors(&world, reference_block_hashes)?;

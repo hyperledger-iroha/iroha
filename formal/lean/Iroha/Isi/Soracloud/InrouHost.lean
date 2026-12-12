@@ -236,6 +236,8 @@ isi "soracloud::ReconcileSoracloudInrouPlacements" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn retain_inrou_replica_placement_for_lease(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_replica_selection_digest(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn exact_inrou_placement_host_is_eligible(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn active_inrou_service_versions("]
   model := Reconcile.exec

@@ -94,11 +94,17 @@ impl ScanPosition {
         })
     }
 }
+enum HandoffBarrier {
+    Unresolved,
+    // A cold sweep reached an older boundary before the handoff occupying the sole pair.
+    AwaitingResident,
+}
+
 #[derive(Default)]
 struct HandoffOrder {
     pending: BTreeMap<NetworkId, ScanPosition>,
     completed: BTreeMap<NetworkId, ScanPosition>,
-    blocked: BTreeSet<NetworkId>,
+    blocked: BTreeMap<NetworkId, HandoffBarrier>,
 }
 impl HandoffOrder {
     fn permits(&mut self, position: ScanPosition) -> bool {
@@ -119,7 +125,7 @@ impl HandoffOrder {
             self.completed.remove(&position.target);
             self.blocked.remove(&position.target);
         }
-        if self.blocked.contains(&position.target) {
+        if self.blocked.contains_key(&position.target) {
             return false;
         }
         // A successful later adjacent handoff already required the original earlier authority
@@ -135,6 +141,41 @@ impl HandoffOrder {
                     .get(&position.target)
                     .is_none_or(|pending| position.height >= pending.height))
     }
+    fn awaiting_resident(&self, position: ScanPosition) -> bool {
+        position.boundary
+            && matches!(
+                self.blocked.get(&position.target),
+                Some(HandoffBarrier::AwaitingResident)
+            )
+            && self.pending.get(&position.target).is_some_and(|older| {
+                older.context == position.context && older.height < position.height
+            })
+    }
+
+    // Only the signed pending pair matching this freshly reconstructed handoff may
+    // resume normal recovery. Admission still takes the original lease and checks both
+    // slots. No scheduling result authorizes a signature, dispatch or cursor advance.
+    fn permits_visit(&mut self, position: ScanPosition, pending: bool) -> bool {
+        self.permits(position)
+            || (pending
+                && !cfg!(all(test, sumeragi_daemon_mutation = "HC866"))
+                && self.awaiting_resident(position))
+    }
+
+    fn refused(&mut self, position: ScanPosition, pending: bool, error: &eyre::Report) {
+        self.observed(position, false);
+        if position.boundary
+            && !pending
+            && matches!(
+                error.downcast_ref::<CustodyError>(),
+                Some(CustodyError::Capacity)
+            )
+        {
+            self.blocked
+                .insert(position.target, HandoffBarrier::AwaitingResident);
+        }
+    }
+
     fn observed(&mut self, position: ScanPosition, applied: bool) {
         if !position.boundary {
             return;
@@ -149,12 +190,19 @@ impl HandoffOrder {
             {
                 self.completed.insert(position.target, position);
             }
-            if self.pending.get(&position.target).is_some_and(|pending| {
-                pending.context == position.context && pending.identity == position.identity
-            }) {
+            if self.awaiting_resident(position)
+                || self.pending.get(&position.target).is_some_and(|pending| {
+                    pending.context == position.context && pending.identity == position.identity
+                })
+            {
                 self.pending.remove(&position.target);
                 self.blocked.remove(&position.target);
             }
+        } else if self.awaiting_resident(position) {
+            // Keep the older barrier in place until an authenticated success proves
+            // the earlier handoff chain. Retry the same pair on the next sweep.
+            self.blocked
+                .insert(position.target, HandoffBarrier::Unresolved);
         } else {
             if self
                 .completed
@@ -166,7 +214,8 @@ impl HandoffOrder {
                 return;
             }
             self.pending.insert(position.target, position);
-            self.blocked.insert(position.target);
+            self.blocked
+                .insert(position.target, HandoffBarrier::Unresolved);
         }
     }
     fn restart_scan(&mut self) {
@@ -893,13 +942,14 @@ impl RouteWorker {
             Ok(pending) => pending,
             Err(error) => {
                 admission_refused(&mut self.admissions, admission, &error);
-                self.handoff_order.permits(position);
-                self.handoff_order.observed(position, false);
+                if self.handoff_order.permits(position) {
+                    self.handoff_order.observed(position, false);
+                }
                 iroha_logger::warn!(height, %error, "AMX pending custody cannot be classified");
                 return false;
             }
         };
-        let permitted = self.handoff_order.permits(position);
+        let permitted = self.handoff_order.permits_visit(position, pending);
         if !permitted && !pending {
             self.admissions.skip(admission);
             return false;
@@ -917,7 +967,7 @@ impl RouteWorker {
             Err(error) => {
                 admission_refused(&mut self.admissions, admission, &error);
                 if permitted {
-                    self.handoff_order.observed(position, false);
+                    self.handoff_order.refused(position, pending, &error);
                 }
                 iroha_logger::warn!(height, %error, "AMX original admission remains resumable");
                 return false;
@@ -1474,6 +1524,118 @@ mod tests {
         order.observed(position(first, 128, true), true);
         assert_eq!(order.completed_height(first), Some(128));
         assert_eq!(order.completed_height(second), None);
+    }
+
+    #[test]
+    fn cold_reserved_handoff_resumes_before_any_fresh_work() {
+        use iroha::workflow::TransactionIdentityV1;
+        use iroha_crypto::Hash;
+        use pending_custody::{PendingKey, PendingKind, Progress, Slot};
+
+        let native = NativeFinalityFixture::new();
+        let key = KeyPair::from_seed(vec![71; 32], Algorithm::Ed25519);
+        let target = native.network_id();
+        let position = |id: u8| ScanPosition {
+            target,
+            context: [1; 32],
+            identity: [id; 32],
+            height: u64::from(id),
+            boundary: true,
+        };
+        let group = |source: ScanPosition| {
+            let effect = Hash::new(source.identity);
+            let member = |kind| PendingKey {
+                source_plan: source.identity,
+                instruction: Hash::new([source.identity[0], 1]),
+                kind,
+            };
+            [
+                member(PendingKind::HandoffCarrier(effect)),
+                member(PendingKind::Handoff(effect)),
+            ]
+        };
+        let earlier = position(10);
+        let resident = position(20);
+        let later = position(30);
+        let ordinary = ScanPosition {
+            boundary: false,
+            ..resident
+        };
+        let pair = group(resident);
+        let carrier = Slot::Pending(pair[0].clone());
+        let mut owner = PendingCustody::for_test_with_capacity(
+            &native.verifier(),
+            AccountId::new(key.public_key().clone()),
+            1,
+        );
+        owner.reserve_group(&pair).unwrap();
+        // Crash once before signing, then again before dispatch of the same identity.
+        for signed in [false, true] {
+            let identity = TransactionIdentityV1 {
+                signed_transaction_hash: [82; 32],
+                entrypoint_hash: [82; 32],
+            };
+            let saved = owner.load(&carrier).unwrap().unwrap();
+            let digest = if signed {
+                owner
+                    .bind_signed_identity(&pair[0], &saved.digest, identity)
+                    .unwrap()
+            } else {
+                saved.digest
+            };
+            owner = owner.reopen_for_test();
+            let mut order = HandoffOrder::default();
+            for applied in [false, true] {
+                assert!(order.permits_visit(earlier, false));
+                let error = owner.reserve_group(&group(earlier)).unwrap_err();
+                assert!(matches!(error, CustodyError::Capacity));
+                order.refused(earlier, false, &error.into());
+                let has_pending = |position| {
+                    owner
+                        .contains(&Slot::Pending(group(position)[0].clone()))
+                        .unwrap()
+                };
+                assert!(!order.permits_visit(ordinary, true));
+                assert!(!order.permits_visit(later, has_pending(later)));
+                assert!(!order.permits_visit(resident, false));
+                assert!(
+                    order.permits_visit(resident, has_pending(resident)),
+                    "a cold resident handoff must resume through its own capacity refusal"
+                );
+                owner.reserve_group(&pair).unwrap();
+                let retained = owner.load(&carrier).unwrap().unwrap();
+                assert_eq!(retained.digest, digest);
+                assert_eq!(
+                    retained.progress,
+                    if signed {
+                        Progress::SignedCarrier { identity }
+                    } else {
+                        Progress::Reserved
+                    }
+                );
+                assert_eq!(order.completed_height(target), None);
+                // Only an authenticated effect reported by the delivery path can advance
+                // the cursor. A refused observation keeps the earlier barrier intact.
+                order.observed(resident, applied);
+                assert_eq!(
+                    order.completed_height(target),
+                    applied.then_some(resident.height)
+                );
+                assert_eq!(order.permits_visit(ordinary, false), applied);
+                assert_eq!(order.permits_visit(later, false), applied);
+                order.restart_scan();
+            }
+        }
+        for (pending, error) in [
+            (false, CustodyError::Binding),
+            (false, CustodyError::Busy),
+            (true, CustodyError::Capacity),
+        ] {
+            let mut order = HandoffOrder::default();
+            order.refused(earlier, pending, &error.into());
+            assert!(!order.permits_visit(resident, true));
+            assert_eq!(order.completed_height(target), None);
+        }
     }
 
     #[test]

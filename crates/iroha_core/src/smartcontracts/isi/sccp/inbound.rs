@@ -249,7 +249,7 @@ pub fn execute_submit_inbound(
     super::reconciliation::accept_proof(
         state_transaction,
         (network, revision),
-        verified.finality_height,
+        verified.finality,
     )?;
     let fee_due = proof_fee_due(
         state_transaction,

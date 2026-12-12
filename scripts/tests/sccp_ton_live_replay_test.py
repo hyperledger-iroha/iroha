@@ -59,6 +59,17 @@ def heartbeat(ordinary: dict) -> dict:
     result["certificate_roles"] = list(replay.ROLES)
     result["certificates"] = [base, {**base, "height": beat.height, "header": beat.encode().hex()},
                               {**base, "height": successor.height, "header": successor.encode().hex()}]
+    result["heartbeat"] = {"height": beat.height, "signed_block_wire": [1]}
+    result["generations"] = [
+        {**copy.deepcopy(result["initial_generation"]), "end": {
+            "end_height": beat.height, "end_timestamp_ms": beat.timestamp_ms,
+            "next_committee_root": beat.next_committee_root.hex(), "successor_validity_ms": beat.validity_ms,
+        }},
+        {"keys": base["committee"], "committee_root": beat.next_committee_root.hex(),
+         "generation": successor.generation, "start_height": successor.height,
+         "start_timestamp_ms": beat.timestamp_ms, "validity_ms": beat.validity_ms,
+         "deadline_ms": beat.timestamp_ms + beat.validity_ms, "end": None},
+    ]
     result["destination_latch"] = {
         "version": 1, "provenance": replay.LATCH_PROVENANCE, "rule": "V1",
         "certificate": {**base, "header": dataclasses.replace(first, timestamp_ms=first.timestamp_ms + 1).encode().hex()},
@@ -79,6 +90,7 @@ def key_change(heartbeat: dict) -> dict:
     boundary = dataclasses.replace(decoded.certificates[1].parsed, next_committee_root=root)
     successor = dataclasses.replace(decoded.certificates[2].parsed, committee_root=root)
     del result["destination_latch"]
+    del result["heartbeat"]
     result["certificate_roles"] = list(replay.KEY_CHANGE_ROLES)
     result["certificates"][1]["header"] = boundary.encode().hex()
     result["certificates"][2].update({"header": successor.encode().hex(), "committee": keys,
@@ -90,10 +102,8 @@ def key_change(heartbeat: dict) -> dict:
         "successor_height": successor.height,
         "original_boundary_wire": [1], "original_successor_wire": [1],
     }
-    result["generations"] = [copy.deepcopy(result["initial_generation"]), {
-        "keys": keys, "committee_root": root.hex(), "generation": successor.generation,
-        "start_height": successor.height, "deadline_ms": boundary.timestamp_ms + boundary.validity_ms,
-    }]
+    result["generations"][0]["end"]["next_committee_root"] = root.hex()
+    result["generations"][1].update(keys=keys, committee_root=root.hex())
     return result
 
 
@@ -165,6 +175,38 @@ def test_named_heartbeat_sequence_and_generation_are_checked(heartbeat: dict) ->
     bad["certificates"][2]["header"] = dataclasses.replace(successor, generation=successor.generation - 1).encode().hex()
     with pytest.raises(ValueError, match="current original-key generation"):
         replay.decode_bundle(bad)
+
+
+@pytest.mark.parametrize("source", ["heartbeat", "key_change"])
+def test_original_handoff_requires_matching_history(request, source: str) -> None:
+    original = request.getfixturevalue(source)
+    for mutate in (
+        lambda bundle: bundle.pop("generations"),
+        lambda bundle: bundle["generations"].reverse(),
+        lambda bundle: bundle["generations"][0].update(end=None),
+        lambda bundle: bundle["generations"][0]["end"].update(end_height=1),
+        lambda bundle: bundle["generations"][0]["end"].update(next_committee_root="00" * 32),
+        lambda bundle: bundle["generations"][1].update(validity_ms=1),
+        lambda bundle: bundle["generations"][1].update(end=bundle["generations"][0]["end"]),
+    ):
+        bad = copy.deepcopy(original)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            replay.decode_bundle(bad)
+
+
+def test_heartbeat_retains_its_original_block_and_predecessor(heartbeat: dict) -> None:
+    for change in ({"height": 1}, {"signed_block_wire": []}):
+        bad = copy.deepcopy(heartbeat)
+        bad["heartbeat"].update(change)
+        with pytest.raises(ValueError, match="heartbeat"):
+            replay.decode_bundle(bad)
+    normal = replay.decode_bundle(heartbeat).certificates[0].parsed
+    for row in (heartbeat["certificates"][0], heartbeat["destination_latch"]["certificate"]):
+        x = replay.parse_header(replay.raw_bytes(row["header"], 221, "X"))
+        row.update(height=normal.height - 1, header=dataclasses.replace(x, height=normal.height - 1).encode().hex())
+    with pytest.raises(ValueError, match="missing predecessor"):
+        replay.decode_bundle(heartbeat)
 
 
 def test_successor_must_be_first_height_and_deadline_live(heartbeat: dict) -> None:

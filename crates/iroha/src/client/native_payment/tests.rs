@@ -94,6 +94,7 @@ struct Account {
     transaction: SignedTransaction,
     signs: AtomicUsize,
     dispatches: AtomicUsize,
+    lose_next_ack: AtomicBool,
     source: Arc<Source>,
 }
 fn identity(transaction: &SignedTransaction) -> TransactionIdentityV1 {
@@ -146,6 +147,11 @@ impl WorkflowLedger for Account {
             assert_eq!(self.identify(bytes).unwrap(), *expected);
             self.dispatches.fetch_add(1, Ordering::Relaxed);
             self.source.submitted.store(true, Ordering::Relaxed);
+            if self.lose_next_ack.swap(false, Ordering::Relaxed) {
+                return DispatchOutcome::Ambiguous {
+                    detail: "transport lost the dispatch acknowledgement".into(),
+                };
+            }
             DispatchOutcome::Accepted
         })
     }
@@ -238,6 +244,7 @@ fn operation(
         transaction,
         signs: AtomicUsize::new(0),
         dispatches: AtomicUsize::new(0),
+        lose_next_ack: AtomicBool::new(false),
         source: source.clone(),
     });
     let finality = test_finality(&source);
@@ -1188,6 +1195,116 @@ async fn native_payment_signed_resume_dispatches_only_original_bytes_without_sig
     let attempts = &journal.steps[0].transaction.as_ref().unwrap().attempts;
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].identity.as_ref(), Some(&identity(&transaction)));
+}
+
+#[tokio::test]
+async fn native_payment_lost_ack_reopens_after_signed_ttl_without_rotated_authority_or_new_debit() {
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::account::AccountId;
+    use iroha_primitives::numeric::Quantity;
+    use std::time::SystemTime;
+
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    let (native, request, transaction, source) = fixture(false);
+    let root = tempfile::tempdir().unwrap();
+    let reopen =
+        || Arc::new(FileWorkflowStorage::open_or_create(root.path().join("lost")).unwrap());
+    let (payment, payer) = operation(
+        request.clone(),
+        transaction.clone(),
+        source.clone(),
+        &native,
+        reopen(),
+    );
+    payer.lose_next_ack.store(true, Ordering::Relaxed);
+    source.exact_absence.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        payment.submit(&options()).await,
+        Err(NativePaymentError::Workflow(WorkflowError {
+            code: WorkflowErrorCode::SubmissionOutcomeUnknown,
+            ..
+        }))
+    ));
+    assert!(source.submitted.load(Ordering::Relaxed));
+    assert_eq!(payer.signs.load(Ordering::Relaxed), 1);
+    assert_eq!(payer.dispatches.load(Ordering::Relaxed), 1);
+    let original = payment.handle.journal_snapshot().unwrap().unwrap();
+    assert!(original.native_payment_completion.is_none());
+    let id = payment.id();
+    drop(payment);
+    drop(payer);
+
+    // The certified block includes the payment within its signed TTL. The
+    // SDK restarts long after expiry, before the receipt is locally known.
+    let expiry = transaction.creation_time() + transaction.time_to_live().unwrap();
+    assert!(Duration::from_millis(native.latest().block_header.creation_time_ms) < expiry);
+    assert!(SystemTime::UNIX_EPOCH.elapsed().unwrap() > expiry);
+    let cold = NativeFinalityFixture::start(native.chain_id());
+    let storage = reopen();
+    let before = storage.load(&id).unwrap().unwrap();
+    let mut rotated = crate::client::evidence_http_tests::client_with_base_url(
+        "http://mock.local/".parse().unwrap(),
+    );
+    rotated.network_id = native.network_id();
+    rotated.chain = native.chain_id().parse().unwrap();
+    rotated.account = transaction.authority().clone();
+    rotated.key_pair = KeyPair::from_seed(vec![43; 32], Algorithm::Ed25519);
+    assert!(matches!(
+        rotated.account_client(),
+        Err(crate::client::AuthorityContextError::AccountSigningKeyMismatch)
+    ));
+    rotated.account = AccountId::new(rotated.key_pair.public_key().clone());
+    assert!(matches!(
+        rotated.account_client().unwrap().native_payment(
+            request.clone(),
+            storage.clone(),
+            test_finality(&source),
+            cold.verifier(),
+        ),
+        Err(NativePaymentError::InvalidRequest(_))
+    ));
+    assert_eq!(storage.load(&id).unwrap().unwrap(), before);
+
+    source.visible.store(true, Ordering::Relaxed);
+    source.exact_absence.store(false, Ordering::Relaxed);
+    let (restarted, payer) = operation(
+        request.clone(),
+        transaction.clone(),
+        source.clone(),
+        &cold,
+        storage,
+    );
+    let mut retry = options();
+    retry.workflow.retry_rejected_step = true;
+    retry.workflow.retransmit_identical_bytes = true;
+    let recovered = restarted.resume(&retry).await.unwrap().receipt;
+    assert_eq!(recovered.transaction_hash(), transaction.hash());
+    assert_eq!(recovered.settlement_id(), request.intent.settlement_id());
+    assert_eq!(
+        recovered.nexus_fee_receipt().unwrap().fee_amount,
+        Quantity::one()
+    );
+    let completed = restarted.handle.journal_snapshot().unwrap().unwrap();
+    assert!(completed.native_payment_completion.is_some());
+    assert_eq!(completed.steps, original.steps);
+    assert_eq!(payer.signs.load(Ordering::Relaxed), 0);
+    assert_eq!(payer.dispatches.load(Ordering::Relaxed), 0);
+    drop(restarted);
+
+    // Even with no further proof available, the pinned decision can be
+    // reverified after another cold restart without a second dispatch.
+    source.visible.store(false, Ordering::Relaxed);
+    source.fail_read.store(true, Ordering::Relaxed);
+    let (restarted, payer) = operation(request, transaction, source, &cold, reopen());
+    let repeated = restarted.resume(&retry).await.unwrap().receipt;
+    assert_eq!(repeated.settlement(), recovered.settlement());
+    assert_eq!(repeated.nexus_fee_receipt(), recovered.nexus_fee_receipt());
+    assert_eq!(
+        restarted.handle.journal_snapshot().unwrap().unwrap(),
+        completed
+    );
+    assert_eq!(payer.signs.load(Ordering::Relaxed), 0);
+    assert_eq!(payer.dispatches.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

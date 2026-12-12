@@ -145,7 +145,7 @@ theorem reach_receipt {w v} (h : Reach w v) {k r} (row : w.fam.receipts k = some
 theorem step_coherent {w v} (h : Step w v) (hi : coherent (escrows w)) : coherent (escrows v) := by
   cases h with
   | atomic h =>
-    obtain ⟨_,_,n,hn,rfl⟩ := (ok ..).1 h
+    obtain ⟨_,_,_,n,hn,rfl⟩ := (ok ..).1 h
     obtain ⟨ps,good,eq⟩ := funded_rows hn
     have eq' : rows n = opened ps (escrows w) := eq
     have : coherent (rows n) := eq' ▸ opened_coherent (fun p hp => (good p hp).2) hi
@@ -167,7 +167,7 @@ theorem step_final {w v} (h : Step w v) (hi : coherent (escrows w)) {k r}
     (row : escrows w k = some r) (closed : r.status.live = false) : escrows v k = some r := by
   cases h with
   | atomic h =>
-    obtain ⟨_,_,n,hn,rfl⟩ := (ok ..).1 h
+    obtain ⟨_,_,_,n,hn,rfl⟩ := (ok ..).1 h
     obtain ⟨ps,good,eq⟩ := funded_rows hn
     have kept : opened ps (escrows w) k = escrows w k := opened_kept (fun p hp e => by
       have := (good p hp).1

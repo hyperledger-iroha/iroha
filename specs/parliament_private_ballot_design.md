@@ -1462,7 +1462,12 @@ block time lies on one chain (one time per height, never earlier at a later
 height); at most one occurrence of each
 key is live; a terminal attempt has no live occurrence; an exhausted active
 attempt is exactly one whose `RejectExhausted` awaits; and its redraw count
-stays within the frozen ceiling.
+stays within the frozen ceiling. At each restored cut a nonzero attempt
+sequence also needs the exact preceding attempt under the same proposal and
+purpose. That attempt must already have ended before its successor began,
+and the successor inherits its final redraw count. A local failure to encode
+the Confirmation snapshot defers the operation. Only a verified capacity
+shortfall can conclude the attempt on capacity grounds.
 
 ## 9. Sortition waits belong to governance
 
@@ -2348,12 +2353,12 @@ network has activated the family, and binding production use stays disabled
   carried, every stamp and proof verifies again and the rebuilt corpus,
   counts and closure record are the ones World recorded.
 - **Open.**
-  - The real-peer corridor: four validators taking a ballot through Torii,
-    gossip, proposal, validation, execution and commit, with identical corpus
-    rows on every peer and across a restart. It needs a genesis that
-    activates the family with candidate testing, enrolled citizens, the
-    exact-slot pulse of the sortition draw and genuine registration and vote
-    proofs with mined stamps.
+  - The real-peer corridor needs a governed change set to activate the
+    family. The candidate policy in signed genesis authorizes testing only.
+    The disposable four-validator harness must obtain a genuine approval
+    before testing the stored runtime proposal, mined ballots, rejection
+    controls, finality, restart and replay. It cannot borrow a deployment's
+    bootstrap certificate.
   - Node-local bounds (section 3.10): the partition's own budget is
     configured in `[queue.anonymous_ballots]` (resident ballots and their
     retained bytes, verifier concurrency, verification rate and burst over
@@ -2370,13 +2375,11 @@ network has activated the family, and binding production use stays disabled
     not subtracted from the block's ordinary input-count and wire limits, and
     an update of `gov.parliament_ballot` is not validated against
     outstanding capacity commitments.
-  - Evidence reader (section 3.9): reading the interval's inputs, results and
-    seal from finalized blocks against external finality evidence.
   - A root whose family a change set retires while ballots are pending: the
     route follows the parent's selection, the pass the block's.
 
-**Slice 5: clients.** Partly implemented. Production enactment is not
-implemented and stays disabled.
+**Slice 5: clients.** The public transport and account-authenticated
+drafts are separate. A candidate certificate cannot authorize enactment.
 
 - **Submission.** `POST /v1/gov/anonymous-ballots`
   (`governance.anonymous_ballot.submit`) takes one canonical envelope frame
@@ -2404,9 +2407,9 @@ implemented and stays disabled.
   bodies and the committed schedule. Both are ordinary public reads of whole
   records; neither takes a credential, an assignment or a nullifier as a
   selector.
-- **Clients.** The Rust SDK submits a ballot with none of the client's
-  configured headers (`Client::submit_anonymous_ballot`) and reads both
-  records (`Client::anonymous_ballot_board`,
+- **Clients.** The Rust SDK omits all configured client headers when it
+  submits a ballot (`Client::submit_anonymous_ballot`) or reads either
+  record (`Client::anonymous_ballot_board`,
   `Client::anonymous_parliament_attempt`); the CLI exposes them as `iroha
   gov anonymous-ballot submit|board|attempt`. `submit` transports an
   envelope a wallet produced. Kotlin's `AnonymousBallotToriiClientV1` and
@@ -2432,8 +2435,10 @@ implemented and stays disabled.
   `parliament_ballot_verify` reads the complete executed proof for every height
   from its configured genesis through closure over the existing public SDK
   finality route. The reader verifies each original certificate, the seal's
-  canonical credential list, the opening, the next-height casting clock, and the
-  closure at their certified positions. It locates every ballot by physical input
+  canonical credential list and derived body identity, Reflection schedule,
+  opening, next-height casting clock and closure at their certified positions.
+  It checks each lifecycle receipt against the corresponding board digest
+  and matches the full corpus entries. It locates every ballot by physical input
   index and compares its complete recorded result before independent proof and
   corpus replay. The result reports the outcome relative to the authenticated
   board. Other scope contexts and voter eligibility require independent evidence.
@@ -2449,7 +2454,11 @@ implemented and stays disabled.
   accept the strict JSON form of the corresponding V1 instruction. Each
   returns its registered `wire_id` and canonical framed `payload_hex` for
   local signing. The credential route takes a public registration proof.
-  Casting remains a separate account-free operation.
+  The Rust SDK compares the returned wire and complete frame with the
+  locally encoded instruction. Runtime upgrades require the original signed
+  `CreateAnonymousRuntimeUpgradeAttemptV1` so the node freezes the notice
+  and proposal time. A generic attempt draft rejects them. Casting remains
+  a separate account-free operation.
 - **Service test.** The signed-origin public vectors in
   `fixtures/governance/anonymous_ballot_http_v1/` carry the candidate
   reducer's opening board, stored attempt, registrations and a genuine
@@ -2460,8 +2469,6 @@ implemented and stays disabled.
 - **Open.**
   - Native credential generation, registration and ballot-preparation bindings
     for Kotlin, Swift, JavaScript and Python.
-  - Swift, JavaScript and Python transports for the two whole-record reads
-    and signerless submission.
   - A real-peer run through G3 and activation of the runtime change that
     Parliament schedules (slice 3, "Attempt creation").
   - A qualified anonymity transport (section 6).

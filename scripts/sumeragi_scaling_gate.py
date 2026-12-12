@@ -43,7 +43,7 @@ Typical runs::
 
     cargo build --release -p irohad --bin iroha3d -p iroha_kagami --bin kagami -p iroha_cli --bin iroha
     python3 scripts/sumeragi_scaling_gate.py --bin-dir target/release \\
-        --offered-load-tps 200 --out artifacts/sumeragi-scaling/gate
+        --accounts 16 --offered-load-tps 200 --out artifacts/sumeragi-scaling/gate
     # A short partial run (one pair) on a development machine.
     python3 scripts/sumeragi_scaling_gate.py --bin-dir target/debug --pairs 1 \\
         --offered-load-tps 20 --warmup 8 --measurement 40 --drain 40 \\
@@ -70,8 +70,6 @@ import stat
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -92,6 +90,7 @@ RUN_SCHEMA = "iroha.sumeragi.scaling.run.v1"
 VERDICT_SCHEMA = "iroha.sumeragi.scaling.verdict.v1"
 # Written by `iroha tx load` (crates/iroha_cli/src/transaction_load.rs).
 TRACE_SCHEMA = "iroha.sumeragi.scaling.trace.v1"
+JOURNAL_SCHEMA = "iroha.sumeragi.scaling.collector_journal.v1"
 LOAD_RECEIPT_OPERATION = "transaction_load"
 # Resource probe protocol (scripts/nexus/resource_probe_worker.py).
 PROBE_CONFIG_SCHEMA = "iroha.sumeragi.resource_probe.config.v1"
@@ -434,9 +433,7 @@ def measure_trace(
     pair_index: int,
     variant: str,
     seed: str,
-    measurement_ns: int,
-    expected_warmup: int,
-    expected_measurement: int,
+    schedule: Options,
 ) -> RunMeasurement:
     """Measure one run: committed-in-window throughput and offer-to-Applied latency.
 
@@ -451,6 +448,11 @@ def measure_trace(
     rows = trace.get("transactions")
     if not isinstance(rows, list):
         raise TraceError("trace has no transaction list")
+    rate, measurement_ns, drain_ns = schedule.rate, schedule.measurement_ns, schedule.drain_ns
+    warmup_start = -schedule.warmup_ns - drain_ns
+    max_lag = ns_of_seconds(schedule.max_submission_lag_ms, "--max-submission-lag-ms", 1_000_000)
+    expected_warmup = cohort_count(schedule.warmup_ns, rate)
+    expected_measurement = cohort_count(measurement_ns, rate)
     expected = [("warmup", index) for index in range(1, expected_warmup + 1)]
     expected += [("measurement", index) for index in range(1, expected_measurement + 1)]
     if len(rows) != len(expected):
@@ -462,27 +464,38 @@ def measure_trace(
     for row, (cohort, sequence) in zip(rows, expected, strict=True):
         if not isinstance(row, Mapping) or (row.get("cohort"), row.get("sequence")) != (cohort, sequence):
             raise TraceError(f"trace row out of schedule order at {cohort} {sequence}")
+        logical_id = hashlib.sha256(f"{seed}:{cohort}:{sequence}".encode()).hexdigest()
+        if row.get("logical_id") != logical_id:
+            raise TraceError("trace changes the scheduled logical transaction")
         transaction_hash = row.get("hash")
-        if not isinstance(transaction_hash, str) or transaction_hash in hashes:
+        if not isinstance(transaction_hash, str) or not transaction_hash or transaction_hash in hashes:
             raise TraceError("trace repeats or omits a transaction hash")
         hashes.add(transaction_hash)
         offer = _int(row.get("offer_offset_ns"), "offer_offset_ns", -(1 << 62))
         scheduled = _int(row.get("scheduled_offset_ns"), "scheduled_offset_ns", -(1 << 62))
+        offset = (sequence - 1) * NS * rate.denominator // rate.numerator
+        if scheduled != offset + (warmup_start if cohort == "warmup" else 0):
+            raise TraceError("trace changes the fixed offer schedule")
+        if not 0 <= offer - scheduled <= max_lag or row.get("submission_lag_ns") != offer - scheduled:
+            raise TraceError("trace exceeds or misstates its submission lag")
         acknowledgment = row.get("acknowledgment")
         applied = row.get("applied")
         if not isinstance(acknowledgment, Mapping) or not isinstance(applied, Mapping):
             raise TraceError("trace row has no acknowledgment or applied observation")
         if (applied.get("status"), applied.get("scope"), applied.get("resolved_from")) != ("Applied", "global", "state"):
             raise TraceError("trace row is not a global state-resolved Applied observation")
-        if acknowledgment.get("status") != "Accepted" or applied.get("hash") != transaction_hash:
+        if (acknowledgment.get("status") != "Accepted" or acknowledgment.get("hash") != transaction_hash
+                or acknowledgment.get("rejection") is not None or applied.get("hash") != transaction_hash):
             raise TraceError("trace row does not bind its accepted transaction")
         applied_ns = _int(applied.get("offset_ns"), "applied offset", -(1 << 62))
         height = _int(applied.get("block_height"), "block_height", 1)
-        if offer < scheduled or applied_ns <= offer:
-            raise TraceError("trace row applies before its offer or offers before its schedule")
+        ack_ns = _int(acknowledgment.get("offset_ns"), "acknowledgment offset", -(1 << 62))
+        if ack_ns < offer or applied_ns <= offer:
+            raise TraceError("trace row acknowledges or applies before its offer")
+        last = -1 if cohort == "warmup" else measurement_ns + drain_ns
+        if max(applied_ns, ack_ns) > last:
+            raise TraceError("trace row completed after its drain deadline")
         if cohort == "measurement":
-            if applied_ns > measurement_ns + (1 << 62):
-                raise TraceError("applied offset out of range")
             latencies.append(applied_ns - offer)
             heights.append(height)
             if applied_ns < measurement_ns:
@@ -515,6 +528,77 @@ def capture_manifests(capture_dir: Path) -> list[dict[str, Any]]:
     return manifests
 
 
+def verified_captures(
+    directory: Path, options: Options, pair: int, variant: str, seed: str
+) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
+    """Follow the receipted journal to the workload authorities and every captured body."""
+    captures = directory / "captures"
+
+    def verified_file(reference: Any, name: str, limit: int) -> bytes:
+        path = captures / name
+        if (not isinstance(reference, dict) or reference.get("name") != name
+                or not 0 < path.stat().st_size <= limit):
+            raise TraceError(f"invalid capture reference for {name}")
+        data = path.read_bytes()
+        if (reference.get("bytes") != len(data) or reference.get("sha256") != hashlib.sha256(data).hexdigest()):
+            raise TraceError(f"capture {name} differs from its journal evidence")
+        return data
+
+    geometry = options.geometry
+    manifests = []
+    finished = False
+    with (directory / "journal.jsonl").open("rb") as journal:
+        plan = json.loads(journal.readline())
+        expected = {
+            "event": "plan", "schema": JOURNAL_SCHEMA, "pair_index": pair, "variant": variant,
+            "seed": seed, "workload": "self_owned_account_metadata_insert_v1",
+            "warmup_ns": options.warmup_ns, "measurement_ns": options.measurement_ns, "drain_ns": options.drain_ns,
+            "scheduled_requests": sum(cohort_count(ns, options.rate) for ns in (options.warmup_ns, options.measurement_ns)),
+        }
+        if (not isinstance(plan, dict) or plan.get("local_applied_required") is not True
+                or any(plan.get(key) != value for key, value in expected.items())):
+            raise TraceError("collector plan differs from the matched workload")
+        accounts = plan.get("accounts")
+        if (not isinstance(accounts, list) or len(accounts) != options.accounts
+                or any(not isinstance(row, dict) or not isinstance(row.get("authority"), str)
+                       or not row["authority"] for row in accounts)):
+            raise TraceError("collector account pool is incomplete")
+        authorities = tuple(row["authority"] for row in accounts)
+        if len(set(authorities)) != len(authorities):
+            raise TraceError("collector repeats a signing authority")
+        last = None
+        for line in journal:
+            last = json.loads(line)
+            event = last.get("event") if isinstance(last, dict) else None
+            sequence = len(manifests)
+            if event == "resource_collection_finished":
+                if finished or sequence != geometry.captures_per_run or last.get("sequence") != sequence:
+                    raise TraceError("resource collection ended out of sequence")
+                finished = True
+            if event not in ("resource_preflight", "resource_observation"):
+                continue
+            if (sequence >= geometry.captures_per_run or last.get("sequence") != sequence
+                    or event != ("resource_observation" if sequence else "resource_preflight")
+                    or last.get("outcome") != "complete"):
+                raise TraceError("incomplete or out-of-order resource observation")
+            kind = "sample" if sequence else "preflight"
+            prefix = f"{kind}-{sequence:010}"
+            manifest = json.loads(verified_file(last.get("manifest"), f"{prefix}.json", budget.CAPTURE_MANIFEST_BYTES))
+            if (not isinstance(manifest, dict) or manifest.get("kind") != kind or manifest.get("sequence") != sequence
+                    or not isinstance(manifest.get("peers"), list) or len(manifest["peers"]) != VALIDATORS):
+                raise TraceError("resource manifest differs from its scheduled capture")
+            for index, peer in enumerate(manifest["peers"]):
+                for role, cap in (("status", options.status_body_bytes), ("metrics", options.metrics_body_bytes)):
+                    if not isinstance(peer, dict) or not isinstance(peer.get(role), dict):
+                        raise TraceError(f"missing {role} capture for peer{index}")
+                    verified_file(peer[role].get("body"), f"{prefix}-peer-{index:04}-{role}.body", cap)
+            manifests.append(manifest)
+        if (not finished or not isinstance(last, dict) or last.get("event") != "collection_finished"
+                or last.get("passed") is not True):
+            raise TraceError("collector did not finish through drain")
+    return authorities, manifests
+
+
 def resource_maxima(manifests: Sequence[Mapping[str, Any]], expected_samples: int) -> dict[str, Any]:
     """Resource maxima of a run through drain, and whether the capture series is complete.
 
@@ -526,7 +610,8 @@ def resource_maxima(manifests: Sequence[Mapping[str, Any]], expected_samples: in
     preflight = [value for value in manifests if value.get("kind") == "preflight"]
     sequences = [value.get("sequence") for value in samples]
     complete = (
-        len(preflight) == 1
+        len(preflight) == 1 and preflight[0].get("sequence") == 0
+        and len(manifests) == expected_samples + 1
         and sequences == list(range(1, expected_samples + 1))
         and all(value.get("schema") == CAPTURE_SCHEMA and value.get("available") is True for value in manifests)
     )
@@ -540,7 +625,10 @@ def resource_maxima(manifests: Sequence[Mapping[str, Any]], expected_samples: in
     }
 
     def raise_to(key: str, value: Any) -> None:
-        if type(value) is int and (maxima[key] is None or value > maxima[key]):
+        nonlocal complete
+        if type(value) is not int or value < 0:
+            complete = False
+        elif maxima[key] is None or value > maxima[key]:
             maxima[key] = value
 
     for value in manifests:
@@ -552,7 +640,10 @@ def resource_maxima(manifests: Sequence[Mapping[str, Any]], expected_samples: in
         inventory = aggregates.get("inventory") or {}
         raise_to("kura_storage_bytes_sum", inventory.get("storage_bytes"))
         raise_to("kura_represented_entries_sum", inventory.get("represented_entries"))
-        for peer in value.get("peers") or []:
+        peers = value.get("peers") or []
+        if [peer.get("peer_id") for peer in peers] != [f"peer{index}" for index in range(VALIDATORS)]:
+            complete = False
+        for peer in peers:
             for sample in ("process_before", "process_after"):
                 raise_to("rss_bytes_peer", (peer.get(sample) or {}).get("rss_bytes"))
     return {"complete": complete, "captures": len(manifests), "expected_samples": expected_samples, "maxima": maxima}
@@ -640,18 +731,24 @@ def lanes_used(
     applied while the load ran. A one-lane run has no lane records.
     """
     problems = []
-    frontier_before, frontier_after = lane_frontiers(before), lane_frontiers(after)
     expected = [str(lane) for lane in range(1, LANES[variant])]
-    if sorted(frontier_after) != sorted(expected):
-        problems.append(f"lane records {sorted(frontier_after)} differ from the expected {expected}")
+    if not all(lane_instances_running(snapshot, LANES[variant]) for snapshot in (before, after)):
+        return False, [f"lane records differ from the expected {expected} on four validators or an instance halted"]
+    # A minimum over the cluster can advance while a faster peer is stalled.
+    # Compare each original peer's own incarnation and frontier, independently.
+    for peer, statuses in before.items():
+        starts = {str(status["record"]["lane"]): status for status in statuses}
+        for status in after[peer]:
+            lane = str(status["record"]["lane"])
+            original = starts[lane]
+            start = (original["record"].get("merged") or {}).get("height")
+            end = (status["record"].get("merged") or {}).get("height")
+            instance = original["instance"].get("instance")
+            if not instance or instance != status["instance"].get("instance"):
+                problems.append(f"lane {lane} changed instance on {peer}")
+            if not (type(start) is int and type(end) is int and end > start >= 0):
+                problems.append(f"lane {lane} merged no new block on {peer} ({start} -> {end})")
     for lane in expected:
-        start = (frontier_before.get(lane) or {}).get("merged_height")
-        end = (frontier_after.get(lane) or {}).get("merged_height")
-        if not (type(start) is int and type(end) is int and end > start):
-            problems.append(f"lane {lane} merged no new block on every validator ({start} -> {end})")
-        halted = (frontier_after.get(lane) or {}).get("halted") or []
-        if halted:
-            problems.append(f"lane {lane} instance missing or halted on {halted}")
         if applied_blocks.get(lane, 0) <= 0:
             problems.append(f"no validator logged an applied block of lane {lane}")
     return not problems, problems
@@ -813,9 +910,14 @@ def lane_policy(
     """
     if lanes < 2 or len(account_ids) % lanes:
         raise ValueError("a lane policy needs at least two lanes and whole account rounds")
-    if not members:
-        raise ValueError("a fixed lane needs a committee")
-    committee = [{"peer": member["peer"], "pop": member["pop"]} for member in members]
+    if len(members) != VALIDATORS or len({member["peer"] for member in members}) != VALIDATORS:
+        raise ValueError("a fixed lane needs all four distinct validators")
+    # Author canonical PeerId order before signing. Every member is BLS-normal,
+    # so its canonical multihash has the same prefix and fixed-width hex payload.
+    committee = sorted(
+        ({"peer": member["peer"], "pop": member["pop"]} for member in members),
+        key=lambda member: member["peer"],
+    )
     return {
         "da_layout": dict(da_layout),
         "anchor_freshness": LANE_ANCHOR_FRESHNESS,
@@ -927,10 +1029,9 @@ class GateNetwork(soak.Localnet):
             timeout=timeout,
         )
         if result.returncode != 0:
-            raise GateError(
-                f"iroha {' '.join(arguments[:4])} failed ({result.returncode}): "
-                + (result.stdout + result.stderr).strip()[-800:]
-            )
+            # Config parsing errors can echo signing inputs. Only report the operation
+            # and exit status from helper processes to the persistent evidence.
+            raise GateError(f"iroha {arguments[0]} failed ({result.returncode})")
         return result.stdout
 
     def funder_config(self) -> Path:
@@ -984,7 +1085,7 @@ class GateNetwork(soak.Localnet):
         ]
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
         if result.returncode != 0:
-            raise GateError(f"kagami client-configs failed: {(result.stdout + result.stderr).strip()[-600:]}")
+            raise GateError(f"kagami client-configs failed ({result.returncode})")
         accounts = []
         for index, name in enumerate(names):
             path = clients / f"{name}.toml"
@@ -1072,23 +1173,27 @@ class GateNetwork(soak.Localnet):
             stdin=json.dumps(lane_policy_parameter(policy)),
         )
 
+    def consensus_read(self, index: int, command: str, timeout: float) -> Any:
+        """Use Kagami's local operator credential for Torii's operator-only consensus routes."""
+        signer = self.net_dir / "runtime" / "operator-signer.key"
+        return json.loads(self.cli(
+            self.client_config(index),
+            ["--operator-private-key-file", str(signer), "--output-format", "json", "ops", "sumeragi", command],
+            timeout,
+        ))
+
     def lanes(self, deadline: Optional[float] = None) -> dict[str, Any]:
         """``/v1/sumeragi/lanes`` of every validator (``None`` where it did not answer)."""
         snapshot: dict[str, Any] = {}
         for index in range(self.validators):
             remaining = 3.0 if deadline is None else min(3.0, deadline - time.monotonic())
-            snapshot[self.node(index)] = (
-                http_json_any(
-                    f"http://127.0.0.1:{self.api_port(index)}/v1/sumeragi/lanes",
-                    timeout=remaining,
-                ) if remaining > 0 else None
-            )
+            snapshot[self.node(index)] = self.consensus_read(index, "lanes", remaining) if remaining > 0 else None
         return snapshot
 
     def statuses(self) -> dict[str, Any]:
         """``/v1/sumeragi/status`` of every validator."""
         return {
-            self.node(index): soak.http_json(f"http://127.0.0.1:{self.api_port(index)}/v1/sumeragi/status")
+            self.node(index): self.consensus_read(index, "status", 3.0)
             for index in range(self.validators)
         }
 
@@ -1132,10 +1237,10 @@ def lane_instances_running(snapshot: Mapping[str, Any], lanes: int) -> bool:
     """Whether every validator's ``/v1/sumeragi/lanes`` shows an unhalted instance of each of
     the fixed lanes ``1..lanes`` (a validator that did not answer is not running them)."""
     expected = {str(lane) for lane in range(1, lanes)}
-    if not snapshot:
+    if set(snapshot) != {f"peer{index}" for index in range(VALIDATORS)}:
         return False
     for statuses in snapshot.values():
-        if not isinstance(statuses, list):
+        if not isinstance(statuses, list) or len(statuses) != len(expected):
             return False
         running = {
             str(status["record"].get("lane"))
@@ -1148,16 +1253,6 @@ def lane_instances_running(snapshot: Mapping[str, Any], lanes: int) -> bool:
         if not expected <= running:
             return False
     return True
-
-
-def http_json_any(url: str, timeout: float = 3.0) -> Any:
-    """GET ``url`` as JSON of any shape, ``None`` on any failure."""
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
-        return None
 
 
 def applied_lane_blocks(log_root: Path, lanes_snapshot: Mapping[str, Any], since_ms: float, until_ms: float) -> dict[str, int]:
@@ -1349,7 +1444,7 @@ def run_one(
         net.patch_configs(None, options.storage_budget_mb * MIB)
         for index in range(VALIDATORS):
             net.start(index)
-        soak.wait_for_torii(net, timeout_s=300)
+        soak.wait_for_torii(net, timeout_s=300, max_restarts=0)
         accounts = net.load_accounts(options.accounts, seed)
         record["funding"] = net.register_and_fund(accounts, options.fund)
         record["accounts"] = [
@@ -1399,11 +1494,9 @@ def run_one(
         started = soak.now_ms()
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=schedule_s + 600)
         load_window = (started, soak.now_ms())
-        (runtime / "load.stderr").write_text(result.stderr)
         record["load"] = {
             "invocation_id": invocation_id,
             "exit_code": result.returncode,
-            "stderr_tail": result.stderr.strip()[-2000:],
             "started_at_ms": load_window[0],
             "finished_at_ms": load_window[1],
         }
@@ -1413,9 +1506,12 @@ def run_one(
         lanes_after = net.lanes()
         record["lanes_after"] = lanes_after
         if result.returncode != 0:
-            raise GateError(f"transaction load failed ({result.returncode}): {result.stderr.strip()[-600:]}")
+            raise GateError(f"transaction load failed ({result.returncode})")
         record["status"] = "complete"
-    except (GateError, OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
+    except subprocess.SubprocessError as error:
+        # A timeout's default message can include key-generation arguments.
+        record["failure"] = f"helper failed ({type(error).__name__})"
+    except (GateError, OSError, ValueError, RuntimeError) as error:
         record["failure"] = str(error)[-2000:]
     finally:
         try:
@@ -1502,9 +1598,10 @@ def judge(out: Path) -> int:
     """Compute the verdict of a finished run directory; write ``verdict.json``."""
     plan = json.loads((out / "plan.json").read_text())
     options = options_from_plan(plan)
-    rate = options.rate
+    validate_options(options)
     runs: list[dict[str, Any]] = []
     measurements: dict[tuple[int, str], RunMeasurement] = {}
+    authorities_by_pair: dict[int, tuple[str, ...]] = {}
     for pair, variant in run_order(options.pairs):
         directory = run_directory(out, pair, variant)
         path = directory / "run.json"
@@ -1516,16 +1613,36 @@ def judge(out: Path) -> int:
         if run.get("status") != "complete" or not trace_path.exists():
             continue
         try:
+            seed = pair_seed(options.seed_namespace, pair)
+            if (run.get("schema"), run.get("pair_index"), run.get("variant"), run.get("seed")) != (
+                RUN_SCHEMA, pair, variant, seed
+            ):
+                raise TraceError("run record belongs to another workload")
+            load = run.get("load") or {}
+            receipt = load.get("receipt") or {}
+            if (load.get("exit_code") != 0 or not load.get("invocation_id")
+                    or receipt.get("invocation_id") != load["invocation_id"]
+                    or receipt.get("pair_index") != pair or receipt.get("variant") != variant
+                    or receipt.get("seed") != seed):
+                raise TraceError("terminal receipt belongs to another invocation")
+            for path, key, cap in ((trace_path, "trace", options.trace_bytes),
+                                   (directory / "journal.jsonl", "collector_journal", options.journal_bytes)):
+                size = path.stat().st_size
+                if (not 0 < size <= cap or receipt.get(f"{key}_bytes") != size
+                        or receipt.get(f"{key}_sha256") != sha256_file(path)):
+                    raise TraceError(f"{key} differs from the terminal receipt")
+            authorities, manifests = verified_captures(directory, options, pair, variant, seed)
+            if authorities != authorities_by_pair.setdefault(pair, authorities):
+                raise TraceError("matched runs used different signing authorities or account order")
+            run["resources"] = resource_maxima(manifests, options.geometry.sample_count)
+            lanes = run.get("lanes") or {}
+            used, problems = lanes_used(variant, run.get("lanes_before") or {}, run.get("lanes_after") or {},
+                                        lanes.get("applied_lane_blocks") or {})
+            run["lanes"] = {**lanes, "used": used, "problems": problems}
             measurements[(pair, variant)] = measure_trace(
-                json.loads(trace_path.read_text()),
-                pair_index=pair,
-                variant=variant,
-                seed=pair_seed(options.seed_namespace, pair),
-                measurement_ns=options.measurement_ns,
-                expected_warmup=cohort_count(options.warmup_ns, rate),
-                expected_measurement=cohort_count(options.measurement_ns, rate),
+                json.loads(trace_path.read_text()), pair_index=pair, variant=variant, seed=seed, schedule=options
             )
-        except (TraceError, ValueError) as error:
+        except (TraceError, ValueError, OSError) as error:
             run["status"] = "failed"
             run["failure"] = f"trace rejected: {error}"
     verdict = evaluate(runs, measurements, options.pairs, options.min_latency_samples)
@@ -1564,8 +1681,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resource-timeout-ms", type=int, default=1000, help="resource response deadline (default 1000)")
     parser.add_argument("--resource-max-start-lag-ms", type=int, default=500, help="resource start lag bound (default 500)")
     parser.add_argument("--status-body-bytes", type=int, default=64 * 1024, help="per-peer /status capture cap")
-    parser.add_argument("--metrics-body-bytes", type=int, default=2 * MIB, help="per-peer /metrics capture cap")
-    parser.add_argument("--journal-bytes", type=int, default=64 * MIB, help="collector journal allocation per run")
+    parser.add_argument("--metrics-body-bytes", type=int, default=512 * 1024, help="per-peer /metrics capture cap (default 512 KiB)")
+    parser.add_argument("--journal-bytes", type=int, default=48 * MIB, help="collector journal allocation per run (default 48 MiB)")
     parser.add_argument("--trace-bytes", type=int, default=16 * MIB, help="transaction trace allocation per run")
     parser.add_argument("--receipt-bytes", type=int, default=MIB, help="run receipt allocation per run")
     parser.add_argument("--min-latency-samples", type=int, default=MIN_LATENCY_SAMPLES)

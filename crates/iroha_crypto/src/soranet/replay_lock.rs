@@ -5,16 +5,81 @@ use super::snapshot_file::{CustodiedSnapshotPath, persist_temporary_snapshot};
 use std::{
     ffi::OsString,
     fmt,
-    fs::{File, OpenOptions},
-    io,
+    fs::{self, File, OpenOptions},
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+
+// Keep the actual predecessor open, so a replacement cannot reuse its inode
+// while this writer sleeps. A sidecar may move away and back between checks.
+struct Snapshot {
+    file: File,
+    #[cfg(unix)]
+    metadata: fs::Metadata,
+}
+impl Snapshot {
+    fn new(file: File) -> io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            metadata: file.metadata()?,
+            file,
+        })
+    }
+
+    fn open(custody: &CustodiedSnapshotPath) -> io::Result<Option<Self>> {
+        let path = custody.destination();
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+            Ok(entry) if !entry.is_file() => return Err(io::ErrorKind::InvalidData.into()),
+            Ok(_) => {}
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(SNAPSHOT_O_NOFOLLOW_FLAG);
+        }
+        let file = options.open(path)?;
+        custody.validate_opened_file(path, &file, "replay ledger snapshot")?;
+        Ok(Some(Self::new(file)?))
+    }
+
+    fn verify(&self, custody: &CustodiedSnapshotPath) -> io::Result<()> {
+        custody.validate_opened_file(
+            custody.destination(),
+            &self.file,
+            "replay ledger snapshot",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let stamp = |m: &fs::Metadata| {
+                (
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                )
+            };
+            if stamp(&self.metadata) != stamp(&self.file.metadata()?) {
+                return Err(io::Error::other("replay ledger snapshot modified in place"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Exclusive advisory lock held for as long as a persistent ledger is open.
 pub(super) struct ExclusiveLedgerLock {
     file: File,
     path: PathBuf,
     custody: CustodiedSnapshotPath,
+    snapshot: Option<Snapshot>,
+    enrolled: bool,
     poisoned: bool,
 }
 impl fmt::Debug for ExclusiveLedgerLock {
@@ -56,10 +121,16 @@ impl ExclusiveLedgerLock {
                 "failed to acquire exclusive replay-ledger lock: {error}"
             ))
         })?;
+        let snapshot = Snapshot::open(&custody)?;
+        // A failed open_existing probe may leave an empty sidecar. Only a
+        // successful enrollment marks it, after publishing the snapshot.
+        let enrolled = file.metadata()?.len() != 0;
         let mut lock = Self {
             file,
             path: lock_path,
             custody,
+            snapshot,
+            enrolled,
             poisoned: false,
         };
         lock.require_owned()?;
@@ -76,10 +147,20 @@ impl ExclusiveLedgerLock {
                 .custody
                 .validate_opened_file(&self.path, &self.file, "replay ledger lock")
                 .is_err()
+            || match &self.snapshot {
+                Some(snapshot) => snapshot.verify(&self.custody).is_err(),
+                None => {
+                    self.enrolled
+                        || !matches!(
+                            fs::symlink_metadata(self.custody.destination()),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound
+                        )
+                }
+            }
         {
             self.poisoned = true;
             return Err(io::Error::other(
-                "replay ledger lock custody lost, reopen required",
+                "replay ledger lock or snapshot custody lost, reopen required",
             ));
         }
         Ok(())
@@ -96,11 +177,48 @@ impl ExclusiveLedgerLock {
         subject: &'static str,
     ) -> io::Result<()> {
         self.require_owned()?;
-        let result = persist_temporary_snapshot(temporary, &self.custody, subject).map(drop);
-        #[cfg(unix)]
-        let result = result.and_then(|()| self.custody.sync_parent());
+        let result = self.publish_owned(temporary, subject);
         self.require_owned()?;
         result
+    }
+
+    fn publish_owned(&mut self, temporary: NamedTempFile, subject: &'static str) -> io::Result<()> {
+        // Serialize the check-and-replace across owners of different sidecar
+        // generations. Hold this second lock only for publication, so a new
+        // owner can recover from a missing sidecar while the old owner sleeps.
+        let file = if let Some(previous) = &self.snapshot {
+            previous.file.try_lock().map_err(io::Error::from)?;
+            let result = self
+                .require_owned()
+                .and_then(|()| persist_temporary_snapshot(temporary, &self.custody, subject));
+            if let Err(err) = self
+                .snapshot
+                .as_ref()
+                .expect("retained predecessor")
+                .file
+                .unlock()
+            {
+                self.poisoned = true;
+                return Err(err);
+            }
+            result?
+        } else {
+            // With no predecessor to lock, only an exclusive create may win.
+            self.custody
+                .validate_opened_file(temporary.path(), temporary.as_file(), subject)?;
+            temporary
+                .persist_noclobber(self.custody.destination())
+                .map_err(|err| err.error)?
+        };
+        self.snapshot = Some(Snapshot::new(file)?);
+        if !self.enrolled {
+            self.file.write_all(&[1])?;
+            self.file.sync_all()?;
+            self.enrolled = true;
+        }
+        #[cfg(unix)]
+        self.custody.sync_parent()?;
+        Ok(())
     }
 }
 fn has_reserved_lock_suffix(path: &Path) -> bool {
@@ -161,6 +279,37 @@ mod tests {
         drop(replacement);
         fs::rename(saved, sidecar).unwrap();
         assert!(owner.require_owned().is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn staged_snapshot_cannot_replace_an_unobserved_successor() {
+        use super::super::snapshot_file::create_temporary_direct_regular_file;
+        use std::io::Write as _;
+
+        let directory = tempdir().unwrap();
+        let ledger = directory.path().join("tickets.nrt");
+        let mut first = ExclusiveLedgerLock::acquire(&ledger).unwrap();
+        let stage = |owner: &ExclusiveLedgerLock, bytes: &[u8]| {
+            let mut staged =
+                create_temporary_direct_regular_file(owner.custody(), "test snapshot").unwrap();
+            staged.write_all(bytes).unwrap();
+            staged.as_file().sync_all().unwrap();
+            staged
+        };
+        let initial = stage(&first, b"old");
+        first.publish(initial, "test snapshot").unwrap();
+        let stale = stage(&first, b"stale");
+        let sidecar = lock_path(&ledger);
+        let saved = directory.path().join("original");
+        fs::rename(&sidecar, &saved).unwrap();
+        let mut second = ExclusiveLedgerLock::acquire(&ledger).unwrap();
+        let next = stage(&second, b"new");
+        second.publish(next, "test snapshot").unwrap();
+        drop(second);
+        fs::rename(saved, sidecar).unwrap();
+        assert!(first.publish(stale, "test snapshot").is_err());
+        assert!(first.is_poisoned());
+        assert_eq!(fs::read(ledger).unwrap(), b"new");
     }
     #[cfg(unix)]
     #[test]

@@ -50,6 +50,16 @@ macro_rules! fixed_copy {
         }
     };
 }
+/// Restore-only counters derived from the message rows of a single State cut.
+/// The scratch tree shares the same original pool as the reconciliation records.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingTotals {
+    pub(crate) inbound: u64,
+    pub(crate) refunds: u64,
+    pub(crate) refund_face: u128,
+}
+fixed_copy!(Key, PendingTotals);
+fixed_copy!(Key, Option<PendingTotals>);
 fixed_copy!(Key, SccpReconciliationStateV1);
 fixed_copy!(Key, Option<SccpReconciliationStateV1>);
 fixed_copy!(Key, u128);

@@ -82,7 +82,7 @@ def apply (l : Lease) (x : Report) (a : AccountId) (e : Option Evidence) (height
       match e with
       | none => none
       | some ev =>
-        if x.bytes = 0 ∧ x.final = false ∧ l.checkpoints.length < maxCheckpoints then
+        if x.bytes = 0 ∧ x.final = false ∧ l.needsRollover x.version = false then
           some (.changed { l with checkpoints := l.checkpoints ++ [opened x ev l.epoch height] } false)
         else none
   else
@@ -90,7 +90,7 @@ def apply (l : Lease) (x : Report) (a : AccountId) (e : Option Evidence) (height
     | none => none
     | some ev => do
       let next ← addMax maxU64 l.epoch 1
-      if x.epoch = next ∧ x.bytes = 0 ∧ x.final = false ∧ l.checkpoints.length = maxCheckpoints ∧
+      if x.epoch = next ∧ x.bytes = 0 ∧ x.final = false ∧ l.needsRollover x.version = true ∧
           l.checkpoints.all (·.final) = true then
         let keys ← live
         if l.checkpoints.any (fun c => keys.contains c.key.tail) then none

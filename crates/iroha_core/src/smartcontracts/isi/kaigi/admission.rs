@@ -8,6 +8,8 @@ use super::*;
 use iroha_data_model::kaigi::{KaigiRoomPolicy, authorization::kaigi_account_identity_v1};
 
 const PREFIX: &str = "kaigi_admission_v1_";
+// One compact JSON decision including the separator before a subsequent entry.
+pub(super) const BAN_JSON_BYTES: usize = PREFIX.len() + 64 + r#","":true"#.len();
 
 fn key(account: &AccountId) -> Result<Name, Error> {
     let id =
@@ -21,6 +23,18 @@ pub(super) fn validate(record: &KaigiRecord) -> Result<(), String> {
     if let Some(map) = record.participant_metadata.get(&record.host) {
         if map.iter().len() > KAIGI_MAX_PARTICIPANTS_V1 {
             return Err("too many Kaigi admission entries".into());
+        }
+        // An eviction swaps a public seat for a ban. Even if earlier banned
+        // accounts disappear, the host can still remove every current member.
+        if record.status == KaigiStatus::Active
+            && record.room_policy == KaigiRoomPolicy::Public
+            && record
+                .participants
+                .len()
+                .saturating_add(record.roster_commitments.len())
+                > KAIGI_MAX_PARTICIPANTS_V1 - map.iter().len()
+        {
+            return Err("public Kaigi admission must reserve a ban for every live seat".into());
         }
         for (key, value) in map.iter() {
             let literal: &str = key.as_ref();
@@ -256,7 +270,8 @@ pub(super) fn revoke(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        load_call_record, new_record, sample_commitment, with_state_transaction_at,
+        assert_smart_contract_error, load_call_record, new_record, sample_commitment,
+        with_state_transaction_at, with_state_transaction_for_algorithms,
     };
     use super::*;
     use iroha_data_model::prelude::{Account, Register};
@@ -398,6 +413,130 @@ mod tests {
             join(&record, &subject).execute(&host, stx).unwrap();
             join(&record, &subject).execute(&subject, stx).unwrap();
         });
+    }
+
+    #[test]
+    fn public_churn_preserves_the_last_eviction_and_lifting_a_ban_reopens_admission() {
+        let (mut record, host, first) = new_record(KaigiPrivacyMode::Transparent);
+        let (_, _, next) = super::super::tests::sample_ids();
+        record.room_policy = KaigiRoomPolicy::Public;
+        let map = record.participant_metadata.entry(host.clone()).or_default();
+        for index in 0..KAIGI_MAX_PARTICIPANTS_V1 - 1 {
+            map.insert(
+                format!("{PREFIX}{index:064x}").parse().unwrap(),
+                Json::new(true),
+            );
+        }
+        with_state_transaction_at(1, |stx| {
+            seed(stx, &record, &first);
+            Register::account(Account::new(next.clone()))
+                .execute(&ALICE_ID, stx)
+                .unwrap();
+            join(&record, &first).execute(&first, stx).unwrap();
+            for evicted in [false, true] {
+                if evicted {
+                    leave(&record, &first).execute(&host, stx).unwrap();
+                }
+                let before = load_call_record(stx, &record.id);
+                assert_eq!(before.has_participant(&first), !evicted);
+                let denied = join(&record, &next).execute(&next, stx).unwrap_err();
+                assert_smart_contract_error(denied, "reserve a ban");
+                assert_eq!(load_call_record(stx, &record.id), before);
+                // Restored records pass through the same slot check as writes.
+                let mut invalid = before;
+                invalid.push_participant(next.clone());
+                assert!(
+                    decode_stored_kaigi_record(
+                        &record.id.domain_id,
+                        &metadata_key(&record.id).unwrap(),
+                        &Json::try_new(invalid).unwrap(),
+                    )
+                    .is_err()
+                );
+            }
+            join(&record, &first).execute(&host, stx).unwrap();
+            join(&record, &next).execute(&next, stx).unwrap();
+            leave(&record, &next).execute(&host, stx).unwrap();
+            let final_record = load_call_record(stx, &record.id);
+            assert!(final_record.participants.is_empty());
+            let map = &final_record.participant_metadata[&host];
+            assert_eq!(map.iter().len(), KAIGI_MAX_PARTICIPANTS_V1);
+            assert!(map.contains(&key(&next).unwrap()));
+            assert!(!map.contains(&key(&first).unwrap()));
+        });
+    }
+
+    #[test]
+    fn long_public_host_key_is_reserved_before_the_first_ban_in_both_roster_modes() {
+        use iroha_crypto::Algorithm;
+        use iroha_data_model::parameter::{CustomParameter, Parameter};
+
+        let keys = iroha_crypto::KeyPair::try_from_seed(vec![0x4e; 32], Algorithm::MlDsa).unwrap();
+        let host = AccountId::new(keys.public_key().clone());
+        let host_bytes = Json::try_new(&host).unwrap().as_ref().len();
+        for mode in [KaigiPrivacyMode::Transparent, KaigiPrivacyMode::ZkRosterV1] {
+            let (mut record, _, subject) = new_record(mode);
+            record.host = host.clone();
+            record.room_policy = KaigiRoomPolicy::Public;
+            let mut joined = record.clone();
+            let released = match mode {
+                KaigiPrivacyMode::Transparent => {
+                    joined.push_participant(subject.clone());
+                    Json::try_new(&subject).unwrap().as_ref().len()
+                }
+                KaigiPrivacyMode::ZkRosterV1 => {
+                    let seat = sample_commitment();
+                    joined
+                        .private_participation
+                        .commit_join(&subject, 1, seat.commitment)
+                        .unwrap();
+                    joined.push_commitment(seat);
+                    0 // The private departure reservation pays toward this first ban.
+                }
+            };
+            let encoded = Json::try_new(&joined).unwrap();
+            let limit =
+                encoded.as_ref().len() + 256 + host_bytes + ":{}".len() + BAN_JSON_BYTES - released;
+            with_state_transaction_for_algorithms(
+                1,
+                vec![Algorithm::Ed25519, Algorithm::MlDsa],
+                |stx| {
+                    seed(stx, &record, &subject);
+                    for cap in [limit - 1, limit] {
+                        stx.world
+                            .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+                                "max_metadata_value_bytes".parse().unwrap(),
+                                Json::new(u64::try_from(cap).unwrap()),
+                            )))
+                            .unwrap();
+                        let result = if mode == KaigiPrivacyMode::Transparent {
+                            join(&record, &subject).execute(&subject, stx)
+                        } else {
+                            store_kaigi_record_for_testing(stx, &joined)
+                        };
+                        if cap < limit {
+                            assert_smart_contract_error(
+                                result.unwrap_err(),
+                                "every public eviction",
+                            );
+                            assert_eq!(load_call_record(stx, &record.id), record);
+                        } else {
+                            result.unwrap();
+                        }
+                    }
+                    leave(&record, &subject).execute(&host, stx).unwrap();
+                    let banned = load_call_record(stx, &record.id);
+                    assert!(banned.participant_metadata[&host].contains(&key(&subject).unwrap()));
+                    assert!(Json::try_new(&banned).unwrap().as_ref().len() + 256 <= limit);
+                    join(&record, &subject).execute(&host, stx).unwrap();
+                    assert!(
+                        load_call_record(stx, &record.id)
+                            .participant_metadata
+                            .is_empty()
+                    );
+                },
+            );
+        }
     }
 
     #[test]

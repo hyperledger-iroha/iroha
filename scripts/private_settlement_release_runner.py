@@ -2481,7 +2481,7 @@ def _validate_fault_state_response(
         },
         label,
     )
-    if observation["peer_index"] != expected_peer_index:
+    if type(observation["peer_index"]) is not int or observation["peer_index"] != expected_peer_index:
         raise RunnerError(f"{label}.peer_index is not canonical")
     raw, decoded = _decode_bound_evidence_json_hex(observation["response_hex"], f"{label}.response_hex")
     if observation["response_sha256"] != hashlib.sha256(raw).hexdigest():
@@ -2499,7 +2499,7 @@ def _validate_fault_state_response(
         },
         f"{label}.decoded_response",
     )
-    if decoded["format_version"] != 1:
+    if type(decoded["format_version"]) is not int or decoded["format_version"] != 1:
         raise RunnerError(f"{label} has an unsupported state-evidence version")
     for field in (
         "commitment",
@@ -2515,6 +2515,7 @@ def _validate_fault_state_response(
         isinstance(observation["height"], bool)
         or not isinstance(observation["height"], int)
         or observation["height"] <= 0
+        or type(decoded["height"]) is not int
         or decoded["height"] != observation["height"]
     ):
         raise RunnerError(f"{label}.height is invalid or substituted")
@@ -2544,7 +2545,8 @@ def _validate_fault_state_response(
         or not 2 <= (replicated_total - 1) // 9 <= 255
     ):
         raise RunnerError(f"{label}.counts has an impossible replicated staged-lock shape")
-    if decoded_counts != counts:
+    # JSON booleans and integral floats compare equal to integers in Python.
+    if decoded_counts != counts or any(type(count) is not int for count in decoded_counts.values()):
         raise RunnerError(f"{label}.counts do not bind response_hex")
     return (
         observation["ledger_commitment"],

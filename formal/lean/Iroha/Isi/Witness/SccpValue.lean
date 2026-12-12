@@ -60,7 +60,7 @@ def s0 : State Unit where
   unlock := fun _ => none
   released := fun _ => 0
   pendingFace := fun _ => 0
-  clientRevision := fun _ => 1
+  client := fun _ => ⟨1, some false, 0⟩
   frozenAt := fun _ => 0
   recon := fun _ => none
   forgedMints := fun _ => false
@@ -154,5 +154,18 @@ example : decideRefund e { shortPool with refundShortfall := fun _ => some (0, 5
 example : Void.freezes { s0 with
     routes := [(1, ⟨escrow, 0, [(0, { rev0 with activation := .inboundOnly, destinationFrozen := true })]⟩)] }
     1 0 = true := by decide +kernel
+
+/-- A pending profile does not block drainage. A fresh observation after
+activation can establish the new revision without another change to the route. -/
+example :
+    let s := { s0 with
+      height := 99
+      client := fun _ => ⟨2, some false, 100⟩
+      frozenAt := fun _ => 1 }
+    let drained := Void.freeze 1 0 s
+    Void.freezes s 1 0 = true ∧ drained.frozenAt (1, 0) = 1 ∧
+    Void.freezes drained 1 0 = false ∧ Void.freezes { drained with height := 100 } 1 0 = true ∧
+    (Void.freeze 1 0 { drained with height := 100 }).frozenAt (1, 0) = 2 := by
+  decide +kernel
 
 end Iroha.Isi.Witness.SccpValue

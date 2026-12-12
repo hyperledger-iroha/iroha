@@ -62,9 +62,15 @@ fn sccp_binding_graph_capacity_preserves_original_refusal_before_uid_escape() {
     else {
         unreachable!()
     };
-    let result = member_policy_with_owner(&*tx.world, &definition, &account, Some(&tx.world));
+    let result = member_policy_with_owner(&*tx.world, &definition, &account, &tx.world);
+    // A later roster allocation can also be refused. Only the binding leaf refusal
+    // proves the account never escaped into the policy lookup.
     assert!(
-        result.is_err(),
+        result.is_err() && tx.borrow_execution_deferral().is_some_and(|reason| {
+            matches!(reason.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity {
+                requested_bytes, ..
+            }) if *requested_bytes == key.size())
+        }),
         "HC975 transaction binding must refuse its actual account graph on the original pool before returning the UID"
     );
     let reason = tx
@@ -101,10 +107,34 @@ fn sccp_binding_graph_capacity_preserves_original_refusal_before_uid_escape() {
     drop(tx);
     let tx = block.transaction();
     let retry_baseline = budget.reserved_bytes();
-    assert_eq!(
-        member_policy_with_owner(&*tx.world, &definition, &account, Some(&tx.world)).unwrap(),
-        Some(policy)
-    );
+    {
+        let decoded = member_policy_with_owner(&*tx.world, &definition, &account, &tx.world)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.asset_definition_id, policy.asset_definition_id);
+        assert_eq!(decoded.uid, policy.uid);
+        assert_eq!(decoded.revision, policy.revision);
+        assert_eq!(decoded.daily_window, policy.daily_window);
+        assert_eq!(
+            decoded.holding_limit.as_ref().map(|q| q.get()),
+            policy.holding_limit.as_ref()
+        );
+        assert_eq!(
+            decoded.daily_spend_limit.as_ref().map(|q| q.get()),
+            policy.daily_spend_limit.as_ref()
+        );
+        assert_eq!(
+            decoded.daily_outgoing_limit.as_ref().map(|q| q.get()),
+            policy.daily_outgoing_limit.as_ref()
+        );
+        assert!(
+            decoded
+                .members()
+                .map(AssetId::account)
+                .eq(policy.accounts.iter())
+        );
+        assert!(budget.reserved_bytes() > retry_baseline);
+    }
     assert!(!tx.is_execution_deferred());
     assert_eq!(budget.reserved_bytes(), retry_baseline);
     assert_eq!(

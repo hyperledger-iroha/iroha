@@ -34,6 +34,7 @@ CONTROLLED_ENV_VARS = (
     "CARGO_FAST_INNER_RUSTC_WRAPPER",
     "RUSTC_BOOTSTRAP",
     "CARGO_FAST_TEST_WORKSPACE_MANIFEST",
+    "CARGO_FAST_TEST_FORBID_LOCATE",
     "CARGO_INCREMENTAL",
     "CARGO_PROFILE_BENCH_BUILD_OVERRIDE_CODEGEN_UNITS",
     "CARGO_PROFILE_BENCH_CODEGEN_UNITS",
@@ -118,6 +119,8 @@ def _run_wrapper(
         import json, os, pathlib, subprocess, sys
         args = sys.argv[1:]
         if "locate-project" in args:
+            if os.environ.get("CARGO_FAST_TEST_FORBID_LOCATE"):
+                raise SystemExit("redundant workspace lookup")
             manifest = args[args.index("--manifest-path") + 1]
             print(os.environ.get("CARGO_FAST_TEST_WORKSPACE_MANIFEST", manifest))
         elif "metadata" in args:
@@ -569,6 +572,16 @@ def test_frozen_source_rejects_ancestor_target_and_symlink(tmp_path: Path) -> No
         assert result.returncode != 0
         assert "belongs to another source tree" in result.stderr
         assert sentinel.read_bytes() == b"unchanged warm artifact"
+
+
+def test_workspace_target_reuses_resolved_owner_after_checking_lane(tmp_path: Path) -> None:
+    target = REPO_ROOT / "target" / "cargo-fast" / "same-owner"
+    result, _, arguments = _run_wrapper(
+        tmp_path, "--no-sccache", "--target-dir", str(target), "--", "check", "--lib",
+        extra_env={"CARGO_FAST_TEST_FORBID_LOCATE": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert arguments == ["check", "--lib"]
 
 
 def test_nested_workspace_is_distinct_but_member_target_has_same_owner(tmp_path: Path) -> None:

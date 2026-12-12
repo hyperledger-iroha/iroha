@@ -1505,6 +1505,10 @@ produce the same semantic result as the scalar path or fall back:
   portable slicing-by-16 tables instead. PMULL and PCLMULQDQ fold complete
   16-byte blocks at any input alignment, with eight independent accumulators
   per 128-byte group. The portable tail processes eight bytes together when available.
+- Metal and CUDA generate chunk-local matches. The shared host encoder checks
+  every match against the input before assembling the frame. Both plugin
+  decoders accept a single self-contained Zstd frame and respect the caller's
+  output capacity. Dictionary-trained archives use a separate path.
 - GPU zstd compression is validated by requiring sampled GPU output to be a
   single zstd frame, decoding it on CPU, and comparing the uncompressed bytes to
   the original payload. GPU helpers may emit different valid single-frame zstd

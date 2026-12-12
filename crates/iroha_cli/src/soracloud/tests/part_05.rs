@@ -38,6 +38,7 @@ fn upgrade_returns_manifest_backed_service_projection() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/upgrade",
         &upgrade_response,
         &status_payload,
@@ -1582,6 +1583,13 @@ fn exercise_split_app_readiness(ready: bool) {
     let build_script = dir.join("build-and-sync.sh");
     fs::write(&build_script, STATIC_ASSETS_V1[9]).expect("write release build script");
     mark_template_file_executable(&build_script).expect("mark release build script executable");
+    // The host advert binds the signed guest bytes before the mock network starts.
+    AppBuildAndSyncArgs {
+        manifest: dir.join("app_manifest.json"),
+        dry_run: false,
+    }
+    .run()
+    .expect("prepare fixture guest images");
     let mut status_payload = mock_prior_service_status(
         &dir,
         &mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]),
@@ -1598,6 +1606,7 @@ fn exercise_split_app_readiness(ready: bool) {
     let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/apps/deploy",
         &draft_response,
         &status_payload,
@@ -1759,6 +1768,7 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
     let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/apps/deploy",
         &draft_response,
         &status_payload,
@@ -2836,6 +2846,7 @@ fn app_deploy_single_api_root_binding_injects_reserved_static_site_config() {
     let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/apps/deploy",
         &draft_response,
         &status_payload,

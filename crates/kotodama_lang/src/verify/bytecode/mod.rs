@@ -133,6 +133,7 @@ fn prepare<'p>(
     };
     let in_source = |Unsupported(reason)| Unsupported::new(format!("source: {reason}"));
     let entry = machine.entry_state(function).map_err(in_source)?;
+    machine.view_snapshot = Some(entry.durable.clone());
     // The literals of the source, and whether its body is modelled at all.
     machine
         .run_exactly(function, entry.clone())

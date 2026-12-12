@@ -54,15 +54,16 @@ impl PinnedManifest {
 /// authorize this manifest for public serving before loading its bytes here.
 pub struct PublicReadSource {
     id: [u8; 32],
-    manifest: Vec<u8>,
-    payload: Vec<u8>,
+    manifest: Box<[u8]>,
+    payload: Box<[u8]>,
     chunks: BTreeMap<[u8; 32], Range<usize>>,
 }
 
 /// A response bound to the exact public pin and object checked by [`PublicReadSource`].
 pub struct AuthorizedRead {
     request: ReadRequest,
-    bytes: Vec<u8>,
+    size: usize,
+    padded: Vec<u8>,
 }
 
 impl PublicReadSource {
@@ -102,8 +103,9 @@ impl PublicReadSource {
             .collect();
         Ok(Self {
             id,
-            manifest,
-            payload,
+            // Do not retain spare capacity from the operator's loading buffers.
+            manifest: manifest.into_boxed_slice(),
+            payload: payload.into_boxed_slice(),
             chunks,
         })
     }
@@ -121,18 +123,22 @@ impl PublicReadSource {
             }
             _ => return Err(refused()),
         };
+        let size = bytes.len();
+        let mut padded = request.response_buffer(size, MAX_READ_BYTES)?;
+        padded[..size].copy_from_slice(bytes);
         Ok(AuthorizedRead {
             request,
-            bytes: bytes.to_vec(),
+            size,
+            padded,
         })
     }
 }
 impl AuthorizedRead {
-    pub(super) fn into_bytes(self, request: ReadRequest) -> io::Result<Vec<u8>> {
-        if self.request != request || !request.matches(&self.bytes) {
+    pub(super) fn into_response(self, request: ReadRequest) -> io::Result<(usize, Vec<u8>)> {
+        if self.request != request || !request.matches(&self.padded[..self.size]) {
             return Err(refused());
         }
-        Ok(self.bytes)
+        Ok((self.size, self.padded))
     }
 }
 
@@ -143,9 +149,12 @@ mod tests {
     #[test]
     fn matching_chunk_bytes_do_not_authorize_a_different_manifest() {
         let bytes = b"shared chunk".to_vec();
-        let digest = *blake3::hash(&bytes).as_bytes();
+        let plan = CarBuildPlan::single_file(&bytes).unwrap();
+        let manifest = crate::generated_gateway_tests::payload_manifest(&bytes, &plan);
+        let id = *manifest.digest().unwrap().as_bytes();
+        let digest = plan.chunks[0].digest;
         let request = ReadRequest::Chunk {
-            manifest: [1; 32],
+            manifest: id,
             digest,
         };
         let substituted = ReadRequest::Chunk {
@@ -153,10 +162,44 @@ mod tests {
             digest,
         };
         assert!(substituted.matches(&bytes));
+        let source = PublicReadSource::new(id, manifest.encode().unwrap(), &plan, bytes).unwrap();
         assert!(
-            AuthorizedRead { request, bytes }
-                .into_bytes(substituted)
+            source
+                .read(request)
+                .unwrap()
+                .into_response(substituted)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn public_pin_discards_spare_capacity_and_pads_without_growing_the_response() {
+        let size = 2 * RESPONSE_BUCKET + 1;
+        let mut payload = vec![0x47; size];
+        let plan = CarBuildPlan::single_file(&payload).unwrap();
+        assert_eq!(plan.chunks.len(), 1);
+        let manifest = crate::generated_gateway_tests::payload_manifest(&payload, &plan);
+        let id = *manifest.digest().unwrap().as_bytes();
+        let mut encoded = manifest.encode().unwrap();
+        let encoded_len = encoded.len();
+        payload.reserve(4 * RESPONSE_BUCKET);
+        encoded.reserve(4 * RESPONSE_BUCKET);
+        let source = PublicReadSource::new(id, encoded, &plan, payload).unwrap();
+        let request = ReadRequest::Chunk {
+            manifest: id,
+            digest: plan.chunks[0].digest,
+        };
+        let (length, bytes) = source
+            .read(request)
+            .unwrap()
+            .into_response(request)
+            .unwrap();
+        assert_eq!(length, size);
+        assert_eq!(bytes.len(), 3 * RESPONSE_BUCKET);
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(&bytes[..size], &*source.payload);
+        assert!(bytes[size..].iter().all(|&byte| byte == 0));
+        assert_eq!(source.payload.into_vec().capacity(), size);
+        assert_eq!(source.manifest.into_vec().capacity(), encoded_len);
     }
 }

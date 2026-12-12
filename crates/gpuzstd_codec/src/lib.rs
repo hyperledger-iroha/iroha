@@ -1,8 +1,9 @@
 //! Portable deterministic Zstd frame coding shared by the native GPU helpers.
 //!
 //! Backend crates own device execution and their separate plugin C exports. This
-//! crate owns only the shared sequence layout, entropy coding and frame format.
+//! crate owns the shared sequence layout, host operations and frame coding.
 
+pub mod backend;
 pub mod bitstream;
 pub mod fse;
 pub mod huffman;

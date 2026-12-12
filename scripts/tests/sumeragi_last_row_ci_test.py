@@ -12,6 +12,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ci/sumeragi_last_row.sh"
 SELECTOR = "rs16_last_row::observer_recovers_on_the_last_required_signed_row"
+LARGE_HOLD = "rs16_last_row::production_committee_recovers_on_the_last_required_signed_row"
+SMALL_LOSS = "rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality"
+LARGE_LOSS = "rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality"
 ATTEMPT = "sumeragi-last-row-96-1"
 
 
@@ -53,7 +56,14 @@ esac
         executable(bin_dir / binary, "#!/bin/sh\nexit 0\n")
     executable(bin_dir / "sumeragi", f"""#!/bin/sh
 set -eu
-test "$1" = '{SELECTOR}'
+n=${{IROHA_RS16_QUALIFICATION_COMMITTEE:-4}}
+case "$1" in
+  '{SELECTOR}'|'{SMALL_LOSS}') test "$n" = 4 ;;
+  '{LARGE_HOLD}'|'{LARGE_LOSS}')
+    test "$n" -gt 4
+    case " $* " in *' --ignored '*) ;; *) exit 3 ;; esac ;;
+  *) exit 2 ;;
+esac
 test "$(basename "$PWD")" = integration_tests
 test "$0" = "$RUNNER_TEMP/{ATTEMPT}/sumeragi"
 test "$TEST_NETWORK_BIN_IROHAD" = "$RUNNER_TEMP/{ATTEMPT}/iroha3d"
@@ -62,14 +72,24 @@ case " $* " in
   *' --list '*)
     # Simulate another build replacing Cargo's warm executable after discovery.
     printf '#!/bin/sh\nexit 99\n' > "$FAKE_BIN/sumeragi"
-    echo '{SELECTOR}: test'
+    echo "$1: test"
     ;;
   *)
-    echo '---- {SELECTOR} stdout ----'
-    echo 'RS16_LAST_ROW certified block=123'
+    echo "---- $1 stdout ----"
+    if [ "$1" = '{SMALL_LOSS}' ] || [ "$1" = '{LARGE_LOSS}' ]; then
+      f=$(((n-1)/3))
+      q=$((n-f))
+      if [ "${{WRONG_QUORUM:-}}" = "$n" ]; then q=$((q+1)); fi
+      echo "RS16_VOTER_LOSS committee=$n stopped=$f exact_signers=$q height=2"
+      echo "RS16_TRANSPORT_HOLD_CLEAN_EXITS $((n+f))"
+    else
+    echo "RS16_LAST_ROW certified committee=$n block=123"
     echo 'RS16_LAST_ROW held block=123'
+    if [ "${{EARLY_EXITS:-}}" = 1 ]; then echo 'RS16_TRANSPORT_HOLD_CLEAN_EXITS 6'; fi
     if [ -z "${{OMIT_RELEASE:-}}" ]; then echo 'RS16_LAST_ROW recovered block=123'; fi
-    echo '    {SELECTOR}'
+    for count in ${{CLEAN_EXITS-$((n+2))}}; do echo "RS16_TRANSPORT_HOLD_CLEAN_EXITS $count"; done
+    fi
+    echo "    $1"
     echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
     ;;
 esac
@@ -147,6 +167,17 @@ def test_unqualified_run_fails(checkout, failure):
     assert run("run", BAD_ARTIFACT=failure, OMIT_RELEASE="1" if failure == "missing-phase" else "").returncode != 0
 
 
+@pytest.mark.parametrize(("counts", "early"), [
+    ("", "0"), ("5", "0"), ("6 6", "0"), ("6 5", "0"), ("", "1"),
+])
+def test_receipt_requires_one_clean_exit_per_boot_after_recovery(checkout, counts, early):
+    run, receipt, _ = checkout
+    assert run("build-daemons").returncode == 0
+    result = run("run", CLEAN_EXITS=counts, EARLY_EXITS=early)
+    assert result.returncode != 0
+    assert not (receipt / "inputs.sha256").exists()
+
+
 def test_nightly_uses_producer_attempt_for_the_proof_job():
     workflow = (ROOT / ".github/workflows/nightly_sumeragi_soak.yml").read_text()
     producer, consumer = workflow.split("\n  rs16_proof:\n")
@@ -157,3 +188,24 @@ def test_nightly_uses_producer_attempt_for_the_proof_job():
     assert 'RS16_TEST_ATTEMPT: ${{ needs.lane_soak.outputs.last_row_attempt }}' in consumer
     assert 'name: sumeragi-last-row-${{ github.run_id }}-${{ env.RS16_TEST_ATTEMPT }}' in consumer
     assert 'bash ci/install_pinned_lean.sh' in consumer and 'bash ci/sumeragi_last_row.sh prove' in consumer
+
+
+@pytest.mark.parametrize("changes", [{}, {"WRONG_QUORUM": "13"}, {"CLEAN_EXITS": "6"}])
+def test_committee_recovery_covers_every_size_and_checks_each_exit(checkout, changes):
+    run, receipt, _ = checkout
+    for phase in ("build-daemons", "run"):
+        result = run(phase)
+        assert result.returncode == 0, result.stderr
+    result = run("committees", **changes)
+    assert (result.returncode == 0) == (not changes), result.stderr
+    if not changes:
+        cases = {f"loss-{n}" for n in range(4, 32, 3)} | {f"hold-{n}" for n in range(7, 32, 3)}
+        matrix = receipt / "committees"
+        assert {p.stem for p in matrix.glob("*.log")} == cases
+        for case in cases:
+            kind, n = case.split("-")
+            selector = LARGE_HOLD if kind == "hold" else SMALL_LOSS if n == "4" else LARGE_LOSS
+            assert (matrix / f"{case}.txt").read_text() == f"{selector}: test\n"
+        assert "bash ci/sumeragi_last_row.sh committees" in (
+            ROOT / ".github/workflows/nightly_sumeragi_soak.yml"
+        ).read_text()

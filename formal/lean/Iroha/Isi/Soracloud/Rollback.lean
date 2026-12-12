@@ -41,7 +41,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require (b.materialsOk d.configs d.secrets) .malformed
   let p ← expect (Upgrade.nextProcess d.process) .policy
   let n ← expect w.fam.next .policy
-  let l ← expect (buildLease b (some d) w.fam.env.height false) .arithmetic
+  let l ← expect (Upgrade.switchLease w.fam d b false) .arithmetic
   let v ← expect (buildVolumes b l (some d)) .policy
   require ((row d b x n p l v).matches b) .malformed
   require (event (row d b x n p l v) d.version n w.fam.env.height).valid .malformed
@@ -55,7 +55,7 @@ def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   b.supported = true ∧ targetAllowed (w.authz.holds a manage) cur b = true ∧
   b.materialsOk d.configs d.secrets = true ∧
   ∃ p, Upgrade.nextProcess d.process = some p ∧ ∃ n, w.fam.next = some n ∧
-  ∃ l, buildLease b (some d) w.fam.env.height false = some l ∧
+  ∃ l, Upgrade.switchLease w.fam d b false = some l ∧
   ∃ v, buildVolumes b l (some d) = some v ∧ (row d b x n p l v).matches b = true ∧
   (event (row d b x n p l v) d.version n w.fam.env.height).valid = true ∧
   ∃ placed, placeUpgrade (after w.fam (row d b x n p l v) d.version n) b d.version = some placed ∧
@@ -104,7 +104,7 @@ theorem lease_kept {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
     (ok ..).1 h
   rw [hd] at hd₀; cases hd₀
   rw [hb] at hb₀; cases hb₀
-  obtain ⟨l', rfl, a1, a2, a3, a4, _, _, _, _, a6, a7⟩ := buildLease_keeps hl hp hl₀
+  obtain ⟨l', rfl, a1, a2, a3, a4, _, _, _, _, a6, a7⟩ := buildLease_keeps hl hp (Upgrade.switchLease_ok hl₀).1
   obtain ⟨_, _, hsvc, _⟩ := Upgrade.place_frame hs
   refine ⟨row d b x n p (some l') v, l', ?_, rfl, a1, a2, a3, a4, a6, a7⟩
   change placed.svc.deployments.find? _ = _
@@ -136,14 +136,31 @@ theorem runtime_cleared {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
   change upd w.fam.svc.runtime d.service none x.service = none
   rw [find_service hd, upd_same]
 
+/-- Returning to a prior revision requires the same reservation checks as an upgrade. -/
+theorem capacity_checked {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    ∃ d b l, w.fam.deployment x.service = some d ∧ w.fam.svc.revisions d.service x.target = some b ∧
+      buildLease b (some d) w.fam.env.height false = some l ∧ Upgrade.capacity w.fam d b l = true := by
+  obtain ⟨_, _, d, hd, _, _, _, _, b, hb, _, _, _, _, _, _, _, l, hl, _⟩ := (ok ..).1 h
+  exact ⟨d, b, l, hd, hb, Upgrade.switchLease_ok hl⟩
+
 isi "soracloud::RollbackSoracloudService" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RollbackSoracloudService {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_inrou_revision_capacity(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn exact_inrou_placement_host_is_eligible(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn checked_inrou_host_reservation_usage(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_inrou_revision_reporter_capacity(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn requires_reporting_rollover_for_revision(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_reserved_inrou_placement_record(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_placement_record_at(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn egress_window_for_slot(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollback_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn load_admitted_bundle(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
@@ -153,7 +170,7 @@ isi "soracloud::RollbackSoracloudService" where
   characterization := [ok]
   effects := [within]
   authority := [authority]
-  invariant := [advances, lease_kept]
+  invariant := [advances, lease_kept, capacity_checked]
   property := [placements_current, runtime_cleared]
 
 end Iroha.Isi.Soracloud.Rollback

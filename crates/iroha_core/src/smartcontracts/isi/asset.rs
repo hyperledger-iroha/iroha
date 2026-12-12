@@ -4739,7 +4739,11 @@ pub mod isi {
             });
         if (authority != staker
             && !crate::smartcontracts::isi::staking::delegation::operator_refund(
-                state_transaction, lane_id, validator, staker, authority,
+                state_transaction,
+                lane_id,
+                validator,
+                staker,
+                authority,
             ))
             || !crate::smartcontracts::isi::staking::is_retained_staking_unbond_movement(
                 state_transaction,

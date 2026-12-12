@@ -10,6 +10,8 @@
 //! The reverse rekey index is derived, so point proofs cannot establish full
 //! successor lineage. Transparent rooms lack a retained participation counter.
 
+use std::sync::Arc;
+
 use super::{KaigiMediaError, KaigiMediaRoster, KaigiMediaView};
 use crate::client::AccountClient;
 use iroha_crypto::Hash;
@@ -75,8 +77,10 @@ struct Cut {
 
 /// A private-room reader bound to one account client, network and call.
 ///
-/// Retain this object across refreshes to detect rollback. After process restart,
-/// restore the trusted finality checkpoint independently before using a new reader.
+/// Use a single reader per local endpoint and call. Offers and sessions are
+/// bound to that reader. A failed or cancelled read, a different reader or a
+/// change of membership requires new handshakes even if the signers later match.
+/// Restore the trusted finality checkpoint independently after process restart.
 pub struct CertifiedKaigiMediaRoster {
     client: AccountClient,
     call: KaigiId,
@@ -111,7 +115,10 @@ impl CertifiedKaigiMediaRoster {
         block: &VerifiedSumeragiBlock,
         schema: &SelectedStateSchemaV1,
     ) -> Result<KaigiMediaView<'_>> {
-        self.roster = None;
+        // Take the previous binding before the first await. Only a completely
+        // verified, unchanged roster can carry it forward. Dropping the future
+        // mid-read leaves no view or binding in the reader.
+        let previous = self.roster.take().map(|r| (r.digest, r.continuity));
         let network = *self.client.network_id();
         block
             .verify_global_scope(network, self.client.chain_id().as_str())
@@ -158,7 +165,7 @@ impl CertifiedKaigiMediaRoster {
         // Build the exact selection in the same traversal that validates the
         // roster. Keep the candidate private until every signer is proven live.
         let mut accounts = Vec::new();
-        let candidate = KaigiMediaRoster::from_private_record(network, &record, |owner| {
+        let mut candidate = KaigiMediaRoster::from_private_record(network, &record, |owner| {
             accounts.push(StateKeyV1 {
                 table: ACCOUNTS.into(),
                 key: owner.encode(),
@@ -184,6 +191,10 @@ impl CertifiedKaigiMediaRoster {
             }
             remaining = rest;
         }
+        candidate.continuity = match previous {
+            Some((digest, token)) if digest == candidate.digest => token,
+            _ => Some(Arc::new(())),
+        };
         self.roster = Some(candidate);
         self.view()
     }

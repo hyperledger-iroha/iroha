@@ -1,3 +1,4 @@
+import Iroha.Isi.Soracloud.Assignments
 import Iroha.Isi.Soracloud.Admit
 import Iroha.Isi.Soracloud.ReconcileFacts
 
@@ -5,6 +6,40 @@ import Iroha.Isi.Soracloud.ReconcileFacts
 
 namespace Iroha.Isi.Soracloud.Upgrade
 open Admit
+
+/-- `require_inrou_revision_capacity`. An in-term reservation can recover from an
+unavailable old revision. Evaluate the new resource envelope, guest and remaining
+slot allowance on the exact pinned validator and peer. V1 allows one slot per host. -/
+def capacity (s : State) (d : Deployment) (b : Bundle) (next : Option Lease) : Bool :=
+  if b.runtime != .inrou then true else
+  match next, s.placementRecordAt d.service d.version false, Usage.add {} b, d.storage with
+  | some l, some (some r), some usage, some storage =>
+    l.status == .active && r.placements.map (·.slot) == List.range' 1 b.replicas &&
+    l.reportersFit b.version r.placements &&
+    match l.egressBudget storage with
+    | none => false
+    | some budget => r.placements.all fun p =>
+        p.leaseStarted == l.started && s.exactEligible b p usage && decide (p.slot ≤ l.replicas) &&
+        l.covers budget (l.slotBytes p.slot + 1)
+  | _, _, _, _ => false
+
+/-- Compute and validate the proposed lease before publishing a revision. -/
+def switchLease (s : State) (d : Deployment) (b : Bundle) (extend : Bool) :
+    Option (Option Lease) := do
+  let l ← buildLease b (some d) s.env.height extend
+  if capacity s d b l then some l else none
+
+theorem switchLease_ok {s d b extend l} (h : switchLease s d b extend = some l) :
+    buildLease b (some d) s.env.height extend = some l ∧ capacity s d b l = true := by
+  unfold switchLease at h
+  cases hb : buildLease b (some d) s.env.height extend with
+  | none => simp [hb] at h
+  | some lease =>
+    by_cases hc : capacity s d b lease = true
+    · simp [hb, hc] at h
+      subst l
+      exact ⟨rfl, hc⟩
+    · simp [hb, hc] at h
 
 /-- `next_service_process_generation`. -/
 def nextProcess (g : Nat) : Option Nat := if g = 0 then none else addMax maxU64 g 1
@@ -42,7 +77,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require (x.bundle.materialsOk (x.mergeConfigs d.configs n) (x.mergeSecrets d.secrets n)) .malformed
   let rev ← expect (addMax maxU32 d.revisions 1) .policy
   require (newRollout x.bundle d.version n).valid .malformed
-  let l ← expect (buildLease x.bundle (some d) w.fam.env.height true) .arithmetic
+  let l ← expect (switchLease w.fam d x.bundle true) .arithmetic
   let v ← expect (buildVolumes x.bundle l (some d)) .policy
   require (x.fmtOk && (upgradeRow x d n p cg sg rev l v).matches x.bundle) .malformed
   let s ← expect (placeUpgrade (addRevision w.fam x.bundle (upgradeRow x d n p cg sg rev l v))
@@ -79,7 +114,7 @@ def Accepts (manager : Bool) (s : State) (x : Args) (d : Deployment) (q : Plan) 
   x.bundle.materialsOk (x.mergeConfigs d.configs q.n) (x.mergeSecrets d.secrets q.n) = true ∧
   addMax maxU32 d.revisions 1 = some q.rev ∧
   (newRollout x.bundle d.version q.n).valid = true ∧
-  buildLease x.bundle (some d) s.env.height true = some q.lease ∧
+  switchLease s d x.bundle true = some q.lease ∧
   buildVolumes x.bundle q.lease (some d) = some q.volumes ∧ x.fmtOk = true ∧
   (q.row x d).matches x.bundle = true ∧
   placeUpgrade (addRevision s x.bundle (q.row x d)) x.bundle d.version = some q.placed ∧
@@ -210,12 +245,30 @@ theorem lease_kept {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
   rw [hd] at hd₀; cases hd₀
   obtain ⟨e1, _, _⟩ := step_service hq hw
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hb, _⟩ := hq
-  obtain ⟨l', hl', a1, a2, a3, a4, _, _, _, _, a6, a7⟩ := buildLease_keeps hl hp hb
+  obtain ⟨l', hl', a1, a2, a3, a4, _, _, _, _, a6, a7⟩ := buildLease_keeps hl hp (switchLease_ok hb).1
   exact ⟨by rw [hw], q.row x d, l', e1, hl', a1, a2, a3, a4, a6, a7⟩
+
+/-- Every successful upgrade checked the candidate against the pre-switch reservations. -/
+theorem capacity_checked {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    ∃ d l, w.fam.deployment x.bundle.service = some d ∧
+      buildLease x.bundle (some d) w.fam.env.height true = some l ∧
+      capacity w.fam d x.bundle l = true := by
+  obtain ⟨_, d, hd, q, hq, _⟩ := (ok ..).1 h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hb, _⟩ := hq
+  exact ⟨d, q.lease, hd, switchLease_ok hb⟩
 
 isi "soracloud::UpgradeSoracloudService" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::UpgradeSoracloudService {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn admit_bundle(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_inrou_revision_capacity(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn exact_inrou_placement_host_is_eligible(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn checked_inrou_host_reservation_usage(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_inrou_revision_reporter_capacity(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn requires_reporting_rollover_for_revision(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_reserved_inrou_placement_record(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_placement_record_at(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn egress_window_for_slot(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn token(",
@@ -230,12 +283,13 @@ isi "soracloud::UpgradeSoracloudService" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state("]
   model := exec
   characterization := [ok]
   effects := [within]
   authority := [authority, scoped_terms]
   conservation := [lease_kept]
-  invariant := [advances, atomic_cutover]
+  invariant := [advances, atomic_cutover, capacity_checked]
 
 end Iroha.Isi.Soracloud.Upgrade

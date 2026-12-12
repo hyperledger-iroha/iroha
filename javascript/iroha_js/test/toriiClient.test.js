@@ -221,8 +221,21 @@ function assertRequestSignal(actual, caller, label = "request signal") {
   assert.equal(actual.aborted, caller.aborted, `${label} preserves caller state`);
 }
 
+const submissionVector = JSON.parse(readFileSync(
+  new URL("../../../fixtures/sdk/transaction_submission_receipt_v1.json", import.meta.url),
+  "utf8",
+));
+const receiptHeaders = {
+  "x-iroha-entrypoint-hash": submissionVector.signed_transaction_hash_hex,
+  "x-iroha-signed-transaction-hash": submissionVector.signed_transaction_hash_hex,
+};
+function fixtureTransactionHash() {
+  return Buffer.from(submissionVector.signed_transaction_hash_hex, "hex");
+}
+
 function canonicalTransactionCodecNative(overrides = {}) {
   return {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (payload) => {
       const bytes = Buffer.from(payload);
       if (bytes.length === 0 || bytes[0] !== 1) {
@@ -8191,16 +8204,7 @@ test("submitIsoPacs009AndWait rejects when submission omits message_id", async (
 
 test("submitTransaction posts norito payload and decodes receipt response", async () => {
   const payload = new Uint8Array([0x01, 0xde, 0xad]);
-  const receiptJson = JSON.stringify({
-    payload: {
-      entrypoint_hash: "aa".repeat(32),
-      signed_transaction_hash: "aa".repeat(32),
-      submitted_at_ms: 1,
-      submitted_at_height: 2,
-      signer: "ed0120" + "bb".repeat(32),
-    },
-    signature: "ed25519:" + "cc".repeat(64),
-  });
+  const receiptJson = JSON.stringify(submissionVector.receipt);
   const fetchImpl = async (url, init) => {
     if (url === `${BASE_URL}/v1/node/capabilities`) {
       return createResponse({
@@ -8239,19 +8243,42 @@ test("submitTransaction posts norito payload and decodes receipt response", asyn
     assert.deepEqual([...init.body.values()], [0x01, 0xde, 0xad]);
     return createResponse({
       status: 202,
-      arrayData: new Uint8Array([0x01, 0x02, 0x03]),
-      headers: { "content-type": "application/x-norito" },
+      arrayData: Buffer.from(submissionVector.receipt_norito_base64, "base64"),
+      headers: { ...receiptHeaders, "content-type": "application/x-norito" },
     });
   };
   const nativeBinding = canonicalTransactionCodecNative({
     decodeTransactionReceiptJson: (buffer) => {
       assert.ok(Buffer.isBuffer(buffer));
+      assert.equal(buffer.toString("base64"), submissionVector.receipt_norito_base64);
       return receiptJson;
     },
   });
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const result = await client.submitTransaction(payload);
   assert.deepEqual(result, JSON.parse(receiptJson));
+});
+
+nativeTest("native submission binds the Rust receipt to the shared ML-DSA transfer", async () => {
+  const { expected } = JSON.parse(readFileSync(
+    new URL("../../../fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json", import.meta.url),
+    "utf8",
+  ));
+  const signed = Buffer.from(expected.signed_transaction_versioned_hex, "hex");
+  assert.equal(expected.signed_transaction_hash_hex, submissionVector.signed_transaction_hash_hex);
+  const client = new SourceToriiClient(BASE_URL, {
+    fetchImpl: async (url, init) => {
+      if (url === `${BASE_URL}/v1/node/capabilities`) return createBatchCapabilitiesResponse();
+      assert.equal(url, `${BASE_URL}/v1/pipeline/transactions`);
+      assert.equal(init.method, "POST");
+      assert.deepEqual(init.body, signed);
+      return new Response(Buffer.from(submissionVector.receipt_norito_base64, "base64"), {
+        status: 202,
+        headers: { ...receiptHeaders, "content-type": "application/x-norito" },
+      });
+    },
+  });
+  assert.deepEqual(await client.submitTransaction(signed), submissionVector.receipt);
 });
 
 test("non-empty Norito transaction receipts fail closed", async (t) => {
@@ -8359,6 +8386,7 @@ test("submitTransactionBatch posts a Norito transaction payload vector", async (
     assert.equal(offset, body.length);
     return createResponse({
       status: 202,
+      textBody: "",
       headers: {
         "x-iroha-transactions-accepted": "2",
         "x-iroha-route-lane-id": "7",
@@ -8434,6 +8462,7 @@ test("submitTransactionBatch uses native framed Norito batch encoder when availa
     assert.deepEqual(Buffer.from(init.body), framedBody);
     return createResponse({
       status: 202,
+      textBody: "",
       headers: {
         "x-iroha-transactions-accepted": "2",
       },
@@ -8902,6 +8931,7 @@ test("submitTransaction rejects unavailable pipeline submit", async () => {
   const seenUrls = [];
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -8961,6 +8991,7 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
   const controller = new AbortController();
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -9005,15 +9036,15 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
     assert.deepEqual([...Buffer.from(init.body).values()], [...payload]);
     return createResponse({
       status: 202,
-      jsonData: { ok: true },
-      headers: { "content-type": "application/json" },
+      jsonData: submissionVector.receipt,
+      headers: { ...receiptHeaders, "content-type": "application/json" },
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const response = await client.submitTransaction(payload, {
     signal: controller.signal,
   });
-  assert.deepEqual(response, { ok: true });
+  assert.deepEqual(response, submissionVector.receipt);
   assert.equal(nativeEncodeCalls, 1);
 });
 
@@ -9040,6 +9071,7 @@ test("submitTransaction rejects an aborted signal before any fetch", async () =>
 test("submitTransaction rejects a native encoder result that changes the input", async () => {
   const payload = new Uint8Array([0x01, 0x8a, 0x01, 0x88, 0x01]);
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       assert.ok(Buffer.isBuffer(buffer));
       assert.deepEqual([...buffer.values()], [...payload]);
@@ -9063,6 +9095,7 @@ test("submitTransaction validates canonical versioned transaction payload exactl
   const payload = new Uint8Array([0x01, 0xba, 0xdc]);
   let versionedEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       versionedEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -9105,13 +9138,13 @@ test("submitTransaction validates canonical versioned transaction payload exactl
     assert.deepEqual([...Buffer.from(init.body).values()], [0x01, 0xba, 0xdc]);
     return createResponse({
       status: 202,
-      jsonData: { ok: true },
-      headers: { "content-type": "application/json" },
+      jsonData: submissionVector.receipt,
+      headers: { ...receiptHeaders, "content-type": "application/json" },
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const response = await client.submitTransaction(payload);
-  assert.deepEqual(response, { ok: true });
+  assert.deepEqual(response, submissionVector.receipt);
   assert.equal(versionedEncodeCalls, 1);
 });
 
@@ -9119,6 +9152,7 @@ test("submitTransaction propagates canonical encoder rejection before any reques
   const payload = new Uint8Array([0x01, 0xf0, 0x0d]);
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -9142,6 +9176,7 @@ test("submitTransaction does not fall back to removed public submit route", asyn
   const seenUrls = [];
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -21209,6 +21244,7 @@ test("submitTransaction bounds JSON and Norito success receipts after one submit
           return {
             status: 202,
             headers: new Headers({
+              ...receiptHeaders,
               "content-type": contentType,
               ...(mode === "declared oversized"
                 ? { "content-length": String(1024 * 1024 + 1) }
@@ -21228,9 +21264,9 @@ test("submitTransaction bounds JSON and Norito success receipts after one submit
   }
 });
 
-test("transaction status bodies are bounded and 404 bodies are cancelled", async () => {
+test("transaction status reads cancel oversized and stalled success and absence bodies", async () => {
   const hash = "11".repeat(32);
-  for (const mode of ["not found", "declared oversized", "stalled"]) {
+  for (const mode of ["oversized absence", "declared oversized", "stalled"]) {
     let cancelCalls = 0;
     const body =
       mode === "stalled"
@@ -21255,25 +21291,20 @@ test("transaction status bodies are bounded and 404 bodies are cancelled", async
     const client = new ToriiClient(BASE_URL, {
       timeoutMs: 10,
       fetchImpl: async () => ({
-        status: mode === "not found" ? 404 : 200,
+        status: mode === "oversized absence" ? 404 : 200,
         headers: new Headers({
           "content-type": "application/json",
-          ...(mode === "declared oversized"
-            ? { "content-length": String(1024 * 1024 + 1) }
-            : {}),
+          ...(mode === "stalled"
+            ? {}
+            : { "content-length": String(mode === "oversized absence" ? 4097 : 1024 * 1024 + 1) }),
         }),
         body,
       }),
     });
-    const operation = client.getTransactionStatus(hash);
-    if (mode === "not found") {
-      assert.equal(await operation, null);
-    } else {
-      await assert.rejects(
-        operation,
-        mode === "stalled" ? /body read timed out after 10ms/ : /response limit/,
-      );
-    }
+    await assert.rejects(
+      client.getTransactionStatus(hash),
+      mode === "stalled" ? /body read timed out after 10ms/ : /response limit/,
+    );
     assert.equal(cancelCalls, 1, mode);
   }
 });

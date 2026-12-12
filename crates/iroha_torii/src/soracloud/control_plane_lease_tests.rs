@@ -99,6 +99,12 @@ fn control_plane_snapshot_projects_full_hosted_service_lease() -> Result<(), eyr
     let app = mk_app_state_for_tests_with_world(world);
     let current_height = u64::try_from(app.state.view().height()).unwrap_or(u64::MAX);
     let snapshot = control_plane_snapshot(&app, Some(service_name.as_ref()), 10)?;
+    let requirements = snapshot.services[0].inrou_requirements.as_ref().expect("Inrou requirements");
+    assert_eq!(requirements.block_height, current_height);
+    assert_eq!(requirements.accounted_storage_bytes, accounted_storage_bytes);
+    assert_eq!(requirements.placement_targets, bundle.service.placement_targets);
+    assert_eq!(Some(&requirements.guest_platform), bundle.container.inrou.as_ref());
+    assert!(snapshot.services[0].inrou_placement.is_none());
     let projected = snapshot.services[0]
         .service_lease
         .as_ref()
@@ -227,6 +233,8 @@ fn control_plane_snapshot_serializes_authoritative_lease_accounting() {
     authoritative_state.accounted_egress_bytes = 2_560;
     let snapshot = ControlPlaneServiceSnapshot {
         inrou_readiness: None,
+        inrou_requirements: None,
+        inrou_placement: None,
         service_name: "web_portal".to_owned(),
         current_version: "1.0.0".to_owned(),
         revision_count: 1,
@@ -250,6 +258,7 @@ fn control_plane_snapshot_serializes_authoritative_lease_accounting() {
     };
     let value = norito::json::to_value(&snapshot).expect("serialize control-plane snapshot");
     let object = value.as_object().expect("control-plane snapshot object");
+    assert!(!object.contains_key("inrou_placement"));
     let lease = object["service_lease"]
         .as_object()
         .expect("typed service lease snapshot");
@@ -289,4 +298,35 @@ fn control_plane_snapshot_serializes_authoritative_lease_accounting() {
             "retired flattened field {retired}"
         );
     }
+
+    // A partial reservation is useful to the scheduler even without any readiness evidence.
+    let slot = snapshot
+        .service_lease
+        .as_ref()
+        .unwrap()
+        .authoritative_state
+        .egress_reporter_checkpoints[0]
+        .assignment
+        .placement
+        .clone();
+    let placement = SoraInrouServicePlacementRecordV1 {
+        schema_version: iroha_data_model::soracloud::SORA_INROU_SERVICE_PLACEMENT_RECORD_VERSION_V1,
+        service_name: snapshot.service_name.parse().unwrap(),
+        service_version: snapshot.current_version.clone(),
+        desired_replica_count: 4,
+        eligible_validator_count: 1,
+        placements: vec![slot],
+        reconciled_at_ms: 1,
+        last_error: Some("three slots unassigned".to_owned()),
+    };
+    placement.validate().expect("partial reservation");
+    let reserved = ControlPlaneServiceSnapshot {
+        inrou_placement: Some(placement.clone()),
+        ..snapshot
+    };
+    let wire = norito::json::to_vec(&reserved).expect("encode reserved slots");
+    let decoded: ControlPlaneServiceSnapshot =
+        norito::json::from_slice(&wire).expect("decode reserved slots");
+    assert_eq!(decoded.inrou_placement, Some(placement));
+    assert!(decoded.inrou_readiness.is_none());
 }

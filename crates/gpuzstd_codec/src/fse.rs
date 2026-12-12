@@ -54,24 +54,6 @@ impl FseCTable {
     }
 }
 
-pub(crate) struct FseDTable {
-    pub(crate) table_log: u8,
-    decode: Vec<DecodeEntry>,
-}
-
-impl FseDTable {
-    /// Decoding states are zero-based table indices.
-    pub(crate) fn entry(&self, state: u32) -> Option<DecodeEntry> {
-        self.decode.get(state as usize).copied()
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct DecodeEntry {
-    pub(crate) symbol: u16,
-    pub(crate) nb_bits: u8,
-    pub(crate) new_state: u32,
-}
 #[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) fn normalize_counts(counts: &[u32], table_log: u8) -> Result<Vec<i16>, FseError> {
     if table_log > MAX_TABLE_LOG {
@@ -113,125 +95,146 @@ pub(crate) fn normalize_counts(counts: &[u32], table_log: u8) -> Result<Vec<i16>
     }
     Ok(norm)
 }
-pub(crate) fn build_tables(
+
+/// Spread the declared alphabet once for whichever direction the caller needs.
+/// A -1 count reserves one slot at the top of the table, outside the normal walk.
+fn spread_symbols(
     normalized: &[i16],
     max_symbol: usize,
     table_log: u8,
-) -> Result<(FseCTable, FseDTable), FseError> {
-    if max_symbol >= MAX_SYMBOLS || max_symbol >= normalized.len() || table_log > MAX_TABLE_LOG {
+) -> Result<Vec<u16>, FseError> {
+    if max_symbol >= MAX_SYMBOLS
+        || max_symbol >= normalized.len()
+        || !(1..=MAX_TABLE_LOG).contains(&table_log)
+    {
         return Err(FseError::InvalidTable);
     }
-    let table_size = 1u32 << table_log;
-    let table_mask = table_size - 1;
-    let step = (table_size >> 1) + (table_size >> 3) + 3;
-    let mut table_symbol = vec![0u16; table_size as usize];
-    let mut high_threshold = table_size - 1;
-    let mut cumul = vec![0u32; max_symbol + 2];
-    for symbol in 0..=max_symbol {
-        let norm = normalized[symbol];
-        if norm == -1 {
-            cumul[symbol + 1] = cumul[symbol] + 1;
-            table_symbol[high_threshold as usize] = symbol as u16;
-            if high_threshold == 0 {
-                return Err(FseError::InvalidTable);
-            }
-            high_threshold -= 1;
-        } else {
-            let count = norm.max(0) as u32;
-            cumul[symbol + 1] = cumul[symbol] + count;
+    let normalized = &normalized[..=max_symbol];
+    let table_size = 1usize << table_log;
+    let mut symbols = vec![u16::MAX; table_size];
+    let mut regular_slots = table_size;
+    let mut total = 0;
+    for (symbol, &count) in normalized.iter().enumerate() {
+        total += usize::from(count.unsigned_abs());
+        if count < -1 || total > table_size {
+            return Err(FseError::InvalidTable);
+        }
+        if count == -1 {
+            regular_slots -= 1;
+            symbols[regular_slots] = symbol as u16;
         }
     }
-    if cumul[max_symbol + 1] != table_size {
+    if total != table_size || regular_slots == 0 {
         return Err(FseError::InvalidTable);
     }
-    let mut position = 0u32;
-    for (symbol, &count) in normalized.iter().enumerate().take(max_symbol + 1) {
-        if count <= 0 {
-            continue;
+
+    let mask = table_size - 1;
+    let step = (table_size >> 1) + (table_size >> 3) + 3;
+    let mut position = 0;
+    for (symbol, &count) in normalized.iter().enumerate() {
+        // A single regular symbol needs no walk, even on a tiny table where
+        // the FSE step is a multiple of the table size.
+        if count == regular_slots as i16 {
+            symbols[..regular_slots].fill(symbol as u16);
+            break;
         }
         for _ in 0..count {
-            table_symbol[position as usize] = symbol as u16;
-            position = (position + step) & table_mask;
-            while position > high_threshold {
-                position = (position + step) & table_mask;
+            // A short cycle would leave holes and overrun a symbol's state range.
+            if symbols[position] != u16::MAX {
+                return Err(FseError::InvalidTable);
+            }
+            symbols[position] = symbol as u16;
+            position = (position + step) & mask;
+            while position >= regular_slots {
+                position = (position + step) & mask;
             }
         }
     }
-    if position != 0 {
-        return Err(FseError::InvalidTable);
-    }
-    let mut state_table = vec![0u16; table_size as usize];
-    for (u, &symbol) in table_symbol.iter().enumerate() {
-        let symbol = symbol as usize;
-        let pos = cumul[symbol] as usize;
-        state_table[pos] = (table_size as u16).wrapping_add(u as u16);
-        cumul[symbol] += 1;
-    }
-    let mut symbol_tt = vec![
-        SymbolTransform {
-            delta_find_state: 0,
-            delta_nb_bits: 0,
-        };
-        max_symbol + 1
-    ];
+    Ok(symbols)
+}
+
+/// Build only the state transitions used to encode a Zstd sequence stream.
+pub(crate) fn build_encoder(
+    normalized: &[i16],
+    max_symbol: usize,
+    table_log: u8,
+) -> Result<FseCTable, FseError> {
+    let symbols = spread_symbols(normalized, max_symbol, table_log)?;
+    let table_size = symbols.len() as u32;
+    let log = u32::from(table_log);
+    let mut starts = Vec::with_capacity(max_symbol + 1);
+    let mut symbol_tt = Vec::with_capacity(max_symbol + 1);
     let mut total = 0u32;
-    for s in 0..=max_symbol {
-        let norm = normalized[s];
-        if norm == 0 {
-            symbol_tt[s].delta_nb_bits = ((table_log as u32 + 1) << 16) - table_size;
-            symbol_tt[s].delta_find_state = 0;
-            continue;
-        }
-        if norm == -1 || norm == 1 {
-            symbol_tt[s].delta_nb_bits = ((table_log as u32) << 16) - table_size;
-            symbol_tt[s].delta_find_state = total as i32 - 1;
-            total += 1;
-            continue;
-        }
-        let count = norm as u32;
-        let max_bits_out = table_log as u32 - highbit(count - 1);
-        let min_state_plus = count << max_bits_out;
-        symbol_tt[s].delta_nb_bits = (max_bits_out << 16) - min_state_plus;
-        symbol_tt[s].delta_find_state = total as i32 - count as i32;
+    for &norm in &normalized[..=max_symbol] {
+        let count = u32::from(norm.unsigned_abs());
+        starts.push(total as usize);
+        let (delta_find_state, delta_nb_bits) = match count {
+            0 => (0, ((log + 1) << 16) - table_size),
+            1 => (total as i32 - 1, (log << 16) - table_size),
+            _ => {
+                let bits = log - (count - 1).ilog2();
+                (total as i32 - count as i32, (bits << 16) - (count << bits))
+            }
+        };
+        symbol_tt.push(SymbolTransform {
+            delta_find_state,
+            delta_nb_bits,
+        });
         total += count;
     }
-    let mut symbol_next: Vec<u32> = vec![0; max_symbol + 1];
-    for s in 0..=max_symbol {
-        symbol_next[s] = if normalized[s] == -1 {
-            1
-        } else {
-            normalized[s].max(0) as u32
-        };
+    let mut state_table = vec![0u16; symbols.len()];
+    for (index, symbol) in symbols.into_iter().enumerate() {
+        let slot = &mut starts[usize::from(symbol)];
+        state_table[*slot] = (table_size + index as u32) as u16;
+        *slot += 1;
     }
-    let mut decode = vec![
-        DecodeEntry {
-            symbol: 0,
-            nb_bits: 0,
-            new_state: 0,
-        };
-        table_size as usize
-    ];
-    for u in 0..table_size as usize {
-        let symbol = table_symbol[u] as usize;
-        let next_state = symbol_next[symbol];
-        symbol_next[symbol] += 1;
-        let nb_bits = table_log as u32 - highbit(next_state);
-        let new_state = (next_state << nb_bits) - table_size;
-        decode[u] = DecodeEntry {
-            symbol: symbol as u16,
-            nb_bits: nb_bits as u8,
-            new_state,
-        };
-    }
-    Ok((
-        FseCTable {
-            table_log,
-            state_table,
-            symbol_tt,
-        },
-        FseDTable { table_log, decode },
-    ))
+    Ok(FseCTable {
+        table_log,
+        state_table,
+        symbol_tt,
+    })
 }
+
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) struct FseDTable {
+    table_log: u8,
+    decode: Vec<DecodeEntry>,
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+struct DecodeEntry {
+    symbol: u16,
+    nb_bits: u8,
+    new_state: u32,
+}
+
+/// Build the inverse table only for the GPU parity oracle.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) fn build_decoder(
+    normalized: &[i16],
+    max_symbol: usize,
+    table_log: u8,
+) -> Result<FseDTable, FseError> {
+    let symbols = spread_symbols(normalized, max_symbol, table_log)?;
+    let table_size = symbols.len() as u32;
+    let mut next: Vec<_> = normalized[..=max_symbol]
+        .iter()
+        .map(|count| u32::from(count.unsigned_abs()))
+        .collect();
+    let mut decode = Vec::with_capacity(symbols.len());
+    for symbol in symbols {
+        let state = &mut next[usize::from(symbol)];
+        let bits = u32::from(table_log) - state.ilog2();
+        decode.push(DecodeEntry {
+            symbol,
+            nb_bits: bits as u8,
+            new_state: (*state << bits) - table_size,
+        });
+        *state += 1;
+    }
+    Ok(FseDTable { table_log, decode })
+}
+
 #[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) fn encode_symbols(symbols: &[u16], ct: &FseCTable) -> Result<Vec<u8>, FseError> {
     if symbols.is_empty() {
@@ -281,16 +284,17 @@ pub(crate) fn decode_symbols(
     let mut state = reader.read_bits(dt.table_log as u32)? as u32;
     let mut output = Vec::with_capacity(out_len);
     for _ in 0..out_len {
-        let entry = dt.entry(state).ok_or(FseError::InvalidTable)?;
+        let entry = dt
+            .decode
+            .get(state as usize)
+            .ok_or(FseError::InvalidTable)?;
         output.push(entry.symbol);
         let bits = reader.read_bits(entry.nb_bits as u32)? as u32;
         state = entry.new_state + bits;
     }
     Ok(output)
 }
-fn highbit(value: u32) -> u32 {
-    31 - value.leading_zeros()
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,18 +311,68 @@ mod tests {
 
     #[test]
     fn initial_states_decode_to_their_symbols() {
-        let (ct, dt) = build_tables(&[15, 10, 6, -1], 3, 5).unwrap();
+        let norm = [15, 10, 6, -1];
+        let ct = build_encoder(&norm, 3, 5).unwrap();
+        let dt = build_decoder(&norm, 3, 5).unwrap();
         for symbol in 0..4 {
             let state = ct.initial_state(symbol);
             let index = state - (1 << ct.table_log);
-            assert_eq!(dt.entry(index).unwrap().symbol as usize, symbol);
+            assert_eq!(dt.decode[index as usize].symbol as usize, symbol);
         }
         assert_eq!(ct.transition(32, 4), Err(FseError::InvalidSymbol));
-        assert!(dt.entry(32).is_none());
+        assert!(dt.decode.get(32).is_none());
         assert!(matches!(
-            build_tables(&[32], 1, 5),
+            build_encoder(&[32], 1, 5),
             Err(FseError::InvalidTable)
         ));
+    }
+
+    #[test]
+    fn table_builders_reject_invalid_counts_and_incomplete_spreads() {
+        for (normalized, max_symbol, log) in [
+            (&[][..], 0, 5),
+            (&[32], MAX_SYMBOLS, 5),
+            (&[1], 0, 0),
+            (&[32], 0, MAX_TABLE_LOG + 1),
+            (&[31], 0, 5),
+            (&[33], 0, 5),
+            (&[32, -2], 1, 5),
+            (&[i16::MIN], 0, 5),
+            (&[-1; 32], 31, 5),
+            (&[4, 4], 1, 3),
+        ] {
+            assert!(matches!(
+                build_encoder(normalized, max_symbol, log),
+                Err(FseError::InvalidTable)
+            ));
+            assert!(matches!(
+                build_decoder(normalized, max_symbol, log),
+                Err(FseError::InvalidTable)
+            ));
+        }
+    }
+
+    #[test]
+    fn reserved_slots_and_zero_counts_preserve_state_order() {
+        let normalized = [0, -1, 2, -1];
+        let ct = build_encoder(&normalized, 3, 2).unwrap();
+        let dt = build_decoder(&normalized, 3, 2).unwrap();
+        assert_eq!(ct.state_table, [7, 4, 5, 6]);
+        let symbols = [2, 3, 1, 2, 2, 1];
+        let encoded = encode_symbols(&symbols, &ct).unwrap();
+        assert_eq!(
+            decode_symbols(&encoded, symbols.len(), &dt).unwrap(),
+            symbols
+        );
+    }
+
+    #[test]
+    fn single_symbol_needs_only_the_final_state() {
+        let ct = build_encoder(&[8], 0, 3).unwrap();
+        let dt = build_decoder(&[8], 0, 3).unwrap();
+        let encoded = encode_symbols(&[0; 5], &ct).unwrap();
+        assert_eq!(encoded, [3, 0, 0, 0, 0]);
+        assert_eq!(decode_symbols(&encoded, 5, &dt).unwrap(), [0; 5]);
     }
 
     #[test]
@@ -329,7 +383,8 @@ mod tests {
             counts[sym as usize] += 1;
         }
         let norm = normalize_counts(&counts, 5).expect("normalize");
-        let (ct, dt) = build_tables(&norm, 3, 5).expect("tables");
+        let ct = build_encoder(&norm, 3, 5).expect("encoder");
+        let dt = build_decoder(&norm, 3, 5).expect("decoder");
         let encoded = encode_symbols(&symbols, &ct).expect("encode");
         assert_eq!(encoded, [27, 0, 0, 0, 0x38, 0xe4, 0xb0, 0x02]);
         let decoded = decode_symbols(&encoded, symbols.len(), &dt).expect("decode");
@@ -339,7 +394,8 @@ mod tests {
     fn fse_empty_payload_is_header_only() {
         let counts = vec![1u32, 1, 1, 1];
         let norm = normalize_counts(&counts, 5).expect("normalize");
-        let (ct, dt) = build_tables(&norm, 3, 5).expect("tables");
+        let ct = build_encoder(&norm, 3, 5).expect("encoder");
+        let dt = build_decoder(&norm, 3, 5).expect("decoder");
         let encoded = encode_symbols(&[], &ct).expect("encode");
         assert_eq!(encoded, vec![0u8, 0, 0, 0]);
         let decoded = decode_symbols(&encoded, 0, &dt).expect("decode");

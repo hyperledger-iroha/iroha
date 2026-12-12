@@ -28,6 +28,55 @@ impl Composition {
 }
 
 impl ReleaseCatalog {
+    /// Parliament can propose C10 only after the root selects its result owner. Reuse the
+    /// exact descriptors compiled for the other order (C10 followed by Parliament). Both
+    /// compositions preserve the predecessor interfaces, and only C10 widens storage.
+    pub(super) fn compose_c10_after_parliament(&mut self) -> Result<(), CatalogError> {
+        let mut successors = BTreeMap::new();
+        let missing = || CatalogError::Addition {
+            module: additions::IVM_C10.module.into(),
+            reason: "missing compiled C10 and Parliament composition".into(),
+        };
+        for (profile, c10) in &self.c10_compositions {
+            let Some(parliament) = self.parliament_anonymous_compositions.get(profile) else {
+                continue;
+            };
+            let combined = self
+                .parliament_anonymous_compositions
+                .get(&c10.services)
+                .ok_or_else(missing)?;
+            let mut replacements = BTreeMap::new();
+            for (old, before) in &parliament.replacements {
+                let intermediate = c10.replacements.get(old).ok_or_else(missing)?;
+                let after = combined
+                    .replacements
+                    .get(intermediate)
+                    .ok_or_else(missing)?;
+                replacements.insert(*before, *after);
+            }
+            replacements.insert(
+                parliament.addition.implementation,
+                combined.addition.implementation,
+            );
+            let mut addition = c10.addition.clone();
+            addition.implementation = *combined
+                .replacements
+                .get(&addition.implementation)
+                .ok_or_else(missing)?;
+            successors.insert(
+                parliament.services,
+                Composition {
+                    services: combined.services,
+                    replacements,
+                    active: c10.active.clone(),
+                    addition,
+                },
+            );
+        }
+        self.c10_compositions.extend(successors);
+        Ok(())
+    }
+
     /// Exact auxiliary binding owner of a services profile composed by the Parliament bootstrap.
     pub(crate) fn parliament_binding_owner(&self, services: DefinitionId) -> Option<DefinitionId> {
         self.parliament_anonymous_compositions
@@ -189,6 +238,28 @@ impl ReleaseCatalog {
             );
             let implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
+            // Index the same lifecycle owner a root would select if it installed the
+            // lifecycle tables first. This publishes no extra descriptor and installs
+            // neither the registry nor its independently governed contract bridge.
+            if (module == additions::IVM_C10.module
+                || module == additions::PARLIAMENT_ANONYMOUS.module)
+                && let Some(mut lifecycle) =
+                    self.runtime_lifecycle_compositions.get(profile).cloned()
+            {
+                lifecycle.implementation = *replacements
+                    .get(&lifecycle.implementation)
+                    .ok_or_else(|| failure("missing kernel lifecycle replacement"))?;
+                self.runtime_lifecycle_compositions
+                    .insert(services, lifecycle);
+                if let Some(mut bridge) = self.contract_lifecycle_compositions.get(profile).cloned()
+                {
+                    bridge.addition.implementation = *replacements
+                        .get(&bridge.addition.implementation)
+                        .ok_or_else(|| failure("missing contract lifecycle replacement"))?;
+                    self.contract_lifecycle_compositions
+                        .insert(services, bridge);
+                }
+            }
             compositions.insert(
                 *profile,
                 Composition {

@@ -125,6 +125,21 @@ theorem world_attempt {A : Type} {cut network heights structural} {w : WorldChec
   simp only [validateWorldCut, Bool.and_eq_true] at pass
   have checked := List.all_eq_true.mp pass.1.1.1.1.1.2 (key, a) mem
   simp only [Bool.and_eq_true, beq_iff_eq] at checked
-  exact ⟨checked.1, checked.2, structural_all _ _ _ w attempts _ _ pass.2 key a mem⟩
+  have both : (structural network a && w.retry attempts a) = true :=
+    structural_all _ _ _ w attempts _ _ pass.2 key a mem
+  simp only [Bool.and_eq_true] at both
+  exact ⟨checked.1, checked.2, both.1⟩
+
+/-- Successful restoration runs the retry check against this same cut. The native
+lineage predicate itself is an observation outside the height projection. -/
+theorem world_retry {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts key a}
+    (pass : validateWorldCut cut network heights structural w attempts = true)
+    (mem : (key, a) ∈ attempts) : w.retry attempts a = true := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  have both : (structural network a && w.retry attempts a) = true :=
+    structural_all _ _ _ w attempts _ _ pass.2 key a mem
+  simp only [Bool.and_eq_true] at both
+  exact both.2
 
 end ParliamentUpgrade.SnapshotHeight

@@ -1,11 +1,53 @@
-"""Pipeline-status response and option normalization."""
+"""Pipeline receipt, status response and option validation."""
 
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Mapping, Optional
 
+from iroha_torii_client._public_key_multihash import decode_canonical_public_key_multihash
+from iroha_torii_client.canonical_request_v1 import CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
+from iroha_torii_client.client import _offline_hash_literal
+
 _TRANSACTION_STATUS_SCOPES = frozenset({"local", "global"})
+
+
+def _transaction_receipt_hash_hex(receipt: Any) -> str:
+    """Validate an external transaction receipt and extract its single intent hash."""
+
+    if not isinstance(receipt, Mapping) or set(receipt) != {"payload", "signature"}:
+        raise ValueError("transaction receipt must contain exactly payload and signature")
+    payload = receipt["payload"]
+    if not isinstance(payload, Mapping) or set(payload) != {
+        "entrypoint_hash",
+        "signed_transaction_hash",
+        "submitted_at_ms",
+        "submitted_at_height",
+        "signer",
+    }:
+        raise ValueError("transaction receipt payload has missing or unsupported fields")
+    literal = _offline_hash_literal(payload["entrypoint_hash"], "transaction receipt entrypoint_hash")
+    if payload["signed_transaction_hash"] != literal:
+        raise ValueError("transaction receipt signed_transaction_hash differs from entrypoint_hash")
+    for field in ("submitted_at_ms", "submitted_at_height"):
+        if type(payload[field]) is not int or not 0 <= payload[field] < 1 << 64:
+            raise ValueError(f"transaction receipt {field} must be a u64")
+    # The wire spelling and the key material must both be valid.
+    from .crypto import parse_public_key_multihash
+
+    signer, _ = decode_canonical_public_key_multihash(payload["signer"], "transaction receipt signer")
+    parse_public_key_multihash(signer)
+    signature = receipt["signature"]
+    if (
+        not isinstance(signature, str)
+        or len(signature) > 2 * CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
+        or re.fullmatch(r"(?:[0-9A-F]{2})+", signature) is None
+    ):
+        raise ValueError("transaction receipt signature must be uppercase hexadecimal bytes")
+    if not signature.strip("0"):
+        raise ValueError("transaction receipt signature must not be all zero")
+    return literal[5:69].lower()
 
 
 def _validate_transaction_wait_options(

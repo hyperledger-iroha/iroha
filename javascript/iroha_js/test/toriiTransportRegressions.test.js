@@ -38,6 +38,16 @@ function capabilities(dataModelVersion = 4) {
   };
 }
 
+function minimalSubmissionResponse() {
+  return new Response(null, {
+    status: 202,
+    headers: {
+      "x-iroha-entrypoint-hash": TRANSACTION_HASH,
+      "x-iroha-signed-transaction-hash": TRANSACTION_HASH,
+    },
+  });
+}
+
 function transactionNative(overrides = {}) {
   return {
     encodeSignedTransactionVersioned: (payload) => Buffer.from(payload),
@@ -117,7 +127,7 @@ test("the transaction preflight reads public capabilities without credentials an
           ? jsonResponse(capabilities())
           : jsonResponse({ code: "unavailable", message: "warming up" }, capabilityStatus);
       }
-      return new Response(null, { status: 204 });
+      return minimalSubmissionResponse();
     },
     maxRetries: 0,
     [TORII_TEST_NATIVE_BINDING]: transactionNative(),
@@ -148,7 +158,7 @@ test("a data-model mismatch is reported and probed again on the next submission"
         probes += 1;
         return jsonResponse(capabilities(version));
       }
-      return new Response(null, { status: 204 });
+      return minimalSubmissionResponse();
     },
     [TORII_TEST_NATIVE_BINDING]: transactionNative(),
   });
@@ -169,7 +179,7 @@ test("submitTransactionAndWait derives the transaction hash and verifies an asse
     if (parsed.pathname === "/v1/node/capabilities") return jsonResponse(capabilities());
     if (parsed.pathname === "/v1/pipeline/transactions") {
       submissions += 1;
-      return new Response(null, { status: 204 });
+      return minimalSubmissionResponse();
     }
     statusQueries.push(parsed.searchParams.get("hash"));
     return jsonResponse({
@@ -491,7 +501,7 @@ test("rejection capture submits the signed bytes used to start the observer", as
       if (String(url).endsWith("/capabilities")) return jsonResponse(capabilities());
       if (init.method === "POST") {
         posted = Array.from(init.body);
-        return new Response(null, { status: 204 });
+        return minimalSubmissionResponse();
       }
       return jsonResponse({
         hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",

@@ -488,6 +488,34 @@ fn check_upload_refusals(
     root: &Path,
     height: u64,
 ) {
+    // Isolate admission from proof binding. Only the sponsor changes between
+    // these checks, so the refusal cannot come from rehashing the intent.
+    {
+        use crate::state::private_swap_execution::PricedCommitteeViewV1;
+        use iroha_data_model::{
+            account::{AccountId, MultisigMember, MultisigPolicy},
+            privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
+        };
+        let snapshot = state.view();
+        let view = PricedCommitteeViewV1::read(&snapshot, height).unwrap();
+        let mut intent = upload.intent.clone();
+        let max = u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap();
+        for (threshold, expected) in [(max, Ok(())), (max + 1, Err(Rejected))] {
+            let members = (0..=max)
+                .map(|i| {
+                    let key = KeyPair::from_seed(i.to_le_bytes().repeat(16), Algorithm::Ed25519);
+                    MultisigMember::new(key.public_key().clone(), 1).unwrap()
+                })
+                .collect();
+            intent.material.sponsor =
+                AccountId::new_multisig(MultisigPolicy::new(threshold, members).unwrap());
+            let changed = PricedAvailabilityRequestV1 {
+                intent: &intent,
+                ..upload
+            };
+            assert_eq!(changed.check_head(&view), expected);
+        }
+    }
     // Before certification there is no stale ticket to catch a flipped
     // proof. Give the signer the changed proof's actual content address.
     let mut changed = upload.shared.clone();

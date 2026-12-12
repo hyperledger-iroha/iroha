@@ -933,6 +933,12 @@ define_instruction_handlers! {
         iroha_data_model::isi::private_settlement::ActivatePrivateSettlementPoolV1
     > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<
+        iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
+        iroha_data_model::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<
         iroha_data_model::isi::private_settlement::RotatePrivateSettlementPoolPolicyV1
     > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<
@@ -1069,9 +1075,18 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
     let reliability: InstructionHandler = dispatch_sorafs_reliability;
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
+    let unclassified_pool: InstructionHandler = private_settlement::refuse_unclassified_pool;
     let native_game_import: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ImportGameUnitV1>;
     std::collections::BTreeMap::from([
+        (
+            crate::runtime::catalog::additions::PRIVATE_SETTLEMENT_PADDING.module,
+            crate::runtime::catalog::additions::PRIVATE_SETTLEMENT_PADDING
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, unclassified_pool))
+                .collect(),
+        ),
         (
             crate::runtime::catalog::additions::SCCP_RISK.module,
             crate::runtime::catalog::additions::SCCP_RISK

@@ -232,6 +232,37 @@ macro_rules! scenario_test {
 }
 
 scenario_test!(f01_crashed_leaders, "F1", scenarios::f01);
+
+#[test]
+fn f01_crash_rotation_includes_large_committee_and_demoted_slot() {
+    let rotation: Vec<_> = (0..8).map(scenarios::f01).collect();
+    for n in [4, 5, 7, 22] {
+        assert!(
+            rotation.iter().any(|sc| sc.n == n && sc.byz.is_empty()),
+            "F1 omitted the n={n} permanent crash scenario"
+        );
+    }
+    assert!(rotation.iter().any(|sc| sc.n == 7 && !sc.byz.is_empty()));
+}
+
+#[test]
+fn f01_seed7_finishes_eight_post_crash_heights_within_original_deadline() {
+    let mut world = World::new(scenarios::f01(7));
+    let minimum = world.duration;
+    world.run_until(minimum);
+    assert!(world.failure.is_none());
+    let (base, expect) = world.progress_obligation(1).expect("surviving replica");
+    assert_eq!(expect, 8);
+    assert_eq!(world.committed(1) - base, 7);
+    let deadline = world.oracle.reps[1].deadline;
+    assert!(deadline > minimum);
+    world.run().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(world.duration, minimum);
+    assert!(world.now > minimum);
+    assert!(world.committed(1) >= base + expect);
+    assert!(world.oracle.reps[1].last_commit <= deadline);
+}
+
 scenario_test!(f02_silent_proxy_tail, "F2", scenarios::f02);
 scenario_test!(f03_withholding_proxy_tail, "F3", scenarios::f03);
 scenario_test!(f04_silent_or_slow_set_a, "F4", scenarios::f04);
@@ -268,6 +299,17 @@ fn f04_progress_keeps_eight_heights_for_slow_rotations() {
 
 scenario_test!(f05_equivocating_leader, "F5", scenarios::f05);
 scenario_test!(f06_vote_withholders, "F6", scenarios::f06);
+
+#[test]
+fn f06_large_committee_exercises_one_and_all_faulty_withholders() {
+    let counts: Vec<_> = (0..8)
+        .map(scenarios::f06)
+        .filter(|sc| sc.n == 22)
+        .map(|sc| sc.byz.len())
+        .collect();
+    assert_eq!(counts, [1, 7]);
+}
+
 scenario_test!(f07_adversarial_tc_composition, "F7", scenarios::f07);
 scenario_test!(f08_split_brain, "F8", scenarios::f08);
 scenario_test!(f09_loss_dup_reorder, "F9", scenarios::f09);
@@ -1092,5 +1134,26 @@ fn o_cert_requires_exactly_q_signers() {
 /// Exact-quorum admission rejects genuine signer supersets without stalling honest progress.
 #[test]
 fn exact_quorum_under_genuine_superset_attack() {
-    sweep("exact-quorum", scenarios::exact_quorum_adversary, |_| {});
+    use crate::crypto::Crypto as _;
+
+    sweep("exact-quorum", scenarios::exact_quorum_adversary, |world| {
+        let qc = world.adv.over_received.as_ref().unwrap_or_else(|| {
+            panic!(
+                "F37 seed {} delivered no genuine signer superset",
+                world.seed
+            )
+        });
+        let instance = &world.instances[0];
+        let committee = instance.committee(qc.height);
+        let keys = committee.keys_of(&qc.signers).unwrap();
+        assert_eq!(keys.len(), committee.q() + 1);
+        assert_eq!(qc.instance, instance.id);
+        assert_eq!(qc.epoch, instance.epoch(qc.height).id);
+        let committed = &world.oracle.refs[0][&qc.height];
+        assert_eq!((qc.block_hash, qc.result), (committed.bh, committed.result));
+        let message = qc.preimage();
+        assert!(world.hasher.verify_aggregate(&keys, &message, &qc.agg_sig));
+        let log = world.log.lock().expect("signing log");
+        assert!(keys.iter().all(|k| log.was_signed(k, &message)));
+    });
 }

@@ -134,6 +134,13 @@ where
         .get(&pool_key)
         .cloned()
         .ok_or(PrivateSettlementCommitteeErrorV1::Rejected)?;
+    if !world.private_settlement_padding_matches(
+        pool_key,
+        pool_governance.current_public_revision(),
+        material.policy.body.capsule_padding,
+    ) {
+        return Err(PrivateSettlementCommitteeErrorV1::Rejected);
+    }
     if material
         .payload
         .delta

@@ -960,7 +960,7 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
     proof: &TonSourceProofV1,
     taira_now_ms: u64,
     memory: &LcMemory<'_>,
-) -> Result<(SccpNativeEventV1, u64), SccpLcAttemptErrorV1> {
+) -> Result<(SccpNativeEventV1, SccpLcPointV1), SccpLcAttemptErrorV1> {
     let ctx = Ctx {
         profile,
         view,
@@ -1094,7 +1094,7 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
     };
     // The light-client head advances on the masterchain. The shard sequence
     // in the event locator is local to a shard and cannot order these proofs.
-    Ok((event, u64::from(master.block_id.seqno)))
+    Ok((event, point(&master)))
 }
 
 // ---------------------------------------------------------------------------------------------

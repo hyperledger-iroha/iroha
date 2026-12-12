@@ -3,13 +3,14 @@
 use super::*;
 use iroha_crypto::SessionKey;
 
+mod quic;
+
 const TICK: Duration = Duration::from_millis(5);
 const REPAIR_TICKS: u32 = 48;
 type Cell = [u8; CONSTANT_RATE_CELL_BYTES];
 
 struct Peer {
-    sender: ConstantRateSealer,
-    scheduler: AuthenticatedFixedRateScheduler,
+    sender: StrictDatagramSender,
     receiver: StrictDatagramReceiver,
     inbound: mpsc::Receiver<MuxFrame>,
     sent: Vec<MuxFrame>,
@@ -19,16 +20,19 @@ struct Peer {
 
 impl Peer {
     fn new(endpoint: RecordEndpoint, key: u8, now: TokioInstant) -> Self {
+        let records = RecordLayer::new(SessionKey::new(vec![key; 32]), endpoint).unwrap();
+        Self::with_records(&records, now)
+    }
+
+    fn with_records(records: &RecordLayer, now: TokioInstant) -> Self {
         let core = crate::constant_rate::profile_by_name("core").unwrap();
         assert_eq!(milliseconds_to_duration(core.tick_millis), TICK);
         let lanes = usize::from(core.lane_cap);
         let capacity = lanes * 4;
-        let records = RecordLayer::new(SessionKey::new(vec![key; 32]), endpoint).unwrap();
-        let (sender, opener) = constant_rate_codec(&records).unwrap();
+        let (sender, opener) = constant_rate_codec(records).unwrap();
         let (tx, inbound) = mpsc::channel(capacity + CONSTANT_RATE_DELIVERY_WINDOW);
         Self {
-            sender,
-            scheduler: AuthenticatedFixedRateScheduler::new(capacity, lanes),
+            sender: StrictDatagramSender::new(core, sender),
             receiver: StrictDatagramReceiver::new(
                 opener,
                 tx,
@@ -47,6 +51,10 @@ impl Peer {
     // Fill all three scheduler classes. Every payload identifies its source,
     // logical lane and index even when both sides simultaneously start a lane.
     fn fill(&mut self, source: u8) {
+        Self::populate(&mut self.sender.scheduler, source);
+    }
+
+    fn populate(scheduler: &mut AuthenticatedFixedRateScheduler, source: u8) {
         for (channel, class, lane) in [
             (MuxChannel::Measurement, AuthenticatedCellClass::Control, 1),
             (MuxChannel::Vpn, AuthenticatedCellClass::Interactive, 2),
@@ -61,7 +69,7 @@ impl Peer {
                 let mut payload = vec![source; CONSTANT_RATE_MAX_PAYLOAD_BYTES];
                 payload[1] = lane;
                 payload[2] = index;
-                self.scheduler
+                scheduler
                     .enqueue(
                         MuxFrame::new(
                             channel,
@@ -78,8 +86,8 @@ impl Peer {
     }
 
     fn send(&mut self, slot: u32) -> Result<(Cell, TickKind), ConstantRateError> {
-        let (cell, kind) = self.sender.seal_tick(|| {
-            let next = self.scheduler.next_frame();
+        let (cell, kind) = self.sender.sealer.seal_tick(|| {
+            let next = self.sender.scheduler.next_frame();
             if next.channel != MuxChannel::Cover {
                 self.sent.push(next.clone());
             }
@@ -102,7 +110,7 @@ impl Peer {
 
     fn check_delivery(&self, source: &Peer) {
         assert_eq!(self.delivered.len(), 3 * 48);
-        assert_eq!(source.scheduler.queue_depths().total(), 0);
+        assert_eq!(source.sender.scheduler.queue_depths().total(), 0);
         assert_eq!(self.delivered, source.sent);
         assert_eq!(self.receiver.lifecycle.open_lanes(), 0);
         for lane in 1..=3 {
@@ -242,7 +250,7 @@ fn strict_permanent_payload_loss_exhausts_repairs_despite_reverse_progress() {
         assert_eq!(a.sent.len(), CONSTANT_RATE_DELIVERY_WINDOW);
         assert_eq!(a.send(240), Err(ConstantRateError::RepairExhausted));
         assert_eq!(
-            a.scheduler.queue_depths().total(),
+            a.sender.scheduler.queue_depths().total(),
             144 - CONSTANT_RATE_DELIVERY_WINDOW
         );
         a.check_delivery(&b);
@@ -291,7 +299,7 @@ fn strict_gap_release_checks_whole_batch_before_handoff() {
                 vec![7],
             )
             .unwrap();
-            client.sender.seal_tick(|| frame).unwrap().0.encode()
+            client.sender.sealer.seal_tick(|| frame).unwrap().0.encode()
         };
         let open = seal(MuxFlags::OPEN);
         let later = seal(if invalid {

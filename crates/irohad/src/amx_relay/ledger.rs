@@ -392,10 +392,34 @@ impl RelayLedger {
                 return Err(eyre!("AMX destination proof differs from requested height"));
             }
             let block = candidate.verify(&proof)?;
-            let found = handoff
-                .map(|effect| successful_handoff(&block, &ledger.network, effect))
-                .transpose()?
-                .unwrap_or(false);
+            // A locator may point beyond the execution. Publish the actual height
+            // with the proof in one checkpoint, even on the last permitted read.
+            // Matching the input only stops the walk. Execution is checked separately.
+            let (progress, found) = match progress {
+                Progress::Carrier {
+                    identity,
+                    target_height,
+                } if !cfg!(all(test, sumeragi_daemon_mutation = "HC868"))
+                    && height >= 2
+                    && height < target_height
+                    && Self::carrier_index(block.block(), &identity)?.is_some() =>
+                {
+                    (
+                        Progress::Carrier {
+                            identity,
+                            target_height: height,
+                        },
+                        true,
+                    )
+                }
+                _ => (
+                    progress,
+                    handoff
+                        .map(|effect| successful_handoff(&block, &ledger.network, effect))
+                        .transpose()?
+                        .unwrap_or(false),
+                ),
+            };
             candidate.retain_recent_decisions(3);
             let digest = ledger.custody.compare_and_publish(
                 &slot,
@@ -888,13 +912,23 @@ impl RelayLedger {
         }
     }
 
-    async fn select_carrier_identity(&self, identity: &TransactionIdentityV1) -> Result<()> {
+    async fn select_carrier_identity(
+        &self,
+        identity: &TransactionIdentityV1,
+    ) -> Result<Option<CommittedOutcome>> {
         let identity = *identity;
         self.native(move |ledger| ledger.select_carrier_identity_native(&identity))
             .await?
     }
 
-    fn select_carrier_identity_native(&self, identity: &TransactionIdentityV1) -> Result<()> {
+    fn select_carrier_identity_native(
+        &self,
+        identity: &TransactionIdentityV1,
+    ) -> Result<Option<CommittedOutcome>> {
+        // External transaction V1 uses the same intent hash in both domains.
+        if identity.signed_transaction_hash != identity.entrypoint_hash {
+            return Err(eyre!("AMX carrier identity differs from its entrypoint"));
+        }
         let key = self.carrier_key()?;
         let saved = self
             .custody
@@ -905,10 +939,23 @@ impl RelayLedger {
                 self.custody
                     .bind_signed_identity(&key, &saved.digest, *identity)?;
             }
-            Progress::SignedCarrier { identity: original }
-            | Progress::Carrier {
-                identity: original, ..
-            } if original == identity => (),
+            Progress::SignedCarrier { identity: original } if original == identity => (),
+            Progress::Carrier {
+                identity: original,
+                target_height,
+            } if original == identity => {
+                // Publication of the last native checkpoint can precede the workflow's
+                // durable outcome. Recover that exact execution before an untrusted
+                // locator can rewind it or prompt another dispatch. A completed walk to
+                // a wrong height is still eligible for a corrected locator.
+                if !cfg!(all(test, sumeragi_daemon_mutation = "HC867"))
+                    && let Some(tip) = saved.tip.as_ref()
+                    && tip.height() == *target_height
+                    && Self::carrier_index(tip.block(), identity)?.is_some()
+                {
+                    return self.verified_outcome(tip, identity).map(Some);
+                }
+            }
             Progress::Carrier {
                 identity: original,
                 target_height,
@@ -930,7 +977,7 @@ impl RelayLedger {
             }
             _ => return Err(eyre!("AMX unknown signed identity cannot be replaced")),
         }
-        Ok(())
+        Ok(None)
     }
 
     /// A decoded journal reset cannot mint another identity while original signed
@@ -986,12 +1033,17 @@ impl RelayLedger {
         if height < 2 {
             return Err(eyre!("AMX carrier must select a non-genesis block"));
         }
-        self.select_carrier_identity(identity).await?;
         let slot = Slot::Pending(self.carrier_key()?);
         let saved = self
             .load_native(slot.clone())
             .await?
             .ok_or_else(|| eyre!("AMX carrier custody is missing"))?;
+        if !matches!(saved.progress,
+            Progress::SignedCarrier { identity: original } | Progress::Carrier { identity: original, .. }
+                if original == *identity)
+        {
+            return Err(eyre!("AMX walk differs from its selected carrier"));
+        }
         let mut digest = saved.digest;
         let progress = Progress::Carrier {
             identity: *identity,
@@ -1034,7 +1086,7 @@ impl RelayLedger {
                 .checked_add(1)
                 .ok_or_else(|| eyre!("AMX carrier height overflow"))?;
             let response = self.proof(next).await?;
-            let (candidate, block, published, _) = self
+            let (candidate, block, published, found) = self
                 .advance_native(
                     slot.clone(),
                     Some(digest),
@@ -1047,10 +1099,27 @@ impl RelayLedger {
                 .await?;
             digest = published;
             verifier = candidate;
-            if next == height {
+            if found || next == height {
                 return Ok(block);
             }
         }
+    }
+
+    fn carrier_index(
+        block: &SignedBlock,
+        identity: &TransactionIdentityV1,
+    ) -> Result<Option<usize>> {
+        for (index, entry) in block.network_entrypoints().enumerate() {
+            if let TransactionEntrypoint::External(transaction) = entry {
+                let hash = Hash::from(transaction.try_hash_as_entrypoint()?);
+                if hash.as_ref() == &identity.signed_transaction_hash
+                    && hash.as_ref() == &identity.entrypoint_hash
+                {
+                    return Ok(Some(index));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn carrier_evidence(
@@ -1058,21 +1127,8 @@ impl RelayLedger {
         verified: &VerifiedSumeragiBlock,
         identity: &TransactionIdentityV1,
     ) -> Result<CommittedTransaction> {
-        let hash =
-            HashOf::from_untyped_unchecked(Hash::prehashed(identity.signed_transaction_hash));
         let block = verified.block();
-        let index = block
-            .network_entrypoints()
-            .enumerate()
-            .find_map(|(index, entry)| {
-                let TransactionEntrypoint::External(transaction) = entry else {
-                    return None;
-                };
-                (transaction.hash() == hash
-                    && Hash::from(transaction.hash_as_entrypoint()).as_ref()
-                        == &identity.entrypoint_hash)
-                    .then_some(index)
-            })
+        let index = Self::carrier_index(block, identity)?
             .ok_or_else(|| eyre!("AMX destination block lacks the exact signed input"))?;
         let TransactionEntrypoint::External(transaction) = block
             .network_entrypoint_at(index)
@@ -1091,7 +1147,27 @@ impl RelayLedger {
         Ok(evidence)
     }
 
+    fn verified_outcome(
+        &self,
+        verified: &VerifiedSumeragiBlock,
+        identity: &TransactionIdentityV1,
+    ) -> Result<CommittedOutcome> {
+        let evidence = self.carrier_evidence(verified, identity)?;
+        if evidence.result().is_ok() {
+            Ok(CommittedOutcome::Applied {
+                block_height: Some(verified.height()),
+            })
+        } else {
+            Ok(CommittedOutcome::Rejected {
+                detail: "authenticated execution rejected this exact AMX carrier".into(),
+            })
+        }
+    }
+
     async fn outcome(&self, identity: &TransactionIdentityV1) -> Result<CommittedOutcome> {
+        if let Some(outcome) = self.select_carrier_identity(identity).await? {
+            return Ok(outcome);
+        }
         let hash =
             HashOf::from_untyped_unchecked(Hash::prehashed(identity.signed_transaction_hash));
         let height = match self.source.locate(hash).await? {
@@ -1105,19 +1181,8 @@ impl RelayLedger {
         // carries a pointer instead of the complete block.
         let verified = Box::new(self.carrier_block(identity, height).await?);
         let identity = *identity;
-        self.native(move |ledger| {
-            let evidence = ledger.carrier_evidence(&verified, &identity)?;
-            if evidence.result().is_ok() {
-                Ok(CommittedOutcome::Applied {
-                    block_height: Some(height),
-                })
-            } else {
-                Ok(CommittedOutcome::Rejected {
-                    detail: "authenticated execution rejected this exact AMX carrier".into(),
-                })
-            }
-        })
-        .await?
+        self.native(move |ledger| ledger.verified_outcome(&verified, &identity))
+            .await?
     }
 }
 
@@ -1190,12 +1255,16 @@ impl WorkflowLedger for RelayLedger {
                     detail: error.detail,
                 };
             }
-            if let Err(error) = self.select_carrier_identity(identity).await {
-                let failure = approval_evidence_failure(error);
-                return DispatchOutcome::NotAdmitted {
-                    code: failure.code,
-                    detail: failure.detail,
-                };
+            match self.select_carrier_identity(identity).await {
+                Ok(Some(_)) => return DispatchOutcome::AlreadyKnown,
+                Ok(None) => {}
+                Err(error) => {
+                    let failure = approval_evidence_failure(error);
+                    return DispatchOutcome::NotAdmitted {
+                        code: failure.code,
+                        detail: failure.detail,
+                    };
+                }
             }
             let transaction = match SignedTransaction::decode_all_versioned(bytes) {
                 Ok(transaction) => transaction,

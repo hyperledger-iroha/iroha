@@ -61,13 +61,42 @@ fn refuse(reason: impl core::fmt::Display) -> Error {
 
 /// Whether all authenticated quarantine reconciliation paths are implemented (§10.2).
 ///
-/// The R1–R6 accounting consumers are implemented. TODO: Parliament must supply the
-/// authenticated remaining budget and position of the shared G1/G2a pass before the
-/// production reconciliation close can run. A separate SCCP budget or an assumed-empty
-/// Parliament prefix cannot open this gate.
+/// Rank three uses Parliament's positioned pass. TODO: qualify the accounting and
+/// the complete authenticated pass together, including its original remaining
+/// budget. A local close or an operator enactment cannot establish this authority.
 #[must_use]
 pub const fn sccp_reconciliation_available() -> bool {
     false
+}
+
+/// A stored proposal is data, including after restore. Each Parliament attempt
+/// needs current binding authority and a hold covering its entire service bound.
+/// The immediate genesis-operator path has no Parliament attempt.
+pub(in crate::smartcontracts::isi) fn require_parliament_attempt(
+    world: &(impl WorldReadOnly + ?Sized),
+) -> Result<(), Error> {
+    if !super::parliament_iface::parliament_binding_ballot_available() {
+        return Err(Error::InvariantViolation("ParliamentBallotUnavailable".into()));
+    }
+    require_attempt_hold(
+        world,
+        super::parliament_iface::parliament_sccp_attempt_latency_ms(),
+    )
+}
+
+fn require_attempt_hold(
+    world: &(impl WorldReadOnly + ?Sized),
+    latency_ms: Option<u64>,
+) -> Result<(), Error> {
+    let parameters = store::parameters::get(world)
+        .as_ref()
+        .ok_or_else(|| refuse("SCCP does not exist on this network"))?;
+    if !latency_ms.is_some_and(|ms| {
+        ms != 0 && ms != u64::MAX && ms <= parameters.fast_pause_hold_ms
+    }) {
+        return Err(refuse("fast pause hold requires a covered, finite Parliament attempt latency"));
+    }
+    Ok(())
 }
 
 /// Return `(version, heads)` of `proposal` against `world`: `heads = [(s, rev(s))]` over the
@@ -137,7 +166,7 @@ fn preflight_parliament(
     check_preflight(shared_rejection_in(&*state_transaction.world, proposal))?;
     for init in ton_initializations(proposal) {
         let latency = latency_ms
-            .filter(|&ms| ms > 0)
+            .filter(|&ms| ms > 0 && ms < u64::MAX)
             .ok_or_else(|| PreflightRejection::TonLatencyUnavailable.error())?;
         let through_ms = state_transaction
             .block_unix_timestamp_ms()
@@ -153,7 +182,8 @@ fn preflight_parliament(
 ///
 /// # Errors
 ///
-/// Fails when the proposal is stale or requires an unavailable TON latency bound.
+/// Fails on stale heads, a reused destination, mixed client changes and progress
+/// attestation for one network, or an unavailable TON latency bound.
 pub fn preflight_attempt_in(
     world: &(impl WorldReadOnly + ?Sized),
     proposal: &SccpGovernanceProposalV1,
@@ -172,6 +202,8 @@ pub(super) enum PreflightRejection {
     },
     /// A requested deployment word is already registered.
     DestinationUsed,
+    /// An attestation would rely on evidence from a client this same proposal changes.
+    MixedClientProgress,
     /// No qualified bound covers the proposed TON light-client initialization.
     TonLatencyUnavailable,
 }
@@ -187,6 +219,9 @@ impl PreflightRejection {
                 "stale proposal: subject {subject:?} is at revision {current}, not {base}"
             )),
             Self::DestinationUsed => refuse("the destination word is already registered"),
+            Self::MixedClientProgress => refuse(
+                "attest deployment progress separately from changes to the same light client",
+            ),
             Self::TonLatencyUnavailable => {
                 refuse("TON bootstrap requires a qualified Parliament attempt latency")
             }
@@ -206,12 +241,28 @@ pub(super) fn preflight_rejection_in(
     shared_rejection_in(world, proposal).or_else(|| {
         (ton_initializations(proposal).next().is_some()
             && super::parliament_iface::parliament_sccp_attempt_latency_ms()
-                .is_none_or(|ms| ms == 0))
+                .is_none_or(|ms| ms == 0 || ms == u64::MAX))
         .then_some(PreflightRejection::TonLatencyUnavailable)
     })
 }
 
-/// Revision and word checks apply equally to Parliament and immediate test-network effects.
+/// Each subject revision increments only after the last action. Neither action order
+/// may carry an attestation across a client change under the previous revision.
+fn mixed_client_progress(proposal: &SccpGovernanceProposalV1) -> Option<PreflightRejection> {
+    proposal.actions.iter().find_map(|action| {
+        let SccpGovernanceActionV1::AttestSccpDeploymentProgress(progress) = action else {
+            return None;
+        };
+        let client = SccpGovernanceSubjectV1::LightClient(progress.network);
+        proposal
+            .actions
+            .iter()
+            .any(|a| a.subject() == client)
+            .then_some(PreflightRejection::MixedClientProgress)
+    })
+}
+
+/// Common checks for Parliament and immediate test-network effects.
 fn shared_rejection_in(
     world: &(impl WorldReadOnly + ?Sized),
     proposal: &SccpGovernanceProposalV1,
@@ -233,7 +284,7 @@ fn shared_rejection_in(
             return Some(PreflightRejection::DestinationUsed);
         }
     }
-    None
+    mixed_client_progress(proposal)
 }
 
 fn ensure_word_unused(
@@ -412,6 +463,7 @@ fn enact_as(
     if store::parameters::get(&*state_transaction.world).is_none() {
         return Err(refuse("SCCP does not exist on this network"));
     }
+    check_preflight(mixed_client_progress(proposal))?;
     let proposal_id = proposal_fingerprint(proposal);
     #[cfg(all(test, sumeragi_core_mutation = "HC237"))]
     let certificate_id = {
@@ -607,6 +659,7 @@ fn register_route(
     let gates = (
         super::parliament_iface::parliament_binding_ballot_available(),
         sccp_reconciliation_available(),
+        super::parliament_iface::parliament_sccp_attempt_latency_ms(),
     );
     // Only module unit tests can exercise installation before the owners open P0.
     #[cfg(test)]
@@ -620,6 +673,10 @@ fn register_route(
         return Err(refuse(
             "RegisterRoute launch/reconciliation authority is unavailable",
         ));
+    }
+    if enactor == Enactor::Parliament {
+        // Eligibility can change between the attempt and this isolated effect.
+        require_attempt_hold(world, gates.2)?;
     }
     let revision = SccpRouteRevisionV1::staged(
         register.revision,
@@ -906,13 +963,21 @@ mod tests {
         timestamp_ms: 1,
     };
 
+    type LaunchInputs = (bool, bool, Option<u64>);
+
     thread_local! {
-        pub(super) static LAUNCH_GATES: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+        pub(super) static LAUNCH_GATES: std::cell::Cell<Option<LaunchInputs>> = const { std::cell::Cell::new(None) };
     }
 
-    /// Override only the two launch predicates on this unit test's thread.
+    /// Exercise either gate at the inclusive hold boundary.
     pub(super) fn with_launch_gates<R>(gates: (bool, bool), run: impl FnOnce() -> R) -> R {
-        struct Restore(Option<(bool, bool)>);
+        let latency = SccpParametersV1::taira_default().fast_pause_hold_ms;
+        with_launch_inputs((gates.0, gates.1, Some(latency)), run)
+    }
+
+    /// Supply both predicates and the independent service bound on this test's thread.
+    pub(super) fn with_launch_inputs<R>(gates: LaunchInputs, run: impl FnOnce() -> R) -> R {
+        struct Restore(Option<LaunchInputs>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 LAUNCH_GATES.with(|slot| slot.set(self.0));

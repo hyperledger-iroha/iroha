@@ -8,12 +8,13 @@ use iroha::client::{
     canonical_request_account_header_value, canonical_request_public_key_header_value,
 };
 use iroha_config::parameters::actual::DaReplicationPolicy;
-use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair, Signature, SignatureOf};
+use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair, PublicKey, Signature, SignatureOf};
 use iroha_data_model::{
     Level,
     block::consensus::NexusFeeSettlementV1,
     da::{
         ingest::{DaIngestReceipt, DaIngestRequest, DaIngestRequestIntentV1, DaPinScopeProposalV1},
+        manifest::{ChunkRole, DaManifestV1},
         pin_intent::DaPinIntent,
         types::{
             BlobClass, BlobCodec, BlobDigest, Compression, DaRentPolicyV1, ErasureProfile,
@@ -33,7 +34,7 @@ use iroha_data_model::{
 };
 use iroha_model_base::{metadata::Metadata, topology::LaneId};
 use iroha_primitives::numeric::Quantity;
-use iroha_test_network::{Network, NetworkBuilder, read_on_dedicated_thread};
+use iroha_test_network::{Network, NetworkBuilder, NetworkPeer, read_on_dedicated_thread};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 use iroha_torii::{
     HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
@@ -46,6 +47,7 @@ use norito::json;
 use reqwest::{Client, Response, StatusCode};
 use sorafs_car::taikai_publication::prepare_publication;
 use std::{
+    borrow::Cow,
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -159,8 +161,8 @@ struct PublicationResult {
     pin_scope: Option<DaPinScopeProposalV1>,
 }
 
-async fn post_valid(network: &Network, request: &DaIngestRequest) -> Result<PublicationResult> {
-    publication_result(post_ingest(network, request).await?).await
+async fn post_valid(peer: &NetworkPeer, request: &DaIngestRequest) -> Result<PublicationResult> {
+    publication_result(post_da(peer, "/v1/da/ingest", json::to_vec(request)?).await?).await
 }
 
 async fn publication_result(response: Response) -> Result<PublicationResult> {
@@ -190,7 +192,7 @@ async fn resume_published_upload(
     };
     let send = |upload, action| async move {
         post_da(
-            network,
+            &network.peers()[0],
             "/v1/da/ingest/parts",
             json::to_vec(&DaUploadRequest { upload, action })?,
         )
@@ -332,7 +334,7 @@ async fn taikai_paid_stream_publication_is_authenticated_and_idempotent() -> Res
     let next = build_taikai_request(&network, stream, 1, base_taikai_metadata(1));
     let (_, second) = publish_and_retry(&network, next, stream, different).await?;
     assert_ne!(original.manifest_hash, second.manifest_hash);
-    let replay = post_valid(&network, &first).await?;
+    let replay = post_valid(&network.peers()[0], &first).await?;
     assert_eq!(replay.status, "published");
     assert!(replay.duplicate);
     assert_eq!(replay.receipt, Some(original));
@@ -362,7 +364,7 @@ fn live_pair(
     network: &Network,
     stream: TaikaiStreamBindingV1,
     sequence: u64,
-    short_retention: Option<u64>,
+    configure: impl Fn(&mut DaIngestRequest),
 ) -> Result<[DaIngestRequest; 2]> {
     let fragment = |index: u64| -> Result<_> {
         let mut metadata = base_taikai_metadata(sequence);
@@ -376,10 +378,7 @@ fn live_pair(
             }
         }
         let mut request = build_taikai_request(network, stream, sequence * 2 + index, metadata);
-        if let Some(retention) = short_retention {
-            request.retention_policy.hot_retention_secs = 1;
-            request.retention_policy.cold_retention_secs = retention;
-        }
+        configure(&mut request);
         let envelope = sign_segment(&mut request, stream)?;
         Ok((request, envelope))
     };
@@ -440,9 +439,22 @@ async fn reject_incomplete_checkpoint(network: &Network, closing: &DaIngestReque
 
 async fn prepare_live_fragment(
     network: &Network,
+    request: DaIngestRequest,
+) -> Result<(DaIngestRequest, DaIngestReceipt, DaPinScopeProposalV1)> {
+    prepare_fragment_at(
+        &network.peers()[0],
+        receipt_operator()?.public_key(),
+        request,
+    )
+    .await
+}
+
+async fn prepare_fragment_at(
+    peer: &NetworkPeer,
+    operator: &PublicKey,
     mut request: DaIngestRequest,
 ) -> Result<(DaIngestRequest, DaIngestReceipt, DaPinScopeProposalV1)> {
-    let prepared = post_valid(network, &request).await?;
+    let prepared = post_valid(peer, &request).await?;
     assert_eq!(prepared.status, "pending_pin_authorization");
     assert!(!prepared.duplicate);
     let scope = prepared.pin_scope.unwrap();
@@ -452,19 +464,28 @@ async fn prepare_live_fragment(
         receipt.manifest_hash,
         BlobDigest::from_hash(blake3_hash(request.norito_manifest.as_deref().unwrap()))
     );
-    receipt.verify_operator_signature(request.sequence, receipt_operator()?.public_key())?;
+    receipt.verify_operator_signature(request.sequence, operator)?;
     assert_eq!(receipt.retention_policy, request.retention_policy);
-    request.try_add_pin_scope_signature(&scope, &ALICE_KEYPAIR)?;
+    iroha::da::authorize_da_pin_receipt(
+        &mut request,
+        &scope,
+        &receipt,
+        operator,
+        *peer.client().client().network_id(),
+        &ALICE_ID,
+        &ALICE_KEYPAIR,
+    )?;
+    iroha::da::verify_da_pin_receipt(&request, &scope, &receipt, operator)?;
     Ok((request, receipt, scope))
 }
 
 async fn assert_published_duplicate(
-    network: &Network,
+    peer: &NetworkPeer,
     request: &DaIngestRequest,
     receipt: &DaIngestReceipt,
     scope: &DaPinScopeProposalV1,
 ) -> Result<()> {
-    let published = post_valid(network, request).await?;
+    let published = post_valid(peer, request).await?;
     assert_eq!(published.status, "published");
     assert!(published.duplicate);
     assert_eq!(published.pin_scope.as_ref(), Some(scope));
@@ -479,14 +500,14 @@ async fn confirm_live_fragment(
     let (request, receipt, scope) = prepare_live_fragment(network, request).await?;
     // A producer may crash after Torii publishes the fragment but before observing the reply.
     for _ in 0..2 {
-        assert_published_duplicate(network, &request, &receipt, &scope).await?;
+        assert_published_duplicate(&network.peers()[0], &request, &receipt, &scope).await?;
     }
     Ok((request, receipt, scope))
 }
 
-async fn read_committed_manifest(network: &Network, receipt: &DaIngestReceipt) -> Result<()> {
+async fn read_committed_manifest(peer: &NetworkPeer, receipt: &DaIngestReceipt) -> Result<Vec<u8>> {
     let ticket = hex::encode(receipt.storage_ticket.as_bytes());
-    let url = network
+    let url = peer
         .client()
         .client()
         .endpoint()
@@ -508,7 +529,7 @@ async fn read_committed_manifest(network: &Network, receipt: &DaIngestReceipt) -
         BlobDigest::from_hash(blake3_hash(&bytes)),
         receipt.manifest_hash
     );
-    Ok(())
+    Ok(bytes)
 }
 
 fn live_pin_paths(spool: &Path, scope: &DaPinScopeProposalV1) -> [PathBuf; 3] {
@@ -527,6 +548,157 @@ fn live_pin_paths(spool: &Path, scope: &DaPinScopeProposalV1) -> [PathBuf; 3] {
     ]
 }
 
+// Manifest discovery uses the surviving Torii endpoint. The shard reader has
+// access only to its peer-local inventory, never to the ingress store or CAR.
+async fn recover_from_peer(
+    peer: &NetworkPeer,
+    request: &DaIngestRequest,
+    receipt: &DaIngestReceipt,
+) -> Result<()> {
+    let bytes = read_committed_manifest(peer, receipt).await?;
+    assert_eq!(request.norito_manifest.as_deref(), Some(bytes.as_slice()));
+    let manifest = DaManifestV1::decode_canonical(&bytes)?;
+    assert_eq!(manifest.storage_ticket, receipt.storage_ticket);
+    assert_eq!(manifest.chunk_root, receipt.chunk_root);
+    assert_eq!(manifest.blob_hash, request.payload_hash);
+    let ticket = hex::encode(receipt.storage_ticket.as_bytes());
+    let source = iroha_fs::PrivateDirectory::open(
+        peer.kura_store_dir()
+            .join("da_manifests/artifacts")
+            .join(&ticket[..2])
+            .join(ticket)
+            .join("source"),
+    )?;
+    assert_eq!(
+        source.read("manifest.blake3", 32)?.as_slice(),
+        receipt.manifest_hash.as_bytes()
+    );
+    let missing = manifest
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.role == ChunkRole::Data)
+        .nth(1)
+        .ok_or_else(|| eyre!("expected multiple data shards"))?
+        .index;
+    let mut withheld = false;
+    let mut read_parity = false;
+    let recovered = sorafs_car::da_recovery::recover_payload(&manifest, |chunk| {
+        if chunk.index == missing {
+            withheld = true;
+            return Ok(None);
+        }
+        let bytes = source.read(
+            format!("chunk_{:05}.bin", chunk.index),
+            chunk.length as usize,
+        )?;
+        read_parity |= chunk.parity;
+        Ok(Some(bytes.to_vec()))
+    })?;
+    assert!(withheld && read_parity, "expected a real parity repair");
+    assert_eq!(recovered, request.payload);
+    Ok(())
+}
+
+#[tokio::test]
+async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
+    let Some(network) =
+        start_network_async_or_skip(streaming_network()?, "taikai_two_operators").await?
+    else {
+        return Ok(());
+    };
+    let (stream, height) = open_stream(&network).await?;
+    let primary = &network.peers()[0];
+    let secondary = &network.peers()[1];
+    let first = receipt_operator()?;
+    let second = KeyPair::try_from_seed(
+        b"Taikai second receipt operator".to_vec(),
+        Algorithm::Ed25519,
+    )?;
+    assert_ne!(first.public_key(), second.public_key());
+    // Keep the paid opening and peer-relative storage. Change only the
+    // secondary's receipt key, before either peer has accepted media.
+    let mut torii = toml::Table::new();
+    torii.insert(
+        "receipt_public_key".into(),
+        second.public_key().to_string().into(),
+    );
+    torii.insert(
+        "receipt_private_key".into(),
+        ExposedPrivateKey(second.private_key().clone())
+            .try_to_multihash_string()?
+            .into(),
+    );
+    let mut layer = toml::Table::new();
+    layer.insert("torii".into(), torii.into());
+    let timeout = network.peer_startup_timeout();
+    tokio::time::timeout(timeout, secondary.shutdown()).await?;
+    tokio::time::timeout(
+        timeout,
+        secondary.start_checked(
+            network
+                .config_layers_for_peer(secondary)
+                .chain([Cow::Owned(layer)]),
+            None,
+        ),
+    )
+    .await??;
+    network.ensure_blocks(height).await?;
+    assert_ne!(
+        primary.kura_store_dir().canonicalize()?,
+        secondary.kura_store_dir().canonicalize()?
+    );
+
+    let mut published = Vec::new();
+    for sequence in 0..3 {
+        let pair = live_pair(&network, stream, sequence, |request| {
+            // Expand the unique DA nonce into a full stripe and a short tail.
+            let mut seed = blake3::Hasher::new();
+            seed.update(&request.payload);
+            request.payload.resize(12 * 1024 + 137, 0);
+            seed.finalize_xof().fill(&mut request.payload);
+            request.total_size = request.payload.len() as u64;
+            request.payload_hash = BlobDigest::from_hash(blake3_hash(&request.payload));
+            request.client_blob_id = request.payload_hash;
+        })?;
+        for request in pair {
+            // A receipt signature is part of the pin commitment. Authorize
+            // each operator separately from the same original signed request.
+            let (a, receipt_a, scope_a) =
+                prepare_fragment_at(primary, first.public_key(), request.clone()).await?;
+            let (b, receipt_b, scope_b) =
+                prepare_fragment_at(secondary, second.public_key(), request).await?;
+            assert_eq!(receipt_a.manifest_hash, receipt_b.manifest_hash);
+            assert_eq!(scope_a.scope(), scope_b.scope());
+            assert_ne!(scope_a.commitment_digest, scope_b.commitment_digest);
+            assert_ne!(a.pin_scope_signatures, b.pin_scope_signatures);
+            assert!(
+                iroha::da::verify_da_pin_receipt(&a, &scope_b, &receipt_b, second.public_key())
+                    .is_err()
+            );
+            assert!(
+                receipt_a
+                    .verify_operator_signature(a.sequence, second.public_key())
+                    .is_err()
+            );
+            assert!(
+                receipt_b
+                    .verify_operator_signature(b.sequence, first.public_key())
+                    .is_err()
+            );
+            assert_published_duplicate(primary, &a, &receipt_a, &scope_a).await?;
+            assert_published_duplicate(secondary, &b, &receipt_b, &scope_b).await?;
+            published.push((b, receipt_b));
+        }
+    }
+    tokio::time::timeout(timeout, primary.shutdown()).await?;
+    assert!(!primary.is_running() && primary.process_id().await.is_none());
+    for (request, receipt) in &published {
+        recover_from_peer(secondary, request, receipt).await?;
+    }
+    network.shutdown_and_release().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
     let builder = streaming_network()?;
@@ -534,7 +706,7 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
         return Ok(());
     };
     let (stream, opening_height) = open_stream(&network).await?;
-    let [first, closing] = live_pair(&network, stream, 0, None)?;
+    let [first, closing] = live_pair(&network, stream, 0, |_| {})?;
     let (first, receipt, scope) = prepare_live_fragment(&network, first).await?;
     // network.client() connects to the first validator. Keep its original
     // storage, receipt signer, ports and committed stream opening on restart.
@@ -581,7 +753,7 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     assert_eq!(fs::read(&ready)?, b"fragment-v1\n");
     assert!(!pending.try_exists()?);
     reject_incomplete_checkpoint(&network, &closing).await?;
-    assert_published_duplicate(&network, &first, &receipt, &scope).await?;
+    assert_published_duplicate(peer, &first, &receipt, &scope).await?;
 
     // Reserve contiguous DA sequences 1 and 2 for the checkpoint and an
     // extra rendition. Only the checkpoint is confirmed before closure.
@@ -617,7 +789,7 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     assert!(reason.contains("closed routing window"), "{reason}");
     assert_eq!(fs::read(&ready)?, b"window-v1\n");
     assert!(!pending.try_exists()?);
-    assert_published_duplicate(&network, &closing, &receipt, &scope).await?;
+    assert_published_duplicate(peer, &closing, &receipt, &scope).await?;
     for path in live_pin_paths(&spool, &late_scope) {
         assert!(
             !path.try_exists()?,
@@ -677,7 +849,10 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
     };
     let mut previous: Vec<(DaIngestRequest, DaIngestReceipt)> = Vec::new();
     for sequence in 0..3 {
-        let [first, second] = live_pair(&network, stream, sequence, Some(RETENTION))?;
+        let [first, second] = live_pair(&network, stream, sequence, |request| {
+            request.retention_policy.hot_retention_secs = 1;
+            request.retention_policy.cold_retention_secs = RETENTION;
+        })?;
         if !previous.is_empty() {
             // The same signed bytes must succeed when the clock advances. An idle
             // chain produces no blocks, so local time cannot release old sources.
@@ -726,7 +901,7 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
             let rejected = post_ingest(&network, expired).await?;
             assert_eq!(rejected.status(), StatusCode::CONFLICT);
             assert!(rejected.text().await?.contains("retention has expired"));
-            read_committed_manifest(&network, receipt).await?;
+            read_committed_manifest(&network.peers()[0], receipt).await?;
         }
         previous = live;
     }
@@ -848,17 +1023,17 @@ fn taikai_replication_policy_uses_availability_overrides() {
 
 async fn post_ingest(network: &Network, request: &DaIngestRequest) -> Result<Response> {
     assert_eq!(&request.owner, &*ALICE_ID);
-    post_da(network, "/v1/da/ingest", json::to_vec(request)?).await
+    post_da(&network.peers()[0], "/v1/da/ingest", json::to_vec(request)?).await
 }
 
-async fn post_da(network: &Network, path: &str, request_body: Vec<u8>) -> Result<Response> {
+async fn post_da(peer: &NetworkPeer, path: &str, request_body: Vec<u8>) -> Result<Response> {
     static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let http = Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
-    let url = network
-        .client()
+    let peer_client = peer.client();
+    let url = peer_client
         .client()
         .endpoint()
         .join(path)
@@ -876,7 +1051,7 @@ async fn post_da(network: &Network, path: &str, request_body: Vec<u8>) -> Result
         None => url.path().parse()?,
     };
     let message = canonical_network_request_signature_message(
-        &network.network_id(),
+        peer_client.client().network_id(),
         &Method::POST,
         &signing_uri,
         &request_body,

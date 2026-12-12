@@ -17,6 +17,11 @@ import {
 } from "./transactionCodec.js";
 import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 import { networkIdBytes } from "./networkId.js";
+import {
+  parseSubmissionReceiptJson,
+  requireSubmissionReceiptHeaders,
+  validateSubmissionReceipt,
+} from "./transactionSubmissionReceipt.js";
 import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
   PIPELINE_STATUS_MISS_MAX_BYTES,
@@ -1007,8 +1012,42 @@ function normalizeFinalizedTransaction(result, networkPrefix) {
   return { signedTransaction, hashHex: computedHashHex };
 }
 
-function submissionHashHex(submission) {
+// Copy delegated identity fields before waiting. Preserve opaque metadata and
+// avoid invoking callback-owned accessors when snapshotting the receipt.
+function snapshotSubmission(submission, includePayload = true) {
+  if (submission === null || typeof submission !== "object" || isBytesInput(submission)) {
+    return submission;
+  }
+  const fields = Object.getOwnPropertyDescriptors(submission);
+  for (const { key } of SUBMISSION_HASH_ALIASES) {
+    const field = fields[key];
+    if (field?.value !== null && typeof field?.value === "object") {
+      const bytes = toBuffer(field.value, `Torii submission.${key}`, { maxBytes: 32 });
+      if (Array.isArray(field.value)) field.value = Array.from(bytes);
+      else if (field.value instanceof ArrayBuffer) field.value = Uint8Array.from(bytes).buffer;
+      else if (Buffer.isBuffer(field.value)) field.value = bytes;
+      else field.value = Uint8Array.from(bytes);
+    }
+  }
+  if (includePayload && fields.payload?.value !== undefined) {
+    fields.payload.value = snapshotSubmission(fields.payload.value, false);
+  }
+  return Object.create(Object.getPrototypeOf(submission), fields);
+}
+
+function submissionHashHex(submission, expectedHash) {
   if (submission === null || typeof submission !== "object") return null;
+  if (Object.hasOwn(submission, "signature")) {
+    // The Node client attaches routing metadata outside the signed wire record.
+    const { route: _route, ...receipt } = snapshotDataFields(
+      submission,
+      new Set(["payload", "signature", "route"]),
+      "Torii submission",
+      "invalid_transaction_hash",
+    );
+    validateSubmissionReceipt(receipt, expectedHash);
+    return expectedHash;
+  }
   const direct = normalizeHashAliases(
     submission,
     SUBMISSION_HASH_ALIASES,
@@ -1269,7 +1308,7 @@ async function readBoundedResponseText(
 ) {
   const declaredLength = responseHeader(response, "content-length");
   if (declaredLength !== null && declaredLength !== undefined) {
-    if (!/^(?:0|[1-9]\d*)$/u.test(declaredLength)) {
+    if (typeof declaredLength !== "string" || !/^(?:0|[1-9]\d*)$/u.test(declaredLength)) {
       await cancelResponseBody(response, signal);
       throw new Error(`${context} returned an invalid Content-Length`);
     }
@@ -1278,6 +1317,23 @@ async function readBoundedResponseText(
       throw new Error(`${context} exceeds ${maxBytes} response bytes`);
     }
   }
+  const checkLength = (length) => {
+    if (length > maxBytes) {
+      throw new Error(`${context} exceeds ${maxBytes} response bytes`);
+    }
+    if (declaredLength != null && length !== Number(declaredLength)) {
+      throw new Error(`${context} Content-Length does not match its body`);
+    }
+  };
+  const decode = (bytes) => {
+    checkLength(bytes.byteLength);
+    try {
+      // Keep a BOM visible to the parser so it cannot count as an empty 202.
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch (error) {
+      throw new Error(`${context} must return valid UTF-8`, { cause: error });
+    }
+  };
   if (response?.body && typeof response.body.getReader === "function") {
     const reader = response.body.getReader();
     const chunks = [];
@@ -1315,11 +1371,7 @@ async function readBoundedResponseText(
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch (error) {
-      throw new Error(`${context} must return valid UTF-8`, { cause: error });
-    }
+    return decode(bytes);
   }
   if (typeof response?.arrayBuffer === "function") {
     const bytes = new Uint8Array(
@@ -1328,40 +1380,17 @@ async function readBoundedResponseText(
         timeoutMs: null,
       }),
     );
-    if (bytes.byteLength > maxBytes) {
-      throw new Error(`${context} exceeds ${maxBytes} response bytes`);
-    }
-    try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch (error) {
-      throw new Error(`${context} must return valid UTF-8`, { cause: error });
-    }
+    return decode(bytes);
   }
   if (typeof response?.text === "function") {
     const text = await awaitStatusWithGuards(response.text(), {
       signal,
       timeoutMs: null,
     });
-    if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new Error(`${context} exceeds ${maxBytes} response bytes`);
-    }
+    checkLength(Buffer.byteLength(text, "utf8"));
     return text;
   }
   throw new Error(`${context} returned an unreadable response body`);
-}
-
-function parseJsonResponse(text, context) {
-  if (text === "") return null;
-  let payload;
-  try {
-    payload = JSON.parse(text);
-  } catch (error) {
-    throw new Error(`${context} must return JSON`, { cause: error });
-  }
-  if (payload !== null && (typeof payload !== "object" || Array.isArray(payload))) {
-    throw new Error(`${context} must return a JSON object or null`);
-  }
-  return payload;
 }
 
 function normalizePublicPipelineStatus(payload, context) {
@@ -1635,9 +1664,10 @@ class BrowserTransactionStatusTimeoutError extends Error {
 }
 
 class BrowserToriiPipelineClient {
-  constructor(baseUrl, fetchImpl) {
+  constructor(baseUrl, fetchImpl, chainDiscriminant) {
     this.baseUrl = normalizeToriiBaseUrl(baseUrl);
     this.fetchImpl = fetchImpl ?? globalThis.fetch?.bind(globalThis);
+    this.chainDiscriminant = chainDiscriminant;
     if (typeof this.fetchImpl !== "function") {
       throw new TypeError("browser Nexus Torii submission requires fetch");
     }
@@ -1718,16 +1748,16 @@ class BrowserToriiPipelineClient {
     const signedTransaction = toBuffer(payload, "signed transaction", {
       maxBytes: MAX_SIGNED_TRANSACTION_BYTES,
     });
-    if (signedTransaction.length < 2) {
-      throw new TypeError("signed transaction must not be empty");
-    }
+    const hash = canonicalSignedTransactionHashHex(signedTransaction, this.chainDiscriminant);
+    const path = "/v1/pipeline/transactions";
+    const expectedUrl = this.baseUrl + path;
     const request = await this._open(
-      "/v1/pipeline/transactions",
+      path,
       {
         method: "POST",
         cache: "no-store",
         headers: {
-          Accept: "application/json, application/x-norito",
+          Accept: "application/json",
           "Content-Type": "application/x-norito",
         },
         body: Buffer.from(signedTransaction),
@@ -1735,29 +1765,27 @@ class BrowserToriiPipelineClient {
     );
     try {
       const { response, signal } = request;
-      if (![200, 201, 202, 204].includes(response.status)) {
+      if (response.status !== 202) {
         await cancelResponseBody(response, signal);
         throwIfAbortSignalAborted(signal);
         throw new Error(`Torii transaction submission returned HTTP ${response.status}`);
       }
-      if (response.status === 204) {
+      try {
+        if (response.url && response.url !== expectedUrl) {
+          throw new TypeError("transaction receipt URL differs from the configured pipeline endpoint");
+        }
+        requireSubmissionReceiptHeaders((name) => responseHeader(response, name), hash);
+      } catch (error) {
         await cancelResponseBody(response, signal);
         throwIfAbortSignalAborted(signal);
-        return null;
-      }
-      const contentType = responseHeader(response, "content-type")?.toLowerCase() ?? "";
-      if (contentType.includes("application/x-norito")) {
-        await cancelResponseBody(response, signal);
-        throwIfAbortSignalAborted(signal);
-        return null;
+        throw error;
       }
       const text = await readBoundedResponseText(
         response,
         "Torii submission",
         signal,
       );
-      if (text === "") return null;
-      return parseJsonResponse(text, "Torii submission");
+      return parseSubmissionReceiptJson(text, responseHeader(response, "content-type"), hash);
     } finally {
       request.close();
     }
@@ -2040,6 +2068,7 @@ export class NexusAppClient {
         ? new BrowserToriiPipelineClient(
             config.toriiBaseUrl ?? config.baseUrl,
             config.fetchImpl,
+            config.chainDiscriminant,
           )
         : null);
   }
@@ -2877,8 +2906,10 @@ export class NexusAppClient {
       submission,
     };
     let submittedHashHex;
+    let receipt;
     try {
-      submittedHashHex = submissionHashHex(submission);
+      receipt = snapshotSubmission(submission);
+      submittedHashHex = submissionHashHex(receipt, finalized.hashHex);
     } catch (error) {
       throw new NexusAppError(
         "invalid_submission_response",
@@ -2964,7 +2995,7 @@ export class NexusAppClient {
     return {
       signedTransaction: finalized.signedTransaction,
       signedTransactionHashHex: finalized.hashHex,
-      submission,
+      submission: receipt,
       status,
     };
   }

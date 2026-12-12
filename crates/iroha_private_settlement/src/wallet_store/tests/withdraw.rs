@@ -109,7 +109,14 @@ fn publish_rows(wallet: &FilePrivateSettlementWallet, mut rows: Vec<Reservation>
     let lock = wallet.writer().unwrap();
     let exists = wallet.load().unwrap().1;
     wallet
-        .publish(&lock, exists, &State { reservations: rows })
+        .publish(
+            &lock,
+            exists,
+            &State {
+                inputs: ReservationIndex { reservations: rows },
+                ..State::default()
+            },
+        )
         .unwrap();
     index_bytes(wallet)
 }
@@ -548,7 +555,10 @@ fn withdrawn_markers_require_their_never_bound_terminal_shape() {
                 &lock,
                 exists,
                 &State {
-                    reservations: vec![row.clone()],
+                    inputs: ReservationIndex {
+                        reservations: vec![row.clone()],
+                    },
+                    ..State::default()
                 },
             )
             .unwrap();
@@ -643,19 +653,19 @@ fn frame_round_trips<T: norito::NoritoSerialize + for<'de> norito::NoritoDeseria
 fn c6_index_frames_decode_and_reencode_byte_for_byte() {
     let mut all = Vec::new();
     for (pinned, row) in c6_shapes() {
-        let state: State = frame_round_trips(pinned);
+        let state: ReservationIndex = frame_round_trips(pinned);
         assert_eq!(state.reservations.len(), 1);
-        let frame = norito::encode_canonical(&State {
+        let frame = norito::encode_canonical(&ReservationIndex {
             reservations: vec![row.clone()],
         })
         .unwrap();
         assert_eq!(hex::encode(frame), pinned);
         all.push(row);
     }
-    let state: State = frame_round_trips(C6_STATE_ALL);
+    let state: ReservationIndex = frame_round_trips(C6_STATE_ALL);
     assert_eq!(state.reservations.len(), 4);
     assert_eq!(
-        hex::encode(norito::encode_canonical(&State { reservations: all }).unwrap()),
+        hex::encode(norito::encode_canonical(&ReservationIndex { reservations: all }).unwrap()),
         C6_STATE_ALL
     );
     let consumed: Completion = frame_round_trips(C6_COMPLETION_CONSUMED);

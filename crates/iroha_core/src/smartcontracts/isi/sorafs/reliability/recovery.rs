@@ -1,6 +1,8 @@
 //! A failed provider-local repair can authorize a fresh, single-copy order.
 //! The finalized original order and failed provider's evidence stay immutable.
 mod planning;
+#[cfg(test)]
+pub(in super::super) use planning::plan_for_authorized_loss;
 pub use planning::{plan_automatic_replication_recovery, plan_replication_recovery};
 
 use super::*;

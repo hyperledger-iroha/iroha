@@ -2821,13 +2821,13 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("dirty-retry.norito");
         let mut store = PersistentTokenStore::load(&path, limits, now).expect("load");
-        std::fs::remove_file(&path).expect("remove initial snapshot");
-        std::fs::create_dir(&path).expect("block snapshot destination");
+        let blocker = std::fs::File::open(&path).expect("open original snapshot");
+        blocker.try_lock().expect("block publication before rename");
         let error = store
             .insert([0xA5; 32], expiry, now)
             .expect_err("the first snapshot write must fail");
         assert!(matches!(error, TokenStoreError::Io(_)));
-        std::fs::remove_dir(&path).expect("remove snapshot blocker");
+        drop(blocker);
 
         assert!(
             store

@@ -447,9 +447,12 @@ impl StateBlock<'_> {
             )
             .then_some(wire_bytes)
         });
-        self.verify_publication_witness_with(block.as_ref(), witness, appended_wire_bytes, || {
-            MeasuredOutputAttachment::after_append(block.shared(), appended)
-        })?;
+        let executed = self.verify_publication_witness_with(
+            block.as_ref(),
+            witness,
+            appended_wire_bytes,
+            || MeasuredOutputAttachment::after_append(block.shared(), appended),
+        )?;
         self.validate_native_execution_authorization(&native_execution, block, certificate)?;
         let height = usize::try_from(block.as_ref().header().height().get())
             .ok()
@@ -463,6 +466,11 @@ impl StateBlock<'_> {
             .ok_or("the committed block has not been durably stored")?;
         if durable.hash() != block.as_ref().hash()
             || durable.commit_certificate() != Some(certificate)
+            // The signed header and certificate alone do not cover a substituted output
+            // attachment. Recheck the canonical wire if Kura restored a different graph.
+            || (!cfg!(all(test, sumeragi_core_mutation = "HC989"))
+                && !SharedSignedBlock::ptr_eq(&durable, block.shared())
+                && durable.executed_block_wire_identity().map_err(|error| error.to_string())? != executed)
         {
             return Err(
                 "the durable block or its certificate differs from the committed one".into(),

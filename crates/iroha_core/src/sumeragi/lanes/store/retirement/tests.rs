@@ -1,0 +1,291 @@
+//! Certified closing and replay, evidence dependencies and exclusive physical release.
+
+use std::num::NonZeroUsize;
+
+use super::*;
+use crate::state::StateReadOnlyWithTransactions as _;
+use crate::sumeragi::{
+    lanes::{
+        lane_policy,
+        record::{PreparedLaneWrite, tests::fixture},
+        store::{LaneFrameRead, tests::schedule},
+    },
+    runtime_availability::tests::npos_fixed_lane_chain_at,
+    test_chain::{CertifiedTestChain, TestChainConfig},
+};
+use iroha_data_model::{
+    isi::SetParameter, parameter::Parameter, sumeragi_lanes::SumeragiLaneMerge,
+};
+
+#[test]
+fn retirement_keeps_custody_and_interior_merge_dependencies_after_they_leave_the_tip() {
+    crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement")
+        .spawn(|| {
+            let (chain, mut record, _guard) = npos_fixed_lane_chain_at(4);
+            let state = chain.state();
+            let mut lanes = state.view().world().sumeragi_lanes().clone();
+            let mut dependencies = Dependencies {
+                floor: 12,
+                candidates: ChargedBuffer::new(4, &state.ivm_execution_budget()).unwrap(),
+            };
+            record.closing = Some(5);
+            assert_eq!(record.retirement_height(), Some(10));
+            lanes.lanes = vec![record.clone()];
+            for tag in [2, 3, 4] {
+                let mut other = record.clone();
+                other.incarnation = [tag; 32];
+                other.lane = LaneId::new(tag.into());
+                lanes.lanes.push(other);
+            }
+            dependencies.observe(8, &lanes, None).unwrap();
+            assert!(dependencies.candidates.as_slice().is_empty());
+            dependencies.observe(9, &lanes, None).unwrap();
+            lanes.lanes.clear();
+            lanes.custody[0].retired_at = Some(10);
+            dependencies.observe(11, &lanes, None).unwrap();
+            lanes.custody.clear();
+            // Same numeric LaneId, different creation. It cannot retain the old incarnation.
+            let mut replacement = record.clone();
+            replacement.incarnation = [0xa5; 32];
+            replacement.lane = LaneId::new(4);
+            replacement.closing = None;
+            lanes.lanes.push(replacement);
+            dependencies.observe(12, &lanes, None).unwrap();
+            let section = SumeragiLaneMergeSection {
+                merges: vec![SumeragiLaneMerge {
+                    lane: LaneId::new(2),
+                    incarnation: [2; 32],
+                    from: 1,
+                    to: 1,
+                    tip_hash: [7; 32],
+                    tip_result: [8; 32],
+                }],
+                ..Default::default()
+            };
+            dependencies.observe(13, &lanes, Some(&section)).unwrap();
+            lanes.lanes[0].incarnation = [3; 32];
+            dependencies.observe(14, &lanes, None).unwrap();
+            dependencies
+                .observe(15, &SumeragiLaneState::default(), None)
+                .unwrap();
+            let held = |id| {
+                dependencies
+                    .candidates
+                    .as_slice()
+                    .iter()
+                    .find(|row| row.incarnation == id)
+                    .unwrap()
+                    .retained
+            };
+            assert!(
+                held(record.incarnation),
+                "the undo generation still needs original evidence ancestry"
+            );
+            assert!(
+                held([2; 32]),
+                "a retained interior merge still requires its exact lane frames"
+            );
+            assert!(held([3; 32]));
+            assert!(!held([4; 32]));
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|reason| std::panic::resume_unwind(reason));
+}
+
+#[test]
+fn certified_closing_replay_releases_only_the_original_incarnation() {
+    crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement")
+        .spawn(|| {
+            let (mut chain, mut replay, stores, key, original_tx) =
+                crate::sumeragi::lanes::merge::retirement_fixture();
+            let policy = lane_policy(chain.state().view().world()).unwrap().unwrap();
+            let mut remove = policy.clone();
+            remove.fixed.clear();
+            remove.routes.clear();
+            for (time, change) in [(20_000, remove), (21_000, policy)] {
+                let tx = chain.sign(
+                    &key,
+                    [SetParameter::new(Parameter::Custom(change.into_custom_parameter())).into()],
+                    time - 1,
+                );
+                assert_eq!(chain.commit_at(time, vec![tx]), [true]);
+            }
+            let original = chain.state().view().world().sumeragi_lanes().lanes[0].clone();
+            let retirement = original.retirement_height().expect("original closes");
+            while chain.height() < retirement + 3 {
+                chain.commit(Vec::new());
+            }
+            replay.replay_from(&chain).unwrap();
+            let state = replay.state();
+            let mut dependencies = Dependencies {
+                floor: retirement + 2,
+                candidates: ChargedBuffer::new(2, &state.ivm_execution_budget()).unwrap(),
+            };
+            let verified = state
+                .inspect_sumeragi_lane_history(|receipt| {
+                    dependencies.observe(
+                        receipt.block().header().height().get(),
+                        receipt.lanes(),
+                        receipt.block().lane_merge(),
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            assert!(verified.is_current(state));
+            let current = verified.lanes().lane(original.lane).unwrap();
+            assert_ne!(current.incarnation, original.incarnation);
+            let [candidate] = dependencies.candidates.as_slice() else {
+                panic!("exactly one retired incarnation")
+            };
+            assert_eq!(candidate.incarnation, original.incarnation);
+            assert!(!candidate.retained);
+            let instance = stores.instance(original.lane, &original.incarnation);
+            let path = stores
+                .root()
+                .join(hex::encode(instance.0))
+                .join(frame_name(1));
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!stores.unowned_at_startup(original.lane, &original.incarnation));
+            reclaim_after_restore(state, &stores, 0).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let cut = |height| UpgradeCheckpointV1 {
+                height,
+                block_hash: replay
+                    .kura()
+                    .get_durable_block_hash(
+                        NonZeroUsize::new(usize::try_from(height).unwrap()).unwrap(),
+                    )
+                    .unwrap(),
+            };
+            // Exercise the durable-cut subroutine on this temporary test store. Production
+            // additionally requires a governed boundary and authenticated non-staging restore.
+            let collect = |floor| {
+                let tip = state.view().native_execution_tip().unwrap();
+                reclaim_verified_interval(
+                    state,
+                    &stores,
+                    floor,
+                    verified.lanes().incarnations,
+                    tip,
+                    state.state_view_generation(),
+                )
+                .unwrap();
+            };
+            let retained = cut(4);
+            replay.kura().record_history_boundary(&retained).unwrap();
+            stores.release_retired(verified.lanes());
+            assert!(stores.unowned_at_startup(original.lane, &original.incarnation));
+            collect(retained);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let released = cut(retirement + 2);
+            replay.kura().record_history_boundary(&released).unwrap();
+            let reader =
+                pin_history(&OwnerDirectory::open(path.parent().unwrap()).unwrap()).unwrap();
+            collect(released);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            drop(reader);
+            collect(released);
+            assert!(!path.exists());
+            collect(released);
+            chain.commit(Vec::new());
+            replay.replay_from(&chain).unwrap();
+            assert_eq!(
+                replay.committed(chain.height()).result(),
+                chain.committed(chain.height()).result()
+            );
+            assert!(
+                replay
+                    .state()
+                    .view()
+                    .has_entrypoint(original_tx.hash_as_entrypoint())
+            );
+            assert!(
+                !path.exists(),
+                "suffix replay must not reopen the expired incarnation"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|reason| std::panic::resume_unwind(reason));
+}
+
+#[test]
+fn interrupted_frame_reclamation_waits_for_readers_and_rejects_misplaced_frames() {
+    crate::sumeragi::threads::sumeragi_thread_builder("lane-retirement")
+        .spawn(|| {
+            use crate::state::World;
+            let config = || TestChainConfig::new(World::new(), 1_000);
+            let mut chain = CertifiedTestChain::start(config()).unwrap();
+            chain.commit(Vec::new());
+            chain.commit(Vec::new());
+            let kura = chain.kura();
+            let floor = UpgradeCheckpointV1 {
+                height: 2,
+                block_hash: kura
+                    .get_durable_block_hash(NonZeroUsize::new(2).unwrap())
+                    .unwrap(),
+            };
+            let (body, qc, source, budget, crypto) = fixture(1025);
+            let mut prepared = PreparedLaneWrite::new(body, qc.clone());
+            let bytes = prepared.prepare(&budget).unwrap();
+            let directory = OwnerDirectory::open_or_create(
+                kura.store_root()
+                    .join("lanes")
+                    .join(hex::encode(source.instance().0)),
+            )
+            .unwrap();
+            let lock = super::super::lock_instance(&directory).unwrap();
+            let name = frame_name(1);
+            directory
+                .write_private_atomic(&name, bytes, iroha_fs::PublishMode::CreateNew)
+                .unwrap();
+            let path = directory.path().join(&name);
+            let authority = LaneStoreAuthority {
+                schedule: schedule(&source),
+            };
+            let crypto: SharedCrypto = Arc::new(crypto);
+            let release =
+                || remove_released_frames(kura, &floor, &directory, &authority, &crypto, &budget);
+            assert!(release().is_err());
+            drop(lock);
+            assert!(
+                release().is_err(),
+                "a supplied height grants no durable release"
+            );
+            kura.record_history_boundary(&floor).unwrap();
+            let mut reader =
+                LaneFrameRead::open(&path, 1, crypto.clone(), budget.clone(), schedule(&source))
+                    .unwrap();
+            assert!(
+                release().is_err(),
+                "an independent inspection must retain every original frame"
+            );
+            assert_eq!(reader.poll().unwrap().1, qc);
+            drop(reader);
+            // An interrupted top-down sweep leaves a contiguous prefix. A hole or unknown
+            // name cannot be interpreted as a successful interrupted deletion.
+            directory
+                .write_private_atomic(frame_name(3), bytes, iroha_fs::PublishMode::CreateNew)
+                .unwrap();
+            assert!(release().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            directory.remove_private(frame_name(3)).unwrap();
+            directory
+                .write_private_atomic(frame_name(2), bytes, iroha_fs::PublishMode::CreateNew)
+                .unwrap();
+            assert!(
+                release().is_err(),
+                "a valid signed frame at the wrong height cannot be removed"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            directory.remove_private(frame_name(2)).unwrap();
+            release().unwrap();
+            assert!(!path.exists());
+            assert!(directory.path().join(LOCK_NAME).exists());
+            release().unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|reason| std::panic::resume_unwind(reason));
+}

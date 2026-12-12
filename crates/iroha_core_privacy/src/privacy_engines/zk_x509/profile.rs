@@ -201,7 +201,7 @@ pub(crate) const ZK_X509_FRI_BLOWUP_FACTOR_V1: u8 = 8;
 /// fixed schedule, and resource calculation uses log 22.
 pub(crate) const ZK_X509_MAIN_COMMON_LDE_LOG2_V1: u8 =
     ZK_X509_MAX_NATIVE_TRACE_LOG2_V1 + ZK_X509_FRI_BLOWUP_FACTOR_V1.ilog2().to_le_bytes()[0];
-/// Number of independent Fiat-Shamir query positions.
+/// Distinct Fiat–Shamir query positions sampled without replacement per domain.
 pub(crate) const ZK_X509_FRI_QUERY_COUNT_V1: u8 = 136;
 /// Number of independently mixed composition lanes.
 pub(crate) const ZK_X509_COMPOSITION_LANES_V1: u8 = 1;
@@ -262,9 +262,8 @@ pub(crate) const ZK_X509_DEEP_OPENING_BYTES_V1: u32 = 426_176;
 pub(crate) const ZK_X509_GRINDING_BITS_V1: u8 = 20;
 /// Required computational-soundness target for the released proof system.
 ///
-/// The finalized analysis derives this bound from the implemented AIR degree
-/// schedule, FRI proximity theorem, transcript, opening schedule, hash
-/// assumptions, and every verifier union-bound event.
+/// A work-normalized target. The conditional arithmetic below cannot establish
+/// the transcript reduction, relation coverage or privacy of the joint proof.
 pub(crate) const ZK_X509_TARGET_SOUNDNESS_BITS_V1: u16 = 128;
 /// Consensus proof-byte ceiling inherited by this engine.
 pub(crate) const ZK_X509_MAX_PROOF_BYTES_V1: u32 = 9 * 1024 * 1024;
@@ -896,11 +895,10 @@ pub(crate) fn validate_profile_v1() -> Result<(), ZkX509ProfileErrorV1> {
 /// A reviewer signature, resource receipt or caller checklist cannot supply that construction.
 pub(crate) fn require_consensus_security_v1() -> Result<(), ZkX509ProfileErrorV1> {
     validate_profile_v1()?;
-    // TODO(X.3): derive the joint round-by-round security theorem for both FRI domains,
-    // shared transcript challenges and correlated cross-domain openings, then its exact
-    // Fiat–Shamir work-security reduction. The conditional 157-bit arithmetic in the
-    // diagnostic certificate is not that proof; replace this refusal only with the
-    // completed construction and its mathematical/implementation correspondence.
+    // TODO(X.3): discharge the bus and relation census, concrete transcript/Merkle
+    // reduction and adaptive hiding obligations in specs/zk_x509_joint_private_relation.md.
+    // The weighted FRI argument and conditional work calculation alone do not
+    // establish the security of this implementation.
     Err(ZkX509ProfileErrorV1::JointSecurityReductionIncomplete)
 }
 #[cfg(test)]
@@ -1177,6 +1175,56 @@ mod tests {
             ));
         }
     }
+    #[test]
+    fn joint_weighted_fri_bounds_cover_every_fold_and_explicit_terminal() {
+        // At depth i each surviving original position contributes 1/2^i to
+        // its descendant. Never renormalize by the surviving population.
+        let mut moves = 1 + 2 + 1 + 2; // shared buses, two alphas, z, two batches
+        for (log, folds, terminal_degree, expected_cap) in [
+            (
+                ZK_X509_MAIN_COMMON_LDE_LOG2_V1,
+                ZK_X509_FRI_ROUNDS_V1,
+                ZK_X509_FRI_TERMINAL_DEGREE_BOUND_V1,
+                u128::from(ZK_X509_FRI_EXCLUSIVE_DEGREE_CAP_V1),
+            ),
+            (
+                ZK_X509_CA_FRI_LDE_LOG2_V1,
+                ZK_X509_CA_FRI_ROUNDS_V1,
+                ZK_X509_CA_FRI_TERMINAL_DEGREE_BOUND_V1,
+                9_216,
+            ),
+        ] {
+            let initial = 1_u128 << log;
+            let cap = (u128::from(terminal_degree) + 1) << folds;
+            assert_eq!(cap, expected_cap);
+            for depth in 0..=folds {
+                let n = initial >> depth;
+                let denominator = 1_u128 << depth;
+                assert_eq!(n * denominator, initial);
+                assert_eq!(64 * (cap >> depth), 9 * n);
+                // BCIKS 7.4 with m=3 and sqrt(rate)=3/8. Clear denominators
+                // to check both terms against 2^20 N^2 before division by |F|.
+                let bound = (1_u128 << 20) * initial.pow(2);
+                assert!(
+                    7_u128.pow(7) * 8_u128.pow(3) * n.pow(2)
+                        < 3 * 3_u128.pow(3) * 2_u128.pow(7) * bound
+                );
+                assert!(7 * 8 * (denominator * n + 1) < 3 * bound);
+            }
+            assert_eq!(initial >> folds, 1024);
+            assert_eq!(cap >> folds, 144);
+            moves += folds + 1;
+        }
+        assert_eq!(moves, 26);
+        // (7/16)^17 < 2^-20, applied eight times.
+        assert_eq!(ZK_X509_FRI_QUERY_COUNT_V1, 8 * 17);
+        assert!(7_u128.pow(17) << 20 < 16_u128.pow(17));
+        assert_eq!(
+            require_consensus_security_v1(),
+            Err(ZkX509ProfileErrorV1::JointSecurityReductionIncomplete)
+        );
+    }
+
     #[test]
     fn shared_main_and_ca_fri_theorem_substitutions_fail_closed() {
         let main_parameters = fri_parameters_v1(19, 3, 10, 143, 6);

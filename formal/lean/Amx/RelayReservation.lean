@@ -12,6 +12,10 @@ The live approval file, staging names, and lock files are outside the pending in
 Canonical codec, signature, hash, capacity arithmetic, and filesystem operations which
 can refuse are input boundaries. A failed visit grants no authority to dispatch. -/
 
+-- Rust: crates/irohad/src/amx_relay.rs::fn awaiting_resident(
+-- Rust: crates/irohad/src/amx_relay.rs::fn permits_visit(
+-- Rust: crates/irohad/src/amx_relay.rs::fn refused(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn has_pending(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn begin_observation(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) enum PendingKind {
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn handoff_group(
@@ -174,6 +178,31 @@ theorem handoff_priority (cap : Nat) (inv : List Key) (g : Group) (empty : hands
     intro k mem
     specialize ok k mem
     cases k <;> simp_all [groupOf]
+
+/-- For one blocked destination in the original authenticated context, the
+exception is limited to a later boundary whose original pair is still present.
+Only capacity refusal of the older, absent boundary sets `capacity`. -/
+def resumeBlocked (capacity boundary : Bool) (older height : Nat)
+    (carrier effect : Bool) : Bool :=
+  capacity && boundary && decide (older < height) && (carrier || effect)
+
+theorem resumeBlocked_iff {capacity boundary older height carrier effect} :
+    resumeBlocked capacity boundary older height carrier effect = true ↔
+      capacity = true ∧ boundary = true ∧ older < height ∧
+        (carrier = true ∨ effect = true) := by
+  simp [resumeBlocked, and_assoc]
+
+/-- A cold sweep can revisit even a partially published pair behind the older
+capacity barrier. The ordinary quota can be full. The visit still requires
+the original observation lease and grants no authority to dispatch. -/
+theorem cold_pair_readmission (cap : Nat) (inv : List Key) (g : Group)
+    (empty : hands inv = []) {older height : Nat} (later : older < height)
+    (carrier effect : Bool) (present : carrier = true ∨ effect = true) :
+    let snapshot := (if carrier then [Key.carrier g] else []) ++
+      (if effect then [Key.handoff g] else []) ++ inv
+    resumeBlocked true true older height carrier effect = true ∧
+      ∃ next, stage cap snapshot (.pair g) = some next ∧ .carrier g ∈ next ∧ .handoff g ∈ next :=
+  ⟨resumeBlocked_iff.mpr ⟨rfl,rfl,later,present⟩, handoff_priority cap inv g empty carrier effect⟩
 
 /-- The signed-record abstraction distinguishes the empty reservation from any exact
 preexisting signed carrier or native checkpoint bytes. -/

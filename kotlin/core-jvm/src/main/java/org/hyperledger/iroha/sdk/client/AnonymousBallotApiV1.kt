@@ -396,6 +396,9 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
             require(uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) {
                 "anonymous ballot Torii base URI must use HTTP or HTTPS"
             }
+            require(!uri.host.isNullOrEmpty() && uri.rawUserInfo == null) {
+                "anonymous ballot Torii base URI requires a host without user information"
+            }
             require(uri.rawQuery == null && uri.rawFragment == null) {
                 "anonymous ballot Torii base URI must not contain a query or fragment"
             }

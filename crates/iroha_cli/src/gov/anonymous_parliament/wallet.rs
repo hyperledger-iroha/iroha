@@ -1,7 +1,6 @@
 //! Prepare binding credentials and cast through the existing private Parliament wallets.
 //! A wallet directory belongs to exactly one network, election, authority and assignment.
 
-mod draft;
 mod voting;
 
 use std::{
@@ -108,11 +107,11 @@ fn prepare_credential(
                 executable.display()
             )
         })?;
+    // The subprocess has access to the credential. Never echo its diagnostics.
     ensure!(
         output.status.success(),
-        "credential wallet exited with {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        "credential wallet exited with {}",
+        output.status
     );
     let request: RegisterParliamentCredentialV1 = norito::json::from_slice(&output.stdout)?;
     ensure!(
@@ -128,7 +127,7 @@ fn prepare_credential(
         stored == request,
         "credential wallet output differs from durable registration"
     );
-    draft::verify_draft(client, &request)
+    client.post_parliament_credential_draft(&request)
 }
 
 /// Accept a binding jury invitation using the configured citizen and an owner-only wallet.
@@ -258,6 +257,35 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: RegisterCredentialArgs,
+    }
+
+    #[test]
+    fn an_unknown_election_never_starts_a_credential_wallet_or_draft() -> Result<()> {
+        let state: Attempt = norito::decode_canonical(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/governance/anonymous_ballot_http_v1/attempt.nrt"
+        )))?;
+        let client = Client::new(iroha::config::Config::load_file(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/client.toml"),
+        )?)?;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("wallet");
+        let election = BodyElectionAttemptId::new([0; 32]);
+        let expected = state
+            .binding_body_context(client.network_id(), election)
+            .unwrap_err();
+        let error = prepare_credential(
+            &client,
+            &state,
+            election,
+            AssignmentId::new([1; 32]),
+            &dir,
+            &temp.path().join("unused-wallet-program"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string());
+        assert!(!dir.exists());
+        Ok(())
     }
 
     #[test]

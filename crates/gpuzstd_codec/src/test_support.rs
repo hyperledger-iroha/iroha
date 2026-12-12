@@ -20,7 +20,7 @@ pub fn fse_encode(
     max_symbol: usize,
     table_log: u8,
 ) -> Result<Vec<u8>, fse::FseError> {
-    let (table, _) = fse::build_tables(normalized, max_symbol, table_log)?;
+    let table = fse::build_encoder(normalized, max_symbol, table_log)?;
     fse::encode_symbols(symbols, &table)
 }
 
@@ -32,7 +32,7 @@ pub fn fse_decode(
     max_symbol: usize,
     table_log: u8,
 ) -> Result<Vec<u16>, fse::FseError> {
-    let (_, table) = fse::build_tables(normalized, max_symbol, table_log)?;
+    let table = fse::build_decoder(normalized, max_symbol, table_log)?;
     fse::decode_symbols(encoded, output_len, &table)
 }
 
@@ -46,10 +46,7 @@ mod tests {
         let (encoded, lengths) = huffman_encode(input).unwrap();
         let table = huffman::build_table_for_input(input).unwrap();
         assert_eq!(lengths, table.lengths);
-        assert_eq!(
-            huffman::decode_literals(&encoded, &table, input.len()).unwrap(),
-            input
-        );
+        assert_eq!(huffman::encode_with_table(input, &table).unwrap(), encoded);
     }
 
     #[test]

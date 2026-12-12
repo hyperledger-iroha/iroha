@@ -430,6 +430,73 @@ fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
     assert_eq!(strict.authority_balances.len(), 2);
     assert_eq!(strict.authority_charge_assets.len(), 2);
 }
+
+#[test]
+fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
+    let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    let mut world = world.block();
+    let xor = AssetId::new(nexus.fees.fee_asset_id.clone(), payload.authority.clone());
+    // This component fixture has 1,000,000 of each asset and a two-XOR base fee.
+    // Leave exactly one fee available for the queue across all reservations.
+    world
+        .public_lane_stake_reserves
+        .insert(xor.clone(), 999_998_u32.into());
+    let draft = quote_nexus_fee_admission_draft(
+        &world,
+        &nexus,
+        &pipeline,
+        &crate::gas::DEFAULT_ZK_GAS,
+        &payload,
+        0,
+        None,
+        1,
+        Some(DataSpaceId::UNIVERSAL),
+    )
+    .unwrap();
+    let gas = &draft.quote.authority_charge_assets[&FeeChargeKind::PipelineGas];
+    assert_ne!(gas.definition(), xor.definition());
+    assert_eq!(draft.quote.authority_balances[&xor], Quantity::from(2_u32));
+    assert_eq!(
+        draft.quote.authority_balances[gas],
+        Quantity::from(1_000_000_u32)
+    );
+
+    let strict = |world: &crate::state::WorldBlock<'_>, payload: &TransactionPayload| {
+        quote_nexus_fee_admission_payload(
+            world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            payload,
+            0,
+            None,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    payload.fee_payment = draft.recommended_intent;
+    assert_eq!(strict(&world, &payload).unwrap(), draft.quote);
+    for index in 0..2 {
+        let mut changed = payload.clone();
+        let mut limits = changed.fee_payment.charge_limits().to_vec();
+        limits[index].max_amount = limits[index]
+            .max_amount
+            .checked_sub(&Quantity::one())
+            .unwrap();
+        changed.fee_payment = FeePaymentIntent::authority(limits, None);
+        let error = crate::execution_attempt::expect_completed_rejection(
+            strict(&world, &changed).unwrap_err(),
+        );
+        assert_eq!(error.code(), FeeRejectionCode::SignedLimitExceeded);
+    }
+    world
+        .public_lane_stake_reserves
+        .insert(xor, 999_999_u32.into());
+    let error =
+        crate::execution_attempt::expect_completed_rejection(strict(&world, &payload).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+}
+
 /// The fee bound and the fee quote of a proof-bearing transaction follow the verification
 /// gas schedule of the committed ZK validity policy the quoting view holds: not the protocol
 /// default, and not a schedule the node installed.

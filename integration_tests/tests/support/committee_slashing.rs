@@ -7,10 +7,10 @@
 
 use super::*;
 use iroha::data_model::{
-    block::consensus::{NexusFeeSettlementV1, PublicLaneStakingPolicy},
+    block::consensus::{NexusFeeReceipt, PublicLaneStakingPolicy},
     nexus::{
-        PublicLanePreparationOperationV1, PublicLanePreparationRequestV1, PublicLanePrepareBondV1,
-        PublicLanePrepareClaimV1,
+        FeeDebitSource, PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
+        PublicLanePrepareBondV1, PublicLanePrepareClaimV1,
     },
 };
 use iroha_test_samples::{BOB_ID, CARPENTER_ID};
@@ -43,10 +43,25 @@ pub fn slash_of(exposure: u64) -> Result<Quantity> {
 pub struct Custody {
     /// Committed height every value was read at.
     pub height: u64,
+    block_hash: Hash,
     escrow_balance: Quantity,
     stake_reserved: Quantity,
+    rewards_reserved: Quantity,
     sink_balance: Quantity,
     supply: Quantity,
+}
+
+impl Custody {
+    /// Bind the preparation's exact committed block, including across independent prefix reads.
+    pub(super) fn authenticate(&self, chain: &[CertifiedBlock]) -> Result<()> {
+        ensure!(
+            chain.iter().any(|block| block.height() == self.height
+                && Hash::from(block.block_hash()) == self.block_hash),
+            "slash custody does not match the certified block at height {}",
+            self.height
+        );
+        Ok(())
+    }
 }
 
 /// Read stake custody around one unchanged committed tip.
@@ -147,8 +162,10 @@ pub async fn custody(
         );
         return Ok(Custody {
             height: before.observed_height,
+            block_hash: before.observed_block_hash,
             escrow_balance: row.balance.clone(),
             stake_reserved: row.stake_reserved.clone(),
+            rewards_reserved: row.rewards_reserved.clone(),
             sink_balance,
             supply,
         });
@@ -224,24 +241,44 @@ pub async fn assert_no_reward_entitlement(admin: &Client, recipient: &AccountId)
     }
 }
 
+/// Recompute one authority-paid burn against the original signed intent and fee limit.
+fn paid_burn<'a>(
+    input: &TransactionEntrypoint,
+    receipt: Option<&'a NexusFeeReceipt>,
+    height: u64,
+    xor: &AssetDefinitionId,
+) -> Result<&'a Quantity> {
+    let receipt = receipt.ok_or_else(|| eyre!("paid progress omitted fee settlement"))?;
+    receipt
+        .validate_for_network_input(input, height)
+        .map_err(|error| eyre!(error))?;
+    ensure!(
+        receipt.fee_asset_id == *xor && matches!(&receipt.debit_source, FeeDebitSource::Account(_)),
+        "paid progress requires the authority's original XOR burn"
+    );
+    Ok(&receipt.fee_amount)
+}
+
 /// Sum the XOR actually burned as transaction fees after `start` in an authenticated chain.
 fn burned_fees(chain: &[CertifiedBlock], start: u64, xor: &AssetDefinitionId) -> Result<Quantity> {
     let mut burned = Quantity::zero();
     for block in chain.iter().filter(|block| block.height() > start) {
-        for index in 0..block.block().network_entrypoint_count() {
-            let Some((_, output)) = block.block().network_output_at(u32::try_from(index)?) else {
-                continue;
-            };
-            let Some(receipt) = output.result.nexus_fee_receipt() else {
-                continue;
-            };
-            ensure!(
-                receipt.fee_asset_id == *xor
-                    && receipt.block_height == block.height()
-                    && matches!(receipt.settlement, NexusFeeSettlementV1::Burn),
-                "paid progress settled a fee outside the canonical XOR burn"
-            );
-            burned = burned.checked_add(&receipt.fee_amount)?;
+        ensure!(
+            block.block().network_entrypoint_count() > 0,
+            "slash interval omitted paid work"
+        );
+        for (index, input) in block.block().network_entrypoints().enumerate() {
+            let (_, output) = block
+                .block()
+                .network_output_at(u32::try_from(index)?)
+                .ok_or_else(|| eyre!("paid progress omitted a Network output"))?;
+            ensure!(output.result.0.is_ok(), "slash progress transaction failed");
+            burned = burned.checked_add(paid_burn(
+                input,
+                output.result.nexus_fee_receipt(),
+                block.height(),
+                xor,
+            )?)?;
         }
     }
     Ok(burned)
@@ -265,10 +302,13 @@ pub fn assert_slashed(
             && !slashed.is_zero(),
         "slash accounting requires a positive penalty over one authenticated interval"
     );
+    before.authenticate(chain)?;
+    after.authenticate(chain)?;
     let burned = burned_fees(chain, before.height, xor)?;
     ensure!(
         before.escrow_balance.checked_sub(slashed)? == after.escrow_balance
             && before.stake_reserved.checked_sub(slashed)? == after.stake_reserved
+            && before.rewards_reserved == after.rewards_reserved
             && before.sink_balance.checked_add(slashed)? == after.sink_balance
             && before.supply.checked_sub(&burned)? == after.supply,
         "consensus slash did not move exactly the signed fraction from stake escrow to the signed sink"
@@ -376,6 +416,7 @@ pub async fn run_double_sign_qualification() -> Result<()> {
         advance_to_height(&network, &voters, 3).await?;
         let before = custody(&admin, &policy, &escrow, &probe).await?;
         let chain = authenticated(before.height).await?;
+        before.authenticate(&chain)?;
         let tip = chain
             .last()
             .ok_or_else(|| eyre!("no authenticated tip before the offence"))?;
@@ -402,7 +443,9 @@ pub async fn run_double_sign_qualification() -> Result<()> {
             "custody must be observed at the exact height that applied the penalty"
         );
         let chain = authenticated(after.height).await?;
-        assert_slashed(&before, &after, &chain, &xor, &slash_of(BOND)?)?;
+        let slashed =
+            penalty.verify_history(&chain, &sign, &offender_process.account_id(), &policy, BOND)?;
+        assert_slashed(&before, &after, &chain, &xor, &slashed)?;
         for block in chain.iter().filter(|block| block.height() > before.height) {
             verify_equal_vote_context(block, &voter_set)?;
         }
@@ -413,10 +456,15 @@ pub async fn run_double_sign_qualification() -> Result<()> {
         advance_to_height(&network, &voters, after.height + 2).await?;
         let settled = custody(&admin, &policy, &escrow, &probe).await?;
         let chain = authenticated(settled.height).await?;
+        before.authenticate(&chain)?;
+        after.authenticate(&chain)?;
+        settled.authenticate(&chain)?;
+        penalty.verify_history(&chain, &sign, &offender_process.account_id(), &policy, BOND)?;
         ensure!(
             settled.height == after.height + 2
                 && settled.escrow_balance == after.escrow_balance
                 && settled.stake_reserved == after.stake_reserved
+                && settled.rewards_reserved == after.rewards_reserved
                 && settled.sink_balance == after.sink_balance
                 && after
                     .supply
@@ -446,6 +494,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paid_burn_requires_the_original_signed_fee_limit_and_output() -> Result<()> {
+        use iroha::data_model::{
+            block::{BlockHeader, consensus::NexusFeeScheduleInputs},
+            transaction::{FeeChargeKind, FeeChargeLimit, TransactionBuilder},
+        };
+        let xor: AssetDefinitionId = TAIRA_XOR.parse()?;
+        let network = NetworkId::from_genesis_hash(
+            iroha::crypto::HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+                b"burn fixture",
+            )),
+        );
+        let limit = FeeChargeLimit::new(FeeChargeKind::Nexus, xor.clone(), 2_u64.into());
+        let tx = TransactionBuilder::new(
+            network,
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(vec![limit], None),
+        )
+        .sign(iroha_test_samples::ALICE_KEYPAIR.private_key());
+        let tx_bytes_len = u64::try_from(norito::canonical_frame_len(tx.payload())?)?;
+        let input = TransactionEntrypoint::External(tx);
+        let mut receipt = NexusFeeReceipt {
+            version: NexusFeeReceipt::VERSION,
+            source_id: *Hash::from(input.hash()).as_ref(),
+            dataspace_id: iroha_model_base::topology::DataSpaceId::new(0),
+            lane_id: LaneId::SINGLE,
+            block_height: 4,
+            debit_source: FeeDebitSource::Account(ALICE_ID.clone()),
+            fee_asset_id: xor.clone(),
+            program_revision: None,
+            lease_id: None,
+            fee_amount: 2_u64.into(),
+            settlement: iroha::data_model::block::consensus::NexusFeeSettlementV1::Burn,
+            schedule: NexusFeeScheduleInputs {
+                tx_bytes_len,
+                instruction_count: 0,
+                gas_used: 0,
+                base_fee: 2_u64.into(),
+                per_byte_fee: Quantity::zero(),
+                per_instruction_fee: Quantity::zero(),
+                per_gas_unit_fee: Quantity::zero(),
+            },
+        };
+        assert_eq!(
+            paid_burn(&input, Some(&receipt), 4, &xor)?,
+            &Quantity::from(2_u64)
+        );
+        assert!(paid_burn(&input, None, 4, &xor).is_err());
+        assert!(paid_burn(&input, Some(&receipt), 5, &xor).is_err());
+        for amount in [0_u64, 3] {
+            receipt.fee_amount = amount.into();
+            receipt.schedule.base_fee = amount.into();
+            assert!(paid_burn(&input, Some(&receipt), 4, &xor).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custody_requires_both_height_and_hash_of_the_certified_block() -> Result<()> {
+        use iroha_core::{
+            state::World,
+            sumeragi::{
+                certified_chain::CertifiedChain,
+                test_chain::{CertifiedTestChain, TestChainConfig},
+            },
+        };
+        let mut fixture = CertifiedTestChain::start(TestChainConfig::new(World::new(), 10_000))
+            .map_err(|error| eyre!("certified custody fixture: {error:?}"))?;
+        fixture.commit(Vec::new());
+        let view = fixture.state().view();
+        let source = CertifiedChain::new(&view).map_err(|error| eyre!("{error:?}"))?;
+        let chain = [source.certified(2).map_err(|error| eyre!("{error:?}"))?];
+        let mut observed = Custody {
+            height: 2,
+            block_hash: Hash::from(chain[0].block_hash()),
+            escrow_balance: 1_000_u64.into(),
+            stake_reserved: 1_000_u64.into(),
+            rewards_reserved: Quantity::zero(),
+            sink_balance: Quantity::zero(),
+            supply: 2_000_u64.into(),
+        };
+        observed.authenticate(&chain)?;
+        observed.height = 3;
+        assert!(observed.authenticate(&chain).is_err());
+        observed.height = 2;
+        observed.block_hash = Hash::new(b"other block at height two");
+        assert!(observed.authenticate(&chain).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn signed_policy_separates_escrow_from_sink_and_slashes_one_tenth() -> Result<()> {
         let xor: AssetDefinitionId = TAIRA_XOR.parse()?;
         let policy = signed_policy(&xor);
@@ -466,8 +604,10 @@ mod tests {
     fn slash_accounting_requires_exact_escrow_sink_and_supply_movement() -> Result<()> {
         let observed = |height, escrow: u64, reserved: u64, sink: u64, supply: u64| Custody {
             height,
+            block_hash: Hash::new(b"custody observation"),
             escrow_balance: escrow.into(),
             stake_reserved: reserved.into(),
+            rewards_reserved: Quantity::zero(),
             sink_balance: sink.into(),
             supply: supply.into(),
         };

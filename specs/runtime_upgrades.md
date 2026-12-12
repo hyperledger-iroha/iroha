@@ -41,8 +41,8 @@ The proof guide names the storage, native execution and cryptographic assumption
    The release addition `ProposeEndorsedRuntimeUpgradeProposal { action, provenance }` carries the
    release signers' endorsements the committed provenance policy requires (below); the baseline
    proposal keeps its frozen layout and checks no provenance.
-   A change set must name this network and the universal root (data-space roots are a TODO of
-   §11), give the policy's block notice (the disable notice if it restricts, deactivates, unbinds
+   A change set must name this network and the universal root (independent child roots use
+   [administrator certificates](#independently-governed-child-roots)), give the policy's block notice (the disable notice if it restricts, deactivates, unbinds
    or retires anything) and apply to the selection that scheduled change sets will leave at its
    height. The notice in force is frozen into the proposal with its committed time.
 2. **Approve.** When Parliament enacts the proposal, the change set is admitted again against the
@@ -63,8 +63,11 @@ The proof guide names the storage, native execution and cryptographic assumption
 4. **Activate or lapse.** At the start of the effective height, before ordinary execution, a
    scheduled change set activates only if every committee member attested for this committee, the
    attestations count at that height, the committed block time satisfies the frozen notice and it
-   still applies to the current selection. Otherwise it lapses and never applies (`Activated`,
-   `Lapsed`). Change sets due at one height apply in identity order.
+   still applies to the current selection. Both SCCP verifier and accounting checks precede
+   release-specific checks. A supported release also checks the SoraCloud and pool policies
+   and stages the SoraFS replication index. Only the activated branch writes that index.
+   Success emits `Activated`. A deterministic rejection emits `Lapsed` and keeps the
+   predecessor selection. Change sets due at one height apply in identity order.
 5. **Stop the unsupported.** If the resulting selection names a definition this release does not
    implement, block start fails with `StateStorageAdmissionError::UnsupportedRuntime`, which
    consensus classifies as recovery-required: the node halts with
@@ -155,9 +158,11 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   the baseline, Time, Ironwood and Ironwood with Time. Each composition keeps the addition's
   tables and wire IDs and takes the family's services profile, the events of its native bundle
   and that bundle's declared closure; the baseline family's composition is the addition as
-  declared. The draft picks the composition by the services profile the root selects, so a root
-  activates the lifecycle State from the selection it executes, Taira after its Time and
-  Ironwood activation; a root whose services profile no family uses gets no draft.
+  declared. Later native service compositions also index the lifecycle and contract bridge
+  replacements already compiled for their predecessor. A root that selects anonymous
+  Parliament can draft the lifecycle addition, then its contract bridge, with C10 selected
+  before or after those steps. The bridge still requires the obligation registry. A root
+  whose services profile no family uses gets no draft.
 - **Definitions.** Each addition publishes one native implementation, one interface per wire ID it
   adds and one storage definition per field; a cell's definition carries its initial bytes. Like
   the baseline bundle it declares a conservative superset of dependencies, every storage definition
@@ -520,9 +525,12 @@ are refused as before.
   charges remain with the actual buffers until destruction. Persistent cursor and map storage,
   child context/catalog copies and nested callback codec graphs still require separate ownership;
   fixed scratch does not establish complete migration funding or qualification.
-  The first adapter supports one source table and one successor table. Source point lookup and
-  scans have distinct static rights, the stage writes only its successor, the barrier reads the
-  original source journal and updates the successor, and the drain can only remove source rows.
+  The first adapter maps each source row to one distinct successor row. Point lookup and scans
+  have distinct static rights. A stage of up to `n` rows can request at most `2n + 1` source
+  rows for counting, copying and one lookahead, and write at most `n` successor rows. A drain
+  can request and remove at most `n` source keys. The adapter checks reported counts, cursor
+  progress and table sizes before accepting the child. Catching a budget refusal cannot commit
+  a partial batch. The native transform still owns key, value and cursor correctness.
   Catalog preflight refuses undeclared fields, reversed roles and unsupported shapes. The access
   contract is part of each new migration's native reference closure. The catalog publishes one
   migration definition per migration and execution services profile it compiles. This release
@@ -538,7 +546,9 @@ are refused as before.
   is folded, the barrier mirrors the old rows that block touched at or before the cursor. It
   reads the block's own journal of touched rows, so it covers every writer of the old storage:
   instructions, hooks and the block's tail writes. When no old row lies after the cursor the
-  record is `Complete`, and the barrier keeps holding.
+  record is `Complete`. From that same block through the block before cutover the barrier
+  mirrors **every** touched key, including inserts beyond the final cursor and the first insert
+  into an initially empty table. The journal bounds barrier writes to one per touched source key.
 - **Suspension and faults.** Closing a migration's admission suspends its stages and lifting the
   restriction resumes them; the cursor and the barrier stay in place. A deterministic copying
   stage rejection discards that stage's World child before a fresh child records `Faulted`,
@@ -699,8 +709,11 @@ catalog and refuses a mismatch. The closed inventory contains H + 16 artifacts. 
 descriptor binds the chain, network, height, generation time, chunk bound and
 ordered SHA-256 inventory. The provider retains charged original file snapshots and checks each
 reopened source; delivery uses a constant number of file descriptors. The receiver admits its
-inventory and buffers before creating a fresh private directory, checks lengths and digests,
-rechecks the actual sealed destination bytes, and publishes the original transfer marker last.
+inventory and buffers before creating a fresh private directory. It creates and holds its own
+Kura store lock through publication so the stopped store can first open read-only for copied
+replay. The lock stays outside the transfer inventory. The receiver checks lengths and digests,
+rechecks the sealed destination bytes and local lock identity, and publishes the original
+transfer marker last.
 Substitution, truncation, an unavailable source or original resource refusal cannot complete it.
 
 `[torii.runtime_checkpoint]` selects an optional already-exported `package_dir`. Without it the
@@ -871,8 +884,10 @@ verifiers and descriptors stay live.
 The original native-code statement verifier requires receipts for every compiled alias and every
 alias retained in the parent State that shares the module and archived reference-source identity.
 A single retired ID cannot hide a live service-composed alias. The offline source candidate below
-also includes retained child-local aliases; current-candidate checks and a real oldest-floor restart
-after source removal remain qualification work.
+also includes retained child-local aliases. Its certified join fixture publishes a distinct
+inactive alias only on the child, excludes it by identity on the parent and requires both
+receipts. Parent approval uses a scheduled-record fixture. Current-candidate qualification
+and a real oldest-floor restart after source removal remain open.
 
 `runtime::source_ownership` validates a bounded, explicitly scoped local source inventory against
 an independently reviewed manifest digest. It binds each canonical relative path to its exact
@@ -1208,12 +1223,12 @@ Tracked in [`live_runtime_upgrades.md`](live_runtime_upgrades.md) §14 and `road
   received-store replay; qualify permanent
   retirement history and authenticated every-root receipts, then the source-deletion guard and
   oldest-floor retirement rehearsal.
-- **Taira's anchor:** Taira's validators run a release with these records, a change set
-  activates `iroha.runtime.lifecycle.v1` (its Ironwood with Time composition, after Taira's Time
-  and Ironwood activation), each validator signs the record against its own store, and any
-  account relays the statements. Taira has no proposer for a governed change set yet
-  (`runtime/taira_time_ironwood_v1.md`, "Why a certificate"), so the activation waits for
-  Parliament's integration or another owner decision.
+- **Taira's anchor.** Verify the activated [Parliament bootstrap](runtime/taira_parliament_bootstrap_v1.md)
+  and its named proposer or another authorized proposer under qualified ballot authority.
+  Parliament must enact a separate change set for `iroha.runtime.lifecycle.v1` against
+  the authenticated predecessor. Every validator must attest support. After activation,
+  each validator signs the anchor against its own certified store and any account can
+  relay the statements. The bootstrap certificate alone authorizes none of these later steps.
 - **Commitment and history:** complete-State commitments, which first need the node-configured
   policy cells (G1-D3, ZK delivery F.4) in committed State and a decision on how the pinned
   history meets the new root; deleting the startup re-validation of the signed genesis policy

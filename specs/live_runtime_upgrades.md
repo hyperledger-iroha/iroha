@@ -811,8 +811,9 @@ not a date: it happens once everything its first selection needs is implemented 
    selection and undo remain intact. Required definitions and storage remain retained; changing
    root-wide kernel, commitment or services profiles still requires draining. A migration's cursor is the kernel's own obligation,
    and the emergency panel suspends a running migration by closing its admission. The lifecycle
-   State is compiled over the baseline, Time, Ironwood and Ironwood-with-Time families, so a
-   root activates it from the selection it executes.
+   State is compiled over the baseline, Time, Ironwood and Ironwood-with-Time families.
+   The catalog also indexes their exact lifecycle and contract bridge replacements under
+   the Parliament and C10 service compositions.
    The independent native escrow capture service now prepares a custody-bound original closure
    before funding, retains it beside the frozen escrow row, and runs direct continuations and
    completions under that context with their original step. Its activation drains earlier custody;
@@ -850,11 +851,14 @@ not a date: it happens once everything its first selection needs is implemented 
    in the effect's own transaction, so the certified World state root of `R` binds receipt,
    effect and terminal status together, and the block start seals the admitted receipts against
    those rows; the native output graph stays closed. Restore requires exactly one receipt per
-   executed attempt. No compiled services profile composes the service, so G3 application
-   still refuses before effects. Compose the service and qualify the owner. Production
-   qualification remains `None`;
-   candidate certificates never enact, and other proposal effects remain open. Neither this
-   corridor nor the runtime emergency panel gets a temporary substitute on Taira. The panel's containment is implemented
+   executed attempt. The anonymous Parliament addition composes the result service and
+   installs all five tables. Selection alone grants no proposal authority. A production
+   purpose requires qualified ballot authority or the exact retained and activated
+   [network bootstrap](runtime/taira_parliament_bootstrap_v1.md). The latter names a proposer
+   for runtime attempts only. Parliament still decides the proposal and every validator
+   must attest the resulting schedule. General ballot qualification remains `None`.
+   Candidate certificates never enact. Real-peer qualification and other proposal effects
+   remain open. The panel's containment is implemented
    (`runtime_emergency_panel_v1`, `ContainRuntimeV1`, renewal and expiry), with its bound
    ratification case: governance proposals and approvals that address a contained definition
    record review progress, a renewal needs it, and the containment resolves once change sets take
@@ -909,7 +913,7 @@ not a date: it happens once everything its first selection needs is implemented 
    builds. Done: `iroha3d --check-replay`, which replays a copy of a stopped store with the
    candidate from its newest authenticated snapshot (or signed genesis) and names the first
    differing commitment component or the first missing body; and the operator route
-   (`POST /v1/runtime/upgrades/draft`, `iroha runtime upgrade draft`) that drafts an addition's
+   (`POST /v1/runtime/upgrades/draft`, `iroha ops runtime upgrade draft`) that drafts an addition's
    activation from the node's release catalog, and its counterpart for a migration's steps
    (`POST /v1/runtime/migrations/draft`); and the Taira launcher running `--check-replay`
    and `--check-storage` offline, without reading its runtime-signer descriptors. Still open: the

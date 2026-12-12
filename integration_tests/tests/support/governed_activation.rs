@@ -18,8 +18,8 @@
 //!    whose block start activates the change set; every peer must then report it `Activated`
 //!    at that height, select its successor and execute that selection.
 //!
-//! Step 4 has no route on this release ([`ParliamentApprovalUnavailable`]), so a governed
-//! activation stops there. The harness never injects a certificate, a scheduled record or a
+//! The baseline genesis used by this harness lacks a route for step 4
+//! ([`ParliamentApprovalUnavailable`]). The harness never injects a certificate, a scheduled record or a
 //! selection, and uses no node-configuration toggle and no fixture-only activation.
 
 use std::{
@@ -479,7 +479,7 @@ pub fn open_parliament_attempt(
     })
 }
 
-/// Why Parliament cannot schedule a runtime change set on a network of this release.
+/// Why Parliament cannot schedule a runtime change set on this fixture's baseline.
 ///
 /// A `RuntimeUpgrade` attempt needs the Policy Jury's hidden binding ballot
 /// (`governance::parliament::parliament_attempt_policy_v1`), and `construct_certificate`
@@ -487,10 +487,9 @@ pub fn open_parliament_attempt(
 /// Parliament TLE session: the owner retired it (`specs/parliament_private_ballot_design.md`
 /// §12.1 and §12.3), `specs/live_runtime_upgrades.md` ("Committed lifecycle activation
 /// readiness") forbids reviving it as an activation route, consensus produces no pulse for its
-/// release slot, and the daemon carries no TLE signer. Its replacement, the anonymous ballot
-/// family, is itself an inactive release addition that only certifies candidate-testing
-/// attempts and enacts nothing (design §12.3, slice 5). Only Parliament enactment, or the
-/// exact-Taira activation certificate, records a change set `Scheduled`.
+/// release slot, and the daemon carries no TLE signer. This fixture has neither the anonymous
+/// ballot family selected nor the deployment-specific bootstrap authority described in
+/// `specs/runtime/taira_parliament_bootstrap_v1.md`. Candidate testing cannot supply that authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParliamentApprovalUnavailable {
     /// The open attempt that cannot reach a certificate.
@@ -501,9 +500,8 @@ impl core::fmt::Display for ParliamentApprovalUnavailable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "Parliament cannot enact runtime change set attempt {}: the baseline Policy Jury \
-             ballot is the retired timed-OVN ballot, and the anonymous ballot family is an \
-             inactive addition that enacts no production certificate",
+            "Parliament cannot enact runtime change set attempt {} on this baseline. The Policy \
+             Jury uses the retired timed-OVN ballot and the anonymous ballot family is inactive",
             hex::encode(self.attempt_id.as_bytes())
         )
     }
@@ -526,13 +524,13 @@ pub struct ScheduledChangeSet {
 /// Only a genuine enactment can produce that record: the harness reads it from every peer and
 /// never writes or injects one.
 ///
-/// TODO(roadmap N14; `specs/parliament_private_ballot_design.md` §12.3 slice 5): this release
+/// TODO(roadmap N14; `specs/parliament_private_ballot_design.md` §12.3 slice 5): this baseline
 /// has no binding ballot that can certify the attempt, so an unscheduled change set fails
 /// closed here. Once one exists, drive the attempt through its bodies and ballot with signed
 /// transitions, carry the chain to the certificate's due block, then read the record.
 ///
 /// # Errors
-/// A peer's runtime route cannot be read, or, on this release, the change set is not
+/// A peer's runtime route cannot be read, or the change set is not
 /// scheduled on every peer ([`ParliamentApprovalUnavailable`]).
 pub fn await_parliament_schedule(
     network: &Network,
@@ -707,7 +705,7 @@ pub fn await_activation(
 /// the current tip, with Alice proposing, opening the attempt and relaying attestations.
 ///
 /// # Errors
-/// Any step fails; on this release always at Parliament approval
+/// Any step fails. The fixture baseline stops at Parliament approval
 /// ([`ParliamentApprovalUnavailable`]).
 pub fn activate_addition(
     network: &Network,
@@ -750,7 +748,8 @@ mod tests {
         }
         .to_string();
         assert!(error.contains("retired timed-OVN ballot"));
-        assert!(error.contains("anonymous ballot family"));
+        assert!(error.contains("anonymous ballot family is inactive"));
+        assert!(error.contains("on this baseline"));
         assert!(error.contains(&hex::encode([7_u8; 32])));
     }
 

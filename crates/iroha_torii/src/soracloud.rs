@@ -37,7 +37,8 @@ use iroha_data_model::{
         SoraAppInfraMutationPreconditionV1, SoraAppInfraStateV1, SoraCertifiedResponsePolicyV1,
         SoraConfigExportV1, SoraContainerRuntimeV1, SoraDeploymentBundleV1,
         SoraHfSharedLeaseAuditEventV1, SoraHfSharedLeaseMemberV1, SoraHfSharedLeasePoolV1,
-        SoraHfSourceRecordV1, SoraInrouHostCapabilityRecordV1, SoraLeaseVolumeBindingV1,
+        SoraHfSourceRecordV1, SoraInrouHostCapabilityRecordV1, SoraInrouManifestV1,
+        SoraInrouPlacementTargetV1, SoraInrouServicePlacementRecordV1, SoraLeaseVolumeBindingV1,
         SoraModelArtifactRecordV1, SoraModelProvenanceKindV1, SoraModelRegistryV1,
         SoraModelWeightVersionRecordV1, SoraNetworkPolicyV1, SoraRolloutStageV1,
         SoraRuntimeDeterministicValidatorHostV1, SoraRuntimeReceiptV1, SoraServiceAuditEventV1,
@@ -1125,6 +1126,8 @@ pub struct LocalReadRouteMatch {
 pub struct HostedHttpRouteMatch {
     pub service_name: String,
     pub service_version: String,
+    /// Generation that owned the public path when the request was matched.
+    pub process_generation: u64,
     pub request_path: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1283,9 +1286,23 @@ pub struct InrouReadiness {
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
+pub struct InrouRequirements {
+    pub placement_targets: BTreeSet<SoraInrouPlacementTargetV1>,
+    pub guest_platform: SoraInrouManifestV1,
+    pub block_height: u64,
+    pub accounted_storage_bytes: u64,
+}
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct ControlPlaneServiceSnapshot {
+    /// Immutable scheduling constraints and lease inputs from this same committed view.
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    pub inrou_requirements: Option<InrouRequirements>,
     #[norito(skip_serializing_if = "Option::is_none")]
     pub inrou_readiness: Option<InrouReadiness>,
+    /// Current lease reservations, including unavailable slots. This is not a health attestation.
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    pub inrou_placement: Option<SoraInrouServicePlacementRecordV1>,
     pub service_name: String,
     pub current_version: String,
     pub revision_count: u32,
@@ -5686,6 +5703,7 @@ pub fn resolve_public_route(
             let route_match = PublicRouteMatch::HostedHttp(HostedHttpRouteMatch {
                 service_name: service_name.clone(),
                 service_version: deployment.current_service_version.clone(),
+                process_generation: deployment.process_generation,
                 request_path,
             });
             let sort_key = (
@@ -5981,6 +5999,28 @@ pub fn control_plane_snapshot(
             .transpose()?;
 
         services.push(ControlPlaneServiceSnapshot {
+            inrou_requirements: current_bundle
+                .container
+                .inrou
+                .as_ref()
+                .map(|guest_platform| InrouRequirements {
+                    placement_targets: current_bundle.service.placement_targets.clone(),
+                    guest_platform: guest_platform.clone(),
+                    block_height: current_height,
+                    accounted_storage_bytes,
+                }),
+            inrou_placement: if current_bundle.container.runtime == SoraContainerRuntimeV1::Inrou {
+                iroha_core::soracloud_runtime::resolve_reserved_inrou_placement_record(
+                    world,
+                    &service_label,
+                    &deployment.current_service_version,
+                    current_height,
+                )
+                .map_err(SoracloudError::internal)?
+                .filter(|record| !record.placements.is_empty())
+            } else {
+                None
+            },
             inrou_readiness: inrou_readiness(
                 app,
                 &state_view,
@@ -9766,6 +9806,8 @@ mod tests {
 
         let service = ControlPlaneServiceSnapshot {
             inrou_readiness: None,
+            inrou_requirements: None,
+            inrou_placement: None,
             service_name: "web_portal".to_owned(),
             current_version: "1.0.0".to_owned(),
             revision_count: 1,
@@ -13032,6 +13074,8 @@ mod tests {
                 .expect("wide exact prepaid quantity");
         let snapshot = ControlPlaneServiceSnapshot {
             inrou_readiness: None,
+            inrou_requirements: None,
+            inrou_placement: None,
             service_name: "web_portal".to_owned(),
             current_version: "1.0.0".to_owned(),
             revision_count: 1,

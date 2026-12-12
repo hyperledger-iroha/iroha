@@ -22429,49 +22429,34 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
                         &hosted_request.service_version,
                         hosted_request.replica_slot,
                     ) {
-                        Ok(target) => {
-                            let route_match = soracloud::HostedHttpRouteMatch {
-                                service_name: hosted_request.service_name,
-                                service_version: hosted_request.service_version,
-                                request_path: hosted_request.request_path,
-                            };
-                            match target.local_listen_base_url.as_deref() {
-                                Some(listen_base_url) => {
-                                    match proxy_soracloud_public_hosted_http_locally(
-                                        &method,
-                                        &uri,
-                                        &torii_proxy_headers_to_header_map(&hosted_request.headers),
-                                        Bytes::from(hosted_request.body),
-                                        &route_match,
-                                        listen_base_url,
-                                    )
-                                    .await
-                                    {
-                                        Ok(mut response) => {
-                                            if let Err(error) =
-                                                overwrite_soracloud_served_revision_headers(
-                                                    &mut response,
-                                                    &target,
-                                                )
-                                            {
-                                                soracloud_local_read_error_response(error)
-                                            } else {
-                                                response
-                                            }
-                                        }
-                                        Err(error) => soracloud_local_read_error_response(error),
+                        Ok(mut target) => {
+                            if let Err(error) = require_hosted_http_proxy_commitment(
+                                &hosted_request.headers,
+                                &target,
+                            ) {
+                                return soracloud_local_read_error_response(error);
+                            }
+                            target.route_match.request_path = hosted_request.request_path;
+                            match proxy_soracloud_public_hosted_http_locally(
+                                app,
+                                &method,
+                                &uri,
+                                &torii_proxy_headers_to_header_map(&hosted_request.headers),
+                                Bytes::from(hosted_request.body),
+                                &target,
+                            )
+                            .await
+                            {
+                                Ok(mut response) => {
+                                    if let Err(error) = overwrite_soracloud_served_revision_headers(
+                                        &mut response,
+                                        &target,
+                                    ) {
+                                        return soracloud_local_read_error_response(error);
                                     }
+                                    response
                                 }
-                                None => torii_proxy_error_response(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "route_unavailable",
-                                    format!(
-                                        "hosted Soracloud service `{}` revision `{}` replica {} has no active local loopback listener",
-                                        route_match.service_name,
-                                        route_match.service_version,
-                                        target.replica_slot
-                                    ),
-                                ),
+                                Err(error) => soracloud_local_read_error_response(error),
                             }
                         }
                         Err(error) => soracloud_local_read_error_response(error),
@@ -22953,59 +22938,63 @@ fn healthy_authoritative_hosted_http_replicas(
         .collect()
 }
 #[cfg(feature = "app_api")]
-fn select_authoritative_hosted_http_replica(
-    (app, state_view): (&AppState, &iroha_core::state::StateView<'_>),
-    (service_name, service_version): (&str, &str),
-    admitted_bundle_hash: &iroha_crypto::Hash,
-    placements: &[iroha_data_model::soracloud::SoraInrouReplicaPlacementV1],
-    remote_ip: Option<IpAddr>,
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-) -> Option<(
-    iroha_data_model::soracloud::SoraInrouReplicaPlacementV1,
-    iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1,
-)> {
-    let healthy_replicas = healthy_authoritative_hosted_http_replicas(
-        state_view,
-        (service_name, service_version),
-        admitted_bundle_hash,
-        placements,
-    );
-    if healthy_replicas.is_empty() {
-        return None;
-    }
-    if healthy_replicas.len() == 1 {
-        return healthy_replicas.into_iter().next();
-    }
-    let digest = hosted_http_request_hash(
-        "soracloud:hosted-http-replica:v1",
-        service_name,
-        Some(service_version),
-        remote_ip,
-        method,
-        uri,
-    );
-    let index = usize::from(u16::from_le_bytes([digest[0], digest[1]])) % healthy_replicas.len();
-    // Only replace an unreachable target before dispatch. Never reissue a request
-    // after an ambiguous failure or send an update to a different replica.
-    let preferred = if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
-        app.online_peers.with_snapshot(|online| {
-            (index..healthy_replicas.len()).chain(0..index).find(|&i| {
-                healthy_replicas[i]
-                    .0
-                    .peer_id
-                    .parse::<PeerId>()
-                    .is_ok_and(|peer| {
-                        app.local_peer_id.as_ref() == Some(&peer)
-                            || online.iter().any(|connected| connected.id() == &peer)
-                    })
-            })
-        })
-    } else {
-        None
-    };
-    healthy_replicas.into_iter().nth(preferred.unwrap_or(index))
+fn hosted_http_can_change_replica(method: &axum::http::Method, body: &[u8]) -> bool {
+    body.is_empty() && matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
 }
+
+// A peer must check this reserved field before dispatch. Public ingress and the final tenant
+// boundary both strip x-iroha-* headers. There is no uncommitted proxy request form.
+#[cfg(feature = "app_api")]
+const HOSTED_HTTP_TARGET_HEADER: &str = "x-iroha-inrou-target-v1";
+
+#[cfg(feature = "app_api")]
+fn hosted_http_target_commitment(
+    placement: &iroha_data_model::soracloud::SoraInrouReplicaPlacementV1,
+    runtime: &iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1,
+    process_generation: u64,
+) -> Result<String, SoracloudRuntimeExecutionError> {
+    // Exclude observations and accounting counters which move while this exact worker serves.
+    // The full placement includes slot, validator, peer, ISA, incarnation and lease start.
+    let bytes = norito::encode_canonical(&(
+        "iroha.soracloud.inrou.target.v1",
+        runtime.service_name.clone(),
+        runtime.service_version.clone(),
+        process_generation,
+        runtime.materialized_bundle_hash,
+        placement.clone(),
+        runtime.reporting_epoch,
+    ))
+    .map_err(|error| {
+        SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Internal,
+            format!("cannot commit the hosted Soracloud target: {error}"),
+        )
+    })?;
+    Ok(hex::encode(blake3_hash(&bytes).as_bytes()))
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
+fn require_hosted_http_proxy_commitment(
+    headers: &[iroha_core::torii_proxy::ToriiProxyHeaderV1],
+    target: &ResolvedHostedHttpTarget,
+) -> Result<(), SoracloudRuntimeExecutionError> {
+    // Count raw entries before HeaderMap conversion, which can omit malformed values.
+    let mut fields = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(HOSTED_HTTP_TARGET_HEADER));
+    if fields.next().is_none_or(|field| {
+        field.name != HOSTED_HTTP_TARGET_HEADER
+            || field.value.as_slice() != target.commitment.as_bytes()
+    }) || fields.next().is_some()
+    {
+        return Err(SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Unavailable,
+            "hosted Soracloud proxy requires exactly one current target commitment",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "app_api")]
 fn authoritative_hosted_http_revision(
     world: &impl WorldReadOnly,
@@ -23083,12 +23072,12 @@ fn authoritative_hosted_http_revision(
 #[cfg(feature = "app_api")]
 #[derive(Clone, Debug)]
 struct ResolvedHostedHttpTarget {
+    commitment: String,
     route_match: soracloud::HostedHttpRouteMatch,
     replica_slot: u16,
     assigned_peer_id: PeerId,
     local_listen_base_url: Option<String>,
     materialized_bundle_hash: String,
-    process_generation: u64,
 }
 #[cfg(feature = "app_api")]
 #[derive(Clone, Debug)]
@@ -23220,6 +23209,7 @@ fn resolve_hosted_http_runtime_target(
     remote_ip: Option<IpAddr>,
     method: &axum::http::Method,
     uri: &axum::http::Uri,
+    body: &[u8],
 ) -> Result<ResolvedHostedHttpTarget, SoracloudRuntimeExecutionError> {
     let service_name = route_match.service_name.clone();
     let now_ms = current_public_ingress_ledger_time_ms(app);
@@ -23228,10 +23218,19 @@ fn resolve_hosted_http_runtime_target(
     let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
     let (service_version, process_generation) =
         authoritative_hosted_http_revision(world, current_height, &service_name)?;
-    let admitted_bundle_hash = world
+    // The path was stripped using a particular public route. Never reinterpret it using
+    // a different deployment if an upgrade committed between route and target lookup.
+    if route_match.service_version != service_version
+        || route_match.process_generation != process_generation
+    {
+        return Err(SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Unavailable,
+            "hosted Soracloud public route changed before target selection",
+        ));
+    }
+    let bundle = world
         .soracloud_service_revisions()
         .get(&(service_name.clone(), service_version.clone()))
-        .map(|bundle| bundle.container.bundle_hash)
         .ok_or_else(|| {
             SoracloudRuntimeExecutionError::new(
                 SoracloudRuntimeExecutionErrorKind::Internal,
@@ -23240,6 +23239,7 @@ fn resolve_hosted_http_runtime_target(
                 ),
             )
         })?;
+    let admitted_bundle_hash = bundle.container.bundle_hash;
     let placements = app
         .inrou_routes
         .resolve(&state_view, &service_name, &service_version, now_ms)
@@ -23257,70 +23257,94 @@ fn resolve_hosted_http_runtime_target(
             ),
         )
     };
-    let (placement, runtime_state) = select_authoritative_hosted_http_replica(
-        (app, &state_view),
+    let mut healthy = healthy_authoritative_hosted_http_replicas(
+        &state_view,
         (&service_name, &service_version),
         &admitted_bundle_hash,
         &placements,
+    );
+    let digest = hosted_http_request_hash(
+        "soracloud:hosted-http-replica:v1",
+        &service_name,
+        Some(&service_version),
         remote_ip,
         method,
         uri,
-    )
-    .ok_or_else(no_healthy_replica)?;
-    let placement_is_local = app
-        .local_peer_id
-        .as_ref()
-        .is_some_and(|local_peer_id| local_peer_id.to_string() == placement.peer_id);
-    let local_runtime = placement_is_local
-        .then(|| {
-            resolve_local_hosted_http_replica_runtime(
+    );
+    // Hash over the admitted slot universe. Removing an unhealthy replica from a
+    // shorter list must not reassign a write or body-bearing read to another disk.
+    let replicas = bundle.service.replicas.get();
+    let slot = u16::from_le_bytes([digest[0], digest[1]]) % replicas + 1;
+    let may_change_replica = hosted_http_can_change_replica(method, body);
+    drop(state_view);
+    if may_change_replica {
+        // Prefer an online peer to a known disconnected one. A local snapshot
+        // still has to prove the exact generation and listener below.
+        app.online_peers.with_snapshot(|online| {
+            healthy.sort_by_cached_key(|(placement, _)| {
+                let connected = placement.peer_id.parse::<PeerId>().is_ok_and(|peer| {
+                    app.local_peer_id.as_ref() == Some(&peer)
+                        || online.iter().any(|connected| connected.id() == &peer)
+                });
+                (
+                    !connected,
+                    placement.replica_slot < slot,
+                    placement.replica_slot,
+                )
+            });
+        });
+    } else {
+        healthy.retain(|(placement, _)| placement.replica_slot == slot);
+    }
+    let mut local_error = None;
+    for (placement, runtime) in healthy {
+        let assigned_peer_id = placement.peer_id.parse::<PeerId>().map_err(|error| {
+            SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Internal,
+                format!("invalid authoritative hosted Soracloud peer: {error}"),
+            )
+        })?;
+        let local_listen_base_url = if app.local_peer_id.as_ref() == Some(&assigned_peer_id) {
+            match resolve_local_hosted_http_replica_runtime(
                 app,
                 &service_name,
                 &service_version,
                 &placement,
             )
-        })
-        .transpose()?
-        .flatten();
-    if placement_is_local && local_runtime.is_none() {
-        return Err(no_healthy_replica());
+            .and_then(|runtime| {
+                let runtime = runtime
+                    .filter(|runtime| !runtime.listen_base_url.is_empty())
+                    .ok_or_else(no_healthy_replica)?;
+                ensure_matching_hosted_http_materialized_bundle_hash(
+                    &service_name,
+                    &service_version,
+                    placement.replica_slot,
+                    &admitted_bundle_hash.to_string(),
+                    &runtime.materialized_bundle_hash,
+                    process_generation,
+                    runtime.process_generation,
+                )?;
+                Ok(runtime.listen_base_url)
+            }) {
+                Ok(url) => Some(url),
+                Err(error) => {
+                    local_error = Some(error);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        return Ok(ResolvedHostedHttpTarget {
+            commitment: hosted_http_target_commitment(&placement, &runtime, process_generation)?,
+            route_match: route_match.clone(),
+            replica_slot: placement.replica_slot,
+            assigned_peer_id,
+            local_listen_base_url,
+            materialized_bundle_hash: admitted_bundle_hash.to_string(),
+        });
     }
-    debug_assert_eq!(runtime_state.materialized_bundle_hash, admitted_bundle_hash);
-    let materialized_bundle_hash = admitted_bundle_hash.to_string();
-    if let Some(local_runtime) = local_runtime.as_ref() {
-        ensure_matching_hosted_http_materialized_bundle_hash(
-            &service_name,
-            &service_version,
-            placement.replica_slot,
-            &materialized_bundle_hash,
-            &local_runtime.materialized_bundle_hash,
-            process_generation,
-            local_runtime.process_generation,
-        )?;
-    }
-    let assigned_peer_id = placement.peer_id.parse::<PeerId>().map_err(|error| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!(
-                "authoritative hosted Soracloud peer id `{}` for service `{}` revision `{}` replica {} is invalid: {error}",
-                placement.peer_id, service_name, service_version, placement.replica_slot
-            ),
-        )
-    })?;
-    drop(state_view);
-
-    Ok(ResolvedHostedHttpTarget {
-        route_match: soracloud::HostedHttpRouteMatch {
-            service_name,
-            service_version,
-            request_path: route_match.request_path.clone(),
-        },
-        replica_slot: placement.replica_slot,
-        assigned_peer_id,
-        local_listen_base_url: local_runtime.map(|runtime| runtime.listen_base_url),
-        materialized_bundle_hash,
-        process_generation,
-    })
+    Err(local_error.unwrap_or_else(no_healthy_replica))
 }
 #[cfg(feature = "app_api")]
 fn resolve_exact_hosted_http_runtime_target(
@@ -23335,6 +23359,22 @@ fn resolve_exact_hosted_http_runtime_target(
             "local peer identity is unavailable for hosted Soracloud proxy execution",
         )
     })?;
+    resolve_hosted_http_target_at_peer(
+        app,
+        service_name,
+        service_version,
+        replica_slot,
+        local_peer_id,
+    )
+}
+#[cfg(feature = "app_api")]
+fn resolve_hosted_http_target_at_peer(
+    app: &SharedAppState,
+    service_name: &str,
+    service_version: &str,
+    replica_slot: u16,
+    assigned_peer_id: PeerId,
+) -> Result<ResolvedHostedHttpTarget, SoracloudRuntimeExecutionError> {
     let now_ms = current_public_ingress_ledger_time_ms(app);
     let state_view = app.state.view();
     let world = state_view.world();
@@ -23388,78 +23428,102 @@ fn resolve_exact_hosted_http_runtime_target(
             ),
         ));
     }
-    if placement.peer_id != local_peer_id.to_string() {
+    if placement.peer_id != assigned_peer_id.to_string() {
         return Err(SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
             format!(
                 "hosted Soracloud replica {} for service `{service_name}` revision `{service_version}` is assigned to peer `{}`, not `{}`",
-                replica_slot, placement.peer_id, local_peer_id
+                replica_slot, placement.peer_id, assigned_peer_id
             ),
         ));
     }
-    if healthy_authoritative_hosted_http_replicas(
+    let Some((_, runtime)) = healthy_authoritative_hosted_http_replicas(
         &state_view,
         (service_name, service_version),
         &admitted_bundle_hash,
         std::slice::from_ref(&placement),
     )
-    .is_empty()
-    {
+    .pop() else {
         return Err(SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
             format!(
                 "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has no matching healthy authoritative runtime state"
             ),
         ));
-    }
+    };
     let materialized_bundle_hash = admitted_bundle_hash.to_string();
     drop(state_view);
-    let local_runtime = resolve_local_hosted_http_replica_runtime(
-        app,
-        service_name,
-        service_version,
-        &placement,
-    )?
-    .ok_or_else(|| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            format!(
-                "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has no matching healthy local runtime"
-            ),
-        )
-    })?;
-    ensure_matching_hosted_http_materialized_bundle_hash(
-        service_name,
-        service_version,
-        replica_slot,
-        &materialized_bundle_hash,
-        &local_runtime.materialized_bundle_hash,
-        process_generation,
-        local_runtime.process_generation,
-    )?;
-    let listen_base_url = local_runtime.listen_base_url;
-    if listen_base_url.is_empty() {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            format!(
-                "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has an empty local listener"
-            ),
-        ));
-    }
+    let local_listen_base_url = if app.local_peer_id.as_ref() == Some(&assigned_peer_id) {
+        let local_runtime =
+            resolve_local_hosted_http_replica_runtime(app, service_name, service_version, &placement)?
+                .ok_or_else(|| {
+                    SoracloudRuntimeExecutionError::new(
+                        SoracloudRuntimeExecutionErrorKind::Unavailable,
+                        format!(
+                            "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has no matching healthy local runtime"
+                        ),
+                    )
+                })?;
+        ensure_matching_hosted_http_materialized_bundle_hash(
+            service_name,
+            service_version,
+            replica_slot,
+            &materialized_bundle_hash,
+            &local_runtime.materialized_bundle_hash,
+            process_generation,
+            local_runtime.process_generation,
+        )?;
+        let listen_base_url = local_runtime.listen_base_url;
+        if listen_base_url.is_empty() {
+            return Err(SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Unavailable,
+                format!(
+                    "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has an empty local listener"
+                ),
+            ));
+        }
 
+        Some(listen_base_url)
+    } else {
+        None
+    };
     Ok(ResolvedHostedHttpTarget {
+        commitment: hosted_http_target_commitment(&placement, &runtime, process_generation)?,
         route_match: soracloud::HostedHttpRouteMatch {
             service_name: service_name.to_owned(),
             service_version: service_version.to_owned(),
+            process_generation,
             request_path: String::new(),
         },
         replica_slot,
-        assigned_peer_id: local_peer_id,
-        local_listen_base_url: Some(listen_base_url),
+        assigned_peer_id,
+        local_listen_base_url,
         materialized_bundle_hash,
-        process_generation,
     })
 }
+#[cfg(feature = "app_api")]
+fn revalidate_hosted_http_target(
+    app: &SharedAppState,
+    target: &ResolvedHostedHttpTarget,
+) -> Result<(), SoracloudRuntimeExecutionError> {
+    let current = resolve_hosted_http_target_at_peer(
+        app,
+        &target.route_match.service_name,
+        &target.route_match.service_version,
+        target.replica_slot,
+        target.assigned_peer_id.clone(),
+    )?;
+    if current.commitment != target.commitment
+        || current.local_listen_base_url != target.local_listen_base_url
+    {
+        return Err(SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Unavailable,
+            "hosted Soracloud target changed while the request was in flight",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "app_api")]
 fn overwrite_soracloud_served_revision_headers(
     response: &mut Response,
@@ -23479,11 +23543,17 @@ fn overwrite_soracloud_served_revision_headers(
         .map_err(|error| invalid_value("service version", error))?;
     let replica_slot = HeaderValue::from_str(&target.replica_slot.to_string())
         .map_err(|error| invalid_value("replica slot", error))?;
-    let process_generation = HeaderValue::from_str(&target.process_generation.to_string())
-        .map_err(|error| invalid_value("process generation", error))?;
+    let process_generation =
+        HeaderValue::from_str(&target.route_match.process_generation.to_string())
+            .map_err(|error| invalid_value("process generation", error))?;
     let materialized_bundle_hash = HeaderValue::from_str(&target.materialized_bundle_hash)
         .map_err(|error| invalid_value("materialized bundle hash", error))?;
     let headers = response.headers_mut();
+    headers.insert(
+        HOSTED_HTTP_TARGET_HEADER,
+        HeaderValue::from_str(&target.commitment)
+            .map_err(|error| invalid_value("target", error))?,
+    );
     headers.insert(SORACLOUD_SERVED_SERVICE_NAME_HEADER, service_name);
     headers.insert(SORACLOUD_SERVED_SERVICE_VERSION_HEADER, service_version);
     headers.insert(SORACLOUD_SERVED_REPLICA_SLOT_HEADER, replica_slot);
@@ -23528,8 +23598,9 @@ fn validate_soracloud_served_revision_headers(
     target: &ResolvedHostedHttpTarget,
 ) -> Result<(), SoracloudRuntimeExecutionError> {
     let expected_replica_slot = target.replica_slot.to_string();
-    let expected_process_generation = target.process_generation.to_string();
+    let expected_process_generation = target.route_match.process_generation.to_string();
     for (name, expected) in [
+        (HOSTED_HTTP_TARGET_HEADER, target.commitment.as_str()),
         (
             SORACLOUD_SERVED_SERVICE_NAME_HEADER,
             target.route_match.service_name.as_str(),
@@ -23579,14 +23650,21 @@ where
 }
 #[cfg(feature = "app_api")]
 async fn proxy_soracloud_public_hosted_http_locally(
+    app: &SharedAppState,
     method: &axum::http::Method,
     uri: &axum::http::Uri,
     headers: &HeaderMap,
     body: Bytes,
-    route_match: &soracloud::HostedHttpRouteMatch,
-    listen_base_url: &str,
+    target: &ResolvedHostedHttpTarget,
 ) -> Result<Response, SoracloudRuntimeExecutionError> {
     use http_body_util::BodyExt as _;
+    let route_match = &target.route_match;
+    let listen_base_url = target.local_listen_base_url.as_deref().ok_or_else(|| {
+        SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Unavailable,
+            "hosted Soracloud target has no local listener",
+        )
+    })?;
     struct AbortConnectionOnDrop(tokio::task::JoinHandle<std::thread::Result<()>>);
     impl Drop for AbortConnectionOnDrop {
         fn drop(&mut self) {
@@ -23655,7 +23733,9 @@ async fn proxy_soracloud_public_hosted_http_locally(
                 ),
             )
         })?;
-    let connection_task = spawn_soracloud_hosted_connection_driver(connection);
+    // Cancellation or a changed target must also close a connection awaiting response headers.
+    let connection_guard =
+        AbortConnectionOnDrop(spawn_soracloud_hosted_connection_driver(connection));
     let mut path_and_query = upstream_url.path().to_owned();
     if path_and_query.is_empty() {
         path_and_query.push('/');
@@ -23692,6 +23772,9 @@ async fn proxy_soracloud_public_hosted_http_locally(
                 format!("failed to build hosted HTTP proxy request: {error}"),
             )
         })?;
+    // No state lock spans I/O. Check again after the asynchronous connection setup
+    // and just before handing any application bytes to the connection.
+    revalidate_hosted_http_target(app, target)?;
     let upstream_response = sender
         .send_request(upstream_request)
         .await
@@ -23704,6 +23787,7 @@ async fn proxy_soracloud_public_hosted_http_locally(
                 ),
             )
         })?;
+    revalidate_hosted_http_target(app, target)?;
     let status = upstream_response.status();
     let response_headers = upstream_response.headers().clone();
     let response_body = Body::from_stream(http_body_util::BodyDataStream::new(
@@ -23725,7 +23809,6 @@ async fn proxy_soracloud_public_hosted_http_locally(
 
     let (parts, body) = response.into_parts();
 
-    let connection_guard = AbortConnectionOnDrop(connection_task);
     let guarded_body = body.map_frame(move |frame| {
         let _connection_guard = &connection_guard;
         frame
@@ -23733,7 +23816,7 @@ async fn proxy_soracloud_public_hosted_http_locally(
     Ok(Response::from_parts(parts, Body::new(guarded_body)))
 }
 #[cfg(all(feature = "app_api", feature = "connect"))]
-async fn execute_hosted_http_proxy_request_with_fallback(
+async fn execute_hosted_http_proxy_request(
     app: &SharedAppState,
     target: &ResolvedHostedHttpTarget,
     method: &axum::http::Method,
@@ -23742,10 +23825,11 @@ async fn execute_hosted_http_proxy_request_with_fallback(
     body: Bytes,
     remote_ip: Option<IpAddr>,
 ) -> Result<Option<Response>, Response> {
-    let forwarded_headers = match soracloud_public_runtime_headers_to_torii_proxy_headers(headers) {
-        Ok(headers) => headers,
-        Err(error) => return Err(soracloud_local_read_error_response(error)),
-    };
+    let mut forwarded_headers =
+        match soracloud_public_runtime_headers_to_torii_proxy_headers(headers) {
+            Ok(headers) => headers,
+            Err(error) => return Err(soracloud_local_read_error_response(error)),
+        };
     let Some(local_peer_id) = app.local_peer_id.as_ref() else {
         return Ok(None);
     };
@@ -23756,6 +23840,10 @@ async fn execute_hosted_http_proxy_request_with_fallback(
         Ok(reservation) => reservation,
         Err(response) => return Err(response),
     };
+    forwarded_headers.push(iroha_core::torii_proxy::ToriiProxyHeaderV1 {
+        name: HOSTED_HTTP_TARGET_HEADER.to_owned(),
+        value: target.commitment.as_bytes().to_vec(),
+    });
     let request_kind = ToriiProxyRequestKindV1::HostedHttp(ToriiHostedHttpProxyRequestV1 {
         service_name: target.route_match.service_name.clone(),
         service_version: target.route_match.service_version.clone(),
@@ -23786,7 +23874,7 @@ async fn execute_hosted_http_proxy_request_with_fallback(
         loop_prevention_drops = candidates.loop_prevention_drops,
         "Soracloud hosted-HTTP proxy prepared peer candidates"
     );
-    if candidates.peers.is_empty() {
+    let [peer_id] = candidates.peers.as_slice() else {
         return Err(torii_proxy_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "route_unavailable",
@@ -23797,7 +23885,7 @@ async fn execute_hosted_http_proxy_request_with_fallback(
                 target.replica_slot
             ),
         ));
-    }
+    };
     let request_id = request.request_id;
     let request = match SharedToriiProxyAttemptRequest::new(
         request,
@@ -23813,66 +23901,52 @@ async fn execute_hosted_http_proxy_request_with_fallback(
             ));
         }
     };
-    let mut last_retryable: Option<Response> = None;
-    for peer_id in candidates.peers {
-        let outcome =
-            execute_torii_proxy_request_via_peer(app, peer_id.clone(), request.clone().into_arc())
-                .await;
-        match outcome {
-            Ok(snapshot) => {
-                let status =
-                    StatusCode::from_u16(snapshot.status_code).unwrap_or(StatusCode::BAD_GATEWAY);
-                let snapshot = if should_retry_torii_proxy_status(status) {
-                    bound_retained_retryable_torii_proxy_snapshot(snapshot)
-                } else {
-                    snapshot
-                };
-                let response = torii_proxy_snapshot_to_response(snapshot);
-                if should_retry_torii_proxy_status(status) {
-                    last_retryable = Some(response);
-                    continue;
-                }
-                mark_torii_proxy_request_completed(app, request_id).await;
-                return Ok(Some(hold_torii_proxy_memory_in_response_body(
-                    response,
-                    proxy_memory,
-                )));
-            }
-            Err(error) => {
-                iroha_logger::warn!(
-                    peer_id = %peer_id,
-                    service_name = %target.route_match.service_name,
-                    service_version = %target.route_match.service_version,
-                    replica_slot = target.replica_slot,
-                    %error,
-                    "Soracloud hosted-HTTP proxy attempt failed"
-                );
-            }
+    // One exact assignment has one peer. A timeout after admission is ambiguous.
+    // Never replay it or reinterpret a tenant's 502/503/504 as a routing directive.
+    revalidate_hosted_http_target(app, target).map_err(soracloud_local_read_error_response)?;
+    let outcome =
+        execute_torii_proxy_request_via_peer(app, peer_id.clone(), request.into_arc()).await;
+    mark_torii_proxy_request_completed(app, request_id).await;
+    match outcome {
+        Ok(snapshot) => {
+            require_hosted_http_proxy_commitment(&snapshot.headers, target)
+                .map_err(soracloud_local_read_error_response)?;
+            Ok(Some(hold_torii_proxy_memory_in_response_body(
+                torii_proxy_snapshot_to_response(snapshot),
+                proxy_memory,
+            )))
+        }
+        Err(error) => {
+            iroha_logger::warn!(
+                peer_id = %peer_id,
+                service_name = %target.route_match.service_name,
+                service_version = %target.route_match.service_version,
+                replica_slot = target.replica_slot,
+                %error,
+                "Soracloud hosted-HTTP proxy attempt failed"
+            );
+            let response = if error.may_have_reached_authority() {
+                torii_proxy_error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "hosted_http_outcome_unknown",
+                    "The hosting peer may have executed the request. No retry was attempted.",
+                )
+            } else {
+                torii_proxy_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "route_unavailable",
+                    "The assigned hosting peer could not accept the request.",
+                )
+            };
+            Err(hold_torii_proxy_memory_in_response_body(
+                response,
+                proxy_memory,
+            ))
         }
     }
-    mark_torii_proxy_request_completed(app, request_id).await;
-    let Some(response) = last_retryable else {
-        return Err(hold_torii_proxy_memory_in_response_body(
-            torii_proxy_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "route_unavailable",
-                format!(
-                    "the authoritative hosting peer did not respond for hosted Soracloud service `{}` revision `{}` replica {}",
-                    target.route_match.service_name,
-                    target.route_match.service_version,
-                    target.replica_slot
-                ),
-            ),
-            proxy_memory,
-        ));
-    };
-    Ok(Some(hold_torii_proxy_memory_in_response_body(
-        response,
-        proxy_memory,
-    )))
 }
 #[cfg(all(feature = "app_api", not(feature = "connect")))]
-async fn execute_hosted_http_proxy_request_with_fallback(
+async fn execute_hosted_http_proxy_request(
     _app: &SharedAppState,
     _target: &ResolvedHostedHttpTarget,
     _method: &axum::http::Method,
@@ -23893,19 +23967,20 @@ async fn proxy_soracloud_public_hosted_http(
     route_match: soracloud::HostedHttpRouteMatch,
     remote_ip: Option<IpAddr>,
 ) -> Response {
-    let target =
-        match resolve_hosted_http_runtime_target(&app, &route_match, remote_ip, &method, &uri) {
-            Ok(target) => target,
-            Err(error) => return soracloud_local_read_error_response(error),
-        };
-    if let Some(listen_base_url) = target.local_listen_base_url.as_deref() {
+    let target = match resolve_hosted_http_runtime_target(
+        &app,
+        &route_match,
+        remote_ip,
+        &method,
+        &uri,
+        &body,
+    ) {
+        Ok(target) => target,
+        Err(error) => return soracloud_local_read_error_response(error),
+    };
+    if target.local_listen_base_url.is_some() {
         return match proxy_soracloud_public_hosted_http_locally(
-            &method,
-            &uri,
-            &headers,
-            body,
-            &target.route_match,
-            listen_base_url,
+            &app, &method, &uri, &headers, body, &target,
         )
         .await
         {
@@ -23915,6 +23990,7 @@ async fn proxy_soracloud_public_hosted_http(
                 {
                     soracloud_local_read_error_response(error)
                 } else {
+                    response.headers_mut().remove(HOSTED_HTTP_TARGET_HEADER);
                     response
                 }
             }
@@ -23934,17 +24010,16 @@ async fn proxy_soracloud_public_hosted_http(
             ),
         ));
     }
-    match execute_hosted_http_proxy_request_with_fallback(
-        &app, &target, &method, &uri, &headers, body, remote_ip,
-    )
-    .await
+    match execute_hosted_http_proxy_request(&app, &target, &method, &uri, &headers, body, remote_ip)
+        .await
     {
         Ok(Some(mut response)) => {
             if let Err(error) = validate_soracloud_served_revision_headers(&response, &target)
-                .and_then(|()| overwrite_soracloud_served_revision_headers(&mut response, &target))
+                .and_then(|()| revalidate_hosted_http_target(&app, &target))
             {
                 soracloud_local_read_error_response(error)
             } else {
+                response.headers_mut().remove(HOSTED_HTTP_TARGET_HEADER);
                 response
             }
         }

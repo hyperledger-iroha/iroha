@@ -496,8 +496,17 @@ fn lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advan
     )
     .unwrap();
     queue.push(accepted, chain.state().view()).unwrap();
-    let source =
-        QueueLaneTransactions::new(LANE_FIXTURE_ID, queue.clone(), chain.state().clone(), time);
+    let source = QueueLaneTransactions::new(
+        chain
+            .state()
+            .world_view()
+            .sumeragi_lanes()
+            .lane(LANE_FIXTURE_ID)
+            .unwrap(),
+        queue.clone(),
+        chain.state().clone(),
+        time,
+    );
     let height = chain.height() + 1;
     let skip = std::collections::BTreeSet::new();
     assert!(
@@ -652,7 +661,12 @@ fn lane_routed_transaction_is_admitted_and_selected_within_its_lane_budget() {
     // The lane's proposer reads the queue with the budget its builder passes: the committed
     // lane payload limit less the batch framing reserve. One byte less cannot carry it.
     let source = QueueLaneTransactions::new(
-        LANE_FIXTURE_ID,
+        chain
+            .state()
+            .world_view()
+            .sumeragi_lanes()
+            .lane(LANE_FIXTURE_ID)
+            .unwrap(),
         Arc::clone(&queue),
         Arc::clone(chain.state()),
         time.clone(),

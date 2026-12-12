@@ -1486,21 +1486,49 @@ test("ToriiBrowserClient requires canonical raw lowercase receipt identities", a
     "x-iroha-entrypoint-hash": entrypointHash,
     "x-iroha-signed-transaction-hash": entrypointHash,
   };
+  // Rust TransactionSubmissionReceipt::sign for compactHashSignedTransactionFixture.
+  const receipt = {
+    payload: {
+      entrypoint_hash: "hash:C949F85CD4394B32606F3BFFBD149D0980820DE979F92220A1B51407957D9093#1921",
+      signed_transaction_hash: "hash:C949F85CD4394B32606F3BFFBD149D0980820DE979F92220A1B51407957D9093#1921",
+      submitted_at_ms: 1234567890,
+      submitted_at_height: 7,
+      signer: "ed01200D7550754E0800A5D237EEF5826035766B9B3E5A15868A940AB289958788E3B0",
+    },
+    signature: "30EBC8F81D42537FE4CB6EA5428D0F27BDC1AC7D9B2D952E0C9AFC33921BACC799097FB143586E4F2938D0C0CB1914A9848D99C0DCB1B9ECF4DA734D079B0A06",
+  };
   let acceptedInit;
   const acceptedClient = new ToriiBrowserClient("https://torii.example", {
     networkPrefix: 753,
     fetchImpl: async (_url, init) => {
       acceptedInit = init;
-      return jsonResponse(
-        { accepted: true },
-        { status: 202, headers: correctHeaders },
-      );
+      return jsonResponse(receipt, { status: 202, headers: correctHeaders });
     },
   });
-  assert.deepEqual(await acceptedClient.submitTransaction(signedTransaction), {
-    accepted: true,
-  });
+  assert.deepEqual(await acceptedClient.submitTransaction(signedTransaction), receipt);
   assert.equal(acceptedInit.redirect, "error");
+  assert.equal(acceptedInit.headers.Accept, "application/json");
+
+  const other = "hash:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB#B99E";
+  for (const [body, mediaType] of [
+    [{ ...receipt, payload: { ...receipt.payload, entrypoint_hash: other } }, "application/json"],
+    [{ ...receipt, payload: { ...receipt.payload, signed_transaction_hash: other } }, "application/json"],
+    [{ accepted: false }, "application/json"],
+    [receipt, "application/x-norito"],
+  ]) {
+    let requests = 0;
+    const client = new ToriiBrowserClient("https://torii.example", {
+      networkPrefix: 753,
+      fetchImpl: async () => {
+        requests += 1;
+        return jsonResponse(body, {
+          status: 202, headers: { ...correctHeaders, "content-type": mediaType },
+        });
+      },
+    });
+    await assert.rejects(client.submitTransactionAndWait(signedTransaction, { maxAttempts: 1 }));
+    assert.equal(requests, 1, "an invalid receipt must not start a wait or replay the POST");
+  }
 
   const forgedHash = "01".repeat(32);
   for (const [label, override, expectedHeader, message] of [
@@ -1533,7 +1561,7 @@ test("ToriiBrowserClient requires canonical raw lowercase receipt identities", a
       networkPrefix: 753,
       fetchImpl: async () =>
         jsonResponse(
-          { accepted: true },
+          receipt,
           { status: 202, headers: { ...correctHeaders, ...override } },
         ),
     });
@@ -1549,13 +1577,35 @@ test("ToriiBrowserClient requires canonical raw lowercase receipt identities", a
     delete headers[missing];
     const client = new ToriiBrowserClient("https://torii.example", {
       networkPrefix: 753,
-      fetchImpl: async () => jsonResponse({ accepted: true }, { status: 202, headers }),
+      fetchImpl: async () => jsonResponse(receipt, { status: 202, headers }),
     });
     await assert.rejects(
       client.submitTransaction(signedTransaction),
       new RegExp(`${missing}.*exactly once`, "u"),
     );
   }
+});
+
+test("ToriiBrowserClient cannot mistake a UTF-8 BOM or a truncated receipt for an empty 202", async () => {
+  const transaction = compactHashSignedTransactionFixture();
+  const hash = browserSignedTransactionHashHex(transaction, 753);
+  const headers = {
+    "x-iroha-entrypoint-hash": hash,
+    "x-iroha-signed-transaction-hash": hash,
+    "content-type": "application/json",
+  };
+  const responses = [
+    new Response(Uint8Array.of(0xef, 0xbb, 0xbf), { status: 202, headers }),
+    new Response(null, { status: 202, headers: { ...headers, "content-length": "1" } }),
+    new Response(null, { status: 202, headers: { ...headers, "content-length": "0" } }),
+  ];
+  const client = new ToriiBrowserClient(BASE_URL, {
+    networkPrefix: 753,
+    fetchImpl: async () => responses.shift(),
+  });
+  await assert.rejects(client.submitTransaction(transaction), /receipt/iu);
+  await assert.rejects(client.submitTransaction(transaction), /Content-Length/u);
+  assert.equal(await client.submitTransaction(transaction), null);
 });
 
 test("ToriiBrowserClient binds the transaction receipt to the configured pipeline URL", async () => {
@@ -1568,15 +1618,19 @@ test("ToriiBrowserClient binds the transaction receipt to the configured pipelin
     networkPrefix: 753,
     fetchImpl: async (url) => {
       assert.equal(String(url), pipelineUrl);
-      const response = jsonResponse({ accepted: true }, {
+      const response = new Response(null, {
         status: 202,
-        headers: { "x-iroha-entrypoint-hash": hash, "x-iroha-signed-transaction-hash": hash },
+        headers: {
+          "x-iroha-entrypoint-hash": hash,
+          "x-iroha-signed-transaction-hash": hash,
+          "preference-applied": "return=minimal",
+        },
       });
       Object.defineProperty(response, "url", { value: responseUrl });
       return response;
     },
   });
-  assert.deepEqual(await client.submitTransaction(transaction), { accepted: true });
+  assert.equal(await client.submitTransaction(transaction), null);
   for (responseUrl of [
     "https://other.example/proxy/v1/pipeline/transactions",
     "https://torii.example/v1/pipeline/transactions",

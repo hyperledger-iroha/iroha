@@ -108,6 +108,54 @@ pub(super) fn is_view_method(method: &ContractMethod) -> bool {
     )
 }
 
+/// A no-argument account view. The binding authenticates the entire imported
+/// artifact and its public ordinal, including the argument and return schemas.
+pub(super) fn account_view_binding(method: &ContractMethod) -> Option<Vec<u8>> {
+    let descriptor = method.descriptor();
+    if !is_view_method(method)
+        || descriptor.argument_schema.is_some()
+        || descriptor.return_schema
+            != crate::ir::entrypoint_return_schema(&descriptor.name, Some(&Type::AccountId)).ok()?
+    {
+        return None;
+    }
+    ivm_abi::contract_call::ContractCallBindingV1 {
+        code_hash: method.contract.code_hash,
+        entrypoint: method.entrypoint,
+    }
+    .to_bytes()
+    .ok()
+}
+
+/// Compare a single view on an unchanged snapshot. The host can refuse the
+/// call or return any account. Record the read in the exact effect trace,
+/// without changing any balance, so a dropped or duplicated call cannot pass.
+pub(super) fn account_view(
+    machine: &mut Machine<'_>,
+    state: &mut State,
+    binding: &[u8],
+    address: Poly,
+) -> Modelled<Value> {
+    if machine.view_snapshot.as_ref() != Some(&state.durable) {
+        return Err(Unsupported::new("a nested view after another effect"));
+    }
+    let label = format!("view_account:{}", hex::encode(binding));
+    let args = [Value::Scalar(address.clone())];
+    accepted(
+        machine,
+        state,
+        &label,
+        &args,
+        "the host accepts the nested account view".to_owned(),
+    )?;
+    let value = machine.opaque(state, &label, &args, &Type::AccountId)?;
+    state
+        .durable
+        .ledger
+        .queue(&mut machine.arena, &label, &[address]);
+    Ok(value)
+}
+
 // ----- syntactic effects ------------------------------------------------------------------------
 
 /// Visit every expression of a block.
@@ -701,6 +749,12 @@ pub(super) fn apply(
         }
         return Ok((state, value));
     }
+    if machine.is_exact() && builtin == Builtin::TriggerEvent {
+        // The reserved input is absent outside a trigger execution. Unlike
+        // ordinary context fields this read may fault before any JSON access.
+        let value = function(machine, &mut state, builtin, values, &expr.ty)?;
+        return Ok((state, value));
+    }
     if is_context(builtin) {
         let label = builtin.source_name();
         let value = machine.opaque(&mut state, label, &[], &expr.ty)?;
@@ -710,12 +764,39 @@ pub(super) fn apply(
         }
         return Ok((state, value));
     }
+    if machine.is_exact() && builtin == Builtin::QueryGetAssetDefinition {
+        if expr.ty != asset_definition_result() || values.len() != 1 {
+            return Err(Unsupported::new(
+                "unexpected asset-definition query signature",
+            ));
+        }
+        let value = function(machine, &mut state, builtin, values, &expr.ty)?;
+        return Ok((state, value));
+    }
     if is_function(builtin) {
         let label = function_label(builtin, args);
         let value = labelled_function(machine, &mut state, builtin, &label, values, &expr.ty)?;
         return Ok((state, value));
     }
     if is_diagnostic(builtin) {
+        return Ok((state, Value::Unit));
+    }
+    if machine.is_exact()
+        && matches!(
+            builtin,
+            Builtin::GrantPermission | Builtin::RevokePermission
+        )
+    {
+        // Expressions can appear in named-argument order. The evaluated
+        // values already follow the declaration (account, permission).
+        let kind = args
+            .iter()
+            .find(|arg| matches!(arg.ty, Type::Name | Type::Json))
+            .ok_or_else(|| Unsupported::new("a permission without a name or JSON token"))?;
+        if expr.ty != Type::Unit {
+            return Err(Unsupported::new("a permission call with a result"));
+        }
+        queue_permission(machine, &mut state, builtin, &kind.ty, values)?;
         return Ok((state, Value::Unit));
     }
     if moves_no_value(builtin) && machine.is_exact() {
@@ -803,10 +884,12 @@ const fn queues_one_instruction(builtin: Builtin) -> bool {
         Builtin::SetAccountMetadata
             | Builtin::NftSetMetadata
             | Builtin::NftBurnAsset
+            | Builtin::RegisterAsset
             | Builtin::RegisterDomain
             | Builtin::UnregisterDomain
             | Builtin::GrantRole
             | Builtin::RevokeRole
+            | Builtin::SetTriggerEnabled
     )
 }
 
@@ -835,6 +918,20 @@ pub(super) fn queue_instruction(
     builtin: Builtin,
     values: &[Value],
 ) -> Modelled<()> {
+    if builtin == Builtin::RegisterAsset {
+        let [_, name, _, _, _] = values else {
+            return Err(Unsupported::new("an incomplete asset registration"));
+        };
+        // Spec and mintability are folded by semantic analysis. A dynamic
+        // display name may still be refused by the host's UTF-8/name check.
+        accepted(
+            machine,
+            state,
+            "asset_display_name",
+            std::slice::from_ref(name),
+            "the asset display name is valid".to_owned(),
+        )?;
+    }
     let mut leaves = Vec::new();
     for value in values {
         value.leaves(&mut machine.arena, &mut leaves)?;
@@ -844,6 +941,65 @@ pub(super) fn queue_instruction(
         .ledger
         .queue(&mut machine.arena, builtin.source_name(), &leaves);
     Ok(())
+}
+
+/// Keep both the operation and the token encoding in the instruction label.
+/// A Name always denotes a permission. A JSON token may fail to decode.
+/// Comparing the exact input is conservative even when distinct encodings
+/// happen to produce the same permission.
+pub(super) fn queue_permission(
+    machine: &mut Machine<'_>,
+    state: &mut State,
+    builtin: Builtin,
+    kind: &Type,
+    values: &[Value],
+) -> Modelled<()> {
+    let [account, token] = values else {
+        return Err(Unsupported::new(
+            "a permission call needs an account and a token",
+        ));
+    };
+    let encoding = match kind {
+        Type::Name => "Name",
+        Type::Json => {
+            accepted(
+                machine,
+                state,
+                "decode_permission_json",
+                std::slice::from_ref(token),
+                "the permission JSON decodes".to_owned(),
+            )?;
+            "Json"
+        }
+        _ => return Err(Unsupported::new("an unknown permission token encoding")),
+    };
+    state.durable.ledger.queue(
+        &mut machine.arena,
+        &format!("{}<{encoding}>", builtin.source_name()),
+        &[account.scalar()?.clone(), token.scalar()?.clone()],
+    );
+    Ok(())
+}
+
+/// The seven words in Iroha's prepare_asset_definition_view, including both
+/// nested option handles. Check the typed source against this ABI independently
+/// of the compiler's layout. During a comparison the host query snapshot and
+/// authority are fixed. Refusal, absence and the contents of each field are
+/// otherwise unconstrained functions of the queried ID.
+pub(super) fn asset_definition_result() -> Type {
+    Type::Option(Box::new(Type::Struct {
+        name: "kotodama::AssetDefinitionView".into(),
+        fields: vec![
+            ("id".into(), Type::AssetDefinitionId),
+            ("name".into(), Type::String),
+            ("description".into(), Type::Option(Box::new(Type::String))),
+            ("owned_by".into(), Type::AccountId),
+            ("total_quantity".into(), Type::Quantity),
+            ("numeric_scale".into(), Type::Option(Box::new(Type::Int))),
+            ("metadata".into(), Type::Json),
+        ]
+        .into(),
+    }))
 }
 
 /// A deterministic function of its arguments, refused on the arguments it does not accept.
@@ -1140,7 +1296,10 @@ pub(super) fn rounded(
         // The scale and the size of the result are outside the logic.
         machine.may_fault(state, ObligationKind::Arithmetic, &title);
     }
-    if machine.is_exact() {
+    // Converting a canonical decimal to a whole number cannot overflow.
+    // Scale zero returns the signed mantissa and at positive scale even
+    // rounding away from zero never increases its magnitude.
+    if divides && machine.is_exact() {
         accepted(machine, state, label, values, title)?;
     }
     machine.opaque(state, label, values, ty)

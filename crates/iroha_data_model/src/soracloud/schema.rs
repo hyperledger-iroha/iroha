@@ -1784,10 +1784,10 @@ pub enum SoraServiceLeaseStatusV1 {
 /// Maximum authenticated reporter identities retained in one reporting epoch.
 ///
 /// This consensus constant bounds world-state and Norito growth under repeated
-/// revision rollout or validator churn. Once the bound is reached, the exact
-/// newly assigned reporter may advance the reporting epoch only after every
-/// prior checkpoint is explicitly terminal and no prior reporter remains
-/// actively placed.
+/// revision rollout or validator churn. At capacity, or when a new revision's
+/// whole replica roster cannot fit, a newly assigned reporter may advance the
+/// epoch only after every prior checkpoint is explicitly terminal and no prior
+/// reporter remains actively placed.
 pub const SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1: usize = 4_096;
 /// Maximum egress-byte increase one reporter may submit per elapsed consensus block.
 ///
@@ -2023,13 +2023,19 @@ impl SoraServiceLeaseReportingEpochRolloverV1 {
                 "must be greater than zero",
             ));
         }
-        if usize::try_from(self.finalized_checkpoint_count).ok()
-            != Some(SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1)
+        // A new revision may need one identity for each replica. The audit
+        // carries the settled count, while Core checks the actual lease roster.
+        let maximum = SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+        let minimum = maximum
+            .saturating_sub(usize::from(SORA_HTTP_SERVICE_REPLICA_MAX_V1))
+            .saturating_add(1);
+        if !usize::try_from(self.finalized_checkpoint_count)
+            .is_ok_and(|count| (minimum..=maximum).contains(&count))
         {
             return Err(invalid_field(
                 "sora service lease reporting epoch rollover",
                 "finalized_checkpoint_count",
-                "must equal the reporting-epoch checkpoint limit",
+                format!("must be between {minimum} and {maximum} checkpoints"),
             ));
         }
         if self
@@ -2117,6 +2123,21 @@ fn hosted_fixed_cost(
 }
 
 impl SoraServiceLeaseStateV1 {
+    /// Whether adding a new reporter for this revision requires a successor epoch.
+    ///
+    /// Reserve room for the entire replica roster before its first checkpoint.
+    /// Once the revision has a row, its remaining reporters can use available
+    /// slots. An exact admitted identity always reopens in the current epoch and
+    /// callers must check for that identity before applying this rule.
+    #[must_use]
+    pub fn requires_reporting_rollover_for_revision(&self, version: &str) -> bool {
+        let checkpoints = &self.egress_reporter_checkpoints;
+        let maximum = SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+        checkpoints.len() >= maximum
+            || (checkpoints.len().saturating_add(usize::from(self.replica_count.get())) > maximum
+                && !checkpoints.iter().any(|row| row.assignment.service_version == version))
+    }
+
     /// Recompute the deterministic exact aggregate egress total.
     #[must_use]
     pub fn recomputed_accounted_egress_bytes(&self) -> Option<u128> {

@@ -10,21 +10,23 @@ use super::{
         state::declared_state,
         value::{Unsupported, Value},
     },
-    executor::{End, Executor, Path, Stepped, Stop, trap, unsupported},
+    executor::{End, Executor, Path, Stepped, Stop, checked_offset, trap, unsupported},
     layout::Layout,
     word::{Access, Handle, Space, WORD, Word},
 };
 use crate::{
     ast::BinaryOp,
-    semantic::{CompilerIntrinsic, Type},
+    semantic::{CallTarget, CompilerIntrinsic, Type, TypedItem},
 };
 use iroha_data_model::smart_contract::manifest::ContractErrorTypeDescriptor;
 use iroha_model_base::{name::Name, state_path::StatePath};
 use iroha_primitives::numeric_abi::{DecimalValueV1, IntValueV1, QuantityValueV1};
 use ivm_abi::{
     codec::{decode_canonical_norito, encode_canonical_norito},
+    core_query::CoreQueryEntityTagV1,
     json::{JsonConstructionNodeV1, JsonConstructionSchemaV1},
     metadata::EmbeddedStateType,
+    numeric::{NUMERIC_FAILURE_STATUS, NumericFaultV1},
     pointer_abi::PointerType,
     state_value::{
         StateValueAtomV1, StateValueKindV1, StateValueNodeV1, StateValueRecordV1,
@@ -146,6 +148,8 @@ enum Numeric {
     /// A named function of `int`s.
     Function(Builtin),
     DivCeil,
+    /// Canonical decimal to a whole number, with an optional rounding mode.
+    DecimalToInt(CompilerIntrinsic),
     /// Rounded division.
     Round(CompilerIntrinsic, Type, Type, Type),
     /// Rounded division of a product.
@@ -163,6 +167,12 @@ fn numeric(number: u32) -> Option<Numeric> {
     use Numeric as N;
     use Type as T;
     Some(match number {
+        syscalls::SYSCALL_DECIMAL_TO_INT_TRUNC => {
+            N::DecimalToInt(CompilerIntrinsic::DecimalToIntTrunc)
+        }
+        syscalls::SYSCALL_DECIMAL_TO_INT_ROUND => {
+            N::DecimalToInt(CompilerIntrinsic::DecimalToIntRound)
+        }
         syscalls::SYSCALL_INT_ADD => N::Arithmetic(O::Add, T::Int, T::Int, T::Int),
         syscalls::SYSCALL_INT_SUB => N::Arithmetic(O::Sub, T::Int, T::Int, T::Int),
         syscalls::SYSCALL_INT_MUL => N::Arithmetic(O::Mul, T::Int, T::Int, T::Int),
@@ -311,6 +321,18 @@ fn kind_of(ty: &Type) -> Stepped<PointerType> {
         .ok_or_else(|| Stop::Unsupported("a numeric type has no pointer".to_owned()))
 }
 
+/// Match the host's checked word alignment without overflowing region offsets.
+fn allocation_bytes(size: u64) -> Stepped<i64> {
+    let mask = WORD.unsigned_abs() - 1;
+    match size
+        .checked_add(mask)
+        .and_then(|bytes| i64::try_from(bytes & !mask).ok())
+    {
+        Some(bytes) => Ok(bytes),
+        None => trap("an allocation is too large"),
+    }
+}
+
 impl Executor<'_, '_> {
     /// Execute one host call; `Some` ends the path.
     pub(super) fn syscall(&mut self, path: &mut Path, number: u32) -> Stepped<Option<End>> {
@@ -340,6 +362,110 @@ impl Executor<'_, '_> {
             return Ok(None);
         }
         match number {
+            syscalls::SYSCALL_CALL_CONTRACT => self.account_view(path)?,
+            syscalls::SYSCALL_CORE_QUERY_GET => self.core_query_get(path)?,
+            syscalls::SYSCALL_GET_PUBLIC_INPUT => {
+                // Only this exact reserved Name is the invocation's trigger JSON.
+                let Word::Handle(handle) = path.get(10)? else {
+                    return unsupported("a public input name without a typed envelope");
+                };
+                let Handle::Literal {
+                    kind: PointerType::Name,
+                    payload,
+                } = handle.as_ref()
+                else {
+                    return unsupported("a nonliteral public input name");
+                };
+                if !matches!(decode_canonical_norito::<Name>(payload), Ok(key) if key.as_ref() == "trigger_event_json")
+                {
+                    return unsupported("a public input other than the trigger event");
+                }
+                let value = builtins::function(
+                    self.machine,
+                    &mut path.state,
+                    Builtin::TriggerEvent,
+                    &[],
+                    &Type::Json,
+                )?;
+                self.publish(path, PointerType::Json, value.scalar()?.clone());
+            }
+            syscalls::SYSCALL_JSON_GET_NAME | syscalls::SYSCALL_JSON_GET_INT => {
+                let (op, payload) = if number == syscalls::SYSCALL_JSON_GET_NAME {
+                    (Builtin::GetName, Type::Name)
+                } else {
+                    (Builtin::GetInt, Type::Int)
+                };
+                let args = self.scalars(path, &[PointerType::Json, PointerType::Name])?;
+                self.option_read(path, op, &args, &Type::Option(Box::new(payload)))?;
+            }
+            syscalls::SYSCALL_REGISTER_ASSET => {
+                use iroha_data_model::asset::definition::ivm_registration;
+                let id = self.typed(path, 10, PointerType::AssetDefinitionId)?;
+                let name = self.typed(path, 11, PointerType::Blob)?;
+                let (&Word::Const(spec), &Word::Const(mintable)) = (path.get(12)?, path.get(13)?)
+                else {
+                    return unsupported("dynamic registration spec or mintability");
+                };
+                if ivm_registration::numeric_spec_from_word(spec).is_err()
+                    || ivm_registration::mintable_from_word(mintable).is_err()
+                {
+                    return trap("invalid registration spec or mintability");
+                }
+                let domain = self.typed(path, 14, PointerType::DomainId)?;
+                let word = |n: u64| Value::Scalar(Poly::constant(Rational::from(BigInt::from(n))));
+                builtins::queue_instruction(
+                    self.machine,
+                    &mut path.state,
+                    Builtin::RegisterAsset,
+                    &[
+                        Value::Scalar(id),
+                        Value::Scalar(name),
+                        word(spec),
+                        word(mintable),
+                        Value::Scalar(domain),
+                    ],
+                )?;
+            }
+            syscalls::SYSCALL_GRANT_PERMISSION | syscalls::SYSCALL_REVOKE_PERMISSION => {
+                let builtin = if number == syscalls::SYSCALL_GRANT_PERMISSION {
+                    Builtin::GrantPermission
+                } else {
+                    Builtin::RevokePermission
+                };
+                let account = self.typed(path, 10, PointerType::AccountId)?;
+                let Word::Handle(handle) = path.get(11)? else {
+                    return unsupported("a permission token without a typed envelope");
+                };
+                let ty = match envelope_kind(handle) {
+                    Some(PointerType::Name) => Type::Name,
+                    Some(PointerType::Json) => Type::Json,
+                    _ => return unsupported("an unknown permission token encoding"),
+                };
+                let token = self.typed(path, 11, kind_of(&ty)?)?;
+                builtins::queue_permission(
+                    self.machine,
+                    &mut path.state,
+                    builtin,
+                    &ty,
+                    &[Value::Scalar(account), Value::Scalar(token)],
+                )?;
+            }
+            syscalls::SYSCALL_SET_TRIGGER_ENABLED => {
+                // The host queues one trigger metadata update. The name is
+                // a typed pointer, but r11 is a word tested for nonzero.
+                let name = self.typed(path, 10, PointerType::Name)?;
+                let enabled = match path.get(11)? {
+                    Word::Bool(formula) => *formula,
+                    Word::Const(value) => self.machine.arena.boolean(*value != 0),
+                    _ => return unsupported("the trigger enable flag is not a known Boolean"),
+                };
+                builtins::queue_instruction(
+                    self.machine,
+                    &mut path.state,
+                    Builtin::SetTriggerEnabled,
+                    &[Value::Scalar(name), Value::Bool(enabled)],
+                )?;
+            }
             syscalls::SYSCALL_STATE_GET => self.state_get(path)?,
             syscalls::SYSCALL_STATE_SET => self.state_set(path)?,
             syscalls::SYSCALL_STATE_DEL => self.state_del(path)?,
@@ -359,25 +485,22 @@ impl Executor<'_, '_> {
                     }),
                 );
             }
-            syscalls::SYSCALL_INPUT_PUBLISH_TLV => match path.get(10) {
+            syscalls::SYSCALL_INPUT_PUBLISH_TLV => match path.get(10)? {
                 // The published copy denotes the same value.
                 Word::Const(0) | Word::Handle(_) => {}
                 _ => return unsupported("something that is not a typed pointer is published"),
             },
             syscalls::SYSCALL_TLV_EQ => self.envelope_equality(path)?,
             syscalls::SYSCALL_ALLOC => {
-                let Word::Const(bytes) = *path.get(10) else {
+                let Word::Const(bytes) = *path.get(10)? else {
                     return unsupported("an allocation of unknown size");
                 };
-                let Ok(bytes) = i64::try_from(bytes) else {
-                    return trap("an allocation is too large");
-                };
-                let bytes = (bytes + WORD - 1) / WORD * WORD;
+                let bytes = allocation_bytes(bytes)?;
                 let region = path.allocate(Access::Heap, bytes);
                 path.set(10, Word::Address(Space::Region(region), 0));
             }
             // Diagnostics have no effect on the invocation.
-            syscalls::SYSCALL_DEBUG_LOG => match path.get(10) {
+            syscalls::SYSCALL_DEBUG_LOG => match path.get(10)? {
                 Word::Const(0) | Word::Handle(_) => {}
                 _ => return unsupported("a diagnostic that is not a typed pointer"),
             },
@@ -386,7 +509,7 @@ impl Executor<'_, '_> {
             syscalls::SYSCALL_JSON_BUILD => self.json(path)?,
             syscalls::SYSCALL_TLV_LEN => {
                 // The length of every envelope can be read; only that of bytes has a model.
-                let input = match path.get(10).clone() {
+                let input = match path.get(10)?.clone() {
                     Word::Handle(handle) => match self.scalar(&handle, PointerType::Blob)? {
                         Some(value) => Value::Scalar(value),
                         None => return unsupported("the length of another envelope"),
@@ -414,7 +537,7 @@ impl Executor<'_, '_> {
                         PointerType::Quantity,
                     ],
                 )?;
-                if *path.get(14) != Word::Const(0) {
+                if *path.get(14)? != Word::Const(0) {
                     let space = self.typed(path, 14, PointerType::DataSpaceId)?;
                     values.push(Value::Scalar(space));
                 }
@@ -551,9 +674,98 @@ impl Executor<'_, '_> {
             })
     }
 
+    /// CALL_CONTRACT leaves r10..r15 unchanged and writes the result into
+    /// the caller's reserved output table. Require a complete literal binding
+    /// to a source-imported view and the exact no-argument, one-word ABI.
+    fn account_view(&mut self, path: &mut Path) -> Stepped<()> {
+        let address = self.typed(path, 10, PointerType::Blob)?;
+        let binding = self.literal_payload(path, 11, PointerType::NoritoBytes)?;
+        let mut matched = false;
+        for TypedItem::Function(function) in &self.machine.program.items {
+            builtins::visit_calls(&function.body, &mut |target, _| {
+                if let CallTarget::Contract(method) = target
+                    && builtins::account_view_binding(method).as_ref() == Some(&binding)
+                {
+                    matched = true;
+                }
+            });
+        }
+        if !matched {
+            return unsupported("a nested call without a matching imported account view");
+        }
+        self.zeros(path, &[12, 13])?;
+        let (Word::Address(Space::Stack, start), Word::Const(1)) = (path.get(14)?, path.get(15)?)
+        else {
+            return unsupported("a nested account view needs one output word on the stack");
+        };
+        let start = *start;
+        if start % WORD != 0
+            || !path
+                .frames
+                .last()
+                .is_some_and(|frame| (frame.base..frame.top).contains(&start))
+        {
+            return unsupported("the nested result is outside the active stack frame");
+        }
+        let value = builtins::account_view(self.machine, &mut path.state, &binding, address)?;
+        let result = Word::scalar(PointerType::AccountId, value.scalar()?.clone());
+        self.store(path, Space::Stack, start, result)
+    }
+
+    /// A singular read uses the query snapshot, not the queued balance
+    /// effects. Other entity tags have different key types and projections.
+    fn core_query_get(&mut self, path: &mut Path) -> Stepped<()> {
+        if path.get(10)? != &Word::Const(CoreQueryEntityTagV1::AssetDefinition.as_u64()) {
+            return unsupported("a core query other than a singular asset definition");
+        }
+        let key = self.typed(path, 11, PointerType::AssetDefinitionId)?;
+        self.option_read(
+            path,
+            Builtin::QueryGetAssetDefinition,
+            &[Value::Scalar(key)],
+            &builtins::asset_definition_result(),
+        )
+    }
+
+    /// The host can refuse the input, return absence or allocate a present
+    /// result. In particular, malformed JSON fields need not mean absence.
+    fn option_read(
+        &mut self,
+        path: &mut Path,
+        builtin: Builtin,
+        args: &[Value],
+        ty: &Type,
+    ) -> Stepped<()> {
+        let layout = Layout::of_type(ty)?;
+        // A fork retries this same instruction. Retain the first acceptance
+        // check and shape facts at their original prefix on both branches.
+        let value = match path.pending_query.take() {
+            Some(value) => value,
+            None => Box::new(builtins::function(
+                self.machine,
+                &mut path.state,
+                builtin,
+                args,
+                ty,
+            )?),
+        };
+        let mut words = Vec::new();
+        if let Err(stop) = self.encode(path, &layout, &value, &mut words) {
+            if matches!(stop, Stop::Fork(_)) {
+                path.pending_query = Some(value);
+            }
+            return Err(stop);
+        }
+        let [handle] = words.as_slice() else {
+            return unsupported("an optional read must return one handle");
+        };
+        path.set(10, handle.clone());
+        Ok(())
+    }
+
     /// Value of the typed pointer in a register.
     fn typed(&mut self, path: &Path, register: usize, kind: PointerType) -> Stepped<Poly> {
-        match path.get(register).clone() {
+        match path.get(register)?.clone() {
             Word::Handle(handle) => match self.scalar(&handle, kind)? {
                 Some(value) => Ok(value),
                 None => trap("a pointer has another type"),
@@ -577,7 +789,7 @@ impl Executor<'_, '_> {
 
     /// Payload of the literal envelope in a register.
     fn literal_payload(&self, path: &Path, register: usize, kind: PointerType) -> Stepped<Vec<u8>> {
-        match path.get(register) {
+        match path.get(register)? {
             Word::Handle(handle) => match handle.as_ref() {
                 Handle::Literal {
                     kind: found,
@@ -611,7 +823,7 @@ impl Executor<'_, '_> {
     /// Require registers to be zero.
     fn zeros(&self, path: &Path, registers: &[usize]) -> Stepped<()> {
         for register in registers {
-            match path.get(*register) {
+            match path.get(*register)? {
                 Word::Const(0) => {}
                 Word::Const(_) | Word::Address(..) | Word::Handle(_) => {
                     return trap("a reserved register is not zero");
@@ -625,7 +837,7 @@ impl Executor<'_, '_> {
     /// Require the arithmetic failure mode that traps.
     fn trapping(&self, path: &Path, reserved: &[usize]) -> Stepped<()> {
         self.zeros(path, reserved)?;
-        match path.get(14) {
+        match path.get(14)? {
             Word::Const(0) => Ok(()),
             Word::Const(1) => unsupported("a recoverable numeric operation"),
             Word::Const(_) => trap("an unknown numeric failure mode"),
@@ -685,6 +897,21 @@ impl Executor<'_, '_> {
             }
             Numeric::Convert(from, to) => {
                 let value = Value::Scalar(self.typed(path, 10, kind_of(&from)?)?);
+                if matches!((&from, &to), (Type::Decimal | Type::Int, Type::Quantity))
+                    && path.get(14)? == &Word::Const(NUMERIC_FAILURE_STATUS)
+                {
+                    self.zeros(path, &[11, 12, 13])?;
+                    // ABI V1 uses a zero pointer and a nonzero status for a
+                    // negative canonical input. This path does not trap.
+                    let units = self.machine.to_units(&from, value.scalar()?);
+                    let valid = self.machine.arena.le(&Poly::zero(), &units);
+                    if self.decide(path, valid)? {
+                        return self.number_result(path, &to, units);
+                    }
+                    path.set(10, Word::Const(0));
+                    path.set(11, Word::Const(NumericFaultV1::NegativeQuantity.tag()));
+                    return Ok(());
+                }
                 // Conversions that cannot fail take no failure mode.
                 if !matches!(
                     (&from, &to),
@@ -744,6 +971,28 @@ impl Executor<'_, '_> {
                         .opaque(&mut path.state, "div_ceil", &values, &Type::Int)?;
                 self.number_result(path, &Type::Int, value.scalar()?.clone())
             }
+            Numeric::DecimalToInt(intrinsic) => {
+                let mut values = vec![Value::Scalar(self.typed(path, 10, PointerType::Decimal)?)];
+                if intrinsic == CompilerIntrinsic::DecimalToIntRound {
+                    self.zeros(path, &[11, 12])?;
+                    let mode = rounding_mode(path, 13)?;
+                    if !matches!(mode.as_constant(), Some(c) if c.is_integer() && matches!(u8::try_from(c.numer()), Ok(0..=6)))
+                    {
+                        return unsupported(
+                            "a nonconstant or invalid decimal-to-int rounding mode",
+                        );
+                    }
+                    values.push(Value::Scalar(mode));
+                }
+                let value = builtins::rounded(
+                    self.machine,
+                    &mut path.state,
+                    intrinsic,
+                    &values,
+                    &Type::Int,
+                )?;
+                self.number_result(path, &Type::Int, value.scalar()?.clone())
+            }
             Numeric::Function(builtin) => {
                 let mut values = vec![Value::Scalar(self.typed(path, 10, PointerType::Int)?)];
                 if builtin == Builtin::Isqrt {
@@ -785,7 +1034,7 @@ impl Executor<'_, '_> {
                 self.number_result(path, &ty, value.scalar()?.clone())
             }
             Numeric::FromWord { signed } => {
-                let value = match path.get(10) {
+                let value = match path.get(10)? {
                     Word::Const(word) if signed => Poly::int(word.cast_signed()),
                     Word::Const(word) => Poly::constant(Rational::from(BigInt::from(*word))),
                     Word::Number(value) => value.clone(),
@@ -901,7 +1150,7 @@ impl Executor<'_, '_> {
 
     /// The state a path in a register names, and the map key if it names one.
     fn located(&self, path: &Path, register: usize) -> Stepped<(String, Option<Vec<Poly>>)> {
-        Ok(match path.get(register) {
+        Ok(match path.get(register)? {
             Word::Handle(handle) => match handle.as_ref() {
                 Handle::Path { state, key } => (state.clone(), key.clone()),
                 Handle::Literal {
@@ -944,6 +1193,29 @@ impl Executor<'_, '_> {
         let ty = self.declared(state)?;
         crate::abi_schema::state_value_schema(&ty)
             .ok_or_else(|| Stop::Unsupported(format!("`{state}` has no state schema")))
+    }
+
+    /// Only combine canonical scalar envelopes of the same pointer type.
+    /// Other representations retain both alternatives until a register read.
+    pub(super) fn select_read(
+        &mut self,
+        yes: FormulaId,
+        left: &Word,
+        right: &Word,
+    ) -> Option<Word> {
+        let (Word::Handle(a), Word::Handle(b)) = (left, right) else {
+            return None;
+        };
+        let kind = envelope_kind(a)?;
+        if !matches!(
+            kind,
+            PointerType::Int | PointerType::Quantity | PointerType::Decimal
+        ) {
+            return None;
+        }
+        let x = self.scalar(a, kind).ok()??;
+        let y = self.scalar(b, kind).ok()??;
+        Some(Word::scalar(kind, self.machine.arena.ite(yes, x, y)))
     }
 
     fn state_get(&mut self, path: &mut Path) -> Stepped<()> {
@@ -1035,7 +1307,7 @@ impl Executor<'_, '_> {
         if key.is_some() || !path.state.durable.maps.contains_key(&state) {
             return trap("a scan names no declared map");
         }
-        let Word::Const(limit) = *path.get(12) else {
+        let Word::Const(limit) = *path.get(12)? else {
             return unsupported("a page limit is not constant");
         };
         let Some(limit) = u8::try_from(limit)
@@ -1046,7 +1318,7 @@ impl Executor<'_, '_> {
         };
         self.zeros(path, &[13, 14, 15])?;
         let cursor_key = self.cursor_key(&state)?;
-        let after = match path.get(11) {
+        let after = match path.get(11)? {
             Word::Const(0) => None,
             Word::Handle(handle) => match handle.as_ref() {
                 Handle::Cursor { key, value } if *key == cursor_key => Some(value.clone()),
@@ -1110,7 +1382,7 @@ impl Executor<'_, '_> {
     /// The key at a position of a page, as a state record of its map's key schema, or null after
     /// the page's last key.
     fn key_at(&mut self, path: &mut Path) -> Stepped<()> {
-        let page = match path.get(10) {
+        let page = match path.get(10)? {
             Word::Handle(handle) => match handle.as_ref() {
                 Handle::Page { state, len, keys } => (state.clone(), *len, keys.clone()),
                 _ => return unsupported("bytes not known to be a page are read as one"),
@@ -1121,7 +1393,7 @@ impl Executor<'_, '_> {
         if self.name(path, 11)? != state {
             return unsupported("a page is read as one of another map");
         }
-        let Word::Const(index) = *path.get(12) else {
+        let Word::Const(index) = *path.get(12)? else {
             return unsupported("a page position is not constant");
         };
         let key = usize::try_from(index)
@@ -1169,7 +1441,7 @@ impl Executor<'_, '_> {
         register: usize,
         expected: &StateValueSchemaV1,
     ) -> Stepped<Value> {
-        match path.get(register) {
+        match path.get(register)? {
             Word::Handle(handle) => match handle.as_ref() {
                 Handle::Record { schema, value } => {
                     if schema == expected {
@@ -1304,14 +1576,14 @@ impl Executor<'_, '_> {
     fn value_encode(&mut self, path: &mut Path) -> Stepped<()> {
         let schema = self.schema(path, 10)?;
         let layout = Layout::of_state(&schema.nodes)?;
-        let Word::Const(count) = *path.get(12) else {
+        let Word::Const(count) = *path.get(12)? else {
             return unsupported("the width of a state value is not constant");
         };
         let width = layout.width();
         if usize::try_from(count).ok() != Some(width) {
             return trap("a state value has another width");
         }
-        let Word::Address(space, start) = *path.get(11) else {
+        let Word::Address(space, start) = *path.get(11)? else {
             return unsupported("a value table is not an address");
         };
         let words = self.table(path, space, start, width)?;
@@ -1365,7 +1637,7 @@ impl Executor<'_, '_> {
 
     /// Equality of two envelopes.
     fn envelope_equality(&mut self, path: &mut Path) -> Stepped<()> {
-        let word = match (path.get(10).clone(), path.get(11).clone()) {
+        let word = match (path.get(10)?.clone(), path.get(11)?.clone()) {
             (Word::Const(0), Word::Const(0)) => Word::Const(1),
             (Word::Const(0), Word::Handle(_)) | (Word::Handle(_), Word::Const(0)) => Word::Const(0),
             (Word::Handle(a), Word::Handle(b)) => {
@@ -1393,7 +1665,7 @@ impl Executor<'_, '_> {
 
     /// Emission of a declared event, queued with the instructions.
     fn event(&mut self, path: &mut Path) -> Stepped<()> {
-        let Word::Const(ordinal) = *path.get(10) else {
+        let Word::Const(ordinal) = *path.get(10)? else {
             return unsupported("the event is not constant");
         };
         let event = usize::try_from(ordinal)
@@ -1403,7 +1675,8 @@ impl Executor<'_, '_> {
             return trap("the event is not declared");
         };
         let layout = Layout::of_entry(&event.payload_type.nodes)?;
-        let (Word::Address(space, start), Word::Const(count)) = (path.get(11), path.get(12)) else {
+        let (Word::Address(space, start), Word::Const(count)) = (path.get(11)?, path.get(12)?)
+        else {
             return unsupported("an event record is not a table");
         };
         let (space, start) = (*space, *start);
@@ -1431,7 +1704,8 @@ impl Executor<'_, '_> {
             Ok(schema) if schema.validate() => schema,
             _ => return trap("a JSON schema is not canonical"),
         };
-        let (Word::Address(space, start), Word::Const(count)) = (path.get(11), path.get(12)) else {
+        let (Word::Address(space, start), Word::Const(count)) = (path.get(11)?, path.get(12)?)
+        else {
             return unsupported("a JSON record is not a table");
         };
         let (space, start) = (*space, *start);
@@ -1485,8 +1759,10 @@ impl Executor<'_, '_> {
         (0..width)
             .map(|index| {
                 let offset = i64::try_from(index)
-                    .map_err(|_| Stop::Unsupported("a value table is too large".to_owned()))?;
-                self.load(path, space, start + offset * WORD)
+                    .ok()
+                    .and_then(|index| index.checked_mul(WORD))
+                    .ok_or_else(|| Stop::Unsupported("a value table is too large".to_owned()))?;
+                self.load(path, space, checked_offset(start, offset)?)
             })
             .collect()
     }
@@ -1502,7 +1778,7 @@ impl Executor<'_, '_> {
         if !descriptor.validate() || !self.image.interface.error_types.contains(&descriptor) {
             return trap("an error type is not declared");
         }
-        let code = match path.get(11) {
+        let code = match path.get(11)? {
             Word::Const(code) => Poly::constant(Rational::from(BigInt::from(*code))),
             Word::Number(code) => code.clone(),
             _ => return unsupported("the error code is not a number"),
@@ -1531,7 +1807,7 @@ impl Executor<'_, '_> {
 
 /// Code of a rounding mode.
 fn rounding_mode(path: &Path, register: usize) -> Stepped<Poly> {
-    match path.get(register) {
+    match path.get(register)? {
         Word::Const(mode @ 0..=6) => Ok(Poly::int(mode.cast_signed())),
         Word::Const(_) => trap("an unknown rounding mode"),
         Word::Number(mode) => Ok(mode.clone()),
@@ -1571,6 +1847,18 @@ fn remember(path: &mut Path, facts: Vec<kotodama_verify::term::FormulaId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_alignment_is_checked_before_signed_conversion() {
+        for (request, expected) in [(0, 0), (1, 8), (8, 8), (9, 16)] {
+            assert_eq!(allocation_bytes(request).ok(), Some(expected));
+        }
+        let last = i64::MAX - (WORD - 1);
+        assert_eq!(allocation_bytes(last.unsigned_abs()).ok(), Some(last));
+        for size in [last.unsigned_abs() + 1, i64::MAX.unsigned_abs(), u64::MAX] {
+            assert!(matches!(allocation_bytes(size), Err(Stop::Trap(_))));
+        }
+    }
 
     #[test]
     fn every_modelled_number_is_a_registered_host_call() {

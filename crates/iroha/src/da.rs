@@ -102,16 +102,6 @@ pub fn verify_da_pin_receipt(
     request
         .verify_signatures()
         .wrap_err("invalid original DA request witnesses")?;
-    if request.blob_class == BlobClass::TaikaiSegment {
-        let manifest = request
-            .norito_manifest
-            .as_deref()
-            .ok_or_else(|| eyre!("signed Taikai request omitted its DA manifest"))?;
-        eyre::ensure!(
-            blake3::hash(manifest).as_bytes() == receipt.manifest_hash.as_bytes(),
-            "Taikai receipt does not acknowledge the signed DA manifest"
-        );
-    }
     eyre::ensure!(
         scope.matches_authorization(&request.authorization())
             && receipt.matches_request_and_pin_scope(request, scope),
@@ -120,6 +110,52 @@ pub fn verify_da_pin_receipt(
     receipt
         .verify_operator_signature(request.sequence, operator)
         .wrap_err("DA receipt failed verification against the pinned operator key")?;
+    if request.blob_class == BlobClass::TaikaiSegment {
+        use iroha_data_model::da::manifest::DaManifestV1;
+        // The paid opening has one publisher. A valid signature from a
+        // different key cannot authorize its media or its storage terms.
+        eyre::ensure!(
+            request.signatures.len() == 1
+                && AccountId::new(request.signatures[0].signer.clone()) == request.owner
+                && (request.pin_scope_signatures.is_empty()
+                    || (request.pin_scope_signatures.len() == 1
+                        && request.pin_scope_signatures[0].signer == request.signatures[0].signer)),
+            "Taikai request and pin must be signed by the stream publisher"
+        );
+        // Each operator signs a distinct commitment. Its ticket and terms
+        // must still match the one manifest signed by the publisher.
+        let bytes = request
+            .norito_manifest
+            .as_deref()
+            .ok_or_else(|| eyre!("signed Taikai request omitted its DA manifest"))?;
+        eyre::ensure!(
+            blake3::hash(bytes).as_bytes() == receipt.manifest_hash.as_bytes(),
+            "Taikai receipt does not acknowledge the signed DA manifest"
+        );
+        let manifest = DaManifestV1::decode_canonical(bytes)?;
+        eyre::ensure!(
+            manifest.version == DaManifestV1::VERSION
+                && manifest.blob_class == request.blob_class
+                && manifest.codec == request.codec
+                && manifest.client_blob_id == request.client_blob_id
+                && manifest.lane_id == request.lane_id
+                && manifest.epoch == request.epoch
+                && manifest.blob_hash == request.payload_hash
+                && manifest.total_size == request.total_size
+                && manifest.chunk_size == request.chunk_size
+                && manifest.erasure_profile == request.erasure_profile
+                && manifest.retention_policy == request.retention_policy
+                && manifest.storage_ticket == receipt.storage_ticket
+                && manifest.chunk_root == receipt.chunk_root
+                && manifest.rent_quote == receipt.rent_quote
+                && manifest.retention_policy == receipt.retention_policy
+                && manifest.total_stripes == receipt.stripe_layout.total_stripes
+                && manifest.shards_per_stripe == receipt.stripe_layout.shards_per_stripe
+                && manifest.erasure_profile.row_parity_stripes
+                    == receipt.stripe_layout.row_parity_stripes,
+            "Taikai pin terms differ from the signed DA manifest"
+        );
+    }
     let bytes = receipt
         .pdp_commitment
         .as_deref()

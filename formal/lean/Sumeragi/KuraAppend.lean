@@ -409,7 +409,8 @@ theorem stored_iff (r : Attempt Evidence) : result r = .stored ↔ ∃ e, r = .o
   | error err => cases err <;> simp [result]
 
 /-- Only a fresh, successful store yields the original frame's checked length and
-hash. Slot replacement or committed readback cannot grant that measurement. -/
+hash. Restaging the identical shared graph retains it. Replacing the graph or
+reading back a committed block cannot grant that measurement. -/
 def appendedIdentity (slot : Option Frame) : Evidence → Option (Nat × Nat)
   | .alreadyStored => none
   | .appended f => if slot = some f then f.wireIdentity else none
@@ -1209,11 +1210,23 @@ def rustRules : List (String × String) := [
         self.replace(block, Some(prepared.clone()));
     }"#),
   ("kuraReplaceStaged", r#"fn replace(&self, block: StagedBlock, prepared: Option<PreparedWireIdentity>) {
-        *self.slot.lock() = Some(StagingSlot {
+        let mut slot = self.slot.lock();
+        // A retry can prepare the same immutable owner after append, before publication.
+        // Never transfer the receipt to a replacement, even if its bytes compare equal.
+        let appended = slot
+            .as_ref()
+            .filter(|original| {
+                original.staged.block_hash == block.block_hash
+                    && SharedSignedBlock::ptr_eq(&original.staged.executed, &block.executed)
+            })
+            .and_then(|original| original.appended);
+        let retired = slot.replace(StagingSlot {
             staged: block,
             prepared,
-            appended: None,
+            appended,
         });
+        drop(slot);
+        drop(retired);
     }"#),
   ("kuraSnapshotAppend", r#"fn get_for_append(
         &self,

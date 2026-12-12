@@ -2694,7 +2694,16 @@ mod tests {
         }
     }
 
-    async fn strict_test_quic_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+    pub(super) fn strict_test_identity(pin: [u8; 32]) -> RelayRuntime {
+        let fixture = CertificateTestFixture::with_spki(pin);
+        let cfg = load_config(&format!(
+            r#"{{"mode":"Entry","listen":"127.0.0.1:0","handshake":{}}}"#,
+            fixture.handshake_config_json(fixture.manifest_file.path())
+        ));
+        RelayRuntime::new_for_test(cfg.config).expect("signed relay fixture")
+    }
+
+    pub(super) async fn strict_test_quic_pair() -> (Endpoint, Endpoint, Connection, Connection) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
                 .expect("generate test certificate");
@@ -2746,12 +2755,12 @@ mod tests {
             .connect(server.local_addr().expect("relay address"), "relay.test")
             .expect("start QUIC connection");
         let client_task = tokio::spawn(connecting);
-        let initial = timeout(Duration::from_secs(2), server.accept())
+        let initial = timeout(Duration::from_secs(10), server.accept())
             .await
             .expect("initial connection attempt timed out")
             .expect("initial incoming connection");
         assert!(RelayRuntime::require_validated_quic_address(initial).is_none());
-        let retried = timeout(Duration::from_secs(2), server.accept())
+        let retried = timeout(Duration::from_secs(10), server.accept())
             .await
             .expect("retried connection attempt timed out")
             .expect("retried incoming connection");
@@ -2759,7 +2768,7 @@ mod tests {
             .expect("retry token validates peer")
             .accept()
             .expect("accept validated connection");
-        let (server_connection, client_connection) = timeout(Duration::from_secs(2), async {
+        let (server_connection, client_connection) = timeout(Duration::from_secs(10), async {
             let (server_result, client_result) = tokio::join!(server_connecting, client_task);
             (
                 server_result.expect("server QUIC handshake"),

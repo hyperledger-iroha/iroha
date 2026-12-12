@@ -39,6 +39,9 @@ pub(super) fn mock_commit_app_status(routes: &mut BTreeMap<String, MockHttpRespo
         };
         *entry.pointer_mut("/current_version").unwrap() =
             json::to_value(&reference.service_version).unwrap();
+        if let Some(version) = entry.pointer_mut("/inrou_placement/service_version") {
+            *version = json::to_value(&reference.service_version).unwrap();
+        }
         for path in ["/latest_revision", "/inrou_readiness"] {
             if let Some(object) = entry.pointer_mut(path).and_then(Value::as_object_mut) {
                 object.insert(
@@ -57,6 +60,31 @@ pub(super) fn mock_commit_app_status(routes: &mut BTreeMap<String, MockHttpRespo
         }
     }
     status.body = json::to_vec(&payload).unwrap();
+}
+
+#[test]
+fn inrou_readiness_requires_available_lease_slots_only_for_positive_health() {
+    use iroha::data_model::soracloud::SoraInrouReplicaHostAvailabilityV1;
+
+    let (dir, _) = service_fixture("inrou_readiness_slots", InitTemplate::HttpService);
+    let payload =
+        mock_prior_service_status(&dir, &mock_control_plane_status_payload(&["echo_console"]));
+    let (_, mut snapshot) = decode_network_control_plane_snapshot(&payload).unwrap();
+    let status = &mut snapshot.services[0];
+    assert!(status.inrou_requirements.is_none());
+    status.inrou_placement.as_mut().unwrap().placements[0].host_availability =
+        SoraInrouReplicaHostAvailabilityV1::Unavailable;
+    let error = status.validate_inrou_readiness().unwrap_err();
+    assert!(error.to_string().contains("available slots"), "{error}");
+    status.inrou_placement = None;
+    assert!(status.validate_inrou_readiness().is_err());
+    let report = status.inrou_readiness.as_mut().unwrap();
+    report.ready = false;
+    report.healthy_replicas = 0;
+    status
+        .validate_inrou_readiness()
+        .expect("awaiting first placement");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -177,6 +205,9 @@ fn inrou_readiness_distinguishes_committed_pending_from_ready_and_superseded() {
     let status = payload.pointer_mut("/control_plane/services/0").unwrap();
     *status.pointer_mut("/current_version").unwrap() =
         json::to_value(&bundle.service.service_version).unwrap();
+    *status
+        .pointer_mut("/inrou_placement/service_version")
+        .unwrap() = json::to_value(&bundle.service.service_version).unwrap();
     for path in ["/latest_revision", "/inrou_readiness"] {
         let object = status.pointer_mut(path).unwrap().as_object_mut().unwrap();
         object.insert(

@@ -2,13 +2,17 @@
 //!
 //! Each terminal action can append one scalar nullifier, increase a sequence,
 //! and set the end timestamp/status. Its maximum JSON growth is below 256 bytes.
-//! Active membership carries one such reservation in addition to the host's.
-//! Usage, metadata and relay updates must preserve the same reservations.
+//! Each private seat carries one such reservation in addition to the host's.
+//! Public rooms also retain space for every eviction to leave a ban. Usage,
+//! metadata and relay updates must preserve the same reservations.
 
-use super::{Error, KaigiRecord, KaigiStatus, privacy_error};
+use super::{Error, KaigiRecord, KaigiStatus, admission::BAN_JSON_BYTES, privacy_error};
+use crate::execution_attempt::canonical_decode_attempt_error;
 use crate::state::StateTransaction;
 use iroha_data_model::{
-    kaigi::KAIGI_RECORD_MAX_JSON_BYTES_V1, parameter::CustomParameterId, prelude::Json,
+    kaigi::{KAIGI_RECORD_MAX_JSON_BYTES_V1, KaigiRoomPolicy},
+    parameter::CustomParameterId,
+    prelude::Json,
 };
 
 const ACTION_RESERVATION_BYTES: usize = 256;
@@ -24,6 +28,55 @@ fn required_bytes(record_bytes: usize, live: usize, active: bool) -> Result<usiz
     record_bytes
         .checked_add(reserved)
         .ok_or_else(|| privacy_error("Kaigi retained-state reservation overflow"))
+}
+
+// Measure only when the cheap upper bound cannot prove that all evictions fit.
+// Read the already encoded literals so ML-DSA keys need no second conversion.
+fn eviction_growth(record: &KaigiRecord, value: &Json) -> Result<usize, norito::json::Error> {
+    let mut host_bytes = None;
+    let mut seats = 0;
+    let mut smallest = usize::MAX;
+    let mut uncovered = 0_usize;
+    let mut parser = norito::json::Parser::new(value.as_ref());
+    parser.visit_object_fields(&mut |field, name| {
+        match name.as_str() {
+            "host" => host_bytes = Some(field.raw_value_slice()?.len()),
+            "participants" => {
+                field.expect(b'[')?;
+                while !field.try_consume_char(b']')? {
+                    if seats > 0 {
+                        field.expect(b',')?;
+                    }
+                    let bytes = field.raw_value_slice()?.len();
+                    seats += 1;
+                    smallest = smallest.min(bytes);
+                    // Every transparent eviction frees at least its quoted ID.
+                    // Credit each separately, since large IDs may remain seated.
+                    uncovered += BAN_JSON_BYTES.saturating_sub(bytes);
+                }
+            }
+            _ => field.skip_value_lexical()?,
+        }
+        Ok(())
+    })?;
+    if seats != record.participants.len() {
+        return Err(norito::json::Error::missing_field("participants"));
+    }
+    // The first ban can also add the host's quoted key and an inner map.
+    // Its unused leading comma covers a possible outer map separator.
+    let owner = if record.participant_metadata.contains_key(&record.host) {
+        0
+    } else {
+        host_bytes.ok_or_else(|| norito::json::Error::missing_field("host"))? + ":{}".len()
+    };
+    // A private eviction frees the existing departure reservation instead
+    // of writing a nullifier. Removing its commitment covers sequence growth.
+    let first_credit = if seats == 0 {
+        ACTION_RESERVATION_BYTES
+    } else {
+        smallest
+    };
+    Ok(uncovered + owner.saturating_sub(first_credit.saturating_sub(BAN_JSON_BYTES)))
 }
 
 pub(super) fn enforce(
@@ -48,10 +101,38 @@ pub(super) fn enforce(
         .map_or(crate::smartcontracts::limits::DEFAULT_JSON_LIMIT, |value| {
             usize::try_from(value).unwrap_or(usize::MAX)
         });
-    if required > KAIGI_RECORD_MAX_JSON_BYTES_V1.min(configured) {
+    let limit = KAIGI_RECORD_MAX_JSON_BYTES_V1.min(configured);
+    if required > limit {
         return Err(privacy_error(
             "Kaigi call record is full: it must keep room for every live leave and the host end",
         ));
+    }
+    if record.status == KaigiStatus::Active
+        && record.room_policy == KaigiRoomPolicy::Public
+        && !(record.participants.is_empty() && record.roster_commitments.is_empty())
+    {
+        // The host's literal is already present once in the record. Assume
+        // its entire size and no reclaimed transparent IDs for the fast path.
+        let owner_bound = if record.participant_metadata.contains_key(&record.host) {
+            0
+        } else {
+            value.as_ref().len() + ":{}".len()
+        };
+        let spare = limit - required;
+        if spare < owner_bound + record.participants.len() * BAN_JSON_BYTES {
+            let growth = norito::core::classify_decode_attempt(|| {
+                eviction_growth(record, value).map_err(norito::json::Error::into_core_error)
+            })
+            .map_err(|error| {
+                canonical_decode_attempt_error(error, |error| Error::Conversion(error.to_string()))
+            })
+            .map_err(|error| state.world.attempt_error_to_instruction_error(error))?;
+            if growth > spare {
+                return Err(privacy_error(
+                    "Kaigi call record is full: it must keep room for every public eviction",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -71,6 +152,46 @@ mod tests {
         assert_eq!(required_bytes(100, usize::MAX, false).unwrap(), 100);
         assert!(required_bytes(usize::MAX - 255, 0, true).is_err());
         assert!(required_bytes(0, usize::MAX, true).is_err());
+    }
+
+    #[test]
+    fn a_large_transparent_seat_only_pays_for_its_own_eviction() {
+        use iroha_data_model::account::AccountId;
+
+        let (mut record, host, small) = new_record(KaigiPrivacyMode::Transparent);
+        record.room_policy = KaigiRoomPolicy::Public;
+        // User metadata must not be confused with the typed top-level fields.
+        record
+            .metadata
+            .insert("host".parse().unwrap(), Json::new("other"));
+        record
+            .metadata
+            .insert("participants".parse().unwrap(), Json::new(false));
+        let pair =
+            iroha_crypto::KeyPair::try_from_seed(vec![0x31; 32], iroha_crypto::Algorithm::MlDsa)
+                .unwrap();
+        record.push_participant(AccountId::new(pair.public_key().clone()));
+        let growth = |record: &KaigiRecord| {
+            eviction_growth(record, &Json::try_new(record).unwrap()).unwrap()
+        };
+        assert_eq!(
+            growth(&record),
+            0,
+            "removal itself pays for the host's first ban"
+        );
+        record.push_participant(small.clone());
+        let owner = Json::try_new(&host).unwrap().as_ref().len() + ":{}".len();
+        let seat = Json::try_new(&small).unwrap().as_ref().len();
+        assert_eq!(
+            growth(&record),
+            (owner + BAN_JSON_BYTES).saturating_sub(seat)
+        );
+        record
+            .participant_metadata
+            .entry(host)
+            .or_default()
+            .insert("extra".parse().unwrap(), Json::new(true));
+        assert_eq!(growth(&record), BAN_JSON_BYTES.saturating_sub(seat));
     }
 
     #[test]

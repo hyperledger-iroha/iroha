@@ -424,7 +424,7 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
                 );
                 assert!(worker.recovery.is_none());
                 let pending = worker.pending_commit.as_ref().unwrap();
-                assert!(pending.matches(&block, &qc));
+                assert!(pending.matches(worker.live.as_ref(), &block, &qc));
                 assert_eq!(
                     pending.telemetry_origin,
                     CommitTelemetryOrigin::HistoricalReplay
@@ -433,7 +433,7 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
                     pending.native_contexts.canonical_bytes().as_ptr(),
                     original_contexts
                 );
-                let expected_events = pending.events.len();
+                let expected_events = pending.event_count();
                 assert!(expected_events > 0);
                 assert!(worker.live.as_ref().unwrap().overlay.is_none());
                 assert_eq!(

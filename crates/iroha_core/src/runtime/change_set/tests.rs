@@ -1028,6 +1028,70 @@ fn ironwood_future_codec_without_a_cutover_refuses_admission_and_lapses() {
 }
 
 #[test]
+fn private_settlement_padding_rechecks_policy_inventory_at_the_attested_cut() {
+    use crate::runtime::catalog::additions::PRIVATE_SETTLEMENT_PADDING;
+    let change = crate::runtime::draft_addition(
+        &crate::state::World::default().view(),
+        network(),
+        PRIVATE_SETTLEMENT_PADDING.module,
+        150,
+        [0x39; 32],
+    )
+    .unwrap();
+    let id = change.id().unwrap();
+    let keys = validators();
+    let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+    for retained in [false, true] {
+        let state = scheduled_state(&change, &keys, keys.len());
+        if retained {
+            // Simulate an intervening pool activation during the notice interval.
+            let prior = crate::private_settlement::global_state::tests::finalized_world_fixture();
+            let mut policies = state.world.private_settlement_governance.block();
+            for (key, value) in prior.private_settlement_governance.view().iter() {
+                policies.insert(*key, value.clone());
+            }
+            policies.commit();
+        }
+        {
+            let mut world = state.world.block();
+            let tx = world.transaction_without_telemetry(
+                iroha_config::parameters::actual::LaneConfig::default(),
+                0,
+            );
+            let reason = lapse_reason(&tx, id, 150, 10_000, &committee);
+            assert_eq!(reason.is_some(), retained, "{reason:?}");
+        }
+        let block = state.try_block(header_at(150)).expect("activation cut");
+        assert_eq!(
+            block.world.runtime_change_sets.get(&id).unwrap().status,
+            if retained {
+                ChangeSetStatusV1::Lapsed(150)
+            } else {
+                ChangeSetStatusV1::Activated(150)
+            }
+        );
+        assert_eq!(
+            block.world.runtime_selection.get().id().unwrap(),
+            if retained {
+                change.predecessor
+            } else {
+                change.successor
+            }
+        );
+        for descriptor in &change.publish {
+            assert_eq!(
+                block
+                    .world
+                    .runtime_definitions
+                    .get(&descriptor.id().unwrap())
+                    .is_some(),
+                !retained
+            );
+        }
+    }
+}
+
+#[test]
 fn sorafs_authority_activation_checks_inventory_before_publishing_any_definition() {
     use iroha_data_model::{Identifiable, Registrable, permission::Permissions, role::Role};
     use iroha_executor_data_model::permission::sorafs::CanSetSorafsReservePolicy;

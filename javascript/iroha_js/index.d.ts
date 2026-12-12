@@ -11317,6 +11317,13 @@ export declare class ToriiClient {
   ): Promise<ToriiGovernanceLocksResult>;
   getGovernanceUnlockStats(options: RequiredCanonicalRequestOptions): Promise<Record<string, unknown> | null>;
   getGovernanceUnlockStatsTyped(options: RequiredCanonicalRequestOptions): Promise<ToriiGovernanceUnlockStats>;
+  /** Only public instruction JSON and its locally trusted compact Norito frame. */
+  draftAnonymousParliamentInstructionV1(
+    kind: "attempts" | "transitions" | "credentials",
+    instruction: Record<string, unknown>,
+    expectedFrame: Uint8Array,
+    options: RequiredCanonicalRequestOptions,
+  ): Promise<ParliamentInstructionDraftV1>;
   draftParliamentAttemptV1(
     proposal: ParliamentProposalV1,
     attemptSequence: number,

@@ -1947,6 +1947,28 @@ class HttpClientTransport private constructor(
         )
     }
 
+    /**
+     * Compare a signed draft request's response with the wallet's trusted compact Norito frame.
+     * Pass public instruction JSON only. For seat enrollment the frame is registration.nrt.
+     */
+    fun draftAnonymousParliamentInstructionV1(
+        kind: ParliamentApiV1.AnonymousDraft,
+        instructionJson: ByteArray,
+        expectedFrame: ByteArray,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+    ): CompletableFuture<ParliamentInstructionDraftV1> {
+        require(instructionJson.size <= ParliamentApiV1.MAX_STATE_BYTES && expectedFrame.size <= ParliamentApiV1.MAX_STATE_BYTES)
+        val body = instructionJson.copyOf()
+        val expected = ParliamentApiV1.checkAnonymousDraft(kind, body, expectedFrame.copyOf())
+        return fetchJson(
+            buildVpnRequest("POST", kind.path, body, canonicalAuth, expected.payloadHex.length + 4096L),
+            Function { ParliamentApiV1.verifyAnonymousDraftResponse(it, expected) },
+            "anonymous Parliament draft",
+            acceptedStatus = 200,
+            exactJsonMediaType = true,
+        )
+    }
+
     /** Draft one typed Parliament attempt for local transaction signing. */
     fun draftParliamentAttemptV1(
         proposal: ParliamentApiV1.Proposal,

@@ -11,7 +11,6 @@ use iroha_data_model::{
     sccp::{
         deployment::{SccpCommitteePinV1, SccpDeploymentV1},
         generation::SccpAnchorV1,
-        governance::SccpGovernanceSubjectV1,
         registry::SccpRouteActivationV1,
     },
 };
@@ -126,13 +125,8 @@ pub(super) fn execute(
         })?;
     let deployment = revision.deployment;
     let mut row = risk::get(&*stx.world, key);
-    let client_revision = store::governance_revision(
-        &*stx.world,
-        &SccpGovernanceSubjectV1::LightClient(proof.network),
-    );
-    if client_revision == 0 {
-        return Err(refuse("SCCP rotation needs a governed light client"));
-    }
+    let client_revision = light_clients::progress_revision(stx, proof.network)
+        .ok_or_else(|| refuse("SCCP rotation needs the current unfrozen light-client verifier"))?;
     // A replaced verifier cannot vouch for its predecessor's observations.
     // Reprove under the current client without ever lowering the reviewed floor.
     let previous = row
@@ -156,7 +150,10 @@ pub(super) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_data_model::{bridge::SccpNetworkV1, sccp::inbound::SccpSourceLocatorV1};
+    use iroha_data_model::{
+        bridge::SccpNetworkV1,
+        sccp::{governance::SccpGovernanceSubjectV1, inbound::SccpSourceLocatorV1},
+    };
     use iroha_sccp::{
         light_client::proof::SccpSourceEmitterV1,
         v1::finality::{FLAG_ACTIVE, FLAG_ROTATION, SccpFinalityHeaderFieldsV1, checkpoint_id},
@@ -535,6 +532,28 @@ mod tests {
         );
         stx.apply();
         assert!(execute(&proof, &mut block.transaction()).is_err());
+        {
+            // Enactment has already advanced the client revision. The old profile
+            // still verifies source proofs during this block, but may not attest it.
+            let mut transition = block.transaction();
+            store::set_governance_revision(&mut transition, subject, 2);
+            let activation_height = transition.block_height() + 1;
+            store::light_client_profiles::insert(
+                &mut transition,
+                (network, 2),
+                iroha_data_model::sccp::light_client::SccpLcProfileActivationV1 {
+                    activation_height,
+                    profile_hash: [3; 32],
+                    proposal_id: [4; 32],
+                },
+            )
+            .unwrap();
+            let error = execute(&proof, &mut transition).expect_err("pending profile");
+            assert!(error.to_string().contains("current unfrozen"), "{error}");
+            let row = risk::get(&*transition.world, (network, 1));
+            assert_eq!(row.rotation_client_revision, 1);
+            assert_eq!(row.proven_rotation, Some(pin));
+        }
         let mut stx = block.transaction();
         store::set_governance_revision(&mut stx, subject, 2);
         execute(&proof, &mut stx).expect("a replacement can authenticate the same handoff");

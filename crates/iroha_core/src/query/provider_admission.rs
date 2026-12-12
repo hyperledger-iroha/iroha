@@ -134,18 +134,28 @@ pub(crate) fn council(
     )
     .map_err(|_| ProviderAdmissionErrorV1)
 }
+#[derive(Clone, Copy)]
+enum AdmissionLookup {
+    Direct,
+    Candidate,
+}
+
 fn active_record(
     genesis: &mut GenesisRead<'_, impl StateReadOnly>,
     provider: ProviderId,
     policy: &ProviderAdmissionCouncilPolicyV1,
     now_secs: u64,
     expiry_time_secs: u64,
+    lookup: AdmissionLookup,
 ) -> Result<Option<AdmissionRecord>, Error> {
     let view = genesis.view;
     let world = view.world();
     let Some(head) = read_head(world, Some(provider))? else {
         return Ok(None);
     };
+    if head.height > view.block_hashes().len() as u64 {
+        return Err(ProviderAdmissionErrorV1);
+    }
     if head.revoked {
         return Ok(None);
     }
@@ -159,13 +169,17 @@ fn active_record(
         decode_frame(&head.material).map_err(|_| ProviderAdmissionErrorV1)?;
     if envelope.proposal.provider_id != *provider.as_bytes()
         || envelope.admission_revision != head.revision
-        // Preserve the local not-before check while a lagging local clock cannot undo
-        // expiry already established by the authenticated current committed block.
-        || now_secs < envelope.issued_at
-        || expiry_time_secs >= envelope.retention_epoch
     {
         return Err(ProviderAdmissionErrorV1);
     }
+    // A fast ledger cannot activate a future local credential and a slow
+    // local clock cannot extend one past its certified expiry.
+    let current = now_secs >= envelope.issued_at && expiry_time_secs < envelope.retention_epoch;
+    if !current && matches!(lookup, AdmissionLookup::Direct) {
+        return Err(ProviderAdmissionErrorV1);
+    }
+    // In a scan we may skip an out-of-window provider only after checking
+    // its evidence. A stale record never escapes as an active admission.
     if head.revision > 1 {
         let previous = world
             .smart_contract_state()
@@ -204,16 +218,21 @@ fn active_record(
                 .canonical_digest()
                 .map_err(|_| ProviderAdmissionErrorV1)?,
         )
-        .map(Some)
+        .map(|record| current.then_some(record))
         .map_err(|_| ProviderAdmissionErrorV1);
     }
+    let verification_time = if current {
+        now_secs
+    } else {
+        head.recorded_at_unix_ms / 1_000
+    };
     policy
-        .verify_envelope_policy_claim(&envelope, now_secs)
+        .verify_envelope_policy_claim(&envelope, verification_time)
         .map_err(|_| ProviderAdmissionErrorV1)?;
     let envelope_digest = sorafs_manifest::provider_admission::compute_envelope_digest(&envelope)
         .map_err(|_| ProviderAdmissionErrorV1)?;
     AdmissionRecord::from_retained_envelope(envelope, &council(policy)?, envelope_digest)
-        .map(Some)
+        .map(|record| current.then_some(record))
         .map_err(|_| ProviderAdmissionErrorV1)
 }
 
@@ -253,6 +272,72 @@ pub fn read_finalized_provider_admission_with_block_v1(
     )
 }
 
+/// Check a set of candidate peers under one current receipt and one cumulative
+/// native read allowance. The callback receives the certified block time in
+/// milliseconds and a lookup function. Missing, revoked and out-of-window peers
+/// return `None`. The caller supplies local Unix seconds for issuance. Expiry
+/// uses the later of local time and the certified block time.
+///
+/// # Errors
+/// Refuses an uncertified view or unavailable policy. A failure to authenticate
+/// any requested record invalidates the entire lookup, even if the callback
+/// discarded the error. Never retain admission across a change of view.
+pub fn with_finalized_provider_admission_records<T>(
+    view: &crate::state::StateView<'_>,
+    admission_time_secs: u64,
+    inspect: impl FnOnce(
+        u64,
+        &mut dyn FnMut(ProviderId) -> Result<Option<AdmissionRecord>, ProviderAdmissionErrorV1>,
+    ) -> T,
+) -> Result<T, ProviderAdmissionErrorV1> {
+    use super::signer_check::{SignerCertifiedWalkV1, with_native_check_read_limits};
+
+    let invalid = ProviderAdmissionErrorV1;
+    let start = AdmissionHistoryStart::offchain();
+    with_native_check_read_limits(|| {
+        let height = u64::try_from(view.height()).map_err(|_| invalid)?;
+        let reader = SignerCertifiedWalkV1::new(view).map_err(|_| invalid)?;
+        let current = reader
+            .walk(height, height)
+            .next()
+            .ok_or(invalid)?
+            .map_err(|_| invalid)?;
+        let block = current.in_view(view).map_err(|_| invalid)?;
+        let ledger_ms = block.block_time_ms();
+        if admission_time_secs == 0
+            || block.height() != height
+            || Some(block.block_hash()) != view.latest_block_hash()
+            || Some(ledger_ms) != view.authenticated_query_ledger_time_ms()
+        {
+            return Err(invalid);
+        }
+        let expiry_time_secs = admission_time_secs.max(ledger_ms / 1_000);
+        let mut genesis = GenesisRead::at_start(view, start);
+        authenticate_current_head(&mut genesis)?;
+        let policy = read_policy(view.world())?.ok_or(invalid)?;
+        if policy.network_id != *view.network_id().as_bytes() || policy.paused {
+            return Err(invalid);
+        }
+        let mut failed = false;
+        let result = inspect(ledger_ms, &mut |provider| {
+            if failed {
+                return Err(invalid);
+            }
+            let admission = active_record(
+                &mut genesis,
+                provider,
+                &policy,
+                admission_time_secs,
+                expiry_time_secs,
+                AdmissionLookup::Candidate,
+            );
+            failed = admission.is_err();
+            admission
+        });
+        if failed { Err(invalid) } else { Ok(result) }
+    })
+}
+
 fn read_current_provider_admission<V: StateReadOnly>(
     mut genesis: GenesisRead<'_, V>,
     provider: ProviderId,
@@ -271,17 +356,13 @@ fn read_current_provider_admission<V: StateReadOnly>(
     if policy.network_id != *view.network_id().as_bytes() || policy.paused {
         return Err(ProviderAdmissionErrorV1);
     }
-    if let Some(head) = read_head(view.world(), Some(provider))?
-        && head.height > view.block_hashes().len() as u64
-    {
-        return Err(ProviderAdmissionErrorV1);
-    }
     active_record(
         &mut genesis,
         provider,
         &policy,
         now_secs,
         now_secs.max(finalized_secs),
+        AdmissionLookup::Direct,
     )
 }
 /// Read the current admission through an already-authenticated native receipt from this exact view.

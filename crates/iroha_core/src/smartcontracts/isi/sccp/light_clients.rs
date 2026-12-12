@@ -36,7 +36,8 @@ use iroha_data_model::{
         },
         governance::{
             SccpActivateLightClientProfileActionV1, SccpFreezeLightClientActionV1,
-            SccpInitializeLightClientActionV1, SccpInstallTrustedCheckpointActionV1,
+            SccpGovernanceSubjectV1, SccpInitializeLightClientActionV1,
+            SccpInstallTrustedCheckpointActionV1,
         },
         inbound::SccpSourceProofBytesV1,
         light_client::{
@@ -257,6 +258,29 @@ pub fn newest_profile_version(
         .map_or(SCCP_LC_GENESIS_PROFILE_VERSION_V1, |((_, version), _)| {
             *version
         })
+}
+
+/// A profile is enacted a block before the new verifier can authenticate State.
+fn profile_pending(stx: &StateTransaction<'_, '_>, network: SccpNetworkV1) -> bool {
+    store::light_client_profiles::range(&*stx.world, (network, 0)..=(network, u32::MAX))
+        .next_back()
+        .is_some_and(|(_, activation)| activation.activation_height > stx.block_height())
+}
+
+/// Revision authorized to authenticate or consume a deployment progress proof.
+/// Profile enactment increments the subject immediately, but the new verifier
+/// starts next block. During that gap the old verifier cannot speak for it.
+pub(super) fn progress_revision(
+    stx: &StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+) -> Option<u64> {
+    let world = &*stx.world;
+    if store::light_clients::get(world, &network)?.is_frozen() || profile_pending(stx, network) {
+        return None;
+    }
+    let revision =
+        store::governance_revision(world, &SccpGovernanceSubjectV1::LightClient(network));
+    (revision != 0).then_some(revision)
 }
 
 /// Check the exact policy and the associated selected runtime implementation together.
@@ -1761,6 +1785,29 @@ mod tests {
         assert!(!is_usable(&*stx.world, profiles, network, deadline));
         assert_eq!(prune(&mut stx, 1_024), 0);
         action.bootstrap = chain.bootstrap(3);
+        stx.apply();
+        {
+            // Cleanup finished, but the replacement would still be checked by
+            // the outgoing verifier. Even the same-stride path must wait.
+            let mut pending = block.transaction();
+            store::light_client_profiles::insert(
+                &mut pending,
+                (network, 2),
+                SccpLcProfileActivationV1 {
+                    activation_height: 4,
+                    profile_hash: [3; 32],
+                    proposal_id: [4; 32],
+                },
+            )
+            .unwrap();
+            let error = initialize(&mut pending, &action, [5; 32]).unwrap_err();
+            assert!(error.to_string().contains("pending light-client profile"), "{error}");
+            assert_eq!(recovery::deadline(&*pending.world, network), Some(0));
+            assert!(store::light_client_sets::contains(&*pending.world, &(network, 2_000)));
+            assert!(!store::light_client_sets::contains(&*pending.world, &(network, 3_000)));
+            assert!(!is_usable(&*pending.world, profiles, network, deadline));
+        }
+        let mut stx = block.transaction();
         initialize(&mut stx, &action, [5; 32]).unwrap();
         assert!(is_usable(&*stx.world, profiles, network, deadline));
         assert_eq!(recovery::deadline(&*stx.world, network), None);

@@ -301,7 +301,11 @@ fn current_payload_selects_full_block_gas_call_with_idle_catalog_route() {
         .push_with_lane_with_state_and_routing_plan(accepted.clone(), &state, plan.clone())
         .unwrap();
     let lane_inputs = QueueLaneTransactions::new(
-        busy_route.lane_id,
+        state
+            .world_view()
+            .sumeragi_lanes()
+            .lane(busy_route.lane_id)
+            .unwrap(),
         Arc::clone(&queue),
         Arc::clone(&state),
         time.clone(),
@@ -740,7 +744,11 @@ fn native_lane_candidates_preserve_complete_sealed_reveal_and_pending_identity()
         .push_with_lane_with_state_and_routing_plan(accepted.clone(), &state, plan.clone())
         .unwrap();
     let lane = QueueLaneTransactions::new(
-        busy_route.lane_id,
+        state
+            .world_view()
+            .sumeragi_lanes()
+            .lane(busy_route.lane_id)
+            .unwrap(),
         Arc::clone(&queue),
         Arc::clone(&state),
         time,

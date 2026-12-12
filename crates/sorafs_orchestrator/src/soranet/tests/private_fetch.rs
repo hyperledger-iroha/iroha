@@ -463,6 +463,24 @@ async fn verified_fetch_uses_three_distinct_listeners_and_no_direct_fallback() {
             .await
             .is_err()
     );
+    // The object fits exactly, but its positive 16 KiB padding bucket does not.
+    let unaligned = vec![0x65; 16 * 1024 + 1];
+    let unaligned_plan = sorafs_car::CarBuildPlan::single_file(&unaligned).unwrap();
+    let pin = crate::generated_gateway_tests::payload_manifest(&unaligned, &unaligned_plan);
+    tiny.fetch.max_buffered_bytes = unaligned.len();
+    assert!(
+        chain
+            .fetch_private(
+                &manager,
+                route.id,
+                &tiny,
+                &unaligned_plan,
+                *pin.digest().unwrap().as_bytes(),
+                forbidden,
+            )
+            .await
+            .is_err()
+    );
     let mut invalid = car.clone();
     invalid.content_length += 1;
     assert!(

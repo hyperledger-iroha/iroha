@@ -593,12 +593,27 @@ follow both the map and per-key recovery guards.
 Direct evidence ancestry reads likewise retain the original instance directory and every
 ancestor across all frame reads and local refusals. Each frame opens through those retained
 descriptors; a late namespace refusal keeps the exact completed funded body and CommitQC for
-same-owner retry, and completed evidence rejoins the directory before attribution. This is
-original namespace custody, not a deletion lock or an authenticated history-release permit.
-TODO: physical retirement still requires authenticated complete-State restoration and an
-existing native-history owner that durably releases the full transitive replay/evidence
-interval. Startup currently replays genesis through the tip, so every referenced retired
-lane frame remains required and is not deleted by registry cleanup.
+same-owner retry, and completed evidence rejoins the directory before attribution. Independent
+inspection and evidence readers hold a shared lock on the first immutable frame throughout
+the read. Store readers retain the original writer lock, including delayed body reads.
+
+Physical cleanup is confined to private startup after complete-State restoration authenticated
+by the certified successor, replay, the archive barrier and cold verification. Genesis replay
+retains every frame. The governed history boundary must already be covered by the restored
+height and agree with Kura's original locked journal, genesis and durable boundary record.
+The verifier walks the certified global prefix through the exact native execution result.
+It releases only an original incarnation retired strictly before the floor's predecessor,
+with no live record, retained custody (including evidence) or merge anywhere from that
+predecessor through the durable tip. A replacement with the same lane number has its own
+instance and storage.
+
+Cleanup skips registered owners and requires nonblocking exclusive custody of both locks.
+It checks the complete contiguous file namespace and authenticates each frame under the
+original historical committee, exact commit certificate and signed availability before
+unlinking its original private file. Deletion proceeds from the highest frame down, leaving
+a contiguous prefix on interruption. A later verified startup repeats the checks. Missing
+authority, changed paths, resource refusal and live readers retain the affected frames.
+The custody lock, signing records, global carriers and context archive remain in place.
 
 ## 5. Routing and the queue
 
@@ -647,9 +662,17 @@ queued input; rescue carries it only when enough space remains
 
 ### 5.2 Queue partitions
 
-The transaction queue keeps one FIFO partition per lane (lane 0 is `G`'s). Gossip, admission
-limits and expiry are per node as today; the partition is derived by `route` when a transaction
-is admitted and recomputed when the catalog changes (after a lane opens or closes).
+The node retains one admission FIFO. Each lane worker scans it independently and derives
+its partition from committed routing at selection time. A worker checks its exact incarnation
+before selecting work. A replacement at the same lane ID cannot borrow the original worker's
+lease. Admission, gossip limits, charges and expiry remain per node.
+
+Each pass covers only admissions present when it starts. An entirely ineligible window with
+more entries schedules the same worker's bounded retry, without advancing another builder's
+cursor. Future inputs arm a clock retry only on their own route. An empty pass across a State
+publication change retries from the front. Successful selection restarts at the front on the
+next build, so a capacity limit leaves the suffix available in FIFO order. The global builder
+keeps its own scan and rescue policy (§5.1). These local cursors confer no consensus authority.
 
 ### 5.3 Retirement from the queue
 
@@ -757,13 +780,14 @@ Done (`crates/iroha_core/src/sumeragi/lanes/`, `crates/iroha_data_model/src/sume
 - **Lane step:** frontiers, samples, retirement, fixed-lane reconciliation, stall close,
   autoscale with committee selection.
 
-Remaining:
+- **Node integration** runs a separate driver and availability owner for each active
+  incarnation. Instance routing, lane status and queue selection follow applied policy.
+  Public lane work executes on the global chain. Independent data space authority requires
+  its own signed root and State.
+- **Storage** releases idle runtime owners after retirement. Section 4.5 describes the
+  narrower conditions for physical release.
 
-1. **Multi-instance node (S5 core):** the node runs `G` plus one driver instance per active lane
-   (per-instance records, bodies and the shared lane store; observer labels), started when `G`
-   applies `active_from` and stopped after retirement; `net.rs` routes frames by instance id;
-   O9 isolation tests.
-2. **Status, telemetry, Torii and SDK DTOs; kagami/localnet lane policies.**
-3. **Tests:** a P2P network soak with elastic scale-out and scale-in under load and restarts
-   (in-process four-validator node tests and the simulator's F38 — a lane next to `G`, followed by
-   every node — already pass).
+Current-source qualification remains open for paid disjoint recovery, O9 isolation under
+saturation, elastic drain and recreation across restarts, replay after physical release,
+and the five matched pairs in `scripts/sumeragi_scaling_gate.py`. The ignored real-peer soak
+exercises lifecycle transitions separately from its timed workload.

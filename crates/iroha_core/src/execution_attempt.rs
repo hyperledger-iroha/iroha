@@ -552,6 +552,17 @@ pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<Execut
 #[path = "execution_attempt/crypto_decode_tests.rs"]
 mod crypto_decode_tests;
 
+/// The same World allocation owner funds both shared policy controls and admitted graphs.
+pub(crate) fn policy_decode_pool(
+    owner: &crate::state::WorldTransaction<'_, '_>,
+) -> iroha_allocation::AllocationBudget {
+    let budget = owner.sccp_committee_generations.allocation_budget();
+    // SPEC: §13.4 HC974 substitutes the policy decoder's original pool.
+    #[cfg(all(test, sumeragi_core_mutation = "HC974"))]
+    let budget = iroha_allocation::AllocationBudget::new(budget.limit_bytes());
+    budget.clone()
+}
+
 /// Decode a native policy with counter controls owned by its executing transaction.
 /// Read-only callers use the same canonical kernel without inventing a transaction owner.
 /// TODO: admit decoded policy graphs and caller scratch with their own allocation owners.
@@ -565,12 +576,7 @@ where
     for<'de> T: norito::NoritoDeserialize<'de>,
 {
     if let Some(owner) = owner {
-        let budget = owner.sccp_committee_generations.allocation_budget();
-        // SPEC: §13.4 HC974 substitutes the policy decoder's original pool.
-        #[cfg(all(test, sumeragi_core_mutation = "HC974"))]
-        let substituted = iroha_allocation::AllocationBudget::new(budget.limit_bytes());
-        #[cfg(all(test, sumeragi_core_mutation = "HC974"))]
-        let budget = &substituted;
+        let budget = &policy_decode_pool(owner);
         if let Some(original) = owner.policy_decode_controls.as_ref() {
             return original.decode(budget, bytes, limits);
         }

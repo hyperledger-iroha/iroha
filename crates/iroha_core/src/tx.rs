@@ -2046,6 +2046,8 @@ fn is_time_sensitive_instruction_type(type_id: TypeId) -> bool {
     }
     matches_any_type!(
         iroha_data_model::isi::private_settlement::ActivatePrivateSettlementPoolV1,
+        iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1,
+        iroha_data_model::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1,
         iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1,
         iroha_data_model::isi::private_settlement::AbortAtomicPrivateSettlementV1,
         iroha_data_model::isi::private_settlement::FinalizeAtomicPrivateSettlementV1,
@@ -12607,6 +12609,8 @@ pub mod tests {
     #[test]
     fn time_sensitive_type_table_covers_settlement_and_governance_operations() {
         let classified = [
+            TypeId::of::<iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1>(),
+            TypeId::of::<iroha_data_model::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1>(),
             TypeId::of::<iroha_data_model::isi::private_settlement::ActivatePrivateSettlementPoolV1>(
             ),
             TypeId::of::<

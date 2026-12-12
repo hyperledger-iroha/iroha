@@ -1402,15 +1402,15 @@ and process diagnostics remain test/evidence-only. Matching ordinary-build,
 full-proof and resource validation of this API remains required; preceding proof
 results do not qualify this source.
 
-The latest Linux CPU maximum uses q136 and produces 9,435,984 bytes under the
+The retained Linux CPU maximum for `f5d2b994` uses q136 and produces 9,435,984 bytes under the
 unchanged 9,437,184-byte cap. Producer self-check, independent replay,
 wrong-genesis, all 32 nonce-byte substitutions and corruption controls pass.
 Actual native lifecycle certification and final source/executable custody pass.
 Kernel and sampled RSS independently meet 12 GiB, with hard/soft 32 GiB
-`RLIMIT_AS` enforced. Proving takes 1,364.449936 seconds and whole-child execution
-1,375.203277995 seconds against 300, so qualification remains failed. Attribution
-passes at 166 ppm; the separately requested undivided-phase bound fails at
-124,932 ppm against 10,000 ppm. Exact source/image, proof, resource and negative
+`RLIMIT_AS` enforced. Proving took 1,349.733843 seconds and whole-child execution
+1,360.171020488 seconds against 300. Attribution passed at 189 ppm and the
+separate undivided-phase bound failed at 122,991 ppm against 10,000 ppm.
+This predates the current 9,436,144-byte geometry. Exact source/image, proof, resource and negative
 evidence is recorded in the [Linux maximum validation](../docs/validation/maximum_x509_intel.md).
 Earlier failed runs remain preserved; this result does not explain their native
 observation failures or qualify a signed release or named performance host.
@@ -1423,8 +1423,8 @@ dynamic MAIN/CA/joint hash contexts and consumes a separate checked RNG prefix.
 Fixed schedule metadata stays unchanged. The earlier nonce-change candidate
 produced 9,412,944 bytes, with every nonce-byte mutation rejected. Authentic profile/proof/pre-aux values are
 regenerated and independently checked, and the four primary diagnostics pass.
-The merged descriptors enumerate the current 192 endpoint, 17 key/digest,
-20 SHA-union and 108 CA-link alpha phases, retaining the claim-free joint wire
+The current MAIN verifier uses 192 endpoint, 26 key/digest and public CRL,
+24 SHA-union and 108 CA-link alphas, retaining the claim-free joint wire
 and 39 RFC lookup relations. Their current profile pin and deterministic
 IO/Projection goldens bind the sole merged descriptor. Complete current-candidate
 qualification remains required; earlier descriptor passes do not qualify it.
@@ -1454,11 +1454,12 @@ quiet-host full-proof speedup is inferred.
 Full semantic, soundness, zero-knowledge, transcript and side-channel qualification
 remain open. Conditional classical-ROM/masking derivations do not establish
 adaptive shared-transcript simulation, quantum hiding, complete relation
-correspondence or resource compliance. X509 consensus use returns the typed
-`JointSecurityReductionIncomplete` failure: the concrete joint round-by-round
-theorem for both FRI domains, shared transcript challenges and correlated
-cross-domain openings, and its exact Fiat–Shamir work-security reduction,
-remain unfinished X.3 work. Component error arithmetic alone is insufficient.
+correspondence or resource compliance. The [X.3 argument](zk_x509_joint_private_relation.md#round-by-round-state-function-and-fiatshamir-lift)
+tracks weighted agreement through the two explicit terminals and gives a
+conditional classical reduction. Checking the full bus census, concrete hash
+dependencies, correlated opening privacy, failure channels and independent
+applicability remains open. X509 consensus use returns the typed
+`JointSecurityReductionIncomplete` failure. Component error arithmetic alone is insufficient.
 Reviewer signatures, soundness/resource capture pins and unrelated protocol
 qualification are not runtime validity authority. Fixed parameters, current
 State, permissions, revocation, replay checks and resource ceilings remain

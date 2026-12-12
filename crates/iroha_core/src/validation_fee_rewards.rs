@@ -241,7 +241,7 @@ fn first_pending(
         .ok_or_else(|| fail("malformed pending key"))?
         .parse::<u64>()
         .map_err(|_| fail("malformed pending period"))?;
-    if *key != pending_key(binding, period)? {
+    if *key != pending_key(binding, period)? || earning_month(period)? != period {
         return Err(fail("noncanonical pending reward key"));
     }
     let amount: u64 = norito::decode_canonical(bytes)
@@ -269,8 +269,8 @@ fn retain_unserved_month(
         return Ok(());
     }
     let key = unserved_key(binding, period)?;
-    if earning_month(period)? != period || stx.world.smart_contract_state.get(&key).is_some() {
-        return Err(fail("unserved reward month is noncanonical or duplicated"));
+    if stx.world.smart_contract_state.get(&key).is_some() {
+        return Err(fail("unserved reward month is duplicated"));
     }
     write(stx, key, &amount)?;
     stx.world
@@ -692,9 +692,10 @@ pub(crate) fn capture_fee_evidence(
 pub(crate) fn earning_month(timestamp_ms: u64) -> Result<u64, Error> {
     let utc = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
         .map_err(|_| fail("block timestamp is outside calendar range"))?;
-    let local = utc.to_offset(
-        time::UtcOffset::from_hms(11, 0, 0).map_err(|_| fail("invalid Honiara offset"))?,
-    );
+    let offset = time::UtcOffset::from_hms(11, 0, 0).map_err(|_| fail("invalid Honiara offset"))?;
+    let local = utc
+        .checked_to_offset(offset)
+        .ok_or_else(|| fail("timestamp is outside the Honiara calendar range"))?;
     let start = time::Date::from_calendar_date(local.year(), local.month(), 1)
         .map_err(|_| fail("invalid billing month"))?
         .midnight()
@@ -712,6 +713,13 @@ pub(crate) fn credit_collected_fee(
 ) -> Result<(), TransactionRejectionReason> {
     if collected_minor == 0 {
         return Ok(());
+    }
+    if earning_month(earning_period_start_ms).map_err(|error| rejection(&error))?
+        != earning_period_start_ms
+    {
+        return Err(rejection(&fail(
+            "fee credit has a noncanonical earning month",
+        )));
     }
     crate::retail_fee::ensure_reward_history_open(&stx.world, earning_period_start_ms)
         .map_err(|error| string_attempt_instruction_error(stx, error))
@@ -1873,6 +1881,9 @@ mod tests {
         let october = 1_790_773_200_000;
         assert_eq!(earning_month(october).expect("month"), october);
         assert!(earning_month(october - 1).expect("previous") < october);
+        // Still representable in UTC, beyond the local calendar after +11.
+        let end = time::Date::MAX.with_hms(23, 59, 59).unwrap().assume_utc();
+        assert!(earning_month(u64::try_from(end.unix_timestamp()).unwrap() * 1_000).is_err());
     }
     #[test]
     fn conversion_reserves_once_preserves_earning_month_and_obeys_caps() {

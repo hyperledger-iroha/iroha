@@ -1638,7 +1638,9 @@ requires 33 bytes when enabled) and reject empty keys.
 helpers in `TxBuilder` (for example `submitAndWait(transfer:keypair:)`) wrap the same
 flow. No additional configuration is required when targeting Torii builds that ship the
 pipeline surface. The primary binary submitter rejects noncanonical or non-V1 signed wires before
-network access and accepts only HTTP `202` as admission success.
+network access. Its HTTP `202` acknowledgment must include both `x-iroha-entrypoint-hash` and
+`x-iroha-signed-transaction-hash` matching the lowercase transaction hash computed from the
+signed payload. The JSON submission method checks agreement between those headers and any receipt.
 If `/v1/pipeline/transactions/status` responds with `404`, Torii likely restarted or
 evicted the in-memory status cache; the SDK treats this as "pending" and continues polling.
 Pipeline submissions include an `Idempotency-Key` header derived from the transaction
@@ -1675,9 +1677,10 @@ if #available(iOS 15.0, macOS 12.0, *) {
 ```
 
 If you need the immediate submission receipt without waiting for a terminal state,
-call `torii.submitTransaction(data: envelope.norito)` directly. The returned
-`ToriiSubmitTransactionResponse` includes the receipt payload and signature; use
-`receipt.hash` (or `receipt.payload.txHash`) to poll with `torii.getTransactionStatus(hashHex:)`.
+call `torii.submitTransaction(data: envelope.norito)` directly. An empty acknowledgment returns
+`nil`. For a JSON or Norito receipt the SDK checks the checksummed `hash:…#…` fields against the
+acknowledgment headers. This checks transaction identity without authenticating the signer.
+Use the lowercase `receipt.hash` or `envelope.hashHex` with `torii.getTransactionStatus(hashHex:)`.
 `submitTransaction` validates the transaction submit schema from `/v1/node/capabilities`
 (`data_model_version` + `signed_transaction_schema_hash_hex`) and throws
 `ToriiClientError.dataModelMismatch` or
@@ -2682,6 +2685,15 @@ for attempt in 0..<5 {
 The Android and JavaScript SDKs use the same seed/attempt mapping, so reconnect back-off remains identical regardless of the client stack.
 
 ### Governance API helpers
+
+For anonymous Parliament, call
+`ToriiClient.draftAnonymousParliamentInstructionV1(_:instructionJSON:expectedFrame:canonicalAuth:)`
+with `.attempts`, `.transitions` or `.credentials`. Supply only public instruction
+JSON and a trusted compact Norito frame from the wallet (for enrollment,
+`registration.nrt`). The SDK checks the exact wire ID and bytes before returning
+the draft. Runtime upgrades use their own signed creator. Keep voter secrets local
+and submit a wallet-produced ballot only through `AnonymousBallotClientV1`.
+The choice and tally are public. The network origin may be visible.
 
 `ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals, submit ballots, and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
 

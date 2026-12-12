@@ -27,6 +27,10 @@
 //! descriptors never change after a selection contains them.
 
 use crate::state::WorldTransaction;
+use iroha_data_model::isi::private_settlement::{
+    ActivatePaddedPrivateSettlementPoolV1, ActivatePrivateSettlementPoolV1,
+    RotatePaddedPrivateSettlementPoolPolicyV1, RotatePrivateSettlementPoolPolicyV1,
+};
 
 /// One native implementation a release adds after the frozen baseline.
 #[derive(Clone, Copy, Debug)]
@@ -108,7 +112,23 @@ pub const ADDITIONS: &[Addition] = &[
     PRIVATE_SWAP,
     SORAFS_RELIABILITY,
     SCCP_RISK,
+    PRIVATE_SETTLEMENT_PADDING,
 ];
+
+/// Commit a pool's capsule class in new governed instructions and storage. The two
+/// digest-only interfaces move to refusal handlers in the same selection.
+pub const PRIVATE_SETTLEMENT_PADDING: Addition = Addition {
+    module: "iroha.private_settlement.padding.v1",
+    instructions: &[
+        ActivatePaddedPrivateSettlementPoolV1::WIRE_ID,
+        RotatePaddedPrivateSettlementPoolPolicyV1::WIRE_ID,
+    ],
+    rebinds: &[
+        ActivatePrivateSettlementPoolV1::WIRE_ID,
+        RotatePrivateSettlementPoolPolicyV1::WIRE_ID,
+    ],
+    storage: &[StorageAddition::Table("world.private_settlement_padding")],
+};
 
 /// SCCP authenticated claim population and per-revision withdrawal budgets.
 pub const SCCP_RISK: Addition = Addition {

@@ -17646,7 +17646,7 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
         )
     }
 
-    /// Convenience accessor for the canonical transaction entrypoint hash.
+    /// Lowercase entrypoint digest for pipeline status requests.
     public var hash: String { payload.entrypointHash }
 
     private static func decodeReceiptTransactionHash<K: CodingKey>(
@@ -17654,22 +17654,11 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
         key: K,
         field: String
     ) throws -> String {
-        let value = try container.decode(String.self, forKey: key)
-        guard value.utf8.count == 64,
-              value.utf8.allSatisfy({ byte in
-                  (0x30 ... 0x39).contains(byte) || (0x61 ... 0x66).contains(byte)
-              }),
-              let marker = value.utf8.last,
-              [UInt8(ascii: "1"), UInt8(ascii: "3"), UInt8(ascii: "5"),
-               UInt8(ascii: "7"), UInt8(ascii: "9"), UInt8(ascii: "b"),
-               UInt8(ascii: "d"), UInt8(ascii: "f")].contains(marker) else {
-            throw DecodingError.dataCorruptedError(
-                forKey: key,
-                in: container,
-                debugDescription: "\(field) must be one canonical typed transaction hash"
-            )
-        }
-        return value
+        let literal = try ToriiCanonicalWire.canonicalHash(
+            container.decode(String.self, forKey: key),
+            key: key, container: container, field: field
+        )
+        return literal.dropFirst(5).prefix(64).lowercased()
     }
 
     private static func decodeOptionalReceiptTransactionHash<K: CodingKey>(
@@ -21047,6 +21036,33 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
+    /// Check a public instruction draft against the trusted wallet frame before local signing.
+    /// For a credential, pass the public enrollment instruction JSON and registration.nrt.
+    public func draftAnonymousParliamentInstructionV1(
+        _ kind: ToriiParliamentAPIV1.AnonymousDraft,
+        instructionJSON: Data,
+        expectedFrame: Data,
+        canonicalAuth: ToriiCanonicalRequestAuth
+    ) async throws -> ToriiParliamentInstructionDraftV1 {
+        let context = "anonymous Parliament draft"
+        try rejectDuplicateJSONKeys(instructionJSON, context: context, requireAllNumbersInteger: true)
+        let expected = try ToriiParliamentAPIV1.checkAnonymousDraft(
+            kind, instruction: instructionJSON, expectedFrame: expectedFrame
+        )
+        let request = try makeCanonicalAccountRequest(
+            path: kind.path, method: .post, body: instructionJSON,
+            headers: ["Content-Type": "application/json", "Accept": "application/json"],
+            canonicalAuth: canonicalAuth
+        )
+        let (data, response) = try await sendBoundedResponse(
+            request, context: context, maximumBytes: expected.payloadHex.utf8.count + 4096
+        )
+        try ensureStatus(response, in: 200..<201, responseBody: data)
+        try ensureResponseMediaType(response, equals: "application/json")
+        try rejectDuplicateJSONKeys(data, context: context)
+        return try ToriiParliamentAPIV1.verifyAnonymousDraftResponse(data, expected: expected)
+    }
+
     /// Draft one canonical Parliament attempt-create instruction for local signing.
     public func draftParliamentAttemptV1(
         proposal: ToriiParliamentProposalV1,
@@ -23249,14 +23265,6 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     public func submitTransaction(data: Data,
                                   idempotencyKey: String? = nil) async throws -> ToriiSubmitTransactionResponse? {
-        try Self.requireCanonicalV1SignedTransaction(data)
-        return try await submitNoritoTransactionPayload(path: "/v1/pipeline/transactions",
-                                                        data: data,
-                                                        idempotencyKey: idempotencyKey,
-                                                        exactSuccessStatus: 202)
-    }
-
-    private static func requireCanonicalV1SignedTransaction(_ data: Data) throws {
         guard !data.isEmpty,
               data.first == 1,
               NoritoNativeBridge.shared.decodeSignedTransaction(data) != nil else {
@@ -23264,6 +23272,20 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 "pipeline transaction submission must be one exact canonical V1 versioned signed transaction."
             )
         }
+        return try await submitTransactionPayload(path: "/v1/pipeline/transactions",
+                                                  data: data,
+                                                  contentType: "application/x-norito",
+                                                  idempotencyKey: idempotencyKey,
+                                                  expectedHash: Self.externalIntentHash(canonicalV1: data))
+    }
+
+    /// After canonical decoding, hash the external entrypoint's payload projection.
+    /// Neither the signature bundle nor the authority witness is part of this identity.
+    static func externalIntentHash(canonicalV1 data: Data) throws -> String {
+        var reader = CanonicalNoritoReader(data: data.dropFirst())
+        _ = try reader.readCompactField() // TransactionSignature
+        let payload = try reader.readCompactField()
+        return IrohaHash.hash(SingleInstructionSwiftNoritoEncoder.encodeTransactionEntrypoint(payload)).hexLowercased()
     }
 
     public func submitTransaction(jsonData: Data,
@@ -23271,16 +23293,15 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try await submitTransactionPayload(path: "/v1/pipeline/transactions",
                                            data: jsonData,
                                            contentType: "application/json",
-                                           idempotencyKey: idempotencyKey,
-                                           exactSuccessStatus: 202)
+                                           idempotencyKey: idempotencyKey)
     }
 
     public func submitTransactionEntrypoint(data: Data,
                                             idempotencyKey: String? = nil) async throws -> ToriiSubmitTransactionResponse? {
-        try await submitNoritoTransactionPayload(path: "/v1/pipeline/transaction-entrypoints",
-                                                 data: data,
-                                                 idempotencyKey: idempotencyKey,
-                                                 exactSuccessStatus: 202)
+        try await submitTransactionPayload(path: "/v1/pipeline/transaction-entrypoints",
+                                           data: data,
+                                           contentType: "application/x-norito",
+                                           idempotencyKey: idempotencyKey)
     }
 
     public func submitTransactionEntrypoint(jsonData: Data,
@@ -23288,8 +23309,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try await submitTransactionPayload(path: "/v1/pipeline/transaction-entrypoints",
                                            data: jsonData,
                                            contentType: "application/json",
-                                           idempotencyKey: idempotencyKey,
-                                           exactSuccessStatus: 202)
+                                           idempotencyKey: idempotencyKey)
     }
 
     /// Send exactly one enrollment action with fresh explicit account authentication.
@@ -23838,22 +23858,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         return data
     }
 
-    private func submitNoritoTransactionPayload(path: String,
-                                                data: Data,
-                                                idempotencyKey: String?,
-                                                exactSuccessStatus: Int? = nil) async throws -> ToriiSubmitTransactionResponse? {
-        try await submitTransactionPayload(path: path,
-                                           data: data,
-                                           contentType: "application/x-norito",
-                                           idempotencyKey: idempotencyKey,
-                                           exactSuccessStatus: exactSuccessStatus)
-    }
-
     private func submitTransactionPayload(path: String,
                                           data: Data,
                                           contentType: String,
                                           idempotencyKey: String?,
-                                          exactSuccessStatus: Int? = nil) async throws -> ToriiSubmitTransactionResponse? {
+                                          expectedHash: String? = nil) async throws -> ToriiSubmitTransactionResponse? {
         try await ensureDataModelValidation()
         var headers: [String: String] = [
             "Content-Type": contentType,
@@ -23866,32 +23875,41 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                       method: .post,
                                       body: data,
                                       headers: headers)
-        let (responseData, response) = try await send(request, rejectRedirects: true)
-        if let exactSuccessStatus {
-            try ensureStatus(response, equals: exactSuccessStatus, responseBody: responseData)
-        } else {
-            try ensureStatus(response, in: 200..<300, responseBody: responseData)
+        let (responseData, response) = try await sendBoundedResponse(
+            request, context: "transaction submission", maximumBytes: 1_048_576
+        )
+        try ensureStatus(response, equals: 202, responseBody: responseData)
+        let entrypoint = try ToriiRequestValidation.exactTransactionHashHex(
+            response.value(forHTTPHeaderField: "x-iroha-entrypoint-hash") ?? "",
+            field: "x-iroha-entrypoint-hash"
+        )
+        let signed = try response.value(forHTTPHeaderField: "x-iroha-signed-transaction-hash").map {
+            try ToriiRequestValidation.exactTransactionHashHex($0, field: "x-iroha-signed-transaction-hash")
+        }
+        // Sealed entrypoints may carry a different signed identity or none at all.
+        guard response.value(forHTTPHeaderField: "x-iroha-reject-code") == nil,
+              path != "/v1/pipeline/transactions" || signed == entrypoint,
+              expectedHash == nil || expectedHash == entrypoint else {
+            throw ToriiClientError.invalidPayload("transaction acknowledgement contradicts the submission")
         }
         guard !responseData.isEmpty else { return nil }
-        let contentType = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        if contentType.contains("application/x-norito") {
-            guard let jsonString = NoritoNativeBridge.shared.decodeTransactionReceipt(responseData),
-                  let jsonData = jsonString.data(using: .utf8) else {
+        let jsonData: Data
+        if response.value(forHTTPHeaderField: "Content-Type") == "application/x-norito" {
+            guard let jsonString = NoritoNativeBridge.shared.decodeTransactionReceipt(responseData) else {
                 throw ToriiClientError.invalidPayload("failed to decode Norito receipt")
             }
-            do {
-                return try decodeJSON(ToriiSubmitTransactionResponse.self, from: jsonData)
-            } catch let error as ToriiClientError {
-                if case let .decoding(underlying) = error {
-                    throw ToriiClientError.invalidPayload(
-                        "transaction receipt decode failed; \(responseBodyDescriptor(jsonData)); reason=\(ToriiClientError.describeDecodingError(underlying))"
-                    )
-                }
-                throw error
-            }
+            jsonData = Data(jsonString.utf8)
+        } else {
+            try ensureResponseMediaType(response, equals: "application/json")
+            jsonData = responseData
         }
+        try rejectDuplicateJSONKeys(jsonData, context: "transaction receipt", requireAllNumbersInteger: true)
         do {
-            return try decodeJSON(ToriiSubmitTransactionResponse.self, from: responseData)
+            let receipt = try decodeJSON(ToriiSubmitTransactionResponse.self, from: jsonData)
+            guard receipt.hash == entrypoint, receipt.payload.signedTransactionHash == signed else {
+                throw ToriiClientError.invalidPayload("transaction receipt does not match the acknowledgement")
+            }
+            return receipt
         } catch let error as ToriiClientError {
             if case let .decoding(underlying) = error {
                 throw ToriiClientError.invalidPayload(

@@ -67,6 +67,13 @@ pub(super) fn prepare(
     if !previous.is_frozen() {
         return Err(refuse("destructive replacement requires a frozen client"));
     }
+    // Check before consuming even a completed cleanup authorization. Otherwise
+    // the outgoing profile could immediately activate a same-stride replacement.
+    if profile_pending(stx, network) {
+        return Err(refuse(
+            "wait for the pending light-client profile activation",
+        ));
+    }
     if marker == Some(0)
         && previous.params.checkpoint_stride == replacement.params.checkpoint_stride
     {
@@ -79,14 +86,6 @@ pub(super) fn prepare(
         }
         cancel(stx, network);
         return Ok(false);
-    }
-    if store::light_client_profiles::range(world, (network, 0)..=(network, u32::MAX))
-        .next_back()
-        .is_some_and(|(_, record)| record.activation_height > stx.block_height())
-    {
-        return Err(refuse(
-            "wait for the pending light-client profile activation",
-        ));
     }
     cancel(stx, network);
     Ok(true)

@@ -106,13 +106,17 @@ fn refund_record(
 
 fn validate_risk_cuts(world: &mut WorldData) -> Result<(), SccpRestoreError> {
     let budget = world.sccp_committee_generations.allocation_budget().clone();
+    validate_risk_deployments(
+        &mut world.sccp_risk,
+        &mut world.sccp_routes,
+        &mut world.sccp_governance_revisions,
+        &world.sccp_liability_clock,
+    )?;
     validate_pending_inbound(
         &mut world.sccp_inbound_messages,
         &mut world.sccp_outbound_messages,
         &mut world.sccp_risk,
         &mut world.sccp_release_at,
-        &mut world.sccp_routes,
-        &mut world.sccp_governance_revisions,
         &budget,
     )
 }
@@ -159,6 +163,88 @@ fn risk_snapshot_binds_frozen_void_to_the_deployment_and_client_in_each_cut() {
         assert_eq!(validate_risk_cuts(&mut world).is_ok(), valid, "undo");
         world.block().commit();
         validate_risk_cuts(&mut world).expect("stale or absent proof awaits re-verification");
+    }
+}
+
+#[test]
+fn risk_snapshot_matches_the_release_cap_and_original_clock_in_both_cuts() {
+    use crate::smartcontracts::isi::sccp::risk::DAY_MS;
+    use iroha_data_model::sccp::{
+        light_client::SccpLcPointV1,
+        risk::{SccpProofWindowV1, SccpRiskV1, risk_key},
+    };
+    let network = SccpNetworkV1::EthereumMainnet;
+    let subject = SccpGovernanceSubjectV1::LightClient(network);
+    let key = risk_key(network, 1);
+    let mut route = crate::smartcontracts::isi::sccp::test_support::sample_route(network);
+    route.revisions.get_mut(&1).unwrap().max_wrapped_supply = 10;
+    let exact = SccpRiskV1 {
+        release_day: 1,
+        released_today: 7,
+        released_previous: 3,
+        ..SccpRiskV1::default()
+    };
+    let window = SccpProofWindowV1 {
+        source: SccpLcPointV1 {
+            source_height: 3,
+            block_hash: [4; 32],
+            source_time_ms: DAY_MS + 1,
+        },
+        light_client_revision: 1,
+        start_lc: DAY_MS,
+        window_ms: DAY_MS,
+        refund_shortfall: None,
+    };
+    for bad in [
+        SccpRiskV1 {
+            released_today: 8,
+            ..exact
+        },
+        SccpRiskV1 {
+            released_today: u128::MAX,
+            ..exact
+        },
+        SccpRiskV1 {
+            release_day: 0,
+            ..exact
+        },
+        SccpRiskV1 {
+            release_day: 2,
+            ..exact
+        },
+        SccpRiskV1 {
+            proof_window: Some(SccpProofWindowV1 {
+                light_client_revision: 2,
+                ..window
+            }),
+            ..exact
+        },
+        SccpRiskV1 {
+            proof_window: Some(SccpProofWindowV1 {
+                start_lc: DAY_MS + 1,
+                ..window
+            }),
+            ..exact
+        },
+    ] {
+        let mut world = world_with(|block| {
+            block.sccp_routes.insert(network, route.clone());
+            block.sccp_governance_revisions.insert(subject, 1);
+            *block.sccp_liability_clock.get_mut() = DAY_MS;
+            block.sccp_risk.insert(key, bad);
+        });
+        assert!(validate_risk_cuts(&mut world).is_err(), "current {bad:?}");
+        let mut block = world.block();
+        block.sccp_risk.insert(key, exact);
+        block.sccp_governance_revisions.insert(subject, 2);
+        *block.sccp_liability_clock.get_mut() = 2 * DAY_MS;
+        block.commit();
+        assert!(
+            validate_risk_cuts(&mut world).is_err(),
+            "predecessor {bad:?}"
+        );
+        world.block().commit();
+        validate_risk_cuts(&mut world).expect("retained counters may be from an earlier day");
     }
 }
 
@@ -348,6 +434,48 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
 }
 
 #[test]
+fn minimum_reserve_preserves_rounded_claims_and_full_width_products() {
+    use iroha_data_model::sccp::reconciliation::SccpReconciliationRatioV1 as Rate;
+
+    for denominator in 1..=12_u128 {
+        for backing in 0..=denominator {
+            let rate = Rate {
+                backing,
+                denominator,
+            };
+            for pending in 0..=denominator {
+                let minimum = minimum_reserve(rate, pending).unwrap();
+                assert_eq!(minimum, (pending * backing).div_ceil(denominator));
+                // Splitting earlier claims can increase the residual, never reduce it.
+                for first in 0..=denominator - pending {
+                    let second = denominator - pending - first;
+                    let left =
+                        backing - first * backing / denominator - second * backing / denominator;
+                    assert!(left >= minimum);
+                }
+            }
+            assert_eq!(minimum_reserve(rate, denominator + 1), None);
+        }
+    }
+    let full = Rate {
+        backing: u128::MAX - 1,
+        denominator: u128::MAX,
+    };
+    assert_eq!(minimum_reserve(full, 1), Some(1));
+    assert_eq!(minimum_reserve(full, u128::MAX - 1), Some(u128::MAX - 1));
+    assert_eq!(
+        minimum_reserve(
+            Rate {
+                backing: 0,
+                denominator: 0
+            },
+            0
+        ),
+        None
+    );
+}
+
+#[test]
 fn risk_snapshot_binds_closed_face_to_original_cutoff_and_undo() {
     use iroha_data_model::sccp::{
         light_client::SccpLcPointV1,
@@ -376,6 +504,10 @@ fn risk_snapshot_binds_closed_face_to_original_cutoff_and_undo() {
         ..SccpRiskV1::default()
     };
     let mut block = world.block();
+    let mut route = crate::smartcontracts::isi::sccp::test_support::sample_route(key.0);
+    // Ten units priced at 5/10, three already settled for one, seven still pending.
+    route.revisions.get_mut(&1).unwrap().liability = 4;
+    block.sccp_routes.insert(key.0, route);
     block.sccp_risk.insert(row_key, row);
     block
         .sccp_reconciliations
@@ -395,10 +527,34 @@ fn risk_snapshot_binds_closed_face_to_original_cutoff_and_undo() {
         .unwrap();
     block.commit();
     let validate = |world: &mut WorldData| {
-        validate_risk_windows(&mut world.sccp_reconciliations, &mut world.sccp_risk)
+        validate_risk_windows(
+            &mut world.sccp_reconciliations,
+            &mut world.sccp_risk,
+            &mut world.sccp_routes,
+            &mut world.sccp_pending_refund_amount,
+        )
     };
     validate(&mut world).unwrap();
     for corrupt in [
+        // Each of these two cuts is well-formed in isolation. Neither may
+        // replace the already priced source or restart its grace period.
+        SccpRiskV1 {
+            proof_window: Some(SccpProofWindowV1 {
+                source: SccpLcPointV1 {
+                    block_hash: [5; 32],
+                    ..window.source
+                },
+                ..window
+            }),
+            ..row
+        },
+        SccpRiskV1 {
+            proof_window: Some(SccpProofWindowV1 {
+                start_lc: window.start_lc + 1,
+                ..window
+            }),
+            ..row
+        },
         SccpRiskV1 {
             pending_inbound_amount: 6,
             ..row
@@ -422,6 +578,200 @@ fn risk_snapshot_binds_closed_face_to_original_cutoff_and_undo() {
         assert!(validate(&mut world).is_err(), "bad undo proof window");
         world.block().commit();
         validate(&mut world).unwrap();
+    }
+    // A valid current reserve cannot excuse a shortfall in the undo image.
+    let mut block = world.block();
+    let mut route = block.sccp_routes.get(&key.0).unwrap().clone();
+    route.revisions.get_mut(&1).unwrap().liability = 3;
+    block.sccp_routes.insert(key.0, route.clone());
+    block.commit();
+    assert!(validate(&mut world).is_err(), "3 < ceil(7 * 5 / 10)");
+    let mut block = world.block();
+    route.revisions.get_mut(&1).unwrap().liability = 5;
+    block.sccp_routes.insert(key.0, route.clone());
+    block.commit();
+    assert!(validate(&mut world).is_err(), "underfunded predecessor");
+    world.block().commit();
+    validate(&mut world).expect("several individual floors may leave additional dust");
+    let mut block = world.block();
+    route.revisions.get_mut(&1).unwrap().liability = 6;
+    block.sccp_routes.insert(key.0, route.clone());
+    block.commit();
+    assert!(
+        validate(&mut world).is_err(),
+        "a haircut cannot leave more than the original five"
+    );
+    let mut block = world.block();
+    block
+        .sccp_pending_refund_amount
+        .try_insert_admitted(key, 1)
+        .unwrap();
+    block.commit();
+    assert!(
+        validate(&mut world).is_err(),
+        "current refund cannot explain predecessor surplus"
+    );
+    world.block().commit();
+    validate(&mut world).expect("the additional unit belongs to a priority refund");
+    let mut block = world.block();
+    route.revisions.get_mut(&1).unwrap().liability = 5;
+    block.sccp_routes.insert(key.0, route);
+    block
+        .sccp_pending_refund_amount
+        .try_insert_admitted(key, 2)
+        .unwrap();
+    block.commit();
+    assert!(
+        validate(&mut world).is_err(),
+        "priority refunds consume their own reserve"
+    );
+}
+
+#[test]
+fn snapshot_checks_refund_haircut_and_last_discharge() {
+    use iroha_data_model::sccp::{
+        light_client::SccpLcPointV1,
+        params::SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1 as GRACE,
+        reconciliation::{SccpReconciliationRatioV1 as Rate, SccpReconciliationStateV1},
+        risk::{SccpProofWindowV1, SccpRiskV1, risk_key},
+    };
+    let key = (SccpNetworkV1::EthereumMainnet, 1);
+    for (remaining, liability, valid) in [
+        (10, 5, true),
+        (11, 5, false),
+        (7, 3, false),
+        (7, 4, true),
+        (7, 5, true),
+        (7, 6, false),
+        (0, 1, false),
+        (0, 0, true),
+    ] {
+        let mut world = world_with(|block| {
+            let mut route = crate::smartcontracts::isi::sccp::test_support::sample_route(key.0);
+            route.revisions.get_mut(&1).unwrap().liability = liability;
+            block.sccp_routes.insert(key.0, route);
+            if remaining != 0 {
+                block
+                    .sccp_pending_refund_amount
+                    .try_insert_admitted(key, remaining)
+                    .unwrap();
+            }
+            block
+                .sccp_reconciliations
+                .try_insert_admitted(
+                    key,
+                    SccpReconciliationStateV1 {
+                        opened_at_ms: 1,
+                        closes_at_ms: 1 + 2 * GRACE,
+                        forged_supply: 0,
+                        rho: Some(Rate {
+                            backing: 0,
+                            denominator: 1,
+                        }),
+                        settled_face: 0,
+                    },
+                )
+                .unwrap();
+            block.sccp_risk.insert(
+                risk_key(key.0, key.1),
+                SccpRiskV1 {
+                    proof_window: Some(SccpProofWindowV1 {
+                        source: SccpLcPointV1 {
+                            source_height: 3,
+                            block_hash: [4; 32],
+                            source_time_ms: 1 + GRACE,
+                        },
+                        light_client_revision: 1,
+                        start_lc: 10,
+                        window_ms: GRACE,
+                        refund_shortfall: Some(Rate {
+                            backing: 5,
+                            denominator: 10,
+                        }),
+                    }),
+                    ..SccpRiskV1::default()
+                },
+            );
+        });
+        let state: &mut WorldData = &mut world;
+        assert_eq!(
+            validate_risk_windows(
+                &mut state.sccp_reconciliations,
+                &mut state.sccp_risk,
+                &mut state.sccp_routes,
+                &mut state.sccp_pending_refund_amount
+            )
+            .is_ok(),
+            valid,
+            "remaining {remaining}, liability {liability}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_rejects_pending_count_drift_even_with_exact_amounts() {
+    let key = (SccpNetworkV1::EthereumMainnet, 1);
+    let extra = (SccpNetworkV1::EthereumMainnet, 2);
+    for counts in [None, Some((1, 1)), Some((2, 0)), Some((2, 2)), Some((2, 1))] {
+        let mut world = sccp_world();
+        let mut block = world.block();
+        block
+            .sccp_pending_refund_amount
+            .try_insert_admitted(key, 7)
+            .unwrap();
+        block
+            .sccp_outbound_messages
+            .insert([3; 32], refund_record(7, true));
+        block
+            .sccp_outbound_messages
+            .insert([4; 32], refund_record(7, false));
+        if let Some(counts) = counts {
+            block.sccp_pending_counts.insert(key, counts);
+            if counts == (2, 1) {
+                // A row without a pending message must be absent, even on the same route.
+                block.sccp_pending_counts.insert(extra, (1, 0));
+            }
+        } else {
+            block.sccp_pending_counts.remove(key);
+        }
+        block.commit();
+
+        let mut restored = World::default();
+        let initial = encoded(&restored);
+        for cut in ["current", "predecessor"] {
+            let error = restore(&encoded(&world), &mut restored).expect_err(cut);
+            assert!(
+                error.to_string().contains("sccp_pending_counts"),
+                "{cut}: {error}"
+            );
+            assert_eq!(
+                encoded(&restored),
+                initial,
+                "no publication on {cut} mismatch"
+            );
+            let mut block = world.block();
+            block.sccp_pending_counts.insert(key, (2, 1));
+            block.sccp_pending_counts.remove(extra);
+            block.commit();
+        }
+        let valid = encoded(&world);
+        restore(&valid, &mut restored).expect("both cuts agree");
+        assert_eq!(encoded(&restored), valid);
+
+        // A local refusal remains retryable even for otherwise valid rows.
+        let state: &mut WorldData = &mut world;
+        let error = validate_pending_settlements(
+            &mut state.sccp_inbound_messages,
+            &mut state.sccp_outbound_messages,
+            &mut state.sccp_pending_counts,
+            &mut state.sccp_pending_refund_amount,
+            &AllocationBudget::new(0),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            SccpRestoreError::Storage(mv::storage::AdmittedStorageError::Allocation(_))
+        ));
     }
 }
 
@@ -598,6 +948,7 @@ fn reconciliation_snapshot_preserves_original_current_undo_and_rebuilds_due_orde
         block
             .sccp_outbound_messages
             .insert([2; 32], refund_record(5, true));
+        block.sccp_pending_counts.insert(key, (0, 1));
         block.commit();
     }
     {
@@ -622,6 +973,7 @@ fn reconciliation_snapshot_preserves_original_current_undo_and_rebuilds_due_orde
             .sccp_pending_refund_amount
             .try_remove_admitted(key)
             .unwrap();
+        block.sccp_pending_counts.remove(key);
         block
             .sccp_outbound_messages
             .insert([2; 32], refund_record(5, false));
@@ -1089,6 +1441,13 @@ fn sccp_snapshot_rejects_every_storage_invariant_violation() {
             }),
             world_with(|block| {
                 block.sccp_pending_counts.insert((network, 1), (0, 1));
+                block
+                    .sccp_outbound_messages
+                    .insert([2; 32], refund_record(5, true));
+                block
+                    .sccp_pending_refund_amount
+                    .try_insert_admitted((network, 1), 5)
+                    .unwrap();
             }),
         ),
         (

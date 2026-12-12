@@ -291,7 +291,35 @@ private def hostContext (allocate : Bool) : Context :=
   custodyContext context.toContext (environment allocate) [] fun _ => ()
 
 private def checks : ActivationRust.Observations :=
-  ⟨true, [(some 19, 42)], some 31, true, true, true, none, .supported, fun _ => true, true⟩
+  { predecessorEncodes := true, descriptors := [(some 19, 42)], resolved := some 31
+    capacity := true, transitions := true, migration := true, sccpVerifiers := true
+    sccpAccounting := true, stranded := none, support := .supported, native := fun _ => true
+    installs := true }
+
+/-- Even unanimous support cannot drop the verifier or strand outstanding accounting. -/
+theorem sccp_lapse :
+    let run := fun obs => (ActivationRust.runRow block change.id
+      { Examples.scheduled with attestations := votes } store obs).map fun row =>
+        (row.outcome, row.store.selection, row.store.definitions 19)
+    run { checks with sccpVerifiers := false } = some (.lapsed, 30, none) ∧
+    run { checks with sccpAccounting := false } = some (.lapsed, 30, none) := ⟨rfl, rfl⟩
+
+private def outcome (x : ActivationRust.Observations) :=
+  (ActivationRust.runRow block change.id { Examples.scheduled with attestations := votes }
+    store x).map fun row => (row.outcome, row.store.selection, row.store.definitions 19)
+
+/-- A missing local definition only skips release-specific checks. SCCP obligations
+still protect the successor before either filter can publish definitions. -/
+theorem sccp_checks_precede_release :
+    outcome { checks with support := .missing } = some (.activated, 31, some 42) ∧
+    outcome { checks with support := .missing, sccpVerifiers := false } = some (.lapsed, 30, none) ∧
+    outcome { checks with support := .missing, sccpAccounting := false } = some (.lapsed, 30, none) :=
+  ⟨rfl, rfl, rfl⟩
+
+theorem service_checks_can_lapse :
+    outcome { checks with native := fun check => check != .soracloud } = some (.lapsed, 30, none) ∧
+    outcome { checks with native := fun check => check != .replication } = some (.lapsed, 30, none) :=
+  ⟨rfl, rfl⟩
 
 /-- These source-derived functions can really publish. The same fixture also exercises
 the receipt allocator's refusal and the missing-validator lapse. -/

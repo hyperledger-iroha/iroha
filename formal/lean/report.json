@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 462,
-  "covered": 462
+  "registered": 464,
+  "covered": 464
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3701,
+  "proved": 3717,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -25148,8 +25148,12 @@
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_record_with_previous_dependencies",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub fn validate_kaigi_record_v1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::const PREFIX",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) const BAN_JSON_BYTES",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn validate",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::const ACTION_RESERVATION_BYTES",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::fn required_bytes",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::fn eviction_growth",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::pub(super) fn enforce",
     "crates/iroha_data_model/src/kaigi.rs::pub fn expires_at_ms",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_authorization"
@@ -34473,6 +34477,119 @@
    ]
   },
   {
+   "name": "iroha.private_settlement.activate_padded_pool.v1",
+   "kind": "Privacy",
+   "model": "Iroha.Isi.Privacy.Settlement.Padding.activate",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for ActivatePaddedPrivateSettlementPoolV1",
+    "crates/iroha_data_model/src/isi/private_settlement/padding.rs::pub struct ActivatePaddedPrivateSettlementPoolV1",
+    "crates/iroha_core/src/state.rs::pub(crate) fn bootstrap_padded_private_settlement_pool_v1(",
+    "crates/iroha_core/src/runtime/catalog/private_settlement_padding.rs::pub(crate) fn private_settlement_padding_enabled(",
+    "crates/iroha_core/src/state/private_settlement_padding.rs::pub(super) fn ensure_private_settlement_padding_allowed_v1(",
+    "crates/iroha_core/src/state/private_settlement_padding.rs::pub(super) fn check_private_settlement_padding_retry_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn current_public_revision(",
+    "crates/iroha_data_model/src/nexus/private_settlement/padding.rs::pub struct PrivateSettlementPaddingRevisionV1",
+    "crates/iroha_core/src/state.rs::fn private_settlement_policy_v1(",
+    "crates/iroha_core/src/private_settlement/policy.rs::pub fn read(",
+    "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::impl PrivateSettlementValidityLimitsV1",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_bootstrap_v1("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.activate_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Crypto) (a : Iroha.AccountId) (g : Iroha.Isi.Privacy.Settlement.Governance)\n  (cs : List Nat) (pad : Iroha.Isi.Privacy.Settlement.Padding.Class)\n  (w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State),\n  (Iroha.Isi.Privacy.Settlement.Padding.activate c a g cs pad).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Privacy.Governed Iroha.Isi.Privacy.Settlement.Padding.State.ctx a w ∧\n      (∀ (q : Bool × Iroha.Err),\n          q ∈\n              Iroha.Isi.Privacy.Settlement.activationChecks c w.fam.base\n                { version := g.version, key := g.key, asset := g.asset, current := g.current } cs →\n            q.fst = true) ∧\n        w.fam.selected = true ∧\n          ∃ next,\n            Iroha.Isi.Privacy.Settlement.bootstrapPlan c w.fam.base\n                  { version := g.version, key := g.key, asset := g.asset, current := g.current } cs =\n                some next ∧\n              ∃ out,\n                Iroha.Isi.Privacy.Settlement.Padding.publish w.fam next\n                      { version := g.version, key := g.key, asset := g.asset, current := g.current } pad\n                      (w.fam.base.governance g.key).isSome =\n                    some out ∧\n                  w' = { ledger := w.ledger, authz := w.authz, fam := out }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.activate_effects",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Crypto) (a : Iroha.AccountId) (g : Iroha.Isi.Privacy.Settlement.Governance)\n  (cs : List Nat) (pad : Iroha.Isi.Privacy.Settlement.Padding.Class),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Privacy.Settlement.Padding.activate c a g cs pad)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.activate_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {g : Iroha.Isi.Privacy.Settlement.Governance}\n  {cs : List Nat} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State},\n  (Iroha.Isi.Privacy.Settlement.Padding.activate c a g cs pad).run w = Except.ok ((), w') →\n    Iroha.Isi.Privacy.Governed Iroha.Isi.Privacy.Settlement.Padding.State.ctx a w ∧ w.fam.selected = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.activate_applied",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {g : Iroha.Isi.Privacy.Settlement.Governance}\n  {cs : List Nat} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State},\n  (Iroha.Isi.Privacy.Settlement.Padding.activate c a g cs pad).run w = Except.ok ((), w') →\n    w.fam.base.governance g.key = none →\n      Iroha.Isi.Privacy.Settlement.Padding.permitted w.fam pad = true ∧\n        w'.fam.base.governance g.key =\n            some { version := g.version, key := g.key, asset := g.asset, current := g.current } ∧\n          w'.fam.rows (g.key, g.current.number) = some { revision := g.current, padding := pad }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.activate_idempotent",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {g : Iroha.Isi.Privacy.Settlement.Governance}\n  {cs : List Nat} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State},\n  (Iroha.Isi.Privacy.Settlement.Padding.activate c a g cs pad).run w = Except.ok ((), w') →\n    (w.fam.base.governance g.key).isSome = true →\n      w' = w ∧ w.fam.rows (g.key, g.current.number) = some { revision := g.current, padding := pad }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.activate_same_class",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {g : Iroha.Isi.Privacy.Settlement.Governance}\n  {cs : List Nat} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State} {old : Iroha.Isi.Privacy.Settlement.Padding.Class},\n  (Iroha.Isi.Privacy.Settlement.Padding.activate c a g cs pad).run w = Except.ok ((), w') →\n    w.fam.rows (g.key, g.current.number) = some { revision := g.current, padding := old } → old = pad",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.PrivacySettlementPadding.activate_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Privacy.Settlement.Padding.activate Iroha.Isi.Witness.PrivacySettlement.crypto Iroha.Isi.Witness.Privacy.gov\n        Iroha.Isi.Witness.PrivacySettlement.governance [10, 20] 0).succeeds\n    (Iroha.Isi.Witness.PrivacySettlementPadding.initial 9) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
    "name": "iroha.private_settlement.activate_pool.v1",
    "kind": "Privacy",
    "model": "Iroha.Isi.Privacy.Settlement.activate",
@@ -34833,6 +34950,133 @@
      "location": null,
      "axioms": [
       "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.private_settlement.rotate_padded_pool_policy.v1",
+   "kind": "Privacy",
+   "model": "Iroha.Isi.Privacy.Settlement.Padding.rotate",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for RotatePaddedPrivateSettlementPoolPolicyV1",
+    "crates/iroha_data_model/src/isi/private_settlement/padding.rs::pub struct RotatePaddedPrivateSettlementPoolPolicyV1",
+    "crates/iroha_core/src/state.rs::pub(crate) fn rotate_padded_private_settlement_pool_policy_v1(",
+    "crates/iroha_core/src/runtime/catalog/private_settlement_padding.rs::pub(crate) fn private_settlement_padding_enabled(",
+    "crates/iroha_core/src/state/private_settlement_padding.rs::pub(super) fn ensure_private_settlement_padding_allowed_v1(",
+    "crates/iroha_core/src/state/private_settlement_padding.rs::pub(super) fn check_private_settlement_padding_retry_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn current_public_revision(",
+    "crates/iroha_data_model/src/nexus/private_settlement/padding.rs::pub struct PrivateSettlementPaddingRevisionV1",
+    "crates/iroha_core/src/state.rs::fn private_settlement_policy_v1(",
+    "crates/iroha_core/src/private_settlement/policy.rs::pub fn read(",
+    "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::impl PrivateSettlementValidityLimitsV1",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(",
+    "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(",
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.rotate_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Crypto) (a : Iroha.AccountId) (e : Nat)\n  (g : Iroha.Isi.Privacy.Settlement.Governance) (pad : Iroha.Isi.Privacy.Settlement.Padding.Class)\n  (w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State),\n  (Iroha.Isi.Privacy.Settlement.Padding.rotate c a e g pad).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Privacy.Governed Iroha.Isi.Privacy.Settlement.Padding.State.ctx a w ∧\n      (∀ (q : Bool × Iroha.Err),\n          q ∈\n              Iroha.Isi.Privacy.Settlement.rotationChecks c w.fam.base e\n                { version := g.version, key := g.key, asset := g.asset, current := g.current } →\n            q.fst = true) ∧\n        w.fam.selected = true ∧\n          ∃ cur,\n            w.fam.base.governance g.key = some cur ∧\n              ∃ pool,\n                w.fam.base.pools g.key = some pool ∧\n                  ∃ next,\n                    Iroha.Isi.Privacy.Settlement.rotationBody c w.fam.base e\n                          { version := g.version, key := g.key, asset := g.asset, current := g.current } cur pool =\n                        some next ∧\n                      (Iroha.Isi.Privacy.Settlement.exactRetry cur\n                              { version := g.version, key := g.key, asset := g.asset, current := g.current } pool ||\n                            Iroha.Isi.Privacy.Settlement.Padding.covered w.fam cur) =\n                          true ∧\n                        ∃ out,\n                          Iroha.Isi.Privacy.Settlement.Padding.publish w.fam next\n                                { version := g.version, key := g.key, asset := g.asset, current := g.current } pad\n                                (Iroha.Isi.Privacy.Settlement.exactRetry cur\n                                  { version := g.version, key := g.key, asset := g.asset, current := g.current } pool) =\n                              some out ∧\n                            w' = { ledger := w.ledger, authz := w.authz, fam := out }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.rotate_effects",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Privacy.Settlement.Crypto) (a : Iroha.AccountId) (e : Nat)\n  (g : Iroha.Isi.Privacy.Settlement.Governance) (pad : Iroha.Isi.Privacy.Settlement.Padding.Class),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Privacy.Settlement.Padding.rotate c a e g pad)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.rotate_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {e : Nat}\n  {g : Iroha.Isi.Privacy.Settlement.Governance} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State},\n  (Iroha.Isi.Privacy.Settlement.Padding.rotate c a e g pad).run w = Except.ok ((), w') →\n    Iroha.Isi.Privacy.Governed Iroha.Isi.Privacy.Settlement.Padding.State.ctx a w ∧ w.fam.selected = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.rotate_applied",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {e : Nat}\n  {g : Iroha.Isi.Privacy.Settlement.Governance} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State} {cur : Iroha.Isi.Privacy.Settlement.Governance}\n  {pool : Iroha.Isi.Privacy.Settlement.Pool},\n  (Iroha.Isi.Privacy.Settlement.Padding.rotate c a e g pad).run w = Except.ok ((), w') →\n    w.fam.base.governance g.key = some cur →\n      w.fam.base.pools g.key = some pool →\n        Iroha.Isi.Privacy.Settlement.exactRetry cur\n              { version := g.version, key := g.key, asset := g.asset, current := g.current } pool =\n            false →\n          Iroha.Isi.Privacy.Settlement.Padding.permitted w.fam pad = true ∧\n            w'.fam.base.governance g.key =\n                some\n                  { version := g.version, key := g.key, asset := g.asset, current := g.current,\n                    prior := cur.prior ++ [cur.current] } ∧\n              w'.fam.rows (g.key, g.current.number) = some { revision := g.current, padding := pad } ∧\n                ∀ (k : Iroha.Isi.Privacy.Settlement.PoolKey × Nat) (r : Iroha.Isi.Privacy.Settlement.Padding.Row),\n                  w.fam.rows k = some r → w'.fam.rows k = some r",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.rotate_idempotent",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {e : Nat}\n  {g : Iroha.Isi.Privacy.Settlement.Governance} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State} {cur : Iroha.Isi.Privacy.Settlement.Governance}\n  {pool : Iroha.Isi.Privacy.Settlement.Pool},\n  (Iroha.Isi.Privacy.Settlement.Padding.rotate c a e g pad).run w = Except.ok ((), w') →\n    w.fam.base.governance g.key = some cur →\n      w.fam.base.pools g.key = some pool →\n        Iroha.Isi.Privacy.Settlement.exactRetry cur\n              { version := g.version, key := g.key, asset := g.asset, current := g.current } pool =\n            true →\n          w' = w ∧ w.fam.rows (g.key, g.current.number) = some { revision := g.current, padding := pad }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.rotate_archive",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {e : Nat}\n  {g : Iroha.Isi.Privacy.Settlement.Governance} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State} {cur : Iroha.Isi.Privacy.Settlement.Governance}\n  {pool : Iroha.Isi.Privacy.Settlement.Pool},\n  (Iroha.Isi.Privacy.Settlement.Padding.rotate c a e g pad).run w = Except.ok ((), w') →\n    w.fam.base.governance g.key = some cur →\n      w.fam.base.pools g.key = some pool →\n        Iroha.Isi.Privacy.Settlement.exactRetry cur\n              { version := g.version, key := g.key, asset := g.asset, current := g.current } pool =\n            false →\n          ∃ old,\n            w.fam.rows (cur.key, cur.current.number) = some { revision := cur.current, padding := old } ∧\n              w'.fam.rows (cur.key, cur.current.number) = some { revision := cur.current, padding := old }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Settlement.Padding.rotate_same_class",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Settlement.Crypto} {a : Iroha.AccountId} {e : Nat}\n  {g : Iroha.Isi.Privacy.Settlement.Governance} {pad : Iroha.Isi.Privacy.Settlement.Padding.Class}\n  {w w' : Iroha.World Iroha.Isi.Privacy.Settlement.Padding.State} {old : Iroha.Isi.Privacy.Settlement.Padding.Class},\n  (Iroha.Isi.Privacy.Settlement.Padding.rotate c a e g pad).run w = Except.ok ((), w') →\n    w.fam.rows (g.key, g.current.number) = some { revision := g.current, padding := old } → old = pad",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.PrivacySettlementPadding.rotate_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Privacy.Settlement.Padding.rotate Iroha.Isi.Witness.PrivacySettlement.crypto Iroha.Isi.Witness.Privacy.gov 9\n        Iroha.Isi.Witness.PrivacySettlement.rotated 1).succeeds\n    Iroha.Isi.Witness.PrivacySettlementPadding.atBoundary =\n  true",
+     "location": null,
+     "axioms": [
       "propext"
      ],
      "counterexample": null,
@@ -44479,7 +44723,7 @@
      "id": "Iroha.Isi.Witness.RuntimeParameter.seat_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Runtime.Committee.admitSeat Iroha.Isi.Witness.RuntimeParameter.kenv { id := 1 }\n        { target := 7, transition := 1 } 0 9).succeeds\n    Iroha.Isi.Witness.RuntimeParameter.kworld =\n  true",
+     "title": "(Iroha.Isi.Runtime.Committee.admitSeat Iroha.Isi.Witness.RuntimeParameter.kenv { id := 1 }\n        { target := 7, transition := 1 } 0 9).succeeds\n    Iroha.Isi.Witness.RuntimeParameter.kprepared =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -44496,6 +44740,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn apply_validator_committee_operation(",
+    "crates/iroha_core/src/state/validator_committee.rs::fn credential_window_open(",
     "crates/iroha_core/src/state/validator_committee.rs::fn pending_committee_transition(",
     "crates/iroha_core/src/state/validator_committee.rs::fn owns_validator("
    ],
@@ -44554,6 +44799,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {k : Iroha.Isi.Runtime.Committee.Credentials} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  Iroha.Isi.Runtime.Committee.Counted w.fam →\n    (Iroha.Isi.Runtime.Committee.prepareCredentials e a c k).run w = Except.ok ((), w') →\n      Iroha.Isi.Runtime.Committee.Counted w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Committee.prepareCredentials_response_block",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {k : Iroha.Isi.Runtime.Committee.Credentials} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.prepareCredentials e a c k).run w = Except.ok ((), w') →\n    ∃ heights, w.fam.authorization = some heights ∧ w.fam.height + 1 < heights.snd",
      "location": null,
      "axioms": [
       "Quot.sound",

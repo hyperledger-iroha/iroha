@@ -157,7 +157,11 @@ theorem conserved {e : Env P} {a n r q recipient w w'} (h : (exec e a n r q reci
 
 isi "iroha.instruction.v1::sccp::RecordSccpMessage" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    RecordSccpMessage => outbound::execute_record,", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn execute_record(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn plan(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn write_planned(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(", "crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs::pub(super) fn forgery_or_quarantine(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn check_new_exposure("]
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn check_new_exposure(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn permits_exposure(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn check_collateral(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs::pub(super) fn prior_pending_cuts<E>(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs::fn offence_pending("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

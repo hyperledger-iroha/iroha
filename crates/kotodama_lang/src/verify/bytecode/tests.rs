@@ -654,6 +654,345 @@ fn a_counterexample_names_source_values() {
 }
 
 #[test]
+fn imported_account_view_authenticates_target_and_binding() {
+    use crate::linker::{
+        ModuleBuildGraph, SourceContractArtifact, SourceLinkRequest, SourceModuleUnit,
+    };
+    let pool = r"seiyaku Pool {
+        view fn owner() authorize(anyone) -> AccountId { return context::authority(); }
+        view fn alternative() authorize(anyone) -> AccountId { return context::authority(); }
+        kotoage fn change() authorize(anyone) -> AccountId { return context::authority(); }
+    }";
+    let caller = r#"seiyaku Caller {
+        import seiyaku "pool.to" as Pool;
+        kotoage fn read(bytes address, bytes alternate) authorize(anyone) -> AccountId {
+            return Pool::at(address: address).owner();
+        }
+    }"#;
+    for options in engines() {
+        let session = CompilerSession::new(options);
+        let compile = |source: &str, callee: &str| {
+            let artifact = session.build(request(callee)).expect("callee").artifact;
+            let input = SourceLinkRequest {
+                root: SourceModuleUnit {
+                    source_name: "app.ko".into(),
+                    source: source.into(),
+                },
+                artifacts: vec![SourceContractArtifact {
+                    source_name: "pool.to".into(),
+                    artifact,
+                }],
+                sources: vec![],
+                imports: vec![],
+                packages: vec![],
+            };
+            let program = ModuleBuildGraph::default()
+                .link(input, session.linker_options())
+                .expect("linked")
+                .program;
+            let artifact = session
+                .build_typed_program(program.clone(), Some("app.ko"))
+                .expect("caller")
+                .artifact;
+            (program, artifact)
+        };
+        let (program, artifact) = compile(caller, pool);
+        let same = compare_with(&program, &artifact);
+        assert_eq!(same.validated, 1, "{}", explain(&same));
+        for altered in [
+            caller.replace("address: address", "address: alternate"),
+            caller.replace(".owner()", ".alternative()"),
+            caller.replace(".owner()", ".change()"),
+        ] {
+            let (_, changed) = compile(&altered, pool);
+            assert_eq!(compare_with(&program, &changed).validated, 0, "{altered}");
+        }
+        let mutating = caller.replace(".owner()", ".change()");
+        let (source, artifact) = compile(&mutating, pool);
+        assert_eq!(
+            worst(&compare_with(&source, &artifact), None),
+            ObligationStatus::Unsupported
+        );
+        let (_, rebound) = compile(caller, &pool.replace("alternative", "new_view"));
+        assert_eq!(compare_with(&program, &rebound).validated, 0);
+    }
+}
+
+#[test]
+fn independent_optional_reads_preserve_each_key_and_default() {
+    // A complete enumeration would require 4096 paths.
+    let maps = (0..12)
+        .map(|i| format!("state StateMap<Name, int> A{i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let values = (0..12)
+        .map(|i| format!("A{i}.get(key: k).unwrap_or(default: 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let types = ["int"; 12].join(", ");
+    let source = format!(
+        "seiyaku Mirrors {{
+        {maps}
+        view fn read(Name k) authorize(anyone) -> ({types}) {{
+            return ({values});
+        }}
+    }}"
+    );
+    for options in engines() {
+        let result = report(&source, options);
+        assert_eq!(
+            result.bytecode.map(|b| (b.validated, b.total)),
+            Some((1, 1)),
+            "{}",
+            describe(bytecode(&result))
+        );
+    }
+    for other in [
+        source.replacen("default: 0", "default: 1", 1),
+        source.replace("A11.get", "A0.get"),
+    ] {
+        differs(&source, &other, "read", "the result is the source result");
+    }
+    // A failure reached only on the present arm must not disappear at a join.
+    let artifact = Mutable::new(&source);
+    let calls = artifact.calls(syscalls::SYSCALL_STATE_VALUE_DECODE);
+    assert_eq!(calls.len(), 12);
+    artifact.does_not_survive(calls[0], call(syscalls::SYSCALL_ABORT));
+}
+
+#[test]
+fn asset_definition_reads_compare_the_key_and_optional_scale() {
+    let source = r"seiyaku Precision {
+        error enum Failure { Missing = 1, Same = 2 }
+        view fn scale(AssetDefinitionId asset, AssetDefinitionId other) authorize(anyone) -> int {
+            require(asset != other, Failure::Same);
+            let definition = ledger::query::asset_definition(asset).expect(Failure::Missing);
+            return definition.numeric_scale.unwrap_or(28);
+        }
+    }";
+    for options in engines() {
+        let result = report(source, options);
+        assert_eq!(
+            result.bytecode.map(|b| (b.validated, b.total)),
+            Some((1, 1)),
+            "{}",
+            describe(bytecode(&result))
+        );
+    }
+    for other in [
+        source.replace("asset_definition(asset)", "asset_definition(other)"),
+        source.replace("unwrap_or(28)", "unwrap_or(9)"),
+    ] {
+        differs(source, &other, "scale", "the result is the source result");
+    }
+    let artifact = Mutable::new(source);
+    let calls = artifact.calls(syscalls::SYSCALL_CORE_QUERY_GET);
+    assert_eq!(calls.len(), 1);
+    artifact.does_not_survive(calls[0], nothing());
+}
+
+#[test]
+fn fresh_query_after_option_splits_uses_its_own_key() {
+    let source = r"seiyaku Pair {
+        error enum Failure { Missing = 1 }
+        view fn scales(AssetDefinitionId a, AssetDefinitionId b) authorize(anyone) -> (int, int) {
+            let x = ledger::query::asset_definition(a).expect(Failure::Missing);
+            let y = ledger::query::asset_definition(b).expect(Failure::Missing);
+            return (x.numeric_scale.unwrap_or(28), y.numeric_scale.unwrap_or(28));
+        }
+    }";
+    let artifact = Mutable::new(source);
+    assert_eq!(artifact.calls(syscalls::SYSCALL_CORE_QUERY_GET).len(), 2);
+    differs(
+        source,
+        &source.replace("asset_definition(b)", "asset_definition(a)"),
+        "scales",
+        "the result is the source result",
+    );
+}
+
+#[test]
+fn conversion_to_integer_preserves_input_and_rounding_mode() {
+    let source = "seiyaku Convert {
+        view fn rounded(decimal a, decimal b) authorize(anyone) -> int {
+            return decimal::to_int_round(value: a, mode: Rounding::ceil);
+        }
+        view fn truncate(decimal x) authorize(anyone) -> int {
+            return decimal::to_int_trunc(x);
+        }
+    }";
+    for options in engines() {
+        let result = report(source, options);
+        assert_eq!(
+            result.bytecode.map(|b| (b.validated, b.total)),
+            Some((2, 2)),
+            "{}",
+            describe(bytecode(&result))
+        );
+    }
+    for other in [
+        source.replace("::ceil", "::floor"),
+        source.replace("value: a", "value: b"),
+    ] {
+        differs(source, &other, "rounded", "the result is the source result");
+    }
+}
+
+#[test]
+fn trigger_json_reads_compare_both_field_names() {
+    let source = r#"seiyaku Trigger {
+        permission Admin;
+        trigger settlement -> settle {
+            on execute trigger settlement;
+            repeats indefinitely;
+        }
+        kotoage fn settle() authorize(Admin) -> int {
+            let trigger_event = context::trigger_event();
+            if let Option::some(id) = trigger_event.get_name(Name::parse("escrow_id")) {
+                if let Option::some(code) = trigger_event.get_int(Name::parse("condition_code")) {
+                    return code;
+                }
+            }
+            return 0;
+        }
+    }"#;
+    for options in engines() {
+        let result = report(source, options);
+        assert_eq!(
+            result.bytecode.map(|b| (b.validated, b.total)),
+            Some((1, 1)),
+            "{}",
+            describe(bytecode(&result))
+        );
+    }
+    for key in ["escrow_id", "condition_code"] {
+        differs(
+            source,
+            &source.replace(key, "other"),
+            "settle",
+            "the result is the source result",
+        );
+    }
+}
+
+#[test]
+fn asset_registration_compares_all_five_arguments() {
+    let source = r#"seiyaku Launch {
+        permission Admin;
+        kotoage fn create(AssetDefinitionId a, AssetDefinitionId b, DomainId home, DomainId other) authorize(Admin) {
+            ledger::asset::register(asset_definition: a, name: "SALE",
+                spec: NumericSpec::fractional(28), mintable: Mintable::Once, owning_domain: home);
+        }
+    }"#;
+    for options in engines() {
+        let result = report(source, options);
+        assert_eq!(
+            result.bytecode.map(|b| (b.validated, b.total)),
+            Some((1, 1)),
+            "{}",
+            describe(bytecode(&result))
+        );
+    }
+    for other in [
+        source.replace("asset_definition: a", "asset_definition: b"),
+        source.replace("SALE", "ROSE"),
+        source.replace("fractional(28)", "fractional(27)"),
+        source.replace("Mintable::Once", "Mintable::Infinitely"),
+        source.replace("owning_domain: home", "owning_domain: other"),
+    ] {
+        differs(source, &other, "create", "queued ledger effects");
+    }
+}
+
+#[test]
+fn permissions_preserve_the_account_token_and_operation() {
+    for ty in ["Name", "Json"] {
+        let source = format!(
+            "seiyaku Access {{
+                permission Admin;
+                kotoage fn permit(AccountId a, AccountId b, {ty} x, {ty} y) authorize(Admin) {{
+                    ledger::permission::grant(account: a, permission: x);
+                    ledger::permission::revoke(account: b, permission: y);
+                }}
+            }}"
+        );
+        let artifact = Mutable::new(&source);
+        let calls = artifact.calls(syscalls::SYSCALL_GRANT_PERMISSION);
+        assert_eq!(calls.len(), 1);
+        artifact.does_not_survive(calls[0], call(syscalls::SYSCALL_REVOKE_PERMISSION));
+        for other in [
+            source.replace("account: a", "account: b"),
+            source.replace("permission: x", "permission: y"),
+        ] {
+            differs(&source, &other, "permit", "queued ledger effects");
+        }
+    }
+}
+
+#[test]
+fn recoverable_quantity_conversions_compare_both_outcomes() {
+    for ty in ["int", "decimal"] {
+        let source = format!(
+            "seiyaku Conversion {{
+                view fn amount({ty} value) authorize(anyone) -> quantity {{
+                    return match quantity::try_from_{ty}(value: value) {{
+                        Result::ok(converted) => converted,
+                        Result::err(_) => 0,
+                    }};
+                }}
+            }}"
+        );
+        for options in engines() {
+            let result = report(&source, options);
+            assert_eq!(
+                result.bytecode.map(|b| (b.validated, b.total)),
+                Some((1, 1)),
+                "{}",
+                describe(bytecode(&result))
+            );
+        }
+        for other in [
+            source.replace("=> converted", "=> 0"),
+            source.replace("=> 0", "=> 1"),
+        ] {
+            differs(&source, &other, "amount", "the result is the source result");
+        }
+    }
+}
+
+#[test]
+fn trigger_updates_compare_the_name_and_enabled_word() {
+    let source = r#"seiyaku Switch {
+        permission Operator;
+        kotoage fn configure(bool enabled) authorize(Operator) {
+            ledger::trigger::set_enabled(trigger: Name::parse("tick"), enabled: enabled);
+        }
+    }"#;
+    for options in engines() {
+        let result = report(source, options);
+        assert_eq!(
+            result.bytecode.map(|b| (b.validated, b.total)),
+            Some((1, 1)),
+            "{}",
+            describe(bytecode(&result))
+        );
+    }
+    for other in [
+        source.replace("tick", "other"),
+        source.replace("enabled: enabled", "enabled: 0 == 1"),
+        source.replace("enabled: enabled", "enabled: 1 == 1"),
+    ] {
+        miscompiled(
+            source,
+            &other,
+            "configure",
+            ObligationStatus::Refuted,
+            "queued ledger effects",
+        );
+    }
+}
+
+#[test]
 fn queued_instructions_are_compared_one_by_one() {
     // Two transfers that cancel out leave every balance alone and are still two transfers.
     let contract = |body: &str| {
@@ -993,8 +1332,8 @@ seiyaku Mixed {
     state int total;
     hajimari() { total = 0; }
     kotoage fn add(int value) authorize(Operator) { total = total + value; }
-    view fn first(decimal value) authorize(anyone) -> int {
-        decimal::to_int_trunc(value)
+    view fn first(Json value, Name key) authorize(anyone) -> bool {
+        value.get_bool(key).unwrap_or(false)
     }
 }
 ",
@@ -1010,7 +1349,7 @@ seiyaku Mixed {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].0, "first");
     assert!(
-        refused[0].1.title.contains("DECIMAL_TO_INT"),
+        refused[0].1.title.contains("JSON_GET_BOOL"),
         "{}",
         refused[0].1.title
     );

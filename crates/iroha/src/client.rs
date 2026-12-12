@@ -79,8 +79,10 @@ pub use native_payment::{
 };
 pub use payment_inbox::{PaymentCreditEntry, PaymentCreditStatus, PaymentInbox, PaymentInboxError};
 pub use payment_return::{
-    NativePaymentFullReturnRequest, NativePaymentReturnLink, NativePaymentReturnOperation,
-    NativePaymentReturnRecovery, NativePaymentReturnSettlement, VerifiedPaymentReturn,
+    NativePaymentFullReturnRequest, NativePaymentPartialReturnLink,
+    NativePaymentPartialReturnRequest, NativePaymentReturnLink, NativePaymentReturnOperation,
+    NativePaymentReturnRecovery, NativePaymentReturnRequest, NativePaymentReturnSettlement,
+    VerifiedPaymentReturn,
 };
 pub use private_settlement::{
     FilePrivateSettlementFinality, MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES,

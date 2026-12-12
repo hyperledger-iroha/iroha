@@ -5094,8 +5094,21 @@ mod tests {
     {
         with_state_transaction_at(0, f);
     }
-    pub(super) fn with_state_transaction_at<F>(creation_time_ms: u64, mut f: F)
+    pub(super) fn with_state_transaction_at<F>(creation_time_ms: u64, f: F)
     where
+        F: FnMut(&mut StateTransaction<'_, '_>),
+    {
+        with_state_transaction_for_algorithms(
+            creation_time_ms,
+            vec![iroha_crypto::Algorithm::Ed25519],
+            f,
+        );
+    }
+    pub(super) fn with_state_transaction_for_algorithms<F>(
+        creation_time_ms: u64,
+        algorithms: Vec<iroha_crypto::Algorithm>,
+        mut f: F,
+    ) where
         F: FnMut(&mut StateTransaction<'_, '_>),
     {
         let kura = Kura::blank_kura_for_testing();
@@ -5105,12 +5118,10 @@ mod tests {
         // It does not claim original signed genesis or consensus publication.
         world
             .set_parameter_for_testing(
-                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
-                    iroha_crypto::Algorithm::Ed25519,
-                ])
-                .unwrap()
-                .into_parameter()
-                .unwrap(),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(algorithms)
+                    .unwrap()
+                    .into_parameter()
+                    .unwrap(),
             )
             .expect("explicit component account crypto policy");
         let state = State::new(world, kura, query);

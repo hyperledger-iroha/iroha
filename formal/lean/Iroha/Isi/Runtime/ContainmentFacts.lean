@@ -45,6 +45,35 @@ theorem contain_once {c index who q es} {w w' : World State}
     rw [hr] at m; obtain ⟨_, rfl⟩ := m
     exact ⟨_, put_self _ _ _, rfl, rfl⟩
 
+/-- Every required SCCP wire has a selected binding whose interface and implementation
+remain active and have no blocking restriction, including one that starts in the future. -/
+def SccpOpen (s : State) : Prop :=
+  ∃ wires, s.sccpCompletions = some wires ∧ ∀ wire ∈ wires,
+    ∃ b, s.bindings.find? (fun b => b.wire == wire) = some b ∧
+      ∀ d ∈ [b.interface, b.implementation], d ∈ s.active ∧
+        ∀ r, s.restrictions d = some r → r.level = .deprecated
+
+theorem sccpAvailable_spec (s : State) :
+    sccpAvailable s s.restrictions = true ↔ SccpOpen s := by
+  simp only [sccpAvailable, SccpOpen, Option.any_eq_true, List.all_eq_true, Bool.and_eq_true,
+    List.contains_iff_mem, Option.all_eq_true, beq_iff_eq]
+
+/-- Fresh containment must establish completion access. Renewal leaves the selection
+untouched and therefore preserves any existing access. Neither changes the obligations. -/
+theorem contain_sccp {c index who q es} {w w' : World State}
+    (h : (contain c index who q es).run w = .ok ((), w'))
+    (ready : renewing w.fam index q.incident = none ∨ SccpOpen w.fam) :
+    w'.fam.sccpCompletions = w.fam.sccpCompletions ∧ SccpOpen w'.fam := by
+  obtain ⟨_, m⟩ := (contain_ok ..).1 h
+  cases hr : renewing w.fam index q.incident with
+  | none =>
+    rw [hr] at m; obtain ⟨g, rfl⟩ := m
+    simp only [freshGuards, List.forall_mem_cons] at g
+    exact ⟨rfl, (sccpAvailable_spec _).1 g.2.2.2.1⟩
+  | some x =>
+    rw [hr] at m ready; obtain ⟨_, rfl⟩ := m
+    exact ⟨rfl, ready.resolve_left (by simp)⟩
+
 theorem find_fresh {s : State} {q : Request} {d : Nat} {e : Entry}
     (h : (fresh s q).find? (fun e => e.definition == d) = some e) :
     e = ⟨d, s.restrictions d, imposed s q.kind⟩ ∧ d ∈ q.targets ∧

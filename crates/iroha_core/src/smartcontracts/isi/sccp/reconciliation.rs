@@ -80,12 +80,20 @@ fn cutoff_time(opened_at_ms: u64, latest_deadline_ms: u64) -> Result<u64, Error>
         .ok_or_else(|| refuse("source cutoff overflow"))
 }
 
-/// After the finalized source cut, only proofs of earlier events may enroll.
+/// A replacement client must respect the pinned hash at the cut and the
+/// ordering of authenticated source clocks on either side of it.
+fn at_or_before(earlier: SccpLcPointV1, later: SccpLcPointV1) -> bool {
+    earlier == later
+        || (earlier.source_height < later.source_height
+            && earlier.source_time_ms <= later.source_time_ms)
+}
+
+/// After the finalized source cut, only proofs through that point may enroll.
 /// For TON the verifier supplies the registering masterchain height.
 pub(super) fn check_cutoff(
     world: &(impl WorldReadOnly + ?Sized),
     key: records::Key,
-    finality_height: u64,
+    finality: SccpLcPointV1,
     taira_ms: u64,
     head: Option<SccpLcPointV1>,
 ) -> Result<(), Error> {
@@ -95,7 +103,12 @@ pub(super) fn check_cutoff(
     };
     let row = risk::get(world, key);
     if let Some(window) = row.proof_window {
-        if finality_height > window.source.source_height {
+        if !at_or_before(finality, window.source)
+            || head.is_some_and(|point| {
+                point.source_height >= window.source.source_height
+                    && !at_or_before(window.source, point)
+            })
+        {
             return Err(refuse(
                 "SccpAfterCutoff: event is outside the finalized source cut",
             ));
@@ -107,7 +120,7 @@ pub(super) fn check_cutoff(
         let target = cutoff_time(record.opened_at_ms, row.latest_deadline_ms)?;
         if taira_ms >= target
             && head.source_time_ms >= target
-            && finality_height > head.source_height.max(row.latest_verified_height)
+            && finality.source_height > head.source_height.max(row.latest_verified_height)
         {
             return Err(refuse(
                 "SccpAdvanceRequired: advance the source head before proving this height",
@@ -122,20 +135,20 @@ pub(super) fn check_cutoff(
 pub(super) fn accept_proof(
     state: &mut StateTransaction<'_, '_>,
     key: records::Key,
-    finality_height: u64,
+    finality: SccpLcPointV1,
 ) -> Result<(), Error> {
     let head =
         store::light_clients::get(&*state.world, &key.0).map(|client| client.head.latest_finalized);
     check_cutoff(
         &*state.world,
         key,
-        finality_height,
+        finality,
         state.block_unix_timestamp_ms(),
         head,
     )?;
     let mut row = risk::get(&*state.world, key);
-    if finality_height > row.latest_verified_height {
-        row.latest_verified_height = finality_height;
+    if finality.source_height > row.latest_verified_height {
+        row.latest_verified_height = finality.source_height;
         risk::put(state, key, row)?;
     }
     Ok(())
@@ -183,6 +196,11 @@ pub fn open(
     }
     if records::get(world, &key).is_some() || window_ms == 0 {
         return Err(refuse("window exists or duration is zero"));
+    }
+    if !risk::permits_reconciliation(world) {
+        return Err(refuse(
+            "SCCP reconciliation completion instructions are unavailable",
+        ));
     }
     let opened_at_ms = state.block_unix_timestamp_ms();
     let latest_deadline = risk::get(world, key).latest_deadline_ms;
@@ -362,7 +380,7 @@ pub fn execute_prove(
         (message_id, payload.nonce, payload.amount),
         (proven_id, nonce, amount),
     )?;
-    accept_proof(state, key, verified.finality_height)?;
+    accept_proof(state, key, verified.finality)?;
     records::prove(state, key, message_id, payload.amount)?;
     record.forged_supply = next_supply;
     records::put(state, key, record)?;
@@ -419,9 +437,8 @@ fn proof_grace(
             point.source_time_ms >= target && point.source_height >= row.latest_verified_height
         })
         .filter(|point| {
-            row.proof_window.is_none_or(|window| {
-                point.source_height > window.source.source_height || *point == window.source
-            })
+            row.proof_window
+                .is_none_or(|window| at_or_before(window.source, *point))
         });
     let lc = *store::liability_clock::get(world);
     let revision = store::governance_revision(world, &SccpGovernanceSubjectV1::LightClient(key.0));
@@ -481,10 +498,8 @@ pub fn end_one(
         // The rank-three item consumed its due entry by rescheduling it.
         return Ok(true);
     }
-    let liability = store::routes::get(&*state.world, &network)
-        .and_then(|route| route.revisions.get(&revision))
-        .map(|route| route.liability)
-        .ok_or_else(|| refuse("unknown revision"))?;
+    let guard = super::conservation::CloseGuard::capture(&*state.world, key)?;
+    let liability = guard.liability;
     let mut row = risk::get(&*state.world, key);
     let refunds = if cfg!(all(test, sumeragi_core_mutation = "HC289")) {
         0
@@ -522,7 +537,11 @@ pub fn end_one(
                 forged_supply: record.forged_supply,
             },
         )));
+    // Every enrolled face is positive. Check the expected booking from the
+    // original amounts independently of the pending counters used by the writer.
+    let empty = refunds == 0 && row.pending_inbound_amount == 0;
     reserve_residual(state, key)?;
+    guard.verify(&*state.world, empty)?;
     Ok(true)
 }
 

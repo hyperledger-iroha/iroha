@@ -9,7 +9,7 @@ use crate::{
         GossipAdmission, GossipBatchEntry, Queue, RoutingDecision, RoutingPlan,
         resolve_routing_decision, resolve_routing_plan_against_catalogs,
     },
-    state::{State, StatelessValidationContext, TransactionsReadOnly},
+    state::{State, StateReadOnly, StatelessValidationContext, TransactionsReadOnly},
     tx::{AcceptedTransaction, PreparedTransactionMetadata},
 };
 use iroha_config::parameters::{
@@ -115,16 +115,12 @@ fn tx_gossip_relay_drop_count() -> u64 {
     iroha_p2p::network::subscriber_queue_full_count()
         .saturating_add(iroha_p2p::network::post_overflow_tx_gossip_count())
 }
-fn active_gossip_lane_ids(state: &State, nexus: &Nexus) -> BTreeSet<LaneId> {
+fn active_gossip_lane_ids(nexus: &Nexus, is_active: impl Fn(LaneId) -> bool) -> BTreeSet<LaneId> {
     nexus
         .lane_catalog
         .lanes()
         .iter()
-        .filter_map(|lane| {
-            state
-                .is_lane_active_for_authority(lane.id)
-                .then_some(lane.id)
-        })
+        .filter_map(|lane| is_active(lane.id).then_some(lane.id))
         .collect()
 }
 #[derive(Debug, Clone)]
@@ -369,7 +365,7 @@ pub struct TransactionGossiper {
     peer_recent_ring: Vec<Vec<PeerRecentSuppressionEntry>>,
     /// Subscriber and outbound `TxGossip` drop counter at the last backpressure observation.
     last_drop_count: u64,
-    /// Timestamp of the last observed relay drop.
+    /// Timestamp of the first relay drop in the current cooldown.
     last_drop_at: Option<Instant>,
     network: IrohaNetwork,
     self_peer_id: PeerId,
@@ -482,15 +478,24 @@ impl TransactionGossiper {
             .checked_mul(self.gossip_resend_ticks.get())
             .unwrap_or(self.gossip_period)
     }
-    fn gossip_backpressure_active(&mut self, now: Instant) -> bool {
-        let current = tx_gossip_relay_drop_count();
+    fn gossip_backpressure_active(&mut self, now: Instant, current: u64) -> bool {
         if current > self.last_drop_count {
             self.last_drop_count = current;
-            self.last_drop_at = Some(now);
+            // The drop counter is shared across routes. A saturated peer must
+            // not postpone every other route's next sampling turn indefinitely.
+            if self.last_drop_at.is_none() || cfg!(all(test, sumeragi_core_mutation = "HC844")) {
+                self.last_drop_at = Some(now);
+            }
         }
         let cooldown = self.backpressure_cooldown();
-        self.last_drop_at
-            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+        if self
+            .last_drop_at
+            .is_some_and(|start| now.saturating_duration_since(start) < cooldown)
+        {
+            return true;
+        }
+        self.last_drop_at = None;
+        false
     }
     fn release_deferred_gossip(&mut self) {
         if self.gossip_deferred.is_empty() {
@@ -705,7 +710,7 @@ impl TransactionGossiper {
     #[allow(clippy::too_many_lines)]
     fn gossip_transactions(&mut self) {
         let now = Instant::now();
-        if self.gossip_backpressure_active(now) {
+        if self.gossip_backpressure_active(now, tx_gossip_relay_drop_count()) {
             iroha_logger::trace!(
                 drops = self.last_drop_count,
                 cooldown_ms = self.backpressure_cooldown().as_millis(),
@@ -719,23 +724,20 @@ impl TransactionGossiper {
             self.advance_gossip_tick();
             return;
         }
-        let (entries, lane_config, lane_catalog, dataspace_catalog, active_lane_ids) = {
-            let nexus = self.state.nexus_snapshot();
-            let lane_config = nexus.lane_config.clone();
-            let lane_catalog = nexus.lane_catalog.clone();
-            let dataspace_catalog = nexus.dataspace_catalog.clone();
-            let active_lane_ids = active_gossip_lane_ids(&self.state, &nexus);
-            let entries = self
-                .queue
-                .gossip_batch_with_state(self.gossip_size.get(), &self.state);
-            (
-                entries,
-                lane_config,
-                lane_catalog,
-                dataspace_catalog,
-                active_lane_ids,
-            )
-        };
+        // A route sampled after a lifecycle transition cannot inherit the old
+        // catalog's public visibility. Release the admission fence before any
+        // transport calls. Restricted targets still require live membership.
+        let (entries, lane_config, lane_catalog, dataspace_catalog, active_lane_ids) =
+            self.state.with_lane_admission_view(|view| {
+                let nexus = view.nexus();
+                (
+                    self.queue.gossip_batch(self.gossip_size.get(), view),
+                    nexus.lane_config.clone(),
+                    nexus.lane_catalog.clone(),
+                    nexus.dataspace_catalog.clone(),
+                    active_gossip_lane_ids(nexus, |lane| view.is_lane_active_for_authority(lane)),
+                )
+            });
         if entries.is_empty() {
             self.advance_gossip_tick();
             return;
@@ -1564,6 +1566,33 @@ impl TransactionGossiper {
             );
             return Ok(());
         }
+        // One restricted frame travels to one authorized committee. Check the
+        // entire metadata shape before opening even the first transaction. A
+        // valid prefix cannot authorize a sibling lane's body in this frame.
+        if plane == GossipPlane::Restricted && !cfg!(all(test, sumeragi_core_mutation = "HC843")) {
+            let first = routes[0];
+            let expected =
+                RoutingPlan::single(RoutingDecision::new(first.lane_id, first.dataspace_id));
+            if routes.len() != batch_txs
+                || plans.len() != batch_txs
+                || routes.iter().any(|route| {
+                    route.lane_id != first.lane_id || route.dataspace_id != first.dataspace_id
+                })
+                || plans.iter().any(|plan| plan != &expected)
+            {
+                self.record_drop_metric(
+                    plane,
+                    first.dataspace_id,
+                    &[first.lane_id],
+                    "inconsistent_restricted_route",
+                    &[],
+                    self.target_cap_for_plane(plane),
+                    batch_txs,
+                    0,
+                );
+                return Ok(());
+            }
+        }
         if routes.len() != txs.len() {
             iroha_logger::warn!(
                 routes = routes.len(),
@@ -1599,7 +1628,8 @@ impl TransactionGossiper {
         let committed_transactions = state.transactions.view();
         let ed25519_batch_cap = self.state.installed_pipeline().signature_batch_max_ed25519;
         let stateless_cache_cap = self.state.installed_pipeline().stateless_cache_cap;
-        let active_lane_ids = active_gossip_lane_ids(state, &nexus);
+        let active_lane_ids =
+            active_gossip_lane_ids(&nexus, |lane| state.is_lane_active_for_authority(lane));
         let mut materialized = Vec::with_capacity(batch_txs);
         for (idx, tx) in txs.iter().enumerate() {
             let Some(route) = routes.get(idx).copied() else {
@@ -4102,13 +4132,30 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
         };
-        assert!(gossiper.gossip_backpressure_active(now));
+        assert!(gossiper.gossip_backpressure_active(now, u64::MAX));
         let cooldown = gossiper.backpressure_cooldown();
         let past = now
             .checked_sub(cooldown.saturating_add(Duration::from_millis(1)))
             .unwrap_or(now);
         gossiper.last_drop_at = Some(past);
-        assert!(!gossiper.gossip_backpressure_active(now));
+        assert!(!gossiper.gossip_backpressure_active(now, u64::MAX));
+    }
+    #[test]
+    fn sustained_relay_drops_cannot_extend_another_routes_gossip_cooldown() {
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(2).unwrap());
+        gossiper.last_drop_count = 0;
+        let now = Instant::now();
+        let period = gossiper.gossip_period;
+        for tick in 0..9 {
+            let blocked =
+                gossiper.gossip_backpressure_active(now + period * tick, u64::from(tick) + 1);
+            assert_eq!(
+                blocked,
+                tick % 3 != 2,
+                "shared relay drops must permit a gossip turn after each configured cooldown"
+            );
+        }
+        assert!(!gossiper.gossip_backpressure_active(now + period * 9, 9));
     }
     fn ordinary_send_key(entrypoint_hash: EntrypointHash) -> PeerRecentSendKey {
         PeerRecentSendKey { entrypoint_hash }

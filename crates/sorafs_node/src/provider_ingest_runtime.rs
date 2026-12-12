@@ -1136,6 +1136,20 @@ pub struct ProviderIngestSourceRequestV1 {
     musubi_archive: Option<ProviderIngestMusubiArchiveFetchBindingV1>,
 }
 impl ProviderIngestSourceRequestV1 {
+    // Only narrow an already validated inventory. A malformed tail must not
+    // be hidden by the per-fetch ceiling. A new claim tries the next page
+    // even after a restart or a deferral that did not consume a retry.
+    fn select_recovery_page(&mut self, limit: usize, generation: u64) {
+        let ids = &mut self.source_provider_ids;
+        if ids.len() > limit {
+            let pages = ids.len().div_ceil(limit);
+            let page = ((generation - 1) % pages as u64) as usize;
+            let start = page * limit;
+            ids.drain(..start);
+            ids.truncate(limit);
+        }
+    }
+
     /// Construct one canonical request for an authenticated provider source.
     ///
     /// The optional Musubi value is informational transport data, not finalized evidence. It must
@@ -2910,14 +2924,8 @@ where
             let resolve = self.fetch.recovery_sources(authorization.clone());
             let (claim, result) = self.await_with_lease(claim, cursor, resolve).await?;
             let sources = match result {
-                LeaseOperationOutcomeV1::Completed(ids)
-                    if ids.len() <= self.policy.max_source_providers =>
-                {
-                    ids
-                }
-                LeaseOperationOutcomeV1::Completed(_) | LeaseOperationOutcomeV1::TimedOut => {
-                    Vec::new()
-                }
+                LeaseOperationOutcomeV1::Completed(ids) => ids,
+                LeaseOperationOutcomeV1::TimedOut => Vec::new(),
             };
             (claim, sources)
         } else {
@@ -2930,7 +2938,7 @@ where
                 .defer_source_unavailable(&claim, self.clock.now_ms(), cursor)?;
             return Ok(true);
         }
-        let request = match ProviderIngestSourceRequestV1::new(
+        let mut request = match ProviderIngestSourceRequestV1::new(
             authorization.clone(),
             source_provider_ids,
             musubi_archive
@@ -2948,6 +2956,9 @@ where
                 return Err(ProviderIngestRuntimeErrorV1::SourceProtocolViolation);
             }
         };
+        if is_recovery {
+            request.select_recovery_page(self.policy.max_source_providers, claim.generation());
+        }
         let fetch = self.fetch.fetch(request);
         let (claim, fetched) = self.await_with_lease(claim, cursor, fetch).await?;
         let fetched = match fetched {

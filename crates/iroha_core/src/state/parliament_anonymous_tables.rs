@@ -19,7 +19,8 @@
 //!   attempt, equal to the outcome, stage, anchor and State digest that attempt records.
 //!
 //! Until a change set activates the addition the tables stay empty and out of snapshots. A
-//! restored cut is accepted only if every attempt is one the reducer produces, every election
+//! restored cut is accepted only if every attempt is one the reducer produces, each retry
+//! continues its terminal predecessor with the same purpose and redraw prefix, every election
 //! holds exactly the credentials of its accepted binding assignments and they rebuild its
 //! ledger, every credential names a registration the cut's history could have executed, every
 //! sealed binding jury has exactly the board its attempt and credentials give, and no row
@@ -313,6 +314,9 @@ pub(crate) fn validate_cut(
             }
         };
         attempt.validate(network_id).map_err(refuse)?;
+        attempt
+            .validate_restored_retry_v1(|previous| attempts.get(previous))
+            .map_err(refuse)?;
         if let ParliamentBallotPurposeV1::NetworkBootstrap(bootstrap) = attempt.purpose() {
             if authority.is_none() {
                 authority = crate::runtime::taira_parliament_bootstrap::purpose_authority(

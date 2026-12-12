@@ -39,7 +39,7 @@ pub(super) struct KeyedCut {
 /// `tip` has the parent State root that the certified successor of `tip` binds. The native
 /// tip restore authenticated `tip` and read `certified` from the verified prefix; the State
 /// itself stays a claim until [`State::authenticate_restored_keyed_state`] discharges it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct RestoredKeyedClaim {
     pub tip: NativeExecutionTip,
     pub certified: KeyedStateRoot,

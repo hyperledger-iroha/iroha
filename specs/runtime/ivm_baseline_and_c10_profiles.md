@@ -907,6 +907,13 @@ phase 5b files in the copy. The gate logs are under
 The release catalog publishes `iroha.runtime.ivm_c10.v1` as a dormant addition. Its draft
 binds the C10 host, registration interfaces, storage declarations, event family and certified
 result service in one successor selection. A governed boundary can install this closure.
+The catalog can draft C10 after the anonymous Parliament family by reusing the exact
+combined definitions compiled in the opposite order. This keeps the G3 receipt owner,
+its tables and the timed-OVN restrictions. The draft itself grants no approval. A root
+needs a separate governed C10 change set, the coordinated decoder rollout and support
+from every validator. Compact lifecycle witnesses still require qualified binding-owner
+sets in Core and the SDKs for each added group of interfaces.
+
 The installed baseline still selects its original host. Raw IVM transactions continue to use
 their original interface. Explicit registration and deployed execution resolve the separate C10
 ABI and check its selected definition and restrictions.

@@ -12,14 +12,29 @@ python3 scripts/profile_cargo_build.py --local \
 Choose a new external report path for each run; existing reports are never
 overwritten. Local mode uses `cargo_fast.sh --stable-local-metadata --incremental`,
 preserves Cargo's native parallelism unless `--jobs N` is requested, and records
-the Git source snapshot, maintained native census when applicable, pinned
-toolchain, command environment, exact command,
-Cargo unit features/profiles, competing compiler processes and cache growth.
-End-to-end time, complete source-preflight time, lock wait and Cargo time are
-reported separately. Warm-up samples are retained but excluded from the median.
-Only successful samples with unchanged source and zero rebuilt artifacts qualify
-as warm no-op measurements. Source drift or a failed build leaves an invalid
-report and its transcripts for diagnosis.
+the Git source snapshot, pinned toolchain, command environment, exact command,
+Cargo unit features and profiles, competing compiler processes and cache growth.
+The [native input audit](../scripts/audit_native_source_inputs.py) runs separately.
+Warm-ups are excluded from the median. For a warm no-op require a valid report,
+the requested sample count, zero compiled artifacts and a stable workload.
+Source or toolchain drift and failed builds invalidate the report.
+
+For the direct comparison, add `--direct` before the Cargo separator and use
+a fresh report path. This times the pinned Cargo executable with incremental
+compilation and `VERGEN_GIT_SHA=local-fast-build`. Both modes check output
+ownership before creating profiler state and again for each invocation. The
+wrapper includes its own check in `elapsed_seconds`. Direct mode checks ownership
+outside the timer, so its elapsed time equals `cargo_seconds`. Keep the target,
+features, profile, jobs, build environment and instrumentation matched. Both
+profiler modes set incremental compilation before invoking the guard and
+preserve caller job and codegen limits, including a single-worker environment.
+
+`source_check_seconds` records both full source captures for the series.
+`profiler_lock_wait_seconds` measures acquisition of the profiler lock. Both
+are outside the per-command timer. Each sample reports `cargo_lock_notices`
+from Cargo's stderr. Cargo includes any such waits in its wall time and does
+not give their duration. Inspect the logs and competing processes before
+comparing runs.
 
 Add `--measure-compiler` for edit-to-check experiments. It uses the maintained
 per-child `wait4` instrumentation at a stable path within the target and records

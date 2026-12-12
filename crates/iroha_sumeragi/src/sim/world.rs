@@ -976,6 +976,25 @@ impl World {
         let is_tick = matches!(event, Event::Tick);
         let clock_refusal = self.clock_guard_failure(r, &event);
         let rep = &mut self.replicas[r];
+        // F37 must get past transport and ingress while an honest Core is still at
+        // the attacked height. A stale copy after the exact QC committed is insufficient.
+        #[cfg(test)]
+        if !byz
+            && self.adv.over_received.is_none()
+            && let Event::Message {
+                msg: WireMessage::Qc(qc),
+                ..
+            } = &event
+            && qc.kind == crate::message::VoteKind::Commit
+            && qc.height == rep.height
+            && qc.signers.count_ones() == self.instances[rep.inst].committee(qc.height).q() + 1
+            && rep
+                .host
+                .core()
+                .is_some_and(|core| core.status().committed_height < qc.height)
+        {
+            self.adv.over_received = Some(qc.clone());
+        }
         let before = rep.crypto.pairings();
         let actions = rep.host.handle(local_now, event);
         let after_wake = core_wakeup(&*rep.host);

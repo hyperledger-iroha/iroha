@@ -39,6 +39,16 @@ theorem bounded (b d : Nat) (faces : List Nat) (hd : 0 < d) (h : faces.sum ≤ d
   rw [Nat.mul_comm b d]
   exact Nat.mul_le_mul_right b h
 
+/-- A snapshot knows only the amount still pending. Rounding down each earlier
+claim cannot spend more than rounding down their aggregate. The untouched
+remainder therefore rounds up, even after many separate settlements. -/
+theorem reserve (b d pending : Nat) (earlier : List Nat) (hd : 0 < d)
+    (h : earlier.sum + pending ≤ d) :
+    b - ((d - pending) * b / d) ≤ b - paid b d earlier := by
+  apply Nat.sub_le_sub_left
+  apply (Nat.le_div_iff_mul_le hd).2
+  exact Nat.le_trans (floor_sum b d earlier) (Nat.mul_le_mul_right _ (by omega))
+
 /-- A still-enrolled face fits after any sequence of earlier discharges. -/
 theorem residual (b d q : Nat) (earlier : List Nat) (hd : 0 < d)
     (h : q + earlier.sum ≤ d) : q * b / d ≤ b - paid b d earlier := by
@@ -54,6 +64,72 @@ theorem combined (liability refunds burns : Nat) (voids claims : List Nat)
   have hv' := bounded (min liability refunds) (max refunds 1) voids (by omega) (by omega)
   have hc' := bounded (min (liability - refunds) burns) (max burns 1) claims (by omega) (by omega)
   omega
+
+/-! The positioned close checks only the named revision and its route. The candidate is the
+transaction overlay after pricing and reserving the residual. Treat it as arbitrary so that
+the check also covers a missed booking. The caller must discard a refused overlay. -/
+
+variable {P : Type}
+
+structure Position where
+  escrow : AccountId
+  balance : Nat
+  stranded : Nat
+  liability : Nat
+  deriving DecidableEq
+
+def capture (e : Env P) (w : World (State P)) (k : Nat × Nat) : Option Position := do
+  let t ← w.fam.routes.get k.1
+  let x ← t.revs.get k.2
+  let b ← units e w.ledger t
+  return ⟨t.escrow, b, t.stranded, x.liability⟩
+
+/-- `CloseGuard::verify` uses original positive face totals independently of the counts
+that `reserveResidual` reads. No claim may spend another class's prior reserve. -/
+def verify (p q : Position) (refunds burns : Nat) : Bool :=
+  if refunds = 0 ∧ burns = 0 then
+    decide (p.stranded + p.liability ≤ u128Max ∧
+      q = { p with liability := 0, stranded := p.stranded + p.liability })
+  else decide (q = p)
+
+def publish (e : Env P) (k : Nat × Nat) (w candidate : World (State P)) :
+    Option (World (State P)) :=
+  match capture e w k, capture e candidate k with
+  | some p, some q =>
+    if verify p q (w.fam.refunds k) (w.fam.pendingFace k) then some candidate else none
+  | _, _ => none
+
+/-- A successful close preserves the escrow identity, its canonical balance, and the sum of
+this revision's liability and the route's stranded reserve. Only an empty close can move it. -/
+theorem close_balanced {e : Env P} {k w candidate w'}
+    (h : publish e k w candidate = some w') :
+    ∃ p q, capture e w k = some p ∧ capture e w' k = some q ∧
+      q.escrow = p.escrow ∧ q.balance = p.balance ∧
+      q.stranded + q.liability = p.stranded + p.liability ∧
+      (if w.fam.refunds k = 0 ∧ w.fam.pendingFace k = 0 then
+        q.liability = 0 ∧ q.stranded ≤ u128Max else q = p) := by
+  unfold publish at h
+  cases hp : capture e w k <;> cases hq : capture e candidate k <;>
+    simp only [hp, hq] at h <;> try contradiction
+  rename_i p q
+  split at h <;> try contradiction
+  rename_i hv
+  cases h
+  refine ⟨p, q, rfl, hq, ?_⟩
+  unfold verify at hv
+  split at hv <;> rename_i hempty <;> simp only [decide_eq_true_eq] at hv
+  · obtain ⟨hb, rfl⟩ := hv
+    simp [hempty, hb]
+  · simp [hempty, hv]
+
+/-- A stale positive count would leave nonzero backing untouched on an empty close. -/
+theorem missed_residual {e : Env P} {k w candidate p}
+    (hp : capture e w k = some p) (hq : capture e candidate k = some p)
+    (hl : 0 < p.liability) (hr : w.fam.refunds k = 0) (hb : w.fam.pendingFace k = 0) :
+    publish e k w candidate = none := by
+  have hne : p ≠ { p with liability := 0, stranded := p.stranded + p.liability } :=
+    fun h => Nat.ne_of_gt hl (congrArg Position.liability h)
+  simp [publish, hp, hq, verify, hr, hb, hne]
 
 end Iroha.Isi.Governance.Sccp.Closed
 
@@ -175,6 +251,14 @@ theorem conserved {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((), 
 theorem solvent {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((), w'))
     (hs : Solvent e w) : Solvent e w' := guarded_solvent h hs
 
+theorem credited {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((), w')) :
+    ∃ x, rev w'.fam q.n q.r = some x ∧ x.liability = q.liability + q.amount := by
+  obtain ⟨x, hx, _, hxq, _⟩ := limits h
+  obtain ⟨_, ⟨_, t, p, l, ht, _, rfl⟩, _⟩ := (ok_iff ..).1 h
+  simp only [rev, ht, Option.bind_some] at hx
+  refine ⟨{ x with liability := x.liability + q.amount }, ?_, congrArg (· + q.amount) hxq⟩
+  simp [credit, setRev, rev, ht, hx, Table.get_set]
+
 /-- If this is the closing population, its two distributions fit the updated revision
 liability. This does not assume that funding itself closes a window. -/
 theorem funded_pools {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((), w'))
@@ -185,21 +269,69 @@ theorem funded_pools {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((
     ∃ x, rev w'.fam q.n q.r = some x ∧ x.liability = q.liability + q.amount ∧
       Closed.paid (min x.liability refunds) (max refunds 1) voids +
         Closed.paid (min (x.liability - refunds) burns) (max burns 1) claims ≤ x.liability := by
-  obtain ⟨x, hx, _, hxq, _⟩ := limits h
-  obtain ⟨_, ⟨_, t, p, l, ht, _, rfl⟩, _⟩ := (ok_iff ..).1 h
-  simp only [rev, ht, Option.bind_some] at hx
-  refine ⟨{ x with liability := x.liability + q.amount }, ?_, ?_, Closed.combined _ _ _ _ _ hv hc⟩
-  · simp [credit, setRev, rev, ht, hx, Table.get_set]
-  · exact congrArg (· + q.amount) hxq
+  obtain ⟨x, hx, hxq⟩ := credited h
+  exact ⟨x, hx, hxq, Closed.combined _ _ _ _ _ hv hc⟩
+
+/-- The burn reserve checked on restore fits the remaining funded pool after
+any partition of the settled face. Funding and face are measured at the cut. -/
+theorem funded_reserve {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((), w'))
+    (earlier : List Nat) (pending : Nat)
+    (he : earlier.sum + pending ≤ c.pendingFace (q.n, q.r)) :
+    let face := c.pendingFace (q.n, q.r)
+    let d := max face 1
+    ∃ x, rev w'.fam q.n q.r = some x ∧ x.liability = q.liability + q.amount ∧
+      let b := min (x.liability - w.fam.refunds (q.n, q.r)) face
+      b - ((d - pending) * b / d) ≤ b - Closed.paid b d earlier := by
+  obtain ⟨x, hx, hxq⟩ := credited h
+  exact ⟨x, hx, hxq, Closed.reserve _ _ _ _ (by omega) (le_trans he (Nat.le_max_left _ _))⟩
+
+/-- If the funded revision is still the one presented at close, its increased backing
+survives the positioned booking. The guard cannot debit the route escrow. -/
+theorem funded_close {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((), w'))
+    {due candidate closed : World (State P)}
+    (same : rev due.fam q.n q.r = rev w'.fam q.n q.r)
+    (hc : Closed.publish e (q.n, q.r) due candidate = some closed) :
+    ∃ p z, Closed.capture e due (q.n, q.r) = some p ∧
+      Closed.capture e closed (q.n, q.r) = some z ∧
+      z.escrow = p.escrow ∧ z.balance = p.balance ∧
+      z.stranded + z.liability = p.stranded + (q.liability + q.amount) := by
+  obtain ⟨x, hx, hxq⟩ := credited h
+  obtain ⟨p, z, hp, hz, he, hb, hsum, _⟩ := Closed.close_balanced hc
+  refine ⟨p, z, hp, hz, he, hb, ?_⟩
+  rw [hsum, ← hxq]
+  rw [← same] at hx
+  cases ht : due.fam.routes.get q.n with
+  | none => simp [rev, ht] at hx
+  | some t =>
+    simp only [rev, ht, Option.bind_some] at hx
+    cases hu : units e due.ledger t <;> simp [Closed.capture, ht, hx, hu] at hp
+    subst p
+    rfl
 
 isi "iroha.sccp.fund_reconciliation.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::FundSccpReconciliationV1 => reconciliation::execute_fund,", "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn execute_fund(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_funding_selected(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(", "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub fn end_one(", "crates/iroha_sccp/src/v1/reconciliation.rs::pub fn payout("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::FundSccpReconciliationV1 => reconciliation::execute_fund,",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn execute_fund(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_funding_selected(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn executable(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
+    "crates/iroha_core/src/state/sccp_snapshot_state.rs::fn minimum_reserve(",
+    "crates/iroha_core/src/state/sccp_snapshot_state.rs::fn validate_risk_windows(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub fn open(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(in crate::smartcontracts::isi::sccp) fn permits_reconciliation(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn governance_supported(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub fn end_one(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn reserve_residual(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::impl CloseGuard {",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::fn escrow_units(",
+    "crates/iroha_sccp/src/v1/reconciliation.rs::pub fn payout("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [payer]
   conservation := [conserved, solvent]
-  invariant := [limits, once, no_claim, funded_pools]
+  invariant := [limits, once, no_claim, funded_pools, funded_reserve, funded_close]
 
 end Iroha.Isi.Governance.Sccp.Fund
 
@@ -260,7 +392,8 @@ structure Store where
   network : Nat
   current : Nat
   route : Key → Option Deployment
-  clientRevision : Nat → Nat
+  height : Nat
+  client : Nat → ProgressClient
   proven : Key → Option (Nat × Pin)
   lc : Nat
   /-- Returns a well-formed retained successor from the original parent only. -/
@@ -279,11 +412,11 @@ def boundPin (x : Header) (source : Nat) : Pin :=
 
 def previous (s : Store) (k : Key) (d : Deployment) : Pin :=
   match s.proven k with
-  | some (v, pin) => if v = s.clientRevision k.1 then pin else d.initial
+  | some (v, pin) => if v = (s.client k.1).revision then pin else d.initial
   | none => d.initial
 
 def source (s : Store) (p : Proof) : Option Installation :=
-  s.verified s.lc p.key.1 (s.clientRevision p.key.1) p.source
+  s.verified s.lc p.key.1 (s.client p.key.1).revision p.source
 
 def original (s : Store) (p : Proof) : Bool :=
   let x := p.x
@@ -294,7 +427,9 @@ def original (s : Store) (p : Proof) : Bool :=
 
 def allowed (s : Store) (p : Proof) (d : Deployment) : Bool :=
   let prior := previous s p.key d
-  decide (d.rev.destinationFrozen = false ∧ 0 < s.clientRevision p.key.1 ∧ d.rev.activation ≠ .retired ∧
+  let c := s.client p.key.1
+  decide (d.rev.destinationFrozen = false ∧ c.progressRevision s.height = some c.revision ∧
+    d.rev.activation ≠ .retired ∧
     d.floor ≤ p.x.generation ∧ prior.generation ≤ p.x.generation ∧ prior.startHeight ≤ p.x.height)
 
 def installed (s : Store) (p : Proof) (d : Deployment) (i : Installation) : Bool :=
@@ -313,7 +448,7 @@ def after (p : Proof) (s : Store) : Store :=
   match source s p with
   | none => s
   | some i =>
-    { s with lc := i.learned, proven := put s.proven p.key (some (s.clientRevision p.key.1, i.pin)) }
+    { s with lc := i.learned, proven := put s.proven p.key (some ((s.client p.key.1).revision, i.pin)) }
 
 def exec (_a : AccountId) (p : Proof) : Prog Store Unit :=
   writes (checks p) (fun w => after p w.fam)
@@ -336,7 +471,7 @@ theorem authenticated {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
       source s p = some i ∧ i.emitter = d.rev.deployment ∧
       i.checkpoint = s.checkpoint p.x ∧ i.pin = boundPin p.x i.sourceTime ∧
       i.sourceTime ≤ i.pin.deadline ∧
-      w'.fam.proven p.key = some (s.clientRevision p.key.1, i.pin) := by
+      w'.fam.proven p.key = some ((s.client p.key.1).revision, i.pin) := by
   obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
   have ho := hc (original w.fam p, .verification) (by simp [checks])
   have hd := hc ((w.fam.route p.key).any (allowed w.fam p), .policy) (by simp [checks])
@@ -352,23 +487,33 @@ theorem authenticated {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
   exact ⟨hc (w.fam.selected, .policy) (by simp [checks]), hp, ha, hs, d, i, hr, hd, hv, he, hcpt,
     hi, ht, by simp [after, hv]⟩
 
+/-- A successful rotation cannot use a missing or frozen client, an ungoverned
+revision or a profile whose verifier does not take effect until a later block. -/
+theorem current_client {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
+    let c := w.fam.client p.key.1
+    c.frozen = some false ∧ c.activationHeight ≤ w.fam.height ∧ 0 < c.revision := by
+  obtain ⟨_, _, _, _, _, _, _, hd, _⟩ := authenticated h
+  simp only [allowed, decide_eq_true_eq] at hd
+  obtain ⟨unfrozen, active, governed, _⟩ := ProgressClient.current hd.2.1
+  exact ⟨unfrozen, active, governed⟩
+
 /-- Strict progress compares only pins authenticated by the same nonzero client revision.
 After replacement, progress restarts from the deployment's original pin. -/
 theorem strictly_newer {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
-    0 < w.fam.clientRevision p.key.1 ∧ ∃ d pin, w.fam.route p.key = some d ∧
-      w'.fam.proven p.key = some (w.fam.clientRevision p.key.1, pin) ∧
+    0 < (w.fam.client p.key.1).revision ∧ ∃ d pin, w.fam.route p.key = some d ∧
+      w'.fam.proven p.key = some ((w.fam.client p.key.1).revision, pin) ∧
       (previous w.fam p.key d).generation < pin.generation ∧
       (previous w.fam p.key d).startHeight < pin.startHeight ∧ pin.generation = p.x.generation + 1 := by
   obtain ⟨_, _, _, _, d, i, hr, hd, _, _, _, hi, _, hp⟩ := authenticated h
   simp only [allowed, decide_eq_true_eq] at hd
-  obtain ⟨_, hv, _, _, hg, hh⟩ := hd
-  refine ⟨hv, d, i.pin, hr, hp, ?_⟩
+  obtain ⟨_, _, _, _, hg, hh⟩ := hd
+  refine ⟨(current_client h).2.2, d, i.pin, hr, hp, ?_⟩
   rw [hi]
   exact ⟨Nat.lt_succ_of_le hg, Nat.lt_succ_of_le hh, rfl⟩
 
 theorem no_replay {a p w w'} (h : (exec a p).run w = .ok ((), w'))
     (b : AccountId) (later w'' : World Store)
-    (same : later.fam.clientRevision p.key.1 = w.fam.clientRevision p.key.1)
+    (same : (later.fam.client p.key.1).revision = (w.fam.client p.key.1).revision)
     (held : later.fam.proven p.key = w'.fam.proven p.key) :
     (exec b p).run later ≠ .ok ((), w'') := by
   intro h'
@@ -379,7 +524,7 @@ theorem no_replay {a p w w'} (h : (exec a p).run w = .ok ((), w'))
 /-- A replaced client cannot supply a prior pin to the new verification. -/
 theorem replacement {a p w w'} (h : (exec a p).run w = .ok ((), w'))
     (later : Store) (d : Deployment)
-    (changed : later.clientRevision p.key.1 ≠ w.fam.clientRevision p.key.1)
+    (changed : (later.client p.key.1).revision ≠ (w.fam.client p.key.1).revision)
     (held : later.proven p.key = w'.fam.proven p.key) :
     previous later p.key d = d.initial := by
   obtain ⟨_, _, _, _, hp, _⟩ := strictly_newer h
@@ -395,11 +540,11 @@ theorem preserves {a p w w'} (h : (exec a p).run w = .ok ((), w')) :
   exact ⟨trivial, trivial, fun k hk => put_ne _ _ hk⟩
 
 isi "iroha.sccp.prove_rotation.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::iroha_data_model::isi::sccp::ProveSccpRotationV1 =>", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::pub(super) fn execute(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn original_handoff(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn check_result(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn bind_installation<", "crates/iroha_sccp/src/light_client/proof.rs::pub fn rotation_installation(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_rotation_selected(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::iroha_data_model::isi::sccp::ProveSccpRotationV1 =>", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::pub(super) fn execute(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn progress_revision(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn profile_pending(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn original_handoff(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn check_result(", "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn bind_installation<", "crates/iroha_sccp/src/light_client/proof.rs::pub fn rotation_installation(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_rotation_selected(", "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [authenticated]
+  authority := [authenticated, current_client]
   invariant := [strictly_newer, no_replay, replacement, preserves]
 
 end Iroha.Isi.Governance.Sccp.Rotation

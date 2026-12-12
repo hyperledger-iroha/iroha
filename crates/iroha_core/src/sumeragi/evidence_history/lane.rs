@@ -34,8 +34,9 @@ pub(super) struct LaneProofRead {
     crypto: BlsCrypto,
     headers: ChargedBuffer<FundedLaneBody>,
     // Original namespace custody spans every frame and every refused retry. This
-    // is not an authenticated history-release permit or physical deletion owner.
+    // also pins the complete original branch while following its parents.
     directory: Option<iroha_fs::OwnerDirectory>,
+    history: Option<std::fs::File>,
     frame: Option<FundedLaneFrameRead>,
     ready: Option<FundedLaneBody>,
     parent: Option<CommittedTip>,
@@ -147,6 +148,7 @@ impl LaneProofRead {
             crypto,
             headers,
             directory: None,
+            history: None,
             frame: None,
             ready: None,
             parent,
@@ -160,12 +162,16 @@ impl LaneProofRead {
         }
         // Genesis-only evidence has no native frame namespace to acquire.
         if self.directory.is_none() && self.cursor.next_frontier().is_some() {
-            self.directory = Some(iroha_fs::OwnerDirectory::open(
+            let directory = iroha_fs::OwnerDirectory::open(
                 self.kura
                     .store_root()
                     .join("lanes")
                     .join(hex::encode(self.instance.0)),
+            )?;
+            self.history = Some(crate::sumeragi::lanes::store::retirement::pin_history(
+                &directory,
             )?);
+            self.directory = Some(directory);
         }
         self.revalidate_directory()?;
         while let Some(expected) = self.cursor.next_frontier() {
@@ -246,7 +252,12 @@ impl LaneProofRead {
     fn revalidate_directory(&self) -> io::Result<()> {
         #[cfg(not(sumeragi_core_mutation = "HC363"))]
         if let Some(directory) = &self.directory {
-            directory.revalidate()?;
+            let first = self
+                .history
+                .as_ref()
+                .ok_or_else(|| io::Error::other("unpinned lane evidence"))?;
+            directory
+                .require_same_regular_file(crate::sumeragi::lanes::store::frame_name(1), first)?;
         }
         Ok(())
     }

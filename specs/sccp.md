@@ -1083,6 +1083,12 @@ sender. Execution runs these steps in order:
    must pass the self-bond check in §9.11. These tests run in the executing
    World, so a prior freeze in the same block already stops new deposits.
    A pause lift can restore withdrawals while deposits remain unavailable.
+   New exposure also requires executable settlement, source proof and
+   governance paths. A governed successor or emergency containment must
+   preserve the instructions needed for outstanding obligations. A scheduled
+   execution block counts even before its start height because an existing
+   claim has no guaranteed completion height. Deprecation permits existing
+   execution. Closing only deposit admission leaves settlement available.
 8. Transfer `a` XOR from the authority to the route escrow (§4.15), and set
    `liability(r) += a`.
 9. `nonce = next_outbound_nonce(r)`, then `next_outbound_nonce(r) += 1`. Nonces
@@ -1743,6 +1749,11 @@ SccpRouteRevisionV1 gains:
   handoff, installation repeats the checkpoint immediately before the
   rotation (§5.1.2). A checkpoint from a separate transaction cannot
   complete this proof.
+- **Profile activation.** A profile enacted at height `h` first verifies
+  proofs at `h + 1`. Until then the old verifier cannot earn progress under
+  the new governance revision. A valid frozen void still takes effect, but
+  the deployment needs fresh proof under the active profile before Parliament
+  can rely on it for release.
 - **Release by attestation.** Proving a rotation never releases a hold.
   To advance the floor with `Generation`, Parliament must name a retained
   generation and its exact native root. The proven installation must be at
@@ -1814,10 +1825,27 @@ amounts occupy a separate admitted map, so adding one proof or settling one clai
 never clones the revision's proof history. An ordered deadline index is derived
 from the exact current and undo records. Its keyed insertions and deletions are
 bound by the canonical SCCP write set and the merge execution witness. Restore
-checks each cut's proof sum,
-pending-refund sum, quarantine binding and open-window supply bound before
-publishing any field. For selected risk storage, restore checks both cuts of
-pending face, enrolled message ids and latest deadlines. The read API returns
+recounts each revision's pending claims and refunds from the original messages
+in both the current state and its predecessor. Each cut must also match its
+proof sum, pending refund amount, quarantine binding and open-window supply
+bound. With risk accounting selected, restore checks pending face, enrolled
+message ids, latest deadlines and proof provenance against the corresponding
+cut. Across these two images the opening and pinned source point must
+agree once present. Reinitialization may restart an open grace period without
+changing its duration or the cut. Once priced, neither rate, the window nor its
+evidence total may change. The release day cannot lead its liability clock, and the two daily
+release amounts together must fit the deployment cap.
+
+For a pool priced at `B / D` with `P` face still pending, at most
+`floor(B × (D − P) / D)` has been paid. Restore requires at least
+`B − floor(B × (D − P) / D)` backing for that pool. It adds the burn and
+refund requirements, counting priority refunds at full face unless they
+have their own shortfall ratio. Separate payouts can leave extra rounding
+dust. A pool subject to a haircut cannot retain more than its original
+backing. Once both populations are empty, all residual liability must have
+moved to stranded. A failed check prevents publication of either cut.
+
+The read API returns
 the exact optional accounting row and pending refund sum. An absent row
 remains absent so a reader can authenticate both inclusion and absence.
 
@@ -1837,7 +1865,7 @@ counter. `⊖` is saturating subtraction.
 | # | Requirement |
 |---|---|
 | R1 | **Held and Reconciling.** Quarantine holds every pending and future inbound claim and outbound refund of `r` (`Pending{Held}`). Inbound proving and void proofs continue, so claims and refunds are recorded and wait. |
-| R2 | **Enrollment.** The single `OpenSccpReconciliation` sets a minimum window. The first due check waits for both `opened_at_ms + window_ms` and `max(opened_at_ms, latest_deadline_ms) + 1 day`. A usable light client must have finalized at least that second timestamp and reached every previously verified event height. Once both clocks reach the target, a later proof beyond both the retained head and the highest earlier proof requires a light-client advance first. Pin that source point and allow one full `forgery_evidence_grace_ms` in liability time to present proofs through its height (the registering masterchain height on TON). An unusable client reschedules a check after one hour. A light-client governance revision change restarts grace without enlarging the prefix. `closes_at_ms` is the next check. Only the actual close ends enrollment. |
+| R2 | **Enrollment.** The single `OpenSccpReconciliation` sets a minimum window. The first due check waits for both `opened_at_ms + window_ms` and `max(opened_at_ms, latest_deadline_ms) + 1 day`. A usable light client must have finalized at least that second timestamp and reached every previously verified event height. Once both clocks reach the target, a later proof beyond both the retained head and the highest earlier proof requires a light-client advance first. Pin that source point and allow one full `forgery_evidence_grace_ms` in liability time to present proofs through its height. At the cutoff height require the exact hash and timestamp. Earlier events cannot postdate the cut, and a later head cannot predate it. For TON compare the registering masterchain block even when a fresh tip authenticates it by backlink. For BSC use the full Parlia timestamp for this comparison. An unusable client reschedules a check after one hour. A light-client governance revision change restarts grace without enlarging the prefix. `closes_at_ms` is the next check. Only the actual close ends enrollment. |
 | R3 | **Pricing.** The rank-three due item closes the population in constant work. Let `L` be remaining liability, `R` pending refund face and `P` total pending burn face. Fix `rho = (min(L ⊖ R, P), max(P, 1))`. Refunds have priority. If `L < R`, fix their separate ratio `(L, R)`. A distinct authenticated forged mint contributes once to evidence total `F`. Unburned mints do not enlarge the denominator. New claims, voids and mint evidence are refused once closed. |
 | R4 | **Settlement.** A registered claim of face `a` receives `floor(a × backing / denominator)` with exact 256-bit intermediates, independent of retries and settlement order. A missing reserve is an invariant error. Registered refunds use their priority rate, or full face if covered. A zero payout completes without credit, fee or bounce. Only terminal outcomes advance settled face. Normal enabled, pause, fee, release and bounce rules still apply. |
 | R5 | **Residuals.** Once both pending populations and their amounts are zero, move unused backing, including rounding dust, to the route's stranded reserve. Only then may the reconciled revision retire under the ordinary retirement checks. No late claimant receives this residual. |
@@ -2811,6 +2839,11 @@ semantics or name the exact state they act on (`SetTairaPaused`,
   becomes `Superseded` (or its attempt cannot be created) and must be proposed
   again against the new state. Proposers therefore batch related actions on one
   subject into one proposal.
+- A proposal that attests deployment progress must leave that network's
+  light client unchanged. The client revision increments after the last
+  action, so either order would let an attestation rely on superseded
+  evidence. Preflight and enactment both reject this combination. Actions
+  on another network's client remain independent.
 - A proposal MAY span subjects (for example `RegisterRoute`,
   `InitializeLightClient` and `ActivateRevision` for one network, or a pause of
   every route before a Taira reset); it then competes with every proposal
@@ -2852,8 +2885,9 @@ time `T`):
 - `RegisterRoute` → `Staged`:
   - **P0.** Both `parliament_binding_ballot_available()` and
     `sccp_reconciliation_available()` (§10.2) return true. Production keeps
-    both closed until their owning implementations are qualified; neither
-    P1–P5 nor an authenticated enactment bypasses either gate.
+    both closed until their owning implementations are qualified. Neither
+    P1–P5 nor an authenticated enactment bypasses either gate. Independently,
+    the qualified attempt latency must fit the current fast-pause hold (§4.1).
   - **P1.** `initial_committee.generation` is retained; `committee_root` and
     `start_height` match its record; `until_ms = deadline_ms(generation)`; and
     every member of every generation from it to the current one resolved (no
@@ -2957,7 +2991,8 @@ time `T`):
     strictly before both the replacement's weak-subjectivity deadline
     and its profile's support horizon. Otherwise keep the client frozen.
     Once cleanup has finished, a fresh approval with the same stride can
-    replace the sole remaining set immediately. A changed stride requires
+    replace the sole remaining set immediately. This path also waits for
+    any scheduled verifier change to take effect. A changed stride requires
     another bounded pass.
 - `InstallTrustedCheckpoint` promotes only an identical checkpoint strictly
   below the finalized head of a non-frozen ETH or BSC client (§4.13.2).
@@ -3135,7 +3170,9 @@ proposal kind on Taira.
    ticks, relays ballots or lands transactions at exact heights. `iroha sccp
    governance drive` remains a convenience from any funded account: it creates
    attempts for `Proposed` SCCP proposals whose `base_revisions` are current,
-   oldest first, and submits the permissionless manager-intent transitions as
+   oldest first. Each poll checks the network, ballot and covered attempt
+   latency. A new registration bundle also waits for reconciliation readiness.
+   The driver submits the permissionless manager-intent transitions as
    soon as they are valid. It reads `GET /v1/sccp/governance/proposals` and,
    per active attempt, `GET /v1/gov/parliament/attempts/{id}/plan`, which Core
    computes over one committed view by trial-applying every permissionless
@@ -3680,7 +3717,8 @@ are operator-governed.
   are written by separate steps, so core also enforces the first two
   invariants on every transition that can move SCCP value:
   `RecordSccpMessage`, `SubmitSccpInboundMessageV1`, `SettleSccpV1`,
-  `SubmitSccpOutboundVoidV1` and every Parliament enactment capture each
+  `SubmitSccpOutboundVoidV1`, `FundSccpReconciliationV1` and every Parliament
+  enactment capture each
   route's escrow balance, `Σ_r liability(r)` and `stranded(route)` before they
   run. Afterwards they MUST refuse unless, for every route, the escrow balance
   changed by exactly the change of `Σ_r liability(r) + stranded(route)`, and
@@ -3690,6 +3728,11 @@ are operator-governed.
   accounting defect fails closed instead of committing value the escrow does
   not back. The rule compares changes rather than absolute values, so an
   earlier inconsistency cannot refuse unrelated work.
+- **Positioned close.** The rank-three reconciliation item checks one
+  revision and its route without scanning the other revisions. The escrow
+  identity and balance must stay fixed. If either population remains, both
+  liability and stranded must stay fixed too. Otherwise the entire remaining
+  liability must move to stranded on that route in the same transaction.
 - Tests assert all invariants, including negative tests for a definition-owner
   burn and a permissioned transfer against an escrow. The settlement tests
   (`crates/iroha_core/src/smartcontracts/isi/sccp/settle/tests.rs`) assert the
@@ -6205,6 +6248,14 @@ effect.
   the entire eligible exposure. Later deposits can still back later generations.
   `max_slash_bps ≥ 1` while SCCP exists
   (L1), and the Kagami profiles use 10 000.
+- **Overlapping penalties.** Before pricing a later generation, both the
+  published floor and exposure admission exclude stake still subject to
+  an earlier pending forgery penalty against the same validator, lane and
+  activation. The latest such generation's start height cuts off all lots
+  first liable at or before it. This includes penalties below the reviewed
+  deployment floor. Even at a partial slash rate the entire affected prefix
+  is excluded until the penalty applies. Later lots remain eligible, and
+  after application the calculation uses the remaining balances.
 - **Exposure admission.** At activation, switching, deposits and transfers
   of coverage to another revision, add the immutable caps of all live
   revisions across networks, including paused and draining revisions,
@@ -6390,6 +6441,11 @@ For Parliament governance, while `parliament_binding_ballot_available()` is fals
   finality headers, keepalives, anchors, the liability clock, forgery evidence
   and panel draws. Endorsements are refused anyway while no route exists
   (§4.14.7 precondition 1).
+
+Proposal admission, attempt creation (including retries from stored proposals)
+and Parliament registration each require a finite, positive qualified attempt
+bound no greater than the current `fast_pause_hold_ms`. Absent latency defers
+the parameter floor at genesis. It supplies no authority to start an attempt.
 
 A test network whose genesis set `sccp_test_network_operator` (§4.14.8) is the one
 exception: the operator's `ProposeSccpRouteGovernance` is enacted at once,
@@ -7030,17 +7086,17 @@ admission includes its refund scope in the same atomic concrete demand.
 Standalone callers have no native retry job and retire their one-shot decode.
 Settlement release input construction admits the complete bounded account/key,
 charge-ledger and quantity demand atomically before materializing any prefix.
-These owners cover specific retry stages. Every native attempt also runs in one
-block-start credit scope of the State pool: the worker thread's refunds, World
-rollback included, stay with the attempt and pay for its later reservations, and a
-refusal that waits on that pool keeps them with the job for its next attempt.
-Schedule capture, later World maps, scoped settlement preflight prefixes and other
-worker-thread execution allocations therefore cannot wake their own refusal
-([Sumeragi](sumeragi.md) mutation HC983). Refunds an attempt makes on other threads, such as deferred reclamation,
-still return to the pool; complete scheduler no-self-wake qualification remains
-open with that boundary. Shared decoded policies, UID rosters/maps, policy
-encoding and remaining retail scratch still require original-pool custody and
-complete physical-refusal handling; the complete settlement boundary remains open. This work is distinct from the
+Every native attempt admits its own refund control from the original State
+pool. Reservations made on the worker retain that control through partition,
+split and actual deallocation, including World rollback and deferred reclamation
+on another thread. A refused job keeps the control even before any credit has
+returned. Only that job can spend the credits on retry. Retirement returns its
+balance and routes later refunds to the pool. Independent allocations on
+another thread do not inherit an attempt ([Sumeragi](sumeragi.md) HC983).
+UID roster, usage and enrollment reads use admitted destinations and preserve
+the distinction between malformed input and original resource refusals.
+Complete settlement qualification remains open, including other decoded
+policies, key and encoding storage, and retail scratch. This is distinct from
 generic S8/H3 State custody owned by the Sumeragi workstream.
 
 **Order of work.** Qualify the current combined candidate: workspace compilation/tests/lint,

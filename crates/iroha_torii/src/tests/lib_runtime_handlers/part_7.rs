@@ -548,6 +548,7 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
         Some(IpAddr::from([127, 0, 0, 1])),
         &HttpMethod::GET,
         &"/app/v1/search/search_1/events".parse().expect("uri"),
+        b"",
     )
     .expect("hosted SSE target");
     assert_eq!(
@@ -591,12 +592,12 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
     let direct_response = tokio::time::timeout(
         Duration::from_secs(3),
         super::proxy_soracloud_public_hosted_http_locally(
+            &app,
             &HttpMethod::GET,
             &"/app/v1/search/search_1/events".parse().expect("uri"),
             &direct_headers,
             Bytes::new(),
-            &route_match,
-            &listen_base_url,
+            &target,
         ),
     )
     .await
@@ -648,6 +649,10 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
                         query_string: None,
                         headers: vec![
                             iroha_core::torii_proxy::ToriiProxyHeaderV1 {
+                                name: super::HOSTED_HTTP_TARGET_HEADER.to_owned(),
+                                value: target.commitment.as_bytes().to_vec(),
+                            },
+                            iroha_core::torii_proxy::ToriiProxyHeaderV1 {
                                 name: "authorization".to_owned(),
                                 value: b"Bearer remote-tenant-token".to_vec(),
                             },
@@ -691,6 +696,7 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
         .expect("incoming hosted proxy should not wait for the full SSE body");
         assert_eq!(incoming_response.status(), StatusCode::OK);
         for (header_name, expected_value) in [
+            (super::HOSTED_HTTP_TARGET_HEADER, target.commitment.as_str()),
             (
                 iroha_torii_shared::SORACLOUD_SERVED_SERVICE_NAME_HEADER,
                 "web_portal",
@@ -738,6 +744,7 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
         assert!(incoming_request.contains("authorization: bearer remote-tenant-token\r\n"));
         assert!(incoming_request.contains("x-tenant-header: remote-visible\r\n"));
         for removed in [
+            super::HOSTED_HTTP_TARGET_HEADER,
             HEADER_API_TOKEN,
             "x-iroha-operator-token",
             "x-sorafs-evidence-grant",
@@ -996,6 +1003,7 @@ fn hosted_http_ingress_and_exact_peer_reject_active_inrou_canary() {
         Some(IpAddr::from([203, 0, 113, 7])),
         &method,
         &uri,
+        b"",
     )
     .expect_err("public ingress must reject an active Inrou canary");
     let exact_error =
@@ -1029,6 +1037,7 @@ async fn resolve_hosted_http_runtime_target_routes_only_the_current_revision() {
         Some(IpAddr::from([203, 0, 113, 7])),
         &method,
         &uri,
+        b"",
     )
     .expect("healthy current target");
     assert_eq!(target.route_match.service_version, "2026.02.0");
@@ -1038,6 +1047,7 @@ async fn resolve_hosted_http_runtime_target_routes_only_the_current_revision() {
         Some(IpAddr::from([203, 0, 113, 211])),
         &method,
         &uri,
+        b"",
     )
     .expect("healthy current target for another client");
     assert_eq!(other_target.route_match.service_version, "2026.02.0");
@@ -1081,6 +1091,7 @@ async fn resolve_hosted_http_runtime_target_does_not_fall_back_to_an_inactive_re
         Some(IpAddr::from([203, 0, 113, 7])),
         &method,
         &uri,
+        b"",
     )
     .expect_err("an unavailable current revision must not fall back to another revision");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1114,6 +1125,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_without_any_healthy_rev
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("unhealthy revisions must fail closed");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1155,6 +1167,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_without_any_healthy_rev
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("an unavailable placement must not enter authoritative routing");
     assert!(
@@ -1194,6 +1207,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_without_any_healthy_rev
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("a stale placement incarnation must not enter authoritative routing");
     assert!(
@@ -1240,6 +1254,7 @@ async fn hosted_http_runtime_target_rejects_cross_keyed_and_invalid_placement_re
             Some(baseline_ip),
             &method,
             &uri,
+            b"",
         )
         .expect_err("malformed placement must not serve public traffic");
         assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Internal);
@@ -1312,6 +1327,7 @@ async fn hosted_http_runtime_target_rejects_missing_or_expired_host_capability()
             Some(baseline_ip),
             &method,
             &uri,
+            b"",
         )
         .expect_err("stale host authority must not serve public traffic");
         assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1373,6 +1389,7 @@ async fn hosted_http_runtime_target_rejects_inactive_validator_with_live_capabil
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("an exited validator must not serve with an unexpired advert");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1422,6 +1439,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_without_service_lease()
     let route_match = soracloud::HostedHttpRouteMatch {
         service_name: "web_portal".to_owned(),
         service_version: "2026.02.0".to_owned(),
+        process_generation: 1,
         request_path: "/app/v1/health".to_owned(),
     };
     let method = HttpMethod::GET;
@@ -1432,6 +1450,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_without_service_lease()
         Some(IpAddr::from([127, 0, 0, 1])),
         &method,
         &uri,
+        b"",
     )
     .expect_err("missing hosted-service lease must fail closed");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1460,6 +1479,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_when_service_lease_expi
     let route_match = soracloud::HostedHttpRouteMatch {
         service_name: "web_portal".to_owned(),
         service_version: "2026.02.0".to_owned(),
+        process_generation: 1,
         request_path: "/app/v1/health".to_owned(),
     };
     let method = HttpMethod::GET;
@@ -1470,6 +1490,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_when_service_lease_expi
         Some(IpAddr::from([127, 0, 0, 1])),
         &method,
         &uri,
+        b"",
     )
     .expect_err("expired hosted-service lease must fail closed");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1496,6 +1517,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_when_service_lease_is_e
     let route_match = soracloud::HostedHttpRouteMatch {
         service_name: "web_portal".to_owned(),
         service_version: "2026.02.0".to_owned(),
+        process_generation: 1,
         request_path: "/app/v1/health".to_owned(),
     };
     let method = HttpMethod::GET;
@@ -1506,6 +1528,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_when_service_lease_is_e
         Some(IpAddr::from([127, 0, 0, 1])),
         &method,
         &uri,
+        b"",
     )
     .expect_err("exhausted hosted-service lease must fail closed");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1548,6 +1571,218 @@ fn hosted_http_two_healthy_hosts(temp: &tempfile::TempDir) -> SharedAppState {
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]
+async fn hosted_http_rejects_stale_public_routes_and_changed_local_listeners() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let mut route = hosted_http_health_route(&app);
+    let uri = "/app/v1/health".parse().unwrap();
+    let target =
+        super::resolve_hosted_http_runtime_target(&app, &route, None, &HttpMethod::GET, &uri, b"")
+            .expect("local healthy target");
+    assert!(target.local_listen_base_url.is_some());
+    for (version, generation) in [("2026.03.0", 1), ("2026.02.0", 2)] {
+        route.service_version = version.to_owned();
+        route.process_generation = generation;
+        let error = super::resolve_hosted_http_runtime_target(
+            &app,
+            &route,
+            None,
+            &HttpMethod::GET,
+            &uri,
+            b"",
+        )
+        .expect_err("a previously matched path cannot be rebound to a different deployment");
+        assert!(error.message.contains("public route changed"));
+    }
+    super::revalidate_hosted_http_target(&app, &target).unwrap();
+    let mut snapshot = app.soracloud_runtime.as_ref().unwrap().snapshot();
+    snapshot
+        .services
+        .get_mut("web_portal")
+        .unwrap()
+        .get_mut("2026.02.0")
+        .unwrap()
+        .local_replicas[0]
+        .listen_base_url = Some("http://127.0.0.1:18082".to_owned());
+    Arc::get_mut(&mut app).unwrap().soracloud_runtime =
+        Some(Arc::new(TestLocalReadRuntime::snapshot_only(snapshot)));
+    assert!(super::revalidate_hosted_http_target(&app, &target).is_err());
+}
+
+#[tokio::test]
+#[cfg(all(feature = "app_api", feature = "connect"))]
+async fn hosted_http_incoming_proxy_rejects_stale_generation_missing_and_duplicate_commitments() {
+    use iroha_core::torii_proxy::ToriiProxyHeaderV1;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let old = super::resolve_exact_hosted_http_runtime_target(&app, "web_portal", "2026.02.0", 1)
+        .unwrap();
+    // A fresh healthy observation can select the same version and slot after a restart.
+    mutate_hosted_http_deployment(&mut app, |deployment| deployment.process_generation += 1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut snapshot = app.soracloud_runtime.as_ref().unwrap().snapshot();
+    let plan = snapshot
+        .services
+        .get_mut("web_portal")
+        .unwrap()
+        .get_mut("2026.02.0")
+        .unwrap();
+    plan.process_generation = Some(old.route_match.process_generation + 1);
+    plan.local_replicas[0].listen_base_url =
+        Some(format!("http://{}", listener.local_addr().unwrap()));
+    Arc::get_mut(&mut app).unwrap().soracloud_runtime =
+        Some(Arc::new(TestLocalReadRuntime::snapshot_only(snapshot)));
+    let current =
+        super::resolve_exact_hosted_http_runtime_target(&app, "web_portal", "2026.02.0", 1)
+            .unwrap();
+    assert_ne!(old.commitment, current.commitment);
+    let field = |value: &str| ToriiProxyHeaderV1 {
+        name: super::HOSTED_HTTP_TARGET_HEADER.to_owned(),
+        value: value.as_bytes().to_vec(),
+    };
+    let mut malformed_duplicate = field(&current.commitment);
+    malformed_duplicate.name.make_ascii_uppercase();
+    malformed_duplicate.value.push(b'\n');
+    for (index, headers) in [
+        Vec::new(),
+        vec![field(&old.commitment)],
+        vec![field(&current.commitment), malformed_duplicate],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = ToriiProxyRequestV1 {
+            schema_version: TORII_PROXY_REQUEST_VERSION_V1,
+            request_id: Hash::new(index.to_le_bytes()),
+            deadline_unix_ms: super::torii_proxy_test_deadline_unix_ms(),
+            hop_count: 1,
+            max_hops: 3,
+            visited_peer_ids: vec![checked_torii_test_peer_id(0x4b, "incoming proxy fixture")],
+            request: ToriiProxyRequestKindV1::HostedHttp(ToriiHostedHttpProxyRequestV1 {
+                service_name: "web_portal".to_owned(),
+                service_version: "2026.02.0".to_owned(),
+                replica_slot: 1,
+                request_path: "/update".to_owned(),
+                method: "POST".to_owned(),
+                query_string: None,
+                headers,
+                body: b"update".to_vec(),
+                remote_ip: None,
+            }),
+        };
+        tokio::select! {
+            accepted = listener.accept() => panic!("stale request reached tenant: {accepted:?}"),
+            response = super::execute_incoming_torii_proxy_request(&app, request, None) => {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let body = torii_body_bytes(response, "target refusal").await;
+                assert!(String::from_utf8_lossy(&body).contains("target commitment"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(feature = "app_api")]
+async fn hosted_http_only_bodyless_reads_can_change_replica_before_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let route = hosted_http_health_route(&app);
+    let uri = "/app/v1/health".parse().unwrap();
+    let select = |app: &SharedAppState, method: &HttpMethod, body: &[u8]| {
+        let ip = hosted_http_replica_test_ip("web_portal", "2026.02.0", method, &uri, |bucket| {
+            bucket % 2 == 1
+        });
+        super::resolve_hosted_http_runtime_target(app, &route, Some(ip), method, &uri, body)
+            .map(|target| target.replica_slot)
+    };
+    for method in [HttpMethod::GET, HttpMethod::HEAD] {
+        assert_eq!(select(&app, &method, b"").unwrap(), 1);
+        assert_eq!(select(&app, &method, b"opaque").unwrap(), 2);
+    }
+    assert_eq!(select(&app, &HttpMethod::POST, b"").unwrap(), 2);
+    let state = Arc::get_mut(&mut Arc::get_mut(&mut app).unwrap().state).unwrap();
+    mutate_authoritative_hosted_http_runtime(
+        &mut state.world,
+        "web_portal",
+        "2026.02.0",
+        2,
+        |runtime| {
+            runtime.health_status =
+                iroha_data_model::soracloud::SoraServiceHealthStatusV1::Unavailable
+        },
+    );
+    for method in [HttpMethod::GET, HttpMethod::HEAD] {
+        assert_eq!(select(&app, &method, b"").unwrap(), 1);
+        assert!(select(&app, &method, b"opaque").is_err());
+    }
+    for method in [
+        HttpMethod::POST,
+        HttpMethod::PUT,
+        HttpMethod::DELETE,
+        HttpMethod::PATCH,
+    ] {
+        assert!(select(&app, &method, b"").is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg(all(feature = "app_api", feature = "connect"))]
+async fn hosted_http_admitted_timeout_does_not_replay_on_another_replica() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let route = hosted_http_health_route(&app);
+    let uri = "/app/v1/health".parse().unwrap();
+    let ip = hosted_http_replica_test_ip(
+        "web_portal",
+        "2026.02.0",
+        &HttpMethod::GET,
+        &uri,
+        |bucket| bucket % 2 == 1,
+    );
+    let remote = super::resolve_hosted_http_runtime_target(
+        &app,
+        &route,
+        Some(ip),
+        &HttpMethod::GET,
+        &uri,
+        b"pinned",
+    )
+    .unwrap()
+    .assigned_peer_id;
+    let (network, mut actor) = iroha_core::IrohaNetwork::actor_admission_for_tests(
+        app.local_peer_id.clone().unwrap(),
+        BTreeSet::from([remote.clone()]),
+        std::num::NonZeroUsize::new(2).unwrap(),
+    );
+    let (_, online) = tokio::sync::watch::channel(HashSet::from([Peer::new(
+        "127.0.0.1:21002".parse().unwrap(),
+        remote.public_key().clone(),
+    )]));
+    let inner = Arc::get_mut(&mut app).unwrap();
+    inner.online_peers = OnlinePeersProvider::new(online);
+    inner.p2p = Some(network);
+    // Leave the authenticated request admitted and deliberately deliver no response.
+    let response = super::proxy_soracloud_public_hosted_http(
+        State(app.clone()),
+        HttpMethod::GET,
+        uri,
+        HeaderMap::new(),
+        Bytes::new(),
+        route,
+        Some(ip),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(app.torii_proxy_pending.lock().is_empty());
+    assert_eq!(
+        actor.drain_posts(|post| assert_eq!(post.peer_id, remote)),
+        1
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "app_api")]
 async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hosts_within_revision()
 {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1565,6 +1800,7 @@ async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hos
         Some(first_ip),
         &method,
         &uri,
+        b"",
     )
     .expect("first replica target");
     assert_eq!(
@@ -1582,6 +1818,7 @@ async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hos
         Some(second_ip),
         &method,
         &uri,
+        b"",
     )
     .expect("a disconnected peer must not strand a read");
     assert_eq!(fallback.assigned_peer_id, first_target.assigned_peer_id);
@@ -1589,9 +1826,15 @@ async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hos
     let post_ip = hosted_http_replica_test_ip("web_portal", "2026.02.0", &post, &uri, |bucket| {
         bucket % 2 == 1
     });
-    let pinned =
-        super::resolve_hosted_http_runtime_target(&app, &route_match, Some(post_ip), &post, &uri)
-            .expect("writes must keep their original assignment");
+    let pinned = super::resolve_hosted_http_runtime_target(
+        &app,
+        &route_match,
+        Some(post_ip),
+        &post,
+        &uri,
+        b"",
+    )
+    .expect("writes must keep their original assignment");
     assert_ne!(pinned.assigned_peer_id, first_target.assigned_peer_id);
     let (_, online_rx) = tokio::sync::watch::channel(std::collections::HashSet::from([
         iroha_model_base::peer::Peer::new(
@@ -1608,6 +1851,7 @@ async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hos
         Some(second_ip),
         &method,
         &uri,
+        b"",
     )
     .expect("second replica target");
     assert_eq!(second_target.local_listen_base_url, None);
@@ -1615,6 +1859,22 @@ async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hos
         second_target.assigned_peer_id, first_target.assigned_peer_id,
         "one-host-capacity fixtures must place each active replica on a distinct peer"
     );
+    Arc::get_mut(&mut app).unwrap().soracloud_runtime = None;
+    let missing_local = |body: &[u8]| {
+        super::resolve_hosted_http_runtime_target(
+            &app,
+            &route_match,
+            Some(first_ip),
+            &method,
+            &uri,
+            body,
+        )
+    };
+    assert_eq!(
+        missing_local(b"").unwrap().assigned_peer_id,
+        second_target.assigned_peer_id,
+    );
+    assert!(missing_local(b"opaque").is_err());
 }
 #[cfg(feature = "app_api")]
 fn hosted_http_test_readiness(app: &SharedAppState) -> soracloud::InrouReadiness {
@@ -1673,7 +1933,7 @@ async fn hosted_http_routes_and_readiness_require_open_reporters_with_quota() {
         bucket % 2 == 0
     });
     let select = |app: &SharedAppState| {
-        super::resolve_hosted_http_runtime_target(app, &route, Some(ip), &method, &uri)
+        super::resolve_hosted_http_runtime_target(app, &route, Some(ip), &method, &uri, b"")
             .expect("at least one healthy host")
             .replica_slot
     };
@@ -1757,6 +2017,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_when_authoritative_runt
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("node-local health must not override unavailable authoritative runtime state");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1822,6 +2083,7 @@ async fn hosted_http_runtime_target_rejects_matching_forged_runtime_and_local_bu
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("matching forged runtime and local hashes must not bypass the admitted bundle");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1905,6 +2167,7 @@ async fn hosted_http_runtime_target_rejects_unadmitted_bundle_for_remote_replica
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("remote routing must reject runtime state for an unadmitted artifact");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1945,6 +2208,7 @@ async fn hosted_http_runtime_target_rejects_local_snapshot_bundle_mismatch() {
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("local runtime must materialize the admitted bundle exactly");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -1999,6 +2263,7 @@ async fn hosted_http_runtime_target_rejects_stale_local_process_generation() {
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("a stale local process generation must not serve public traffic");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -2104,6 +2369,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_without_snapshot_replic
         Some(IpAddr::from([203, 0, 113, 77])),
         &method,
         &uri,
+        b"",
     )
     .expect("the original admitted replica routes before its local snapshot is removed");
     let mut snapshot = app.soracloud_runtime.as_ref().expect("runtime").snapshot();
@@ -2124,6 +2390,7 @@ async fn resolve_hosted_http_runtime_target_fails_closed_without_snapshot_replic
         Some(IpAddr::from([203, 0, 113, 77])),
         &method,
         &uri,
+        b"",
     )
     .expect_err("runtime snapshot without local replicas must fail closed");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -2167,6 +2434,7 @@ async fn resolve_hosted_http_runtime_target_rejects_snapshot_without_peer_identi
         Some(IpAddr::from([203, 0, 113, 98])),
         &method,
         &uri,
+        b"",
     )
     .expect_err("an originless local runtime snapshot must fail closed");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -2218,6 +2486,7 @@ async fn resolve_hosted_http_runtime_target_rejects_snapshot_from_different_peer
         Some(baseline_ip),
         &method,
         &uri,
+        b"",
     )
     .expect_err("foreign snapshot origin must fail closed");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Unavailable);
@@ -2372,36 +2641,63 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
     let route_match = hosted_http_health_route(&app);
     let method = HttpMethod::GET;
     let uri: axum::http::Uri = "/app/v1/health".parse().expect("uri");
-    let baseline_ip = IpAddr::from([203, 0, 113, 77]);
+    let baseline_ip =
+        hosted_http_replica_test_ip("web_portal", "2026.02.0", &method, &uri, |bucket| {
+            bucket % 2 == 0
+        });
     let mut headers = HeaderMap::new();
     headers.insert(
         axum::http::header::HOST,
         HeaderValue::from_static("portal.sora"),
     );
     headers.insert("x-test-forward", HeaderValue::from_static("1"));
+    headers.insert(
+        super::HOSTED_HTTP_TARGET_HEADER,
+        HeaderValue::from_static("client-forgery"),
+    );
+    let committed = super::resolve_hosted_http_runtime_target(
+        &app,
+        &route_match,
+        Some(baseline_ip),
+        &method,
+        &uri,
+        b"remote-body",
+    )
+    .expect("exact remote target");
     let app_for_response = app.clone();
     let remote_peer_for_response = remote_peer_id.clone();
     let remote_materialized_bundle_hash = expected_materialized_bundle_hash.clone();
+    let tenant_error_size = super::TORII_PROXY_RETRYABLE_RETAINED_BODY_BYTES_V1 + 1;
     let response_task = tokio::spawn(async move {
         let mut prior_request_id = None;
-        for spoofed in [false, true] {
+        for (status, spoofed) in [
+            (StatusCode::OK, false),
+            (StatusCode::SERVICE_UNAVAILABLE, false),
+            (StatusCode::OK, true),
+        ] {
             let request_id = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     let mut pending_request = None;
-                    let admitted =
-                        actor.drain_posts(|post| {
-                            assert_eq!(post.peer_id, remote_peer_for_response);
-                            let iroha_core::NetworkMessage::ToriiProxyRequest(request) = &post.data
-                            else {
-                                panic!("expected an admitted Torii proxy request");
-                            };
-                            assert_ne!(prior_request_id.as_ref(), Some(&request.request_id));
-                            assert!(pending_request.replace(request.request_id).is_none());
-                            assert!(app_for_response.torii_proxy_pending.lock().contains_key(&(
+                    let admitted = actor.drain_posts(|post| {
+                        assert_eq!(post.peer_id, remote_peer_for_response);
+                        let iroha_core::NetworkMessage::ToriiProxyRequest(request) = &post.data
+                        else {
+                            panic!("expected an admitted Torii proxy request");
+                        };
+                        let ToriiProxyRequestKindV1::HostedHttp(hosted) = &request.request else {
+                            panic!("expected hosted HTTP proxy request");
+                        };
+                        super::require_hosted_http_proxy_commitment(&hosted.headers, &committed)
+                            .expect("ingress must replace client-supplied target commitments");
+                        assert_ne!(prior_request_id.as_ref(), Some(&request.request_id));
+                        assert!(pending_request.replace(request.request_id).is_none());
+                        assert!(
+                            app_for_response.torii_proxy_pending.lock().contains_key(&(
                                 request.request_id,
                                 remote_peer_for_response.clone(),
-                            )));
-                        });
+                            ))
+                        );
+                    });
                     assert!(admitted <= 1, "one exact request is admitted per response");
                     if let Some(request_id) = pending_request {
                         break request_id;
@@ -2419,8 +2715,12 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
                     schema_version: TORII_PROXY_RESPONSE_VERSION_V1,
                     request_id,
                     response: ToriiProxyHttpResponseV1 {
-                        status_code: StatusCode::OK.as_u16(),
+                        status_code: status.as_u16(),
                         headers: vec![
+                            iroha_core::torii_proxy::ToriiProxyHeaderV1 {
+                                name: super::HOSTED_HTTP_TARGET_HEADER.to_owned(),
+                                value: committed.commitment.as_bytes().to_vec(),
+                            },
                             iroha_core::torii_proxy::ToriiProxyHeaderV1 {
                                 name: "content-type".to_owned(),
                                 value: b"text/plain".to_vec(),
@@ -2473,6 +2773,8 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
                         ],
                         body: if spoofed {
                             b"spoofed-remote-hosted-http".to_vec()
+                        } else if status == StatusCode::SERVICE_UNAVAILABLE {
+                            vec![b'x'; tenant_error_size]
                         } else {
                             b"remote-hosted-http".to_vec()
                         },
@@ -2489,9 +2791,14 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
         headers.clone(),
         Bytes::from_static(b"remote-body"),
         route_match.clone(),
-        Some(IpAddr::from([203, 0, 113, 77])),
+        Some(baseline_ip),
     )
     .await;
+    assert!(
+        !response
+            .headers()
+            .contains_key(super::HOSTED_HTTP_TARGET_HEADER)
+    );
     if response.status() != StatusCode::OK {
         let status = response.status();
         let body = torii_body_bytes(response, "proxy failure body").await;
@@ -2549,11 +2856,33 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
         assert_eq!(
             response.headers().get_all(header_name).iter().count(),
             1,
-            "remote-provided `{header_name}` values must be replaced at ingress"
+            "remote-provided `{header_name}` must identify exactly one target"
         );
     }
     let body = torii_body_bytes(response, "response body should be readable").await;
     assert_eq!(body.as_ref(), b"remote-hosted-http");
+
+    let tenant_error = super::proxy_soracloud_public_hosted_http(
+        State(app.clone()),
+        method.clone(),
+        uri.clone(),
+        headers.clone(),
+        Bytes::from_static(b"remote-body"),
+        route_match.clone(),
+        Some(baseline_ip),
+    )
+    .await;
+    assert_eq!(tenant_error.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        torii_response_header(&tenant_error, "content-type"),
+        Some("text/plain")
+    );
+    assert_eq!(
+        torii_body_bytes(tenant_error, "tenant error body")
+            .await
+            .as_ref(),
+        vec![b'x'; tenant_error_size].as_slice()
+    );
 
     let spoofed_response = super::proxy_soracloud_public_hosted_http(
         State(app),
@@ -2586,9 +2915,11 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
 #[cfg(feature = "app_api")]
 fn hosted_http_origin_rejects_spoofed_or_duplicate_remote_served_revision_headers() {
     let target = super::ResolvedHostedHttpTarget {
+        commitment: hex::encode([0x92; 32]),
         route_match: soracloud::HostedHttpRouteMatch {
             service_name: "web_portal".to_owned(),
             service_version: "2026.02.0".to_owned(),
+            process_generation: 1,
             request_path: "/v1/health".to_owned(),
         },
         replica_slot: 1,
@@ -2598,7 +2929,6 @@ fn hosted_http_origin_rejects_spoofed_or_duplicate_remote_served_revision_header
         ),
         local_listen_base_url: None,
         materialized_bundle_hash: Hash::new(b"served-revision-bundle").to_string(),
-        process_generation: 1,
     };
     let spoofed = Response::builder()
         .status(StatusCode::OK)
@@ -2636,6 +2966,11 @@ fn hosted_http_origin_rejects_spoofed_or_duplicate_remote_served_revision_header
         .expect("Torii-owned served-revision headers");
     super::validate_soracloud_served_revision_headers(&stamped, &target)
         .expect("exact Torii-owned served-revision headers");
+    let mut changed = target.clone();
+    changed.commitment = hex::encode([0x83; 32]);
+    let error = super::validate_soracloud_served_revision_headers(&stamped, &changed)
+        .expect_err("another incarnation or reporting epoch must not satisfy this target");
+    assert!(error.message.contains(super::HOSTED_HTTP_TARGET_HEADER));
     let mut stale_generation = Response::builder()
         .status(StatusCode::OK)
         .body(Body::empty())

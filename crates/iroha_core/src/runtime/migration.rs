@@ -10,7 +10,8 @@
 //!    the successor (`run_stages`). The old storage stays authoritative. At the end of every
 //!    block the write barrier mirrors the old rows that block touched at or before the cursor
 //!    (`resume_barrier`), whichever code wrote them, so the staged part of the successor is exact.
-//!    When no old row lies after the cursor the record is `Complete`; the barrier keeps holding.
+//!    Once the record is `Complete`, the barrier mirrors all keys until cutover,
+//!    including newly inserted rows beyond the last cursor.
 //! 2. **Cutover.** A change set restricts the migration to completion only, together with the
 //!    transitions that move the release's readers and writers to the successor. It activates
 //!    only once the record is `Complete`. From its height the successor is authoritative, the
@@ -504,7 +505,7 @@ pub(crate) struct BarrierProgress {
 }
 
 /// Keep every staged successor exact at the end of the block at `height` (§5.4): mirror the old
-/// rows the block touched at or before each cursor while the migration's barrier holds, and stop
+/// rows the block touched at or before each cursor (all rows after copy completion), and stop
 /// the drain of a migration whose old storage the block still wrote after its cutover.
 ///
 /// It reads the block's own journal of touched rows, so it covers every writer of the old
@@ -537,7 +538,11 @@ pub(crate) fn resume_barrier(
             continue;
         };
         if entry.barrier_holds {
-            migration.code.barrier(world, held.cursor(entry))?;
+            migration.code.barrier(
+                world,
+                held.cursor(entry),
+                matches!(entry.status, MigrationStatusV1::Complete(_)),
+            )?;
         } else if matches!(
             entry.status,
             MigrationStatusV1::CutOver(_) | MigrationStatusV1::Drained(_)

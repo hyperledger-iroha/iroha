@@ -42,6 +42,7 @@ fn with_session(
         transaction,
         signs: AtomicUsize::new(0),
         dispatches: AtomicUsize::new(0),
+        lose_next_ack: AtomicBool::new(false),
         source,
     });
     let finality = test_finality(&account.source);
