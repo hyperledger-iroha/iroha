@@ -501,7 +501,8 @@ fn check_upload_refusals(
         let mut intent = upload.intent.clone();
         let max = u16::try_from(PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1).unwrap();
         for (threshold, expected) in [(max, Ok(())), (max + 1, Err(Rejected))] {
-            let members = (0..=max)
+            // Ed25519 rejects the all-zero seed. Keep max + 1 distinct members.
+            let members = (1..=max + 1)
                 .map(|i| {
                     let key = KeyPair::from_seed(i.to_le_bytes().repeat(16), Algorithm::Ed25519);
                     MultisigMember::new(key.public_key().clone(), 1).unwrap()
