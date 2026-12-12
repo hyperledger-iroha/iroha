@@ -4,7 +4,7 @@
 //! immediately; already admitted children retain occupancy until they finish. These
 //! process-local capabilities grant neither monetary authority nor Archive dispatch permission.
 //! The Native Archive gate rechecks this occupancy when reserving its source-bound permit.
-//! ABI33 bridge exchanges retain these leases and accepted children through caller-side waits.
+//! Bridge exchanges retain these leases and accepted children through caller-side waits.
 
 use std::collections::BTreeMap;
 

@@ -1,0 +1,2192 @@
+{
+  "burns": [
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000001",
+          "version": 1
+        }
+      ],
+      "case_id": "B1",
+      "claims": [],
+      "derived": "attested",
+      "note": "a burn at the reservation start block",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000001"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867649,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000002",
+          "version": 1
+        }
+      ],
+      "case_id": "B2",
+      "claims": [],
+      "derived": "attested",
+      "note": "a burn one block before it",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "before_reservation_start"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000002"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 1,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000003",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000003",
+          "version": 1
+        }
+      ],
+      "case_id": "B3",
+      "claims": [],
+      "derived": "attested",
+      "note": "two burns in one transaction, burn 0 naming R2 and burn 1 naming R1: rows follow the burn index, not the recipient",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "several_burns"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000003"
+        },
+        {
+          "amount": "1",
+          "burn_index": 1,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "several_burns"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000003"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867645,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000004",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 1,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_block": 25867645,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000004",
+          "version": 1
+        }
+      ],
+      "case_id": "B4",
+      "claims": [],
+      "derived": "attested",
+      "note": "two burns in one transaction before the start: several burns first",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "several_burns"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000004"
+        },
+        {
+          "amount": "1",
+          "burn_index": 1,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "several_burns"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000004"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "RL3"
+          },
+          "sora2_block": 25867649,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000005",
+          "version": 1
+        }
+      ],
+      "case_id": "B5",
+      "claims": [],
+      "derived": "attested",
+      "note": "an unresolvable recipient before the start: the start first",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "before_reservation_start"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000005"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "D1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000006",
+          "version": 1
+        }
+      ],
+      "case_id": "B6",
+      "claims": [],
+      "derived": "attested",
+      "note": "a derived recipient at the start",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "derived_account"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000006"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "0.000000001",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000007",
+          "version": 1
+        }
+      ],
+      "case_id": "B7",
+      "claims": [],
+      "derived": "attested",
+      "note": "an amount with nine fractional digits: network XOR represents it",
+      "rows": [
+        {
+          "amount": "0.000000001",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000007"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "0.0000000001",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000008",
+          "version": 1
+        }
+      ],
+      "case_id": "B8",
+      "claims": [],
+      "derived": "attested",
+      "note": "an amount with ten fractional digits: network XOR does not represent it",
+      "rows": [
+        {
+          "amount": "0.0000000001",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "amount_not_xor_quantity"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000008"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1.000000000000000001",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867649,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000009",
+          "version": 1
+        }
+      ],
+      "case_id": "B9",
+      "claims": [],
+      "derived": "attested",
+      "note": "an amount with eighteen fractional digits before the start: the start first",
+      "rows": [
+        {
+          "amount": "1.000000000000000001",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "before_reservation_start"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000009"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "123456789012345678901234567890.123456789",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R4"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000a",
+          "version": 1
+        }
+      ],
+      "case_id": "B10",
+      "claims": [],
+      "derived": "attested",
+      "note": "an amount of thirty integer digits and nine fractional digits, written exactly",
+      "rows": [
+        {
+          "amount": "123456789012345678901234567890.123456789",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "multisig",
+              "new_id_hex": "0c002bd1911910b8e969b9a9a29fdc33278e0c3528d311893d5b6a9900af160c209c6102c6a7aeb61e3b132e2c99fd319421"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000a"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000b",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+          "sora2_block": 25867651,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000c",
+          "version": 2
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "RL3"
+          },
+          "sora2_block": 25867652,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000d",
+          "version": 1
+        }
+      ],
+      "case_id": "B11",
+      "claims": [],
+      "derived": "unattested",
+      "note": "without evidence for D a version 1 recipient that would be paid is reviewed; a version 2 recipient is paid",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "derived_inventory_unattested"
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000b"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000c"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "retired:bad_checksum"
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000d"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000e",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_block": 25867651,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000f",
+          "version": 1
+        }
+      ],
+      "case_id": "B12",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+          "height": 1000,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_tx_hash": "0x000000000000000000000000000000000000000000000000000000000000000e"
+        },
+        {
+          "amount": "1",
+          "applied": false,
+          "destination_hex": "020001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+          "height": 999,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_tx_hash": "0x000000000000000000000000000000000000000000000000000000000000000f"
+        }
+      ],
+      "derived": "attested",
+      "note": "a burn claimed at the checkpoint is consumed; a rejected claim consumes nothing",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": true,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000e"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000f"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000010",
+          "version": 1
+        }
+      ],
+      "case_id": "B13",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "destination_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5",
+          "height": 1001,
+          "recipient": "soraQﾌSﾚtｺ4ﾈﾎｹｦﾗｸﾋﾓQLWNa8ﾜﾜcUcXﾙﾈyzEｱｺﾘdﾁNﾈYcﾑﾄAﾆLｾｽfﾒｹ3joヰ2sNy5C52HK",
+          "sora2_tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000010"
+        }
+      ],
+      "derived": "attested",
+      "note": "a burn claimed after the checkpoint, to the adopted ID, is held, not consumed",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [
+            "claimed_after_height"
+          ],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000010"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000011",
+          "version": 1
+        }
+      ],
+      "case_id": "B14",
+      "claims": [],
+      "derived": "attested",
+      "note": "a burn the store marks claimed without an applied claim at the checkpoint is held",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [
+            "store_claimed_not_consumed_at_height"
+          ],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000011"
+        }
+      ],
+      "store": [
+        {
+          "claimed": true,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000011"
+        }
+      ]
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000012",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R22"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000013",
+          "version": 1
+        }
+      ],
+      "case_id": "B15",
+      "claims": [],
+      "derived": "attested",
+      "note": "a claimed store record whose hash the executor does not accept holds every burn",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [
+            "store_has_unparseable_claimed_hash"
+          ],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000012"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [
+            "store_has_unparseable_claimed_hash"
+          ],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000013"
+        }
+      ],
+      "store": [
+        {
+          "claimed": true,
+          "sora2_tx_hash": "0X0000000000000000000000000000000000000000000000000000000000000012"
+        },
+        {
+          "claimed": false,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000013"
+        }
+      ]
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000014",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000015",
+          "version": 2
+        }
+      ],
+      "case_id": "B16",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+          "height": 1000,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_tx_hash": "0X0000000000000000000000000000000000000000000000000000000000000014"
+        }
+      ],
+      "derived": "attested",
+      "note": "an unreadable applied hash at H holds even an unrelated burn",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [
+            "unparseable_applied_claim_hash"
+          ],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000014"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [
+            "unparseable_applied_claim_hash"
+          ],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000015"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000016",
+          "version": 1
+        }
+      ],
+      "case_id": "B17",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "destination_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46",
+          "height": 1001,
+          "recipient": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+          "sora2_tx_hash": "unknown"
+        }
+      ],
+      "derived": "attested",
+      "note": "an unreadable applied hash after H holds payment without consuming a burn",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [
+            "unparseable_applied_claim_hash"
+          ],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000016"
+        }
+      ],
+      "store": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000017",
+          "version": 3
+        }
+      ],
+      "case_id": "B18",
+      "claims": [],
+      "derived": "attested",
+      "note": "an unknown version has no parser even with a valid commitment recipient",
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "remark"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000017"
+        }
+      ],
+      "store": []
+    }
+  ],
+  "checkpoint": 1000,
+  "conventions": {
+    "burns": "a burn case's derived is attested (D with its evidence at the checkpoint) or unattested (D's records without it); its claims are committed at their height, the destination being the retired ID at or below the checkpoint and the adopted ID above it; its store is the claim application's store export",
+    "chain_discriminant": 753,
+    "derived": "D is the derived vectors of fixtures/account/rekey_vectors.json; derived_inventory is its count and digest (DerivedInventory::of, derived_inventory_sha256)",
+    "hex": "lowercase, no prefix",
+    "outcome": "pay: the new ID and its class; review: the review code",
+    "pinned": "every answer is pinned by the generator, not read from an implementation",
+    "recipient": "a string; {rekey: case id} for that re-keying vector's sora literal (i105 for a negative); or {prefix, repeat, count, suffix} for prefix + repeat * count + suffix",
+    "rows": "the recipient table's rows in its order (SORA 2 block, hash, burn index): identity, exact amount, consumed, holds, payable, and the resolution (recipient: the ID the remark resolves to, which a consumed or held row keeps; review: the review code)"
+  },
+  "derived_inventory": {
+    "count": 4,
+    "sha256": "70c816b3b0c882cb267ba63869671f0c4bd9f0de4aad4522ebc6fccf907dec41"
+  },
+  "generator": "scripts/sora2_claim_recipient_vectors.py",
+  "recipients": [
+    {
+      "case_id": "rekey-R1",
+      "note": "rekey_vectors.json positive R1",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+        }
+      },
+      "recipient": {
+        "rekey": "R1"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R2",
+      "note": "rekey_vectors.json positive R2",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46"
+        }
+      },
+      "recipient": {
+        "rekey": "R2"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R3",
+      "note": "rekey_vectors.json positive R3",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c0091eec77541d9888cba71850dcd65fbdf1f4c42dd1804c1f5e9207723b372c74ca2099afc5216fc448b2eb105a8af7576"
+        }
+      },
+      "recipient": {
+        "rekey": "R3"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R4",
+      "note": "rekey_vectors.json positive R4",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c002bd1911910b8e969b9a9a29fdc33278e0c3528d311893d5b6a9900af160c209c6102c6a7aeb61e3b132e2c99fd319421"
+        }
+      },
+      "recipient": {
+        "rekey": "R4"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R5",
+      "note": "rekey_vectors.json positive R5",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c005f2b2ade539e1e27022f507d88fb3ab186636948c7774392d19755f16d6a663f8e71870d33ef0268e00cb8aeac25e97b"
+        }
+      },
+      "recipient": {
+        "rekey": "R5"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R6",
+      "note": "rekey_vectors.json positive R6",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8"
+        }
+      },
+      "recipient": {
+        "rekey": "R6"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R7",
+      "note": "rekey_vectors.json positive R7",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "0404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62"
+        }
+      },
+      "recipient": {
+        "rekey": "R7"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R8",
+      "note": "rekey_vectors.json positive R8",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "04034e800d960a4a2b82a04fef1bfa2f6c29fb7fa55cb44fa9d986304069e1e73b5054d8b3b87fe6a28c9b2c4b94f80fffb5"
+        }
+      },
+      "recipient": {
+        "rekey": "R8"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R9",
+      "note": "rekey_vectors.json positive R9",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040532cf9efe8dc5433c3ffe9494061f20e3522f3a4e96eb1629d49d2d4521e5058865df62bbb48e54efaeb8adffcd0a090c"
+        }
+      },
+      "recipient": {
+        "rekey": "R9"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R10",
+      "note": "rekey_vectors.json positive R10",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "0402196ee634558d5988b0ea819dc5ea60b0c84bf6bc2f6d37e345fa966393118ed5fc11c961ba965894737012f77e535aad"
+        }
+      },
+      "recipient": {
+        "rekey": "R10"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R11",
+      "note": "rekey_vectors.json positive R11",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040a6d27c492c00b1bec75e15477bc3915ee5b3f445e83148c2bfcb37aac4827fd724a6bf9e3930b9adf54f9f5667490717e"
+        }
+      },
+      "recipient": {
+        "rekey": "R11"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R12",
+      "note": "rekey_vectors.json positive R12",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040b44b8b4a0e13199aeb130ce06ef47c45ca30f9cce7bdec20a86e84dfe6a8da4a92030f4149c9a7a7c4d555a78bdce10b7"
+        }
+      },
+      "recipient": {
+        "rekey": "R12"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R13",
+      "note": "rekey_vectors.json positive R13",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040c3d61bd6bc16ad8c1e8ff9227d9977d41dac328c612db1aedb8deb996b8cc4c2512aae01ddc0574053e68d7d7b27ae6c8"
+        }
+      },
+      "recipient": {
+        "rekey": "R13"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R14",
+      "note": "rekey_vectors.json positive R14",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040df7aaea90e34fbcfd0e6396a989db730bc9994cc2bd3b5f40c9cf3c94df025f84114b4ba0138be25bb6d2305a98b36fce"
+        }
+      },
+      "recipient": {
+        "rekey": "R14"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R15",
+      "note": "rekey_vectors.json positive R15",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040e574ac5a27d63c5af45708a7a4f43fe9babf16600ea63e1d0855c8a7be3ed1beb282ac1861259bfe8c07b79b41b343344"
+        }
+      },
+      "recipient": {
+        "rekey": "R15"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R16",
+      "note": "rekey_vectors.json positive R16",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040f8c41efa4a0ff3e5d2c6e6090b389ba1c7604d5ed7fe5829c04a3bb4c767df2335955083b5a13d4db5842b7e1fa412b1a"
+        }
+      },
+      "recipient": {
+        "rekey": "R16"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R17",
+      "note": "rekey_vectors.json positive R17",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c003b37e7fcdeefd5a1a3aaaf0cc3db21dfa04dee80a20a52d25349e59303c2e0f67f4c16eb3088b3858bfc9ddb3b97b330"
+        }
+      },
+      "recipient": {
+        "rekey": "R17"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R18",
+      "note": "rekey_vectors.json positive R18",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c00e6aafa93644f78a655c9d25f3fa81aff3b9b3fd4e7076542f8728904b5a05efe603b35320c7318c2a22121d41307a0b8"
+        }
+      },
+      "recipient": {
+        "rekey": "R18"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R19",
+      "note": "rekey_vectors.json positive R19",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c0091d7f7a9f44bcc803383c6b4e50b1d584ef9d88dae1178b599afb665cd5d2daffb34ddd06ee7a8b6323a539b4cdfac2d"
+        }
+      },
+      "recipient": {
+        "rekey": "R19"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R20",
+      "note": "rekey_vectors.json positive R20",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c00ba9d04b947b991fc2e7d857578d9a237d078126868a162b05e8e15eeccab2a77c65f69ae33efc8068f271dd5a107fd14"
+        }
+      },
+      "recipient": {
+        "rekey": "R20"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R21",
+      "note": "rekey_vectors.json positive R21",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c00c16cb80d9cfaeb5607bb61e1b8e148b1beff79c8e7b47b2825af45fe8f82c49f2e8ff7652f73bca879790b5e1e0698c5"
+        }
+      },
+      "recipient": {
+        "rekey": "R21"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R22",
+      "note": "rekey_vectors.json positive R22",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10"
+        }
+      },
+      "recipient": {
+        "rekey": "R22"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R23",
+      "note": "rekey_vectors.json positive R23",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "0404f518be6bbb69a8173171d36cff3b973785a39493868465ea03853a92cc25f79e05fcef4484e50d9dbff09b1004517b11"
+        }
+      },
+      "recipient": {
+        "rekey": "R23"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R24",
+      "note": "rekey_vectors.json positive R24",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "0402ce43b807f9926971d789b38865a76980d6e81aa92c8c60a6f049e8e6be2c227b741513530f81b6db55ae3e008b4c27a3"
+        }
+      },
+      "recipient": {
+        "rekey": "R24"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R25",
+      "note": "rekey_vectors.json positive R25",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "0410cc883724eb873e98ba5fa3592b2eb5ec3c1a3571a62cc1451e91bca8c045e1f14d0706b3d3c069c6a2f75dda0b06eb88"
+        }
+      },
+      "recipient": {
+        "rekey": "R25"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R26",
+      "note": "rekey_vectors.json positive R26",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c00b291ae61e5412a137f0f10381d4fb2e2c7c42357d7148425d204c390042ce0d4d67682b13a50d03649f1ff5a86b7cc92"
+        }
+      },
+      "recipient": {
+        "rekey": "R26"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R27",
+      "note": "rekey_vectors.json positive R27",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c0009803ed467c94cd539215a50f8feb8af5db400ab44a8a1bf4d264a47fd890773894c084f65ef09fff43ad572fc2e2709"
+        }
+      },
+      "recipient": {
+        "rekey": "R27"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R28",
+      "note": "rekey_vectors.json positive R28",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c002246fd50fca90181487c943eaa6f8e389ef7b319b52b9fbc74d9447b43d3674b686c804b23f73b00144a87fe8c163ee7"
+        }
+      },
+      "recipient": {
+        "rekey": "R28"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R29",
+      "note": "rekey_vectors.json positive R29",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040fdeaa3cac66b2495ea19cd8398dabdc37d26df417435bcad8b573f29d1bdc4a6cb2d4f469ec80ba25304e6cb0056db2ec"
+        }
+      },
+      "recipient": {
+        "rekey": "R29"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-R30",
+      "note": "rekey_vectors.json positive R30",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040f3e2e63b1c0f3c702031bf58dd58381fa37f9ddeb310b0c3ced1df3135ef9eb4d3f94740d71174f7983f3e47f9460d80e"
+        }
+      },
+      "recipient": {
+        "rekey": "R30"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN1",
+      "note": "rekey_vectors.json negative RN1",
+      "outcome": {
+        "review": "retired:non_canonical_encoding"
+      },
+      "recipient": {
+        "rekey": "RN1"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN2",
+      "note": "rekey_vectors.json negative RN2",
+      "outcome": {
+        "review": "retired:non_canonical_encoding"
+      },
+      "recipient": {
+        "rekey": "RN2"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN3",
+      "note": "rekey_vectors.json negative RN3",
+      "outcome": {
+        "review": "retired:non_canonical_encoding"
+      },
+      "recipient": {
+        "rekey": "RN3"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN4",
+      "note": "rekey_vectors.json negative RN4",
+      "outcome": {
+        "review": "retired:invalid_multisig_policy"
+      },
+      "recipient": {
+        "rekey": "RN4"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN5",
+      "note": "rekey_vectors.json negative RN5",
+      "outcome": {
+        "review": "retired:non_canonical_encoding"
+      },
+      "recipient": {
+        "rekey": "RN5"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN6",
+      "note": "rekey_vectors.json negative RN6",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": {
+        "rekey": "RN6"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN7",
+      "note": "rekey_vectors.json negative RN7",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": {
+        "rekey": "RN7"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN8",
+      "note": "rekey_vectors.json negative RN8",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": {
+        "rekey": "RN8"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN9",
+      "note": "rekey_vectors.json negative RN9",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": {
+        "rekey": "RN9"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN10",
+      "note": "rekey_vectors.json negative RN10",
+      "outcome": {
+        "review": "retired:unassigned_curve"
+      },
+      "recipient": {
+        "rekey": "RN10"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN11",
+      "note": "rekey_vectors.json negative RN11",
+      "outcome": {
+        "review": "retired:invalid_multisig_policy"
+      },
+      "recipient": {
+        "rekey": "RN11"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN12",
+      "note": "rekey_vectors.json negative RN12",
+      "outcome": {
+        "review": "retired:invalid_multisig_policy"
+      },
+      "recipient": {
+        "rekey": "RN12"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN13",
+      "note": "rekey_vectors.json negative RN13",
+      "outcome": {
+        "review": "retired:invalid_multisig_policy"
+      },
+      "recipient": {
+        "rekey": "RN13"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RN14",
+      "note": "rekey_vectors.json negative RN14",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": {
+        "rekey": "RN14"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL1",
+      "note": "rekey_vectors.json negative RL1",
+      "outcome": {
+        "review": "retired:malformed_literal"
+      },
+      "recipient": {
+        "rekey": "RL1"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL2",
+      "note": "rekey_vectors.json negative RL2",
+      "outcome": {
+        "review": "retired:malformed_literal"
+      },
+      "recipient": {
+        "rekey": "RL2"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL3",
+      "note": "rekey_vectors.json negative RL3",
+      "outcome": {
+        "review": "retired:bad_checksum"
+      },
+      "recipient": {
+        "rekey": "RL3"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL4",
+      "note": "rekey_vectors.json negative RL4",
+      "outcome": {
+        "review": "retired:malformed_literal"
+      },
+      "recipient": {
+        "rekey": "RL4"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL5",
+      "note": "rekey_vectors.json negative RL5",
+      "outcome": {
+        "review": "retired:wrong_network"
+      },
+      "recipient": {
+        "rekey": "RL5"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL6",
+      "note": "rekey_vectors.json negative RL6",
+      "outcome": {
+        "review": "retired:commitment_form_literal"
+      },
+      "recipient": {
+        "rekey": "RL6"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL7",
+      "note": "rekey_vectors.json negative RL7",
+      "outcome": {
+        "review": "retired:commitment_form_literal"
+      },
+      "recipient": {
+        "rekey": "RL7"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL8",
+      "note": "rekey_vectors.json negative RL8",
+      "outcome": {
+        "review": "retired:commitment_form_literal"
+      },
+      "recipient": {
+        "rekey": "RL8"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-RL9",
+      "note": "rekey_vectors.json negative RL9",
+      "outcome": {
+        "review": "retired:commitment_form_literal"
+      },
+      "recipient": {
+        "rekey": "RL9"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-D1",
+      "note": "rekey_vectors.json derived D1",
+      "outcome": {
+        "review": "derived_account"
+      },
+      "recipient": {
+        "rekey": "D1"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-D2",
+      "note": "rekey_vectors.json derived D2",
+      "outcome": {
+        "review": "derived_account"
+      },
+      "recipient": {
+        "rekey": "D2"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-D3",
+      "note": "rekey_vectors.json derived D3",
+      "outcome": {
+        "review": "derived_account"
+      },
+      "recipient": {
+        "rekey": "D3"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "rekey-D4",
+      "note": "rekey_vectors.json derived D4",
+      "outcome": {
+        "review": "derived_account"
+      },
+      "recipient": {
+        "rekey": "D4"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "K1",
+      "note": "BLS normal key of R8 with the larger-y flag flipped: the negated point, also in the subgroup",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "0403eddf9c4ddd32d6ccec97fbbf70e031be053a4a136d2fbf5995189cc00c8edd3b6cc9d7c464975c88d13a2e86ff9d1303"
+        }
+      },
+      "recipient": "soraﾜヰ8ｽZ9E5vYQﾚhCﾚKｴdhnVﾑRﾉmﾓﾜFAｳﾛ1uｾｳ4ﾔvzﾃP9vﾓﾈｹｴｹXｹpDｼｦﾏﾊﾇｷFssCM1QQX",
+      "version": 1
+    },
+    {
+      "case_id": "K2",
+      "note": "BLS normal x with no curve point",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraﾜヰ8ｽTﾈｽQwｽwｷczGｸｶWaｵvkDY8Pﾑｱﾉ5vﾄSﾖﾓSﾔXﾜｶﾗﾜﾚﾜｴWﾐﾃﾉｽﾑFzﾍ6jEDﾙwZGB6RHB",
+      "version": 1
+    },
+    {
+      "case_id": "K3",
+      "note": "BLS normal point on the curve outside the prime-order subgroup",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraﾜヰ8ｽTﾈｽQwｽwｷczGｸｶWaｵvkDY8Pﾑｱﾉ5vﾄSﾖﾓSﾔXﾜｶﾗﾜﾚﾜｴWﾐﾃﾉｽﾑFzﾍ6jEDﾙwc5RLWLN",
+      "version": 1
+    },
+    {
+      "case_id": "K4",
+      "note": "BLS normal key of R8 without the compression flag",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraﾜヰ8ｾhﾒhdﾐKﾒiｲ5ﾜ3XﾀuヱcﾊｵJﾔﾘ9vvﾃAcdBヱtﾚHｸZﾗeｱﾍHVﾏｦLﾏヰJnhﾂsuｷEiﾌ76NW8R",
+      "version": 1
+    },
+    {
+      "case_id": "K5",
+      "note": "BLS normal point at infinity (0xc0, then zeros)",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraﾜヰ8ｽｺｹt2ｷ8ｿヰQﾆｹﾆﾂﾚﾊpﾉｴ8ﾚｵpHﾓvﾇtﾂ2ｼﾌVｻxJiitEUUbﾋﾜycNｳｲヰpﾉｱDｦS6N2N5Y3",
+      "version": 1
+    },
+    {
+      "case_id": "K6",
+      "note": "BLS normal x = p",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraﾜヰ8ｽuヰﾖﾓｷ7ﾌﾖ7ﾚa8ﾕｶﾒｦﾌﾈｴJﾛMDｲ7y1X5ｺCcsLﾙp96ｱﾄﾁTｼﾙﾔn9ﾀFﾜｶﾂZiﾅaQRY18D1",
+      "version": 1
+    },
+    {
+      "case_id": "K7",
+      "note": "BLS small key of R9 with the larger-y flag flipped",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040523bcea664fe66d6601b0efc14b0e27c6d3d80c226f44b1c96d1ffc22a62d7f8bb5f0f666da59b5ed8c96f29a3a6a444b"
+        }
+      },
+      "recipient": "sora2ﾇｹﾚQﾈfAﾖﾑﾈERbuKｺDﾆｸQﾅFﾘvkzﾌﾔｲヱXﾋﾐZLﾃ3DﾏﾄﾓﾖﾎPﾓﾚｶ3ﾑﾚｹXkHﾙﾉﾗf1ｲﾕｽﾓﾌA4HNﾅnﾍﾆYﾆﾕﾑqｸﾌujﾍiAｺNﾄRｷsmBｺﾗﾄﾋMSヰﾗqﾆﾌVﾏヱﾛｼｺgRfｲiｦgﾒﾗVFK1YU",
+      "version": 1
+    },
+    {
+      "case_id": "K8",
+      "note": "BLS small x with no curve point",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "sora2ﾇｹﾚPﾈヰiﾜﾜSｽ8CXﾚiﾒyTｺxAGRﾅﾌﾆ5ｷﾌｻXKaヰKﾗ7ﾊｶ6ﾂzbﾉ8mﾉRfﾜXﾂLｾｽｸ3ﾎpﾘﾐtGgdﾔﾑﾊﾁﾈYeTﾇｦcpﾉxwｱYヱﾁﾈｴｱcciﾔｿｸ4Vﾕﾄﾕﾉqﾆ2dvLﾄﾄkjﾌﾚkｺpD3ﾇNMT15Y",
+      "version": 1
+    },
+    {
+      "case_id": "K9",
+      "note": "BLS small point on the curve outside the prime-order subgroup",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "sora2ﾇｹﾚPﾈヰiﾜﾜSｽ8CXﾚiﾒyTｺxAGRﾅﾌﾆ5ｷﾌｻXKaヰKﾗ7ﾊｶ6ﾂzbﾉ8mﾉRfﾜXﾂLｾｽｸ3ﾎpﾘﾐtGgdﾔﾑﾊﾁﾈYeTﾇｦcpﾉxwｱYヱﾁﾈｴｱcciﾔｿｸ4Vﾕﾄﾕﾉqﾆ2dvLﾄﾄkjﾌﾚkｺpD3ﾙU8GPB1",
+      "version": 1
+    },
+    {
+      "case_id": "K10",
+      "note": "BLS small key of R9 with x.c0 = p",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "sora2ﾇｹﾚPｽBtaUHﾍﾕjﾛUT2HﾉGﾄjｱｲeｽ6CﾉｾﾃPﾔmｱﾁrﾁｸHjﾓaﾚGﾎｷ3TﾏﾎﾜﾂpuｳDYWinﾈﾍﾂﾍJkﾐiﾐhyyﾚGﾄ5VrﾁLwｳxPfKy5ｸヱｾｼﾚXﾋhﾓﾅ3qTH6ﾃg6hpｹﾔfDH5Gヱﾙ7PCX98",
+      "version": 1
+    },
+    {
+      "case_id": "G1",
+      "note": "gost3410-2012-256-paramset-a key of R11 negated: (x, p - y)",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040af0f1f54699e5e98367dcccf0e28bbda6015572e17682ff9e8e66b980ae85e438491f552ba12eb9d284724560d682ef3f"
+        }
+      },
+      "recipient": "soraｷaﾜMﾉｼﾅﾕEqﾑｵｼﾁｳPeBﾈUﾈﾜuﾍｶDﾏdP1ｺﾏﾃRﾖhｽg8nﾃﾐwoaｱﾍﾌrbﾔ6ｸ28ﾃｾﾂヱﾋﾚﾁﾕFｺヱﾀｳﾕﾗpｸL9ﾍfruﾓGB74HLL",
+      "version": 1
+    },
+    {
+      "case_id": "G2",
+      "note": "gost3410-2012-256-paramset-a key of R11 with y + 1: off the curve",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraｷaﾜMﾉｼﾅﾕEqﾑｵｼﾁｳPeBﾈUﾈﾜuﾍｶDﾏdP1ｺﾏﾃRﾖhｽg8nﾃﾐzWﾜFHZｽｸSqｿﾖrUﾃﾚﾐﾖﾂZCﾑｦpHｦﾘｿaenｲpヱwNｱfX6S9BT",
+      "version": 1
+    },
+    {
+      "case_id": "G3",
+      "note": "gost3410-2012-256-paramset-a key of R11 with x = p",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraｷaﾜPLKｦヰEｷWﾐｿcｽヱBUgXﾄyﾜjﾕEewgdTﾖﾎqk6MXｦsaXLｻﾖヱﾃﾜﾇ2xJwmﾛBqｵﾍﾙ9ﾗｹｻｺｳﾍﾑﾂvｴﾛEｷWﾐxｴkKLPUTWG",
+      "version": 1
+    },
+    {
+      "case_id": "G4",
+      "note": "gost3410-2012-256-paramset-b key of R12 negated: (x, p - y)",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040b11124f7b2b0f868b6389ace1f4bb23cb6a1589de874fa1088032a4b209e6676aa23098ee5287bcf4aae9eb929f16c086"
+        }
+      },
+      "recipient": "soraｷaﾅRﾕﾙﾗｷ9HｶﾓnヱｸqﾇgPpﾆｱヱtTﾊｲｾPﾅJﾊﾜﾒﾗ6zﾂｾｽyヰYﾄﾋgヰWｦKﾃJﾅﾏｦ4ｦVsoｼｸmｦｴXU9sFhﾘﾊmkﾑｦU4mK4G57C",
+      "version": 1
+    },
+    {
+      "case_id": "G5",
+      "note": "gost3410-2012-256-paramset-b key of R12 with y + 1: off the curve",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraｷaﾅRﾕﾙﾗｷ9HｶﾓnヱｸqﾇgPpﾆｱヱtTﾊｲｾPﾅJﾊﾜﾒﾗ6zﾂｾｽyヰJﾏﾙ1ｵi6WJrcRxZｼuｴｴ8XｿｲFｱ8ﾈbhjhDGndBe261JFRF2",
+      "version": 1
+    },
+    {
+      "case_id": "G6",
+      "note": "gost3410-2012-256-paramset-b key of R12 with x = p",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraｷaﾅR13ヰhﾒGAﾂHeAﾔｻV2uｲ3ｹﾒMwﾖyｳBDﾒﾕﾂ9BKﾎ25mヱﾐyuﾍ5n4ｽﾆﾍhVKｶ5CﾔﾏｹﾍnRYSgﾙ4ﾚｶﾍ6ﾂXｱﾒｳpｦQ3V2MV",
+      "version": 1
+    },
+    {
+      "case_id": "G7",
+      "note": "gost3410-2012-256-paramset-c key of R13 negated: (x, p - y)",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040cdbfcc16264a2b7b8f23747a27716b5aecbb8838f6af3f3c1619a59a5461398b38c6353aad6adcfa9daa467946e173c68"
+        }
+      },
+      "recipient": "soraｷaﾔSｼｺTﾗﾇﾗｴﾐﾊﾂｻﾐeMﾎﾅbｿｱﾎｱﾅｽ9EｶhﾎﾖwｱﾀｶｴﾀpA8ｸwVzDﾅﾀﾖNﾑwﾓozDﾍﾍﾖGVwｸﾆﾋTﾕｾﾙﾜyﾐﾌヰuAvpﾆMWTEJD",
+      "version": 1
+    },
+    {
+      "case_id": "G8",
+      "note": "gost3410-2012-256-paramset-c key of R13 with y + 1: off the curve",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraｷaﾔSｼｺTﾗﾇﾗｴﾐﾊﾂｻﾐeMﾎﾅbｿｱﾎｱﾅｽ9EｶhﾎﾖwｱﾀｶｴﾀpA8eﾀｹﾍaｸｴvﾂﾎｳﾙｶﾆｴｾﾓciﾋBeｳDfｶ2ﾍxueﾆaﾋｷﾑXｾA3581K",
+      "version": 1
+    },
+    {
+      "case_id": "G9",
+      "note": "gost3410-2012-256-paramset-c key of R13 with x = p",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraｷaﾔSﾏﾀヱrﾗｴｼﾒqfｹjﾁtHHﾆ5ｾｾﾄﾓｵヱヰWNｽMrﾅｲ4ﾖﾅT3ｽkﾅ86Zﾛ1u9ﾄﾊｽpWUｿcatﾃSVﾚSｳﾘﾋｺｿUjﾍgｾWヱZeM1V4VV",
+      "version": 1
+    },
+    {
+      "case_id": "G10",
+      "note": "gost3410-2012-512-paramset-a key of R14 negated: (x, p - y)",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040dc6e529d77c028be31f11e5dd57ad1d44a81303e1628effa1efb9b9d2a585aabc2b9cb93b9ad00493ff5587709741db03"
+        }
+      },
+      "recipient": "sora3ｾpXﾙﾅｹujﾚｽeo3KFヱDｾｻJWﾗp5ｻBﾂamJｺヰfｻFCｹﾌQｵ6ﾆLBjｴﾑｵzﾏヱoｱｲBﾙﾅTヰRfkMﾎxﾕBYﾑ6ﾋvXﾃヰcN2ｿｱtAｸｲｹｺAd3ﾘJQﾊヰｳduRyﾚx2ｽ84ｶFiBtﾄJﾀEPSHhﾖf5ﾌﾒｼﾓDUﾈVﾎCLﾘﾌMg3Fｲ1ｹLﾆRｵﾀVｦｴﾈﾒｶUdhfKUTSJG",
+      "version": 1
+    },
+    {
+      "case_id": "G11",
+      "note": "gost3410-2012-512-paramset-a key of R14 with y + 1: off the curve",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "sora3ｾpXﾙﾅｹujﾚｽeo3KFヱDｾｻJWﾗp5ｻBﾂamJｺヰfｻFCｹﾌQｵ6ﾆLBjｴﾑｵzﾏヱoｱｲBﾙﾅTヰRfkMﾎxﾕBYﾑ6ﾋvXﾃヰcN2ｿｱﾋpﾎﾊｹｽﾘZbｸeｻzﾗﾘｲ2ﾀｺj34t9eﾐJｳYyAｦvﾉF1ﾕ7ｶヱｱﾑﾘｾﾓﾃｵPciaBbｷnﾘｼﾂﾓHEﾀnﾆﾂｴﾋqｦﾔヰﾔSｴｻｾCSG49C",
+      "version": 1
+    },
+    {
+      "case_id": "G12",
+      "note": "gost3410-2012-512-paramset-a key of R14 with x = p",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "sora3ｾpXﾚeM9kｼsqﾛAfqw6ｷs6ﾘV29ｱ1ﾂsvqyxFｶdﾎdZｲﾘﾔﾆﾊﾋヱb4ﾏcﾊﾇ7ヰxﾔｾYcｼgﾓKKHAｦﾔﾕaBｦpLRﾇiAｳﾘEｸTKﾍy8ｿzMｸVMAﾉﾔｴ6ﾍﾈaﾌﾉﾅﾗﾚv4wﾖﾄｷfwFvﾖｸd58BNHﾃNﾍﾉﾎﾁGpkｿjﾔﾜｦb2Fｹﾍｻ6oｵﾒpｼqﾏ6xQｿﾀCPGA5U",
+      "version": 1
+    },
+    {
+      "case_id": "G13",
+      "note": "gost3410-2012-512-paramset-b key of R15 negated: (x, p - y)",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040eb713a8fb397c6d302d28ea605d208a9c949203bcb477b6fbe76d449f7adf52bc8002af3b781bab792efa091f1b434983"
+        }
+      },
+      "recipient": "sora3ｾpz8ﾅw6ｵDﾘｺiﾁﾓ4pﾜﾓUﾓiLﾜｿKG1ﾁQﾏ1Rｶ6vQfﾁkｲｿhZｱﾑﾈﾖﾛQｿ8zm3yUZVyﾂｾｴJ8CﾅYrﾍj8KｵｻheAﾗｳﾗ9egｷd82ﾉヰﾌFﾆﾗRKQvAｿﾒﾋｷAｦｦAqVﾗLPuﾋgkMｸﾉｲZgｲﾒ1ｹｻｼﾕﾔｹHﾐcGｱJｱQｴﾂﾁ7Meﾋﾋｲoﾏｹ6ｳﾃﾔGﾆVYAEVY",
+      "version": 1
+    },
+    {
+      "case_id": "G14",
+      "note": "gost3410-2012-512-paramset-b key of R15 with y + 1: off the curve",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "sora3ｾpz8ﾅw6ｵDﾘｺiﾁﾓ4pﾜﾓUﾓiLﾜｿKG1ﾁQﾏ1Rｶ6vQfﾁkｲｿhZｱﾑﾈﾖﾛQｿ8zm3yUZVyﾂｾｴJ8CﾅYrﾍj8KｵｻheAﾗｳﾈﾇﾙnMZｴﾗWﾎﾁ9ﾛｽ1uｹQヱﾕHLbﾈAﾏﾕnLDmuｸ4ﾆPｼﾊﾗBNﾇbiﾕﾌDaZ7gUyﾃYﾃﾉcｾBbFﾌｹヰtzﾙhuﾐｸX64NfSFUQWS",
+      "version": 1
+    },
+    {
+      "case_id": "G15",
+      "note": "gost3410-2012-512-paramset-b key of R15 with x = p",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "sora3ｾpz4ﾀNﾔ9MBELｷﾖEｲ9ﾈﾒXｺｻ5ﾑDｳﾊ2GDhUヱSFKFtﾃﾎiﾋiｾCNMUﾋpkﾁmd5ｻg2HﾚdwoUﾆJｻ5ﾏ9ﾒﾈe6ｱｽsfA1ﾙzeﾀｷbﾊﾘtｽﾉgｦhﾙ54ヱﾄｿquｦtﾕﾌn6ｿRヱTﾉｵSJﾆdSnﾗKX1kxUhAﾅD6ﾁjｳEMｸX3xｿ1ｦsyVaﾛﾇGVZﾔjaFGJVUK",
+      "version": 1
+    },
+    {
+      "case_id": "S1",
+      "note": "SM2 key of R16 negated: (x, p - y)",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "040fb8c940f1628f83813617aaab3e5e07f2b89a8169bbbfbab04c445e8170455a0d7c6d159096bbae1d11eb071fad69cfaf"
+        }
+      },
+      "recipient": "soraJｿfvｱUBﾂﾉﾚﾑﾓGｽPYﾒｸｿﾂ1ﾆGｾｽbﾅeｳﾒJVﾍqJoRQvﾆｷヰﾍ9ﾜmｱｷ6ijh8ﾉQﾁﾕﾍﾛﾋcUnzzﾔvﾊｸヱBｼﾉFﾛﾁwQｼ5ｲb9ECﾅDi2ｱAﾋVTRjﾏヰﾁPUﾜﾚK53A7P",
+      "version": 1
+    },
+    {
+      "case_id": "S2",
+      "note": "SM2 key of R16 with y + 1: off the curve",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraJｿfvｱUBﾂﾉﾚﾑﾓGｽPYﾒｸｿﾂ1ﾆGｾｽbﾅeｳﾒJVﾍqJoRQvﾆｷヰﾍ9ﾜmｱｷ6ijh8ﾉQﾁﾕﾍﾛﾋcUnzyﾘZ93ﾘjK2ｳJｵｷzXGJﾁexqﾂ1VwFﾛppｼヱArﾎﾍﾅｴｿdJBN639",
+      "version": 1
+    },
+    {
+      "case_id": "S3",
+      "note": "SM2 key of R16 with zero coordinates",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraJｿfvｱUBﾂﾉﾚﾑﾓGｽPYﾒｸｿﾂ1ﾆGｾｽbｿｺ3ｱJﾘ54fﾆﾒ4n18uyﾗiXJ21JubﾖTQ3VN4ﾖｷfqhﾙﾜExoｶf5hｸAicｲｼｶｵﾓｱYﾀKtﾌﾖmifﾆKﾅﾃkyTqCﾍG5NAV7W",
+      "version": 1
+    },
+    {
+      "case_id": "S4",
+      "note": "SM2 key of R16 with x = p",
+      "outcome": {
+        "review": "retired:invalid_key"
+      },
+      "recipient": "soraJｿfvｱUBﾂﾉﾚﾑﾓGｽPYﾒｸｿﾂ1ﾆGｾｽbﾗGYfCaUwUfﾉｼﾗﾉNrSﾍSﾎqx5ｵtUﾈﾆ8wｳWcﾍwLﾁﾖtKﾖzRﾐｴw1ﾇAﾊ1ｴccvﾕwLｶヱﾎ7ﾍiﾁHfX9kﾋﾖPGｽsｼ9TV1LD",
+      "version": 1
+    },
+    {
+      "case_id": "L1",
+      "note": "numeric sentinel n1 with a payload one symbol over the bound, within the whole-literal cap: a resource refusal before any symbol is decoded",
+      "outcome": {
+        "review": "retired:resource_limit"
+      },
+      "recipient": {
+        "count": 65537,
+        "prefix": "n1",
+        "repeat": "!",
+        "suffix": ""
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L2",
+      "note": "numeric sentinel n1 with a payload at the bound: decoded, `!` is not an I105 symbol",
+      "outcome": {
+        "review": "retired:malformed_literal"
+      },
+      "recipient": {
+        "count": 65536,
+        "prefix": "n1",
+        "repeat": "!",
+        "suffix": ""
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L3",
+      "note": "n12 with 65,536 symbols after it: the one-digit reading n1 has 65,537",
+      "outcome": {
+        "review": "retired:resource_limit"
+      },
+      "recipient": {
+        "count": 65536,
+        "prefix": "n12",
+        "repeat": "2",
+        "suffix": ""
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L4",
+      "note": "753 is named `sora`, so n753 is no sentinel, but its readings n7 and n75 are over the bound",
+      "outcome": {
+        "review": "retired:resource_limit"
+      },
+      "recipient": {
+        "count": 65537,
+        "prefix": "n753",
+        "repeat": "!",
+        "suffix": ""
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L5",
+      "note": "named sentinel with a payload one symbol over the bound",
+      "outcome": {
+        "review": "retired:resource_limit"
+      },
+      "recipient": {
+        "count": 65537,
+        "prefix": "sora",
+        "repeat": "2",
+        "suffix": ""
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L6",
+      "note": "no sentinel, one symbol over the whole-literal cap",
+      "outcome": {
+        "review": "retired:resource_limit"
+      },
+      "recipient": {
+        "count": 65543,
+        "prefix": "",
+        "repeat": "x",
+        "suffix": ""
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L7",
+      "note": "no sentinel, at the whole-literal cap: decoded, and refused for its sentinel",
+      "outcome": {
+        "review": "retired:malformed_literal"
+      },
+      "recipient": {
+        "count": 65542,
+        "prefix": "",
+        "repeat": "x",
+        "suffix": ""
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L8",
+      "note": "R1 under the numeric sentinel n12: decodes for chain 12, not 753",
+      "outcome": {
+        "review": "retired:wrong_network"
+      },
+      "recipient": "n12uﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "version": 1
+    },
+    {
+      "case_id": "L9",
+      "note": "R1 under the five-digit sentinel n65535",
+      "outcome": {
+        "review": "retired:wrong_network"
+      },
+      "recipient": "n65535uﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "version": 1
+    },
+    {
+      "case_id": "L10",
+      "note": "R1's payload after n753: no reading decodes",
+      "outcome": {
+        "review": "retired:bad_checksum"
+      },
+      "recipient": "n753uﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "version": 1
+    },
+    {
+      "case_id": "L11",
+      "note": "n0 is not a sentinel (0 is named `dev`), and n01 has a leading zero",
+      "outcome": {
+        "review": "retired:malformed_literal"
+      },
+      "recipient": "n0uﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "version": 1
+    },
+    {
+      "case_id": "L12",
+      "note": "R1 under the `dev` sentinel",
+      "outcome": {
+        "review": "retired:wrong_network"
+      },
+      "recipient": "devuﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "version": 1
+    },
+    {
+      "case_id": "L13",
+      "note": "a leading space",
+      "outcome": {
+        "review": "surrounding_whitespace"
+      },
+      "recipient": " sorauﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "version": 1
+    },
+    {
+      "case_id": "L14",
+      "note": "a leading U+FEFF, which JavaScript's trim removes",
+      "outcome": {
+        "review": "surrounding_whitespace"
+      },
+      "recipient": "﻿sorauﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "version": 1
+    },
+    {
+      "case_id": "L15",
+      "note": "section 10 V1, single key",
+      "outcome": {
+        "pay": {
+          "class": "single",
+          "new_id_hex": "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10"
+        }
+      },
+      "recipient": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+      "version": 2
+    },
+    {
+      "case_id": "L16",
+      "note": "section 10 V5, multisig",
+      "outcome": {
+        "pay": {
+          "class": "multisig",
+          "new_id_hex": "0c00b291ae61e5412a137f0f10381d4fb2e2c7c42357d7148425d204c390042ce0d4d67682b13a50d03649f1ff5a86b7cc92"
+        }
+      },
+      "recipient": "soraｶqQｺmJﾊVｼｸﾒxPwﾎmceｴｼ43ｹ1gWﾚdﾄXｦjｾizﾚﾉ2jﾀMzNFPﾓﾂBﾆkｶTXUseAUヱ694ABA",
+      "version": 2
+    },
+    {
+      "case_id": "L17",
+      "note": "section 10 V7, a protocol ID",
+      "outcome": {
+        "review": "protocol_account"
+      },
+      "recipient": "sora2FAkNjｱｱﾏaﾒ1mA5ﾉﾁヰ4eGﾊwpﾚﾊEuﾉｼｷcﾉCkﾃｿﾈﾌvvRﾇtﾈﾐfﾐヱ3ﾛTS3ﾆｵV1ヰﾎHWDX8Q",
+      "version": 2
+    },
+    {
+      "case_id": "L18",
+      "note": "a retired literal in a version 2 remark",
+      "outcome": {
+        "review": "commitment:ERR_INVALID_NORM_VERSION"
+      },
+      "recipient": "sorauﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "version": 2
+    },
+    {
+      "case_id": "L19",
+      "note": "version 2 payload one symbol over section 2's bound",
+      "outcome": {
+        "review": "commitment:ERR_DECODE_RESOURCE_LIMIT"
+      },
+      "recipient": {
+        "count": 16385,
+        "prefix": "sora",
+        "repeat": "2",
+        "suffix": ""
+      },
+      "version": 2
+    },
+    {
+      "case_id": "L20",
+      "note": "version 2 numeric reading over section 2's bound",
+      "outcome": {
+        "review": "commitment:ERR_DECODE_RESOURCE_LIMIT"
+      },
+      "recipient": {
+        "count": 16385,
+        "prefix": "n1",
+        "repeat": "2",
+        "suffix": ""
+      },
+      "version": 2
+    },
+    {
+      "case_id": "L21",
+      "note": "V1 under the `test` sentinel",
+      "outcome": {
+        "review": "commitment:ERR_UNEXPECTED_NETWORK_PREFIX"
+      },
+      "recipient": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+      "version": 2
+    },
+    {
+      "case_id": "L22",
+      "note": "V1 under the numeric sentinel n12",
+      "outcome": {
+        "review": "commitment:ERR_UNEXPECTED_NETWORK_PREFIX"
+      },
+      "recipient": "n12QｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+      "version": 2
+    },
+    {
+      "case_id": "L23",
+      "note": "a single-key ID with the unassigned curve 0x06",
+      "outcome": {
+        "review": "unassigned_curve"
+      },
+      "recipient": "soraQﾓh1ｺSGdfDv8ﾅzﾈ8PﾆXDjeFﾍ7ｴﾛﾚBｷKBﾁﾍfhEﾊzｹﾖGﾅaﾗQﾚｦECAﾖﾗYｷﾀF8ｳGB7NBV",
+      "version": 2
+    },
+    {
+      "case_id": "L24",
+      "note": "V1 with its last symbol outside the alphabet",
+      "outcome": {
+        "review": "commitment:ERR_INVALID_I105_CHAR"
+      },
+      "recipient": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX0",
+      "version": 2
+    },
+    {
+      "case_id": "L25",
+      "note": "V1 with a trailing space",
+      "outcome": {
+        "review": "surrounding_whitespace"
+      },
+      "recipient": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1 ",
+      "version": 2
+    },
+    {
+      "case_id": "L26",
+      "note": "version 2 numeric readings n1 and n12 of a payload longer than an ID literal's: only one is converted",
+      "outcome": {
+        "review": "commitment:ERR_CHECKSUM_MISMATCH"
+      },
+      "recipient": {
+        "count": 67,
+        "prefix": "n1",
+        "repeat": "2",
+        "suffix": ""
+      },
+      "version": 2
+    },
+    {
+      "case_id": "L27",
+      "note": "a payload at the bound and a trailing space, one symbol over: the bound is checked first",
+      "outcome": {
+        "review": "retired:resource_limit"
+      },
+      "recipient": {
+        "count": 65536,
+        "prefix": "sora",
+        "repeat": "2",
+        "suffix": " "
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L28",
+      "note": "no sentinel, the whole-literal cap and a trailing newline: the bound is checked first",
+      "outcome": {
+        "review": "retired:resource_limit"
+      },
+      "recipient": {
+        "count": 65542,
+        "prefix": "",
+        "repeat": "x",
+        "suffix": "\n"
+      },
+      "version": 1
+    },
+    {
+      "case_id": "L29",
+      "note": "a payload one under the bound and a trailing space: within the bound, so whitespace",
+      "outcome": {
+        "review": "surrounding_whitespace"
+      },
+      "recipient": {
+        "count": 65535,
+        "prefix": "sora",
+        "repeat": "2",
+        "suffix": " "
+      },
+      "version": 1
+    }
+  ],
+  "schema": "iroha.account.sora2-claim-recipient-vectors.v1",
+  "specification": "specs/account_id_commitment.md section 9.3.5"
+}

@@ -55,6 +55,11 @@ pub(super) struct OtherDomains {
 /// Every discovered domain literal that no commitment and no application accumulator owns.
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
+        usage: Use::Record,
+        reason: "Digest of one derived SORA 2 burn inventory used to review adoption claims.",
+        literals: &[r"iroha:sora2-claim:derived-inventory:v1"],
+    },
+    OtherDomains {
         usage: Use::Name,
         reason: "Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.",
         literals: &[

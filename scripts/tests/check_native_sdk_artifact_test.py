@@ -1172,7 +1172,7 @@ def test_swift_retained_bridge_exports_have_one_canonical_header_owner() -> None
     assert not prototype_counts(retention), "local bridge declarations substitute for the owner"
 
 
-def test_abi33_rejects_all_retired_timed_ovn_exports() -> None:
+def test_native_abi_rejects_all_retired_timed_ovn_exports() -> None:
     for sdk, retired in (
         ("c-jni", (*MODULE.RETIRED_TIMED_OVN_C_EXPORTS, *MODULE.RETIRED_TIMED_OVN_JNI_EXPORTS)),
         ("csharp", MODULE.RETIRED_TIMED_OVN_C_EXPORTS),

@@ -120,7 +120,7 @@ artifacts still must be produced and exercised for Linux x86_64, Linux aarch64,
 macOS x86_64, macOS aarch64, and Windows x86_64 before this lane can close.
 
 The C# NuGet source path now consumes exactly those five target-host
-`iroha.native-sdk-abi33-artifact.v1` manifests, maps them to `linux-x64`,
+`iroha.native-sdk-abi-artifact.v1` manifests, maps them to `linux-x64`,
 `linux-arm64`, `osx-x64`, `osx-arm64`, and `win-x64`, and packages only the
 matching `runtimes/<rid>/native/` libraries. The assembler and pre-pack/project
 gate reject missing or extra targets/files, source-commit drift, noncanonical

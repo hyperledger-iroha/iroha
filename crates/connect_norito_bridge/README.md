@@ -233,7 +233,7 @@ Pending selection takes the existing payment priority, then Native rechecks cust
 resuming its frozen operation. Inspection errors remain errors; an absent selection retains
 the existing no-operation result. Core's deferred receipt queue retains exact originals
 before verification and separates receipt rejection from unfinished verification. Its
-bridge intake selects exact Send/receipt custody before verification. ABI33 requires a separate
+bridge intake selects exact Send/receipt custody before verification. The bridge ABI requires a separate
 exchange identity on mutation/review routes: synchronous begin precedes worker or UI queueing,
 end fences new calls, and already accepted calls retain the exact owner through response delivery.
 The Native scheduler owns exchange occupancy and Archive admission. Queue selector56 observes a

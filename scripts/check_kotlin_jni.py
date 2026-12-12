@@ -9,11 +9,15 @@ code are loaded. No environment variables are required or accepted by the
 pinned Android subprocess.
 
 This checks declaration ownership, JDK 8 bytecode, release API constraints, and
-exact JNI export ownership. Export names alone cannot attest native argument
-types or receiver semantics. The report seals the inspected class files and
-library; it does not replace signature validation, source-bound build provenance,
-native execution, or hardware qualification. C exports are checked by
-check_native_sdk_artifact.py.
+exact JNI export ownership. A short export name cannot attest native argument
+types or receiver semantics. For the methods the bridge exports only under the
+JNI long name (`<short>__<mangled parameter descriptor>`), the expected symbol is
+derived from the compiled declaration's descriptor, so a Kotlin declaration
+whose parameters differ from the native export fails here (and with
+UnsatisfiedLinkError at run time) instead of linking. The report seals the
+inspected class files and library; it does not replace source-bound build
+provenance, native execution, or hardware qualification. C exports are checked
+by check_native_sdk_artifact.py.
 """
 
 from __future__ import annotations
@@ -63,6 +67,30 @@ MAX_ANDROID_LIBRARY_BYTES = 1024 * 1024 * 1024
 
 class AuditError(ValueError):
     """The compiled SDK and the library do not form the canonical JNI boundary."""
+
+
+def long_name_methods(symbols: Sequence[str]) -> frozenset[str]:
+    """Short JNI names whose methods the bridge exports only under the long name.
+
+    JNI mangling escapes every `_` in a class or method name as `_1`, so `__` occurs
+    only as the separator before the mangled parameter descriptor.
+    """
+    return frozenset(symbol.split("__", 1)[0] for symbol in symbols
+                     if symbol.startswith("Java_") and "__" in symbol)
+
+
+# The committed-transaction query whose arguments changed in series step 2 is exported only
+# under its JNI long name (`specs/account_id_commitment.md` section 6.7); the bridge has no
+# short name for it.
+COMMITTED_TRANSACTION_QUERY_JNI_EXPORT = (
+    "Java_org_hyperledger_iroha_sdk_client_CommittedTransactionInclusionBridge_"
+    "nativeFinalizeCommittedTransactionQueryWithAuthorityKey___3B_3B_3BJ_3B_3B_3B"
+)
+
+# Every method the bridge exports only under its JNI long name: the step 2 query above and
+# the long names of the artifact contract's wallet list (the account-key methods of step 3).
+LONG_NAME_JNI_METHODS = long_name_methods(
+    (COMMITTED_TRANSACTION_QUERY_JNI_EXPORT, *ARTIFACT.KAGEMUSHA_WALLET_JNI_EXPORTS))
 
 
 def _file_metadata(value: os.stat_result) -> dict[str, int]:
@@ -262,14 +290,18 @@ def jni_escape(value: str) -> str:
     return "".join(escaped)
 
 
-def native_operations(class_file) -> tuple[dict[str, object], ...]:
-    """Derive the exact JNI symbol for every native method in one class."""
+def native_operations(class_file, long_names: frozenset[str] = LONG_NAME_JNI_METHODS) -> tuple[dict[str, object], ...]:
+    """Derive the exact JNI symbol for every native method in one class.
+
+    The long name, derived from the declaration's own parameter descriptor, is expected
+    for an overloaded method and for every method in `long_names`.
+    """
     natives = [method for method in class_file.methods if method.native]
     names = Counter(method.name for method in natives)
     operations = []
     for method in natives:
         symbol = "Java_" + jni_escape(class_file.name) + "_" + jni_escape(method.name)
-        if names[method.name] > 1:
+        if names[method.name] > 1 or symbol in long_names:
             parameters, _ = JVM.method_descriptor(method.descriptor)
             symbol += "__" + jni_escape("".join(parameters))
         operations.append({

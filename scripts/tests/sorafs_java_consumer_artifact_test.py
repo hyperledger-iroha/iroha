@@ -598,7 +598,7 @@ def test_captured_native_manifest_never_reopens_for_parsing(tmp_path, monkeypatc
     members = contract.archive_members(Path(result["artifact"]).read_bytes())
     manifest = json.loads(members["manifest.json"])
     assert parsed == ["a" * 40] and len(checks) == 4
-    assert manifest["source_commit"] == json.loads(members["inputs/native-abi33.json"])["source_commit"] == "a" * 40
+    assert manifest["source_commit"] == json.loads(members["inputs/native-abi.json"])["source_commit"] == "a" * 40
 
 
 @pytest.mark.parametrize("mutation", ["rotated_origin", "unknown_output", "bad_early_origin", "repeated_report"])

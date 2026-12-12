@@ -233,7 +233,7 @@ jobs:
           release_lock="$(IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$release_lock" \
             privacy_sdk_resolve_cargo_lockfile "$GITHUB_WORKSPACE" "$MOBILE_SDK_PYTHON_BINARY")"
           echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
-      - name: Authenticate the externally provisioned ABI-33 Swift bridge
+      - name: Authenticate the externally provisioned exact-ABI Swift bridge
         working-directory: ${{ github.workspace }}
         run: |
           if [[ -z "${MOBILE_SDK_APPLE_ARTIFACT_DIR:-}" ]]; then

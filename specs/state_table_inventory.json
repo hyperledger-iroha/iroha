@@ -19,7 +19,7 @@
     "table_catalog_readers": 243,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1352,
+    "classified_domain_literals": 1353,
     "construction_users": 55,
     "state_hash_functions": 267,
     "protocol_carriers": 12,
@@ -1425,6 +1425,7 @@
       {"literal":"iroha:settlement:pvp-intent:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/isi/settlement.rs":1}},
       {"literal":"iroha:snapshot-bundle:v1\\0","owner":"root:state_snapshot_chunk_root","sources":{"crates/iroha_core/src/snapshot.rs":1}},
       {"literal":"iroha:sns:native-maintenance-source:v1","owner":"use:record","sources":{"crates/iroha_core/src/sns.rs":1}},
+      {"literal":"iroha:sora2-claim:derived-inventory:v1","owner":"use:record","sources":{"crates/iroha_data_model/src/account/adoption_rekey/sora2_claim.rs":1}},
       {"literal":"iroha:soracloud:runtime-provenance:v1\\x00","owner":"use:record","sources":{"crates/iroha_data_model/src/soracloud.rs":1}},
       {"literal":"iroha:sorafs:authority:paired-terms-64-epochs:cutoff-1-epoch:17-units-per-role:deadline-closure:controller-bound-http:signed-operating-effects:v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/sorafs_authority.rs":1}},
       {"literal":"iroha:sorafs:repair:plan:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/sorafs_repair.rs":1}},
@@ -1774,6 +1775,9 @@
       {"literal":"zk-ace-pq-authorization-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":1}}
     ],
     "other_domains": [
+      {"use":"record","reason":"Digest of one derived SORA 2 burn inventory used to review adoption claims.","literals":[
+        "iroha:sora2-claim:derived-inventory:v1"
+      ]},
       {"use":"name","reason":"Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.","literals":[
         "carrier:compact-v1:",
         "iroha.kernel.generic_carriers.v1",
