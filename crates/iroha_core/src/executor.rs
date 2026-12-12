@@ -1017,36 +1017,22 @@ fn authority_has_native_account_read_permission(
 }
 
 /// Decode only an existing exact-name grant; incomplete local inspection is not a denial.
-fn read_permission_payload<T: norito::json::JsonDeserialize>(
+pub(crate) fn read_permission_payload<T: norito::json::JsonDeserialize>(
     permission: &Permission,
 ) -> Result<Option<T>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    use crate::execution_attempt::{ExecutionAttemptError, json_decode_attempt_error};
     match norito::json::from_str(permission.payload().get()) {
         Ok(grant) => Ok(Some(grant)),
-        Err(
-            norito::json::Error::DecodeResourceLimit
-            | norito::json::Error::DecodeResource(
-                norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-                | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-                | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-                | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-                | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-            ),
-        ) if !cfg!(all(test, sumeragi_core_mutation = "HC30")) => {
-            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
-                ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
-            ))
-        }
-        Err(
-            norito::json::Error::AllocationFailed
-            | norito::json::Error::DecodeResource(
-                norito::core::DecodeResourceError::AllocationFailed { .. },
-            ),
-        ) if !cfg!(all(test, sumeragi_core_mutation = "HC30")) => {
-            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
-                ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-            ))
-        }
-        Err(_) => Ok(None),
+        // The one JSON rule: a refusal of a live local scope or the allocator defers; a
+        // limit the payload's own nested decoders set and retired is a completed non-grant.
+        Err(error) => match json_decode_attempt_error(error, |_| ()) {
+            ExecutionAttemptError::Deferred(reason)
+                if !cfg!(all(test, sumeragi_core_mutation = "HC30")) =>
+            {
+                Err(ExecutionAttemptError::Deferred(reason))
+            }
+            ExecutionAttemptError::Deferred(_) | ExecutionAttemptError::Rejected(()) => Ok(None),
+        },
     }
 }
 

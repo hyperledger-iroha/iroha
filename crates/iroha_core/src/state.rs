@@ -43813,6 +43813,15 @@ mod block_proof_tests {
 }
 #[cfg(test)]
 mod permission_cache_tests;
+/// The verdict for a refused JSON value of trigger arguments, under the one JSON rule: a refusal
+/// of a live local scope or the allocator defers; any other is a completed internal error.
+pub(crate) fn trigger_args_json_refusal(
+    error: norito::json::Error,
+) -> crate::execution_attempt::ExecutionAttemptError<ValidationFail> {
+    crate::execution_attempt::json_decode_attempt_error(error, |error| {
+        ValidationFail::InternalError(error.to_string())
+    })
+}
 impl StateTransaction<'_, '_> {
     /// Expected confidential feature digest for the current transaction context.
     #[must_use]
@@ -46131,27 +46140,7 @@ impl StateTransaction<'_, '_> {
             norito::json::Value,
             crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
         > {
-            norito::json::to_value(source).map_err(|error| match error {
-                norito::json::Error::DecodeResourceLimit
-                | norito::json::Error::DecodeResource(
-                    norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-                    | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-                ) => crate::execution_attempt::ExecutionAttemptError::Deferred(
-                    ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
-                ),
-                norito::json::Error::AllocationFailed
-                | norito::json::Error::DecodeResource(
-                    norito::core::DecodeResourceError::AllocationFailed { .. },
-                ) => crate::execution_attempt::ExecutionAttemptError::Deferred(
-                    ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-                ),
-                error => crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    ValidationFail::InternalError(error.to_string()),
-                ),
-            })
+            norito::json::to_value(source).map_err(trigger_args_json_refusal)
         }
         let finish = |payload: norito::json::Value| {
             Json::from_norito_value_ref(&payload).map_err(|error| {

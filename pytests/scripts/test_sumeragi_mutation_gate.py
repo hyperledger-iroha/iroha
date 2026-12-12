@@ -6529,10 +6529,12 @@ def test_json_scoped_attempt_delegates_original_error_to_existing_hc32_owner():
     start = source.index('pub fn json_decode_attempt_error<E>(')
     stop = source.index('pub(crate) fn genesis_read_attempt_error<E>(', start)
     decoder = source[start:stop]
-    assert 'norito::json::Error::ScopedDecodeResource(original)' in decoder
-    assert 'norito_decode_attempt_error(' in decoder
-    assert 'norito::Error::ScopedDecodeResource(original)' in decoder
-    assert 'rejected(norito::json::Error::from_decode_resource(original))' in decoder
+    # Every JSON resource refusal, the scoped one included, goes to the one Norito rule (where
+    # HC32 lives) and a completed one returns to the caller as its original JSON error.
+    assert 'norito::json::Error::ScopedDecodeResource(_)' in decoder
+    assert 'error.into_core_error()' in decoder
+    assert 'norito_decode_attempt_error(original, norito::json::Error::from_decode_resource)' in decoder
+    assert 'ExecutionAttemptError::Rejected(rejected(original))' in decoder
     assert 'classify_decode_attempt(' not in decoder
     assert 'sumeragi_core_mutation' not in decoder
     assert gate.has_switch('HC32', core=True)

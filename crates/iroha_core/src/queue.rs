@@ -106,6 +106,8 @@ use mv::storage::StorageReadOnly;
 use norito::core as ncore;
 use parking_lot::RwLock;
 pub(crate) use payload_leases::{PendingPayloadLease, PendingPayloadSelection};
+#[cfg(test)]
+pub(crate) use router::account_pattern_refusal;
 pub use router::{
     ConfigLaneRouter, LaneRouter, NativeAmxRoutingPlan, RouteLeg, RouteLegRole, RoutingDecision,
     RoutingPlan, RoutingResolveError, TransactionRoutingView, evaluate_policy_plan_with_catalog,

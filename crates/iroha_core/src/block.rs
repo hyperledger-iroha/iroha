@@ -586,6 +586,18 @@ fn expected_pipeline_dag_fingerprint(
     }
     Some(sidecar.dag.fingerprint)
 }
+/// The canonical-literal parser's answer to an address error: `Ok(())` tries the alias form,
+/// as for malformed input. Under the one Norito rule only the allocator or a live local scope
+/// defers; any other refusal belongs to the literal.
+pub(crate) fn account_literal_refusal(
+    error: iroha_data_model::account::address::AccountAddressError,
+) -> Result<(), crate::sns::SnsError> {
+    if !error.is_decode_resource_limit() {
+        return Ok(());
+    }
+    crate::execution_attempt::account_address_refusal(error)
+        .map_or(Ok(()), |reason| Err(crate::sns::SnsError::Deferred(reason)))
+}
 pub(crate) fn parse_account_literal_with_world(
     world: &impl WorldReadOnly,
     dataspace_catalog: &DataSpaceCatalog,
@@ -610,15 +622,14 @@ pub(crate) fn parse_account_literal_with_world(
             });
         match parsed {
             Ok(account_id) => return Ok(Some(account_id)),
-            Err(error) if error.is_decode_resource_limit() => {
-                if cfg!(all(test, sumeragi_core_mutation = "HC37")) {
+            Err(error) => {
+                if cfg!(all(test, sumeragi_core_mutation = "HC37"))
+                    && error.is_decode_resource_limit()
+                {
                     return Ok(None);
                 }
-                return Err(crate::sns::SnsError::Deferred(
-                    ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
-                ));
+                account_literal_refusal(error)?;
             }
-            Err(_) => {}
         }
     }
     let Ok(alias) = AccountAlias::from_literal(literal, dataspace_catalog) else {
@@ -796,6 +807,20 @@ fn original_canonical_account_refusal_does_not_fall_through_to_alias_absence() {
         matches!(refused, Err(crate::sns::SnsError::Deferred(ref reason))
         if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
         "{refused:?}"
+    );
+    assert_eq!(read().unwrap(), Some(account.clone()));
+    // B10: an observer-owned live scope's refusal arrives scoped and defers under the one rule.
+    let observed = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+        || {
+            norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(read()))
+                .expect("the observer returns the reader's own result")
+        },
+    );
+    assert!(
+        matches!(observed, Err(crate::sns::SnsError::Deferred(ref reason))
+        if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+        "{observed:?}"
     );
     assert_eq!(read().unwrap(), Some(account));
     assert_eq!(

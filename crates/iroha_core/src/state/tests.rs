@@ -6019,6 +6019,26 @@ state_test! { sync trigger_args_preserve_sns_refusal_before_host_publication_and
     retry.world.smart_contract_state.insert(key, vec![0xff]);
     assert!(matches!(retry.trigger_args_from_data_event(&event), Err(crate::execution_attempt::ExecutionAttemptError::Rejected(_))));
 }
+// B10: trigger arguments share the one JSON rule. A refusal of a live local scope that an
+// observer owns arrives scoped; it defers instead of becoming a completed internal error.
+state_test! { sync trigger_args_defer_an_observed_local_refusal_of_their_json_value
+    let state = blank_test_state();
+    let source = new_dummy_block_with_payload(|_| {});
+    let mut block = state.block(source.as_ref().header());
+    let event = data_pre::DataEvent::Domain(data_pre::DomainEvent::Deleted(DomainId::try_new("wonderland", "universal").unwrap()));
+    let tx = block.transaction();
+    let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let observed = norito::with_decode_limits_scope(zero, || {
+        norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(tx.trigger_args_from_data_event(&event))).unwrap()
+    });
+    assert!(
+        matches!(observed, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(ref reason)) if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+        "{observed:?}"
+    );
+    let args = tx.trigger_args_from_data_event(&event).expect("the same event completes after relief");
+    let payload: norito::json::Value = args.try_into_any().unwrap();
+    assert_eq!(payload.as_object().unwrap().get("kind"), Some(&norito::json!("other")));
+}
 state_test! { sync has_committed_entrypoint_reads_transactions_index
     let state = blank_test_state();
     let tx = dummy_accepted_transaction();

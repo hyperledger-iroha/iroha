@@ -230,3 +230,327 @@ fn instruction_bridges_keep_original_refusal_without_discarded_diagnostic_alloca
     drop(occupied);
     assert!(budget.try_reserve_bytes(1).is_ok());
 }
+
+// B10: a JSON frame that breaks its own limits is the same verdict on every node.
+#[test]
+fn json_limit_of_a_retired_nested_decode_is_a_verdict_not_a_deferral() {
+    use iroha_data_model::prelude::InstructionBox;
+    let (literal, resource) = super::forged_instruction::self_limited_instruction_json();
+    let parse = || norito::json::from_str::<InstructionBox>(&literal).unwrap_err();
+    // Outside every scope the error is the frame's own limit. The rule this replaces deferred
+    // it, so every node would retry the block that carries it forever.
+    let error = parse();
+    assert!(
+        matches!(&error, norito::json::Error::DecodeResource(found) if *found == resource),
+        "{error:?}"
+    );
+    assert!(matches!(
+        super::json_decode_attempt_error(error, std::convert::identity),
+        ExecutionAttemptError::Rejected(norito::json::Error::DecodeResource(found))
+            if found == resource
+    ));
+    // Under an observer the nested limit is a protocol layer of the attempt: still a verdict.
+    let observed = norito::core::classify_decode_attempt(|| {
+        Ok::<_, norito::Error>(super::json_decode_attempt_error(
+            parse(),
+            std::convert::identity,
+        ))
+    })
+    .unwrap();
+    // The verdict carries the frame's own limit, not some other cause or ceiling.
+    let ExecutionAttemptError::Rejected(observed) = observed else {
+        panic!("an observer adopted a completed refusal: {observed:?}");
+    };
+    assert_eq!(
+        observed.into_core_error().decode_resource_error(),
+        Some(resource)
+    );
+    // A live enclosing scope with other ceilings does not adopt the retired nested limit.
+    let unrelated = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let enclosed = norito::with_decode_limits_scope(unrelated, || {
+        super::json_decode_attempt_error(parse(), std::convert::identity)
+    });
+    let ExecutionAttemptError::Rejected(enclosed) = enclosed else {
+        panic!("an unrelated live scope adopted a completed refusal: {enclosed:?}");
+    };
+    assert_eq!(
+        enclosed.into_core_error().decode_resource_error(),
+        Some(resource)
+    );
+    // A limit without recorded fields (checked overflow) is completed as well.
+    assert!(matches!(
+        super::json_decode_attempt_error(
+            norito::json::Error::DecodeResourceLimit,
+            std::convert::identity
+        ),
+        ExecutionAttemptError::Rejected(norito::json::Error::DecodeResourceLimit)
+    ));
+}
+
+// Positive control: a refusal by a scope that is still live, or by the allocator, defers.
+#[test]
+fn json_refusal_of_a_live_local_scope_or_the_allocator_still_defers() {
+    use iroha_data_model::prelude::{InstructionBox, Level, Log};
+    let mut literal = String::new();
+    norito::json::write_canonical_base64_json(
+        &InstructionBox::from(Log::new(Level::INFO, "a".repeat(48))),
+        &mut literal,
+    );
+    let parse = || norito::json::from_str::<InstructionBox>(&literal);
+    assert!(parse().is_ok());
+    let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+    // The node-local zero-allocation scope encloses both the parse and its classification.
+    let local = norito::with_decode_limits_scope(zero, || {
+        super::json_decode_attempt_error(parse().unwrap_err(), std::convert::identity)
+    });
+    assert!(
+        matches!(&local, ExecutionAttemptError::Deferred(reason)
+            if reason.reason() == ExecutionDeferral::ActiveMemoryCapacity),
+        "{local:?}"
+    );
+    // The same refusal classified after its scope retired names no live ceiling: callers
+    // classify inside the scope that produced it.
+    let retired = norito::with_decode_limits_scope(zero, || parse().unwrap_err());
+    assert!(matches!(
+        super::json_decode_attempt_error(retired, std::convert::identity),
+        ExecutionAttemptError::Rejected(norito::json::Error::DecodeResource(_))
+    ));
+    for allocator in [
+        norito::json::Error::AllocationFailed,
+        norito::json::Error::DecodeResource(norito::core::DecodeResourceError::AllocationFailed {
+            bytes: 64,
+        }),
+    ] {
+        assert!(matches!(
+            super::json_decode_attempt_error(allocator, std::convert::identity),
+            ExecutionAttemptError::Deferred(reason)
+                if reason.reason() == ExecutionDeferral::AllocationUnavailable
+        ));
+    }
+    // Retry after relief: the same bytes decode.
+    assert!(parse().is_ok());
+}
+
+// B10 (review F1): Norito checks the configured archive cap before it knows that the declared
+// payload exists, so a short frame can declare any length. Deferring that refusal would let one
+// literal stall every node that runs the same cap (the default included); it stays a completed
+// error, and a node with a wider cap completes a length mismatch.
+#[test]
+fn json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict() {
+    use base64::Engine as _;
+    use iroha_data_model::prelude::{InstructionBox, Level, Log};
+    let mut frame =
+        norito::encode_canonical(&InstructionBox::from(Log::new(Level::INFO, "a".to_owned())))
+            .expect("canonical instruction frame");
+    let cap = norito::core::max_archive_len();
+    let declared = cap.checked_add(1).expect("a finite configured archive cap");
+    frame[23..31].copy_from_slice(&declared.to_le_bytes());
+    let literal = format!(
+        "\"{}\"",
+        base64::engine::general_purpose::STANDARD.encode(&frame)
+    );
+    let parse = || norito::json::from_str::<InstructionBox>(&literal).unwrap_err();
+    let error = parse();
+    assert!(
+        matches!(
+            &error,
+            norito::json::Error::DecodeResource(
+                norito::core::DecodeResourceError::ArchiveLengthExceeded { length, limit }
+            ) if *length == declared && *limit == cap
+        ),
+        "{error:?}"
+    );
+    let resource = norito::core::DecodeResourceError::ArchiveLengthExceeded {
+        length: declared,
+        limit: cap,
+    };
+    assert!(matches!(
+        super::json_decode_attempt_error(error, std::convert::identity),
+        ExecutionAttemptError::Rejected(norito::json::Error::DecodeResource(found))
+            if found == resource
+    ));
+    let observed = norito::core::classify_decode_attempt(|| {
+        Ok::<_, norito::Error>(super::json_decode_attempt_error(
+            parse(),
+            std::convert::identity,
+        ))
+    })
+    .unwrap();
+    // The verdict carries this node's archive cap refusal, not some other cause or ceiling.
+    let ExecutionAttemptError::Rejected(observed) = observed else {
+        panic!("an observer adopted a completed refusal: {observed:?}");
+    };
+    assert_eq!(
+        observed.into_core_error().decode_resource_error(),
+        Some(resource)
+    );
+    let unrelated = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let enclosed = norito::with_decode_limits_scope(unrelated, || {
+        super::json_decode_attempt_error(parse(), std::convert::identity)
+    });
+    let ExecutionAttemptError::Rejected(enclosed) = enclosed else {
+        panic!("an unrelated live scope adopted a completed refusal: {enclosed:?}");
+    };
+    assert_eq!(
+        enclosed.into_core_error().decode_resource_error(),
+        Some(resource)
+    );
+}
+
+// B10 (review F7): account-address refusals use the one rule. The allocator now defers as
+// `AllocationUnavailable` (it was `ActiveMemoryCapacity`), a live scope's limit as
+// `ActiveMemoryCapacity`, and checked overflow or a retired limit is no deferral.
+#[test]
+fn account_address_refusal_follows_the_norito_rule() {
+    use iroha_data_model::account::address::AccountAddressError;
+    let reason = |error| super::account_address_refusal(error).map(|deferred| deferred.reason());
+    assert_eq!(
+        reason(AccountAddressError::DecodeResource(
+            norito::core::DecodeResourceError::AllocationFailed { bytes: 32 }
+        )),
+        Some(ExecutionDeferral::AllocationUnavailable)
+    );
+    assert_eq!(reason(AccountAddressError::DecodeResourceLimit), None);
+    let limit = norito::core::DecodeResourceError::TotalAllocationExceeded {
+        attempted: 1,
+        limit: 0,
+    };
+    assert_eq!(reason(AccountAddressError::DecodeResource(limit)), None);
+    let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+    assert_eq!(
+        norito::with_decode_limits_scope(zero, || reason(AccountAddressError::DecodeResource(
+            limit
+        ))),
+        Some(ExecutionDeferral::ActiveMemoryCapacity)
+    );
+    assert_eq!(reason(AccountAddressError::UnsupportedAddressFormat), None);
+}
+
+// B10 (review F1, rulings 16 and 17): one frame literal under two fixed configured archive caps.
+// The frame declares one byte more than the narrow cap and carries almost none of it, so the
+// narrow node completes `ArchiveLengthExceeded` and the wide node the length mismatch. Each
+// edited caller gets the errors these bytes produce: the grant reader parses them itself; the
+// trigger-argument, SNS, literal and pattern handlers are the functions production calls (their
+// production inputs cannot reach the cap; see the B10 message). No caller defers on either cap,
+// and the grant, literal and pattern answers are identical. A caller reverted to the rule before
+// B10 defers on the narrow cap only, which the first assertion reports by caller.
+#[test]
+fn two_archive_ceilings_complete_a_short_frame_without_deferral() {
+    const EXACT: &str =
+        "execution_attempt::tests::two_archive_ceilings_complete_a_short_frame_without_deferral";
+    // The configured cap is process-wide: only an isolated child of this harness changes it.
+    if crate::unit_test_support::run_in_isolated_harness(EXACT) {
+        return;
+    }
+    use base64::Engine as _;
+    use iroha_data_model::{
+        ValidationFail,
+        account::address::AccountAddressError,
+        permission::Permission,
+        prelude::{InstructionBox, Level, Log},
+    };
+    // The default configured cap, and a node that configured twice as much.
+    const NARROW: u64 = 64 << 20;
+    const WIDE: u64 = 128 << 20;
+    let declared = NARROW + 1;
+    let mut frame =
+        norito::encode_canonical(&InstructionBox::from(Log::new(Level::INFO, "a".to_owned())))
+            .expect("canonical instruction frame");
+    frame[23..31].copy_from_slice(&declared.to_le_bytes());
+    let literal = format!(
+        "\"{}\"",
+        base64::engine::general_purpose::STANDARD.encode(&frame)
+    );
+    let permission = Permission::new(
+        "B10TwoCeilings".to_owned(),
+        literal
+            .parse::<iroha_primitives::json::Json>()
+            .expect("a JSON string"),
+    );
+    // Per caller: the verdict class, then the value it commits.
+    let at = |cap: u64| {
+        norito::core::set_max_archive_len(cap);
+        let parse = || norito::json::from_str::<InstructionBox>(&literal).unwrap_err();
+        // The address decoder's mapping of a Norito error that is not JSON
+        // (`AccountAddressError::from_decode_error`'s last arm).
+        let address = || {
+            parse().into_core_error().decode_resource_error().map_or(
+                AccountAddressError::InvalidPublicKey,
+                AccountAddressError::DecodeResource,
+            )
+        };
+        let grant = format!(
+            "{:?}",
+            crate::executor::read_permission_payload::<InstructionBox>(&permission)
+        );
+        let trigger = match crate::state::trigger_args_json_refusal(parse()) {
+            ExecutionAttemptError::Rejected(fail) => (
+                "rejected",
+                norito::encode_canonical(&fail).expect("encodable rejection"),
+            ),
+            ExecutionAttemptError::Deferred(reason) => ("deferred", format!("{reason:?}").into()),
+        };
+        let sns = match crate::alias::alias_permission_json_refusal(parse()) {
+            crate::sns::SnsError::Internal(text) => ("internal", text),
+            other => ("other", format!("{other:?}")),
+        };
+        let alias_path = format!("{:?}", crate::block::account_literal_refusal(address()));
+        let pattern = format!("{:?}", crate::queue::account_pattern_refusal(address()));
+        (parse(), grant, trigger, sns, alias_path, pattern)
+    };
+    let before = norito::core::max_archive_len();
+    let narrow = at(NARROW);
+    let wide = at(WIDE);
+    norito::core::set_max_archive_len(before);
+    let callers = [
+        ("executor read_permission_payload", narrow.1 == wide.1),
+        ("state trigger_args_json_refusal", narrow.2.0 == wide.2.0),
+        (
+            "alias alias_permission_json_refusal",
+            narrow.3.0 == wide.3.0,
+        ),
+        ("block account_literal_refusal", narrow.4 == wide.4),
+        ("router account_pattern_refusal", narrow.5 == wide.5),
+    ];
+    let split: Vec<_> = callers
+        .iter()
+        .filter(|(_, same)| !same)
+        .map(|(caller, _)| *caller)
+        .collect();
+    assert!(
+        split.is_empty(),
+        "the verdict depends on the configured cap at {split:?}\nnarrow: {narrow:?}\nwide: {wide:?}"
+    );
+    // The answers themselves: no grant, the alias form, no match.
+    assert_eq!(narrow.1, "Ok(None)");
+    assert_eq!(narrow.4, "Ok(())");
+    assert_eq!(narrow.5, "Ok(false)");
+    assert_eq!((narrow.2.0, narrow.3.0), ("rejected", "internal"));
+    // The two errors the frame produces.
+    let narrow_text = format!("archive length {declared} exceeds limit {NARROW}");
+    assert!(matches!(
+        &narrow.0,
+        norito::json::Error::DecodeResource(
+            norito::core::DecodeResourceError::ArchiveLengthExceeded { length, limit }
+        ) if *length == declared && *limit == NARROW
+    ));
+    assert_eq!(narrow.0.to_string(), narrow_text);
+    assert!(matches!(&wide.0, norito::json::Error::Message(text) if text == "length mismatch"));
+    // TODO(B16): the completed internal texts still name the narrow node's cap. Norito checks
+    // that cap before the payload's existence; once it checks existence first, both caps report
+    // the length mismatch and these pins change to one value.
+    let internal = |text: &str| {
+        norito::encode_canonical(&ValidationFail::InternalError(text.to_owned()))
+            .expect("encodable rejection")
+    };
+    assert_eq!(narrow.2.1, internal(&narrow_text));
+    assert_eq!(wide.2.1, internal("length mismatch"));
+    assert_eq!(
+        narrow.3.1,
+        format!("exact alias permission cannot be encoded: {narrow_text}")
+    );
+    assert_eq!(
+        wide.3.1,
+        "exact alias permission cannot be encoded: length mismatch"
+    );
+}

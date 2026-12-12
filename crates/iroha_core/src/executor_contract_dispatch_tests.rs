@@ -2508,6 +2508,42 @@ fn native_account_grant_reader_preserves_refusal_and_exact_token_shape() {
     );
 }
 
+/// B10: the grant reader shares the one JSON rule. A refusal of a live local scope that an
+/// observer owns arrives scoped; it defers instead of reading as "no grant" (a denial that a
+/// node with the memory does not reach).
+#[test]
+fn native_account_grant_reader_defers_an_observed_local_refusal_instead_of_denying() {
+    let mut world = World::with(
+        [],
+        [
+            Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+            Account::new(BOB_ID.clone()).build(&BOB_ID),
+        ],
+        [],
+    );
+    let exact: Permission = executor_permission::query::CanReadAccountData {
+        account: BOB_ID.clone(),
+    }
+    .into();
+    world
+        .account_permissions
+        .insert(ALICE_ID.clone(), BTreeSet::from([exact]));
+    let read = |world: &World| {
+        super::authority_has_native_account_read_permission(&world.view(), &ALICE_ID, &BOB_ID)
+    };
+    assert!(matches!(read(&world), Ok(true)));
+    let observed = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(96, usize::MAX, usize::MAX, 0, 32),
+        || norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(read(&world))).unwrap(),
+    );
+    assert!(
+        matches!(observed, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(ref reason))
+            if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+        "an observed local refusal of the grant payload became a denial: {observed:?}"
+    );
+    assert!(matches!(read(&world), Ok(true)));
+}
+
 #[test]
 fn completion_permission_payload_requires_exact_nonzero_provider_scope() {
     use iroha_data_model::sorafs::capacity::ProviderId;

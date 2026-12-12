@@ -9303,14 +9303,24 @@ fn account_matches_literal_or_encoded(
     use iroha_data_model::account::address::AccountAddress;
     match AccountAddress::parse_encoded(pattern, None).and_then(|address| address.to_account_id()) {
         Ok(parsed) => Ok(parsed == *authority),
-        Err(error) if error.is_decode_resource_limit() => {
-            #[cfg(all(test, sumeragi_core_mutation = "HC40"))]
-            return Ok(false);
-            #[cfg(not(all(test, sumeragi_core_mutation = "HC40")))]
-            Err(ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into())
+        Err(error) => {
+            if cfg!(all(test, sumeragi_core_mutation = "HC40")) && error.is_decode_resource_limit()
+            {
+                return Ok(false);
+            }
+            account_pattern_refusal(error)
         }
-        Err(_) => Ok(false),
     }
+}
+/// An account pattern's answer to an address error: no match, as for malformed input, unless
+/// the one Norito rule defers it (only the allocator or a live local scope does).
+pub(crate) fn account_pattern_refusal(
+    error: iroha_data_model::account::address::AccountAddressError,
+) -> Result<bool, ExecutionDeferred> {
+    if !error.is_decode_resource_limit() {
+        return Ok(false);
+    }
+    crate::execution_attempt::account_address_refusal(error).map_or(Ok(false), Err)
 }
 fn account_matches(
     pattern: &str,

@@ -548,6 +548,29 @@ pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<Execut
         .map(|original| ExecutionDeferral::CryptoImplementationUnavailable(original).into())
 }
 
+/// Classify an account-address parser refusal with the one Norito rule.
+///
+/// Returns the deferral of a local refusal: an allocator refusal, or a limit of a scope that is
+/// still live here. Every other failure returns `None` and is the caller's completed outcome,
+/// including `DecodeResourceLimit` (checked-arithmetic overflow without recorded fields) and a
+/// limit no live scope sets, which every node reaches from the same literal.
+pub(crate) fn account_address_refusal(
+    error: iroha_data_model::account::address::AccountAddressError,
+) -> Option<ExecutionDeferred> {
+    use iroha_data_model::account::address::AccountAddressError;
+    let original = match error {
+        AccountAddressError::DecodeResource(resource) => norito::Error::from(resource),
+        AccountAddressError::ScopedDecodeResource(origin) => {
+            norito::Error::ScopedDecodeResource(origin)
+        }
+        _ => return None,
+    };
+    match norito_decode_attempt_error(original, |_| ()) {
+        ExecutionAttemptError::Deferred(reason) => Some(reason),
+        ExecutionAttemptError::Rejected(()) => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "execution_attempt/crypto_decode_tests.rs"]
 mod crypto_decode_tests;
@@ -696,41 +719,35 @@ pub(crate) fn kura_read_attempt_error<E>(
 
 /// Classify original JSON decoding before a diagnostic can discard local retry identity.
 ///
-/// Scoped JSON errors delegate to the existing exact active-observer classifier. Rejected
-/// scope tags remain unchanged; a saved sibling error cannot gain retry authority from a fresh
-/// refusal. Malformed input, intrinsic parser bounds and recursive depth remain completed errors.
+/// JSON resource refusals follow the one Norito rule, [`norito_decode_attempt_error`]: an
+/// allocator refusal is local, and a limit is local only while the scope that set it is still
+/// live here (a scoped refusal must belong to the current observer; an unscoped one must name a
+/// live layer's exact ceiling). A limit that a nested decoder derived from its own input and
+/// retired before returning, such as the canonical frame inside `InstructionBox`'s base64 form,
+/// is reached by every node from the same bytes, so it is a verdict. A deferral the input could
+/// force would stall every block carrying it. `DecodeResourceLimit` (checked-arithmetic overflow
+/// without recorded fields), malformed input, intrinsic parser bounds and recursive depth remain
+/// completed errors. Rejected scope tags remain unchanged; a saved sibling error cannot gain
+/// retry authority from a fresh refusal. Classify inside the scope that produced the refusal.
 /// The node's runtime-checkpoint receiver classifies its transport JSON with the same rule.
+/// A completed refusal keeps its own cause. TODO(B16): Norito checks the node-configured
+/// archive cap before the input-derived checks, so for a frame declaring a length between two
+/// nodes' caps the completed error differs by cap (`ArchiveLengthExceeded` or the later check).
 pub fn json_decode_attempt_error<E>(
     error: norito::json::Error,
     rejected: impl FnOnce(norito::json::Error) -> E,
 ) -> ExecutionAttemptError<E> {
-    match error {
-        norito::json::Error::ScopedDecodeResource(original) => {
-            match norito_decode_attempt_error(
-                norito::Error::ScopedDecodeResource(original),
-                std::convert::identity,
-            ) {
-                ExecutionAttemptError::Deferred(original) => {
-                    ExecutionAttemptError::Deferred(original)
-                }
-                ExecutionAttemptError::Rejected(original) => ExecutionAttemptError::Rejected(
-                    rejected(norito::json::Error::from_decode_resource(original)),
-                ),
-            }
+    let original = match error {
+        norito::json::Error::ScopedDecodeResource(_)
+        | norito::json::Error::DecodeResource(_)
+        | norito::json::Error::AllocationFailed => error.into_core_error(),
+        error => return ExecutionAttemptError::Rejected(rejected(error)),
+    };
+    match norito_decode_attempt_error(original, norito::json::Error::from_decode_resource) {
+        ExecutionAttemptError::Deferred(original) => ExecutionAttemptError::Deferred(original),
+        ExecutionAttemptError::Rejected(original) => {
+            ExecutionAttemptError::Rejected(rejected(original))
         }
-        norito::json::Error::DecodeResourceLimit
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-        ) => ExecutionAttemptError::Deferred(ExecutionDeferral::ActiveMemoryCapacity.into()),
-        norito::json::Error::AllocationFailed
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::AllocationFailed { .. },
-        ) => ExecutionAttemptError::Deferred(ExecutionDeferral::AllocationUnavailable.into()),
-        error => ExecutionAttemptError::Rejected(rejected(error)),
     }
 }
 
@@ -914,6 +931,10 @@ impl crate::state::StateTransaction<'_, '_> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "execution_attempt/forged_instruction.rs"]
+pub(crate) mod forged_instruction;
 
 #[cfg(test)]
 mod tests {

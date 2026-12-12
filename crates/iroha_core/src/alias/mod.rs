@@ -183,30 +183,22 @@ fn resolved_account_alias_from_numeric(
     Some(ResolvedAccountAliasV1::new(canonical_name, alias.dataspace))
 }
 /// Construct only the exact typed token while retaining any local JSON refusal.
+/// The SNS error for a refused JSON value of an exact alias permission, under the one JSON rule:
+/// a refusal of a live local scope or the allocator defers; any other is an internal error.
+pub(crate) fn alias_permission_json_refusal(error: norito::json::Error) -> crate::sns::SnsError {
+    match crate::execution_attempt::json_decode_attempt_error(error, |error| {
+        crate::sns::SnsError::Internal(format!("exact alias permission cannot be encoded: {error}"))
+    }) {
+        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
+        crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+            crate::sns::SnsError::Deferred(reason)
+        }
+    }
+}
 fn permission_target<T: iroha_executor_data_model::permission::Permission>(
     permission: &T,
 ) -> Result<Permission, crate::sns::SnsError> {
-    let value = norito::json::to_value(permission).map_err(|error| match error {
-        norito::json::Error::DecodeResourceLimit
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-        ) => crate::sns::SnsError::Deferred(
-            ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
-        ),
-        norito::json::Error::AllocationFailed
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::AllocationFailed { .. },
-        ) => crate::sns::SnsError::Deferred(
-            ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-        ),
-        error => crate::sns::SnsError::Internal(format!(
-            "exact alias permission cannot be encoded: {error}"
-        )),
-    })?;
+    let value = norito::json::to_value(permission).map_err(alias_permission_json_refusal)?;
     let payload = iroha_primitives::json::Json::from_norito_value_ref(&value).map_err(|error| {
         match crate::execution_attempt::norito_decode_attempt_error(error, |error| {
             crate::sns::SnsError::Internal(format!(
@@ -730,6 +722,29 @@ mod tests {
                 .contains(&permission)
         );
         assert!(authority_can_manage_resolved_account_alias(&view, &owner, &alias).unwrap());
+    }
+    /// B10: the exact token shares the one JSON rule. A refusal of a live local scope that an
+    /// observer owns arrives scoped; it defers instead of an internal encoding error.
+    #[test]
+    fn alias_permission_token_defers_an_observed_local_refusal() {
+        let permission = CanManageAccountAlias {
+            scope: AccountAliasPermissionScope::Domain(
+                DomainId::try_new("retail", "universal").unwrap(),
+            ),
+        };
+        let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let observed = norito::with_decode_limits_scope(zero, || {
+            norito::core::classify_decode_attempt(|| {
+                Ok::<_, norito::Error>(permission_target(&permission))
+            })
+            .unwrap()
+        });
+        assert!(
+            matches!(observed, Err(crate::sns::SnsError::Deferred(ref reason))
+                if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+            "{observed:?}"
+        );
+        assert!(permission_target(&permission).is_ok());
     }
     #[test]
     fn all_alias_permission_readers_preserve_refusal_direct_role_and_revocation() {
