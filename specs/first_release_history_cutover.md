@@ -250,9 +250,14 @@ the compact CS1 callable schema, declared permissions, authenticated native
 events, typed contract-call records, generation-bound aliases, and the asset
 UID, linked-FI and controller-bound escrow operations. The C10 48-byte header
 and encodings are refused under ABI V1. The baseline hash is
-`7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7`, matching the
+`9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623`, matching the
 [ABI header contract](ivm_header.md), the shared golden, the inventory and the
-live baseline selection.
+live baseline selection. It moved from
+`7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7` at series
+step 5 of the account-ID commitment cutover
+([`account_id_commitment.md`](account_id_commitment.md) sections 6.6 and 9.4),
+when `ACCOUNT_RECOVERY_PROPOSE` began taking its replacement controller as
+`r11=&NoritoBytes(AccountController)`.
 
 The baseline operation-tagged `0xA0` bridge accepts `1=SubmitBallot` and
 `2=SubmitPrivacyZkX509CertificateV1`. Tag 2 consumes original signed attachment

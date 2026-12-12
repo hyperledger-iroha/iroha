@@ -1,7 +1,7 @@
 # Instruction Set Overview
 
 This document lists the opcodes of ABI V1 as every root selects it: the frozen
-baseline engine (`IvmProfileId::BASELINE_ABI_V1`, ABI hash `7531b45d…`). Each
+baseline engine (`IvmProfileId::BASELINE_ABI_V1`, ABI hash `9efc1799…`). Each
 opcode is a constant grouped by category in
 [`ivm_abi::baseline::instruction`](../../ivm_abi/src/baseline/instruction.rs).
 The separately selected C10 profile has its own, smaller instruction set and

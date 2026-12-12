@@ -5194,18 +5194,34 @@ fn lower_surface_builtin_call(
             });
             dest
         }
-        Builtin::AccountRecoveryPropose
-        | Builtin::AccountRecoveryApprove
+        Builtin::AccountRecoveryPropose => {
+            // Operands are evaluated in source order. The replacement is `bytes` (a `Blob`
+            // pointer); the host decodes r11 as `&NoritoBytes(AccountController)`
+            // (`specs/account_id_commitment.md` §6.6), so the metered normalizer re-tags the
+            // same payload immediately before the operation.
+            let alias = lower_expr(ctx, &args[0], vars);
+            let replacement = lower_expr(ctx, &args[1], vars);
+            let request_generation = lower_expr_as_u64(ctx, &args[2], vars);
+            let controller = ctx.new_temp();
+            ctx.current_instr(Instr::DirectHelperSyscall {
+                dest: controller,
+                syscall: ivm_abi::syscalls::SYSCALL_NORMALIZE_NORITO_BYTES,
+                args: vec![replacement],
+            });
+            let dest = ctx.new_temp();
+            ctx.current_instr(Instr::DirectHelperSyscall {
+                dest,
+                syscall: direct_builtin_syscall(builtin),
+                args: vec![alias, controller, request_generation],
+            });
+            dest
+        }
+        Builtin::AccountRecoveryApprove
         | Builtin::AccountRecoveryCancel
         | Builtin::AccountRecoveryFinalize => {
-            let generation_index = if builtin == Builtin::AccountRecoveryPropose {
-                2
-            } else {
-                1
-            };
             let mut lowered_args = Vec::with_capacity(args.len());
             for (index, argument) in args.iter().enumerate() {
-                lowered_args.push(if index == generation_index {
+                lowered_args.push(if index == 1 {
                     lower_expr_as_u64(ctx, argument, vars)
                 } else {
                     lower_expr(ctx, argument, vars)
@@ -8422,6 +8438,25 @@ mod tests {
                 _ => None,
             })
             .collect::<std::collections::HashSet<_>>();
+        let normalized = instructions
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instr::DirectHelperSyscall {
+                    dest,
+                    syscall,
+                    args,
+                } if *syscall == ivm_abi::syscalls::SYSCALL_NORMALIZE_NORITO_BYTES => {
+                    assert_eq!(args.len(), 1, "the normalizer takes one byte carrier");
+                    Some(*dest)
+                }
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            normalized.len(),
+            1,
+            "only the replacement controller is normalized"
+        );
         let recovery_calls = instructions
             .iter()
             .filter_map(|instruction| match instruction {
@@ -8445,6 +8480,13 @@ mod tests {
                 checked_scalars.contains(args.last().expect("explicit request generation")),
                 "recovery syscall {syscall:#x} must receive a checked u64, not an int handle"
             );
+            if syscall == ivm_abi::syscalls::SYSCALL_ACCOUNT_RECOVERY_PROPOSE {
+                assert_eq!(args.len(), 3, "alias, controller and request generation");
+                assert!(
+                    normalized.contains(&args[1]),
+                    "the replacement controller must reach r11 as a normalized NoritoBytes pointer"
+                );
+            }
         }
     }
     include!("ir/tests/public_argument_record_abi.rs");

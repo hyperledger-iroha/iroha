@@ -258,6 +258,10 @@ fn snapshot_accounting_keeps_release_wire_and_abi_pins() {
     // phase 4) binds ABI V1 to the frozen baseline engine again: the hash is 7531b45d (golden
     // `iroha_data_model/tests/fixtures/abi_v1_hash.rs`) and the wire identity 9d96f872. It is
     // not the anchor's 072924c3 because covered wire roots changed after that anchor.
+    // The account-ID commitment cutover (`specs/account_id_commitment.md` §6.6) changed the
+    // `ACCOUNT_RECOVERY_PROPOSE` argument to `r11=&NoritoBytes(AccountController)`, which moved
+    // the ABI V1 hash once, from 7531b45d to 9efc1799, and with it the wire identity.
+    // TODO(account-id cutover): re-pin the wire identity below from the regenerated build.
     // The certified C10 execution row extends the SignedBlock closure under the owner-approved
     // decoder rollout (f06b6d0e). The installed interface still selects exactly the baseline ABI.
     // The DA proof scheme's label (tag 0, `SorafsPorBlake3`) and the exact BLAKE3 commitment
@@ -269,7 +273,7 @@ fn snapshot_accounting_keeps_release_wire_and_abi_pins() {
     );
     assert_eq!(
         abi,
-        "7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7"
+        "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623"
     );
     eprintln!("snapshot-byte-accounting: wire={wire} abi={abi}");
 }

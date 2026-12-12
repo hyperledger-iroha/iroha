@@ -268,7 +268,7 @@ pub const BUILTIN_DOCS: &[(&str, &str)] = &[
     ),
     (
         "ledger::account::recovery::propose",
-        "Propose an alias account-recovery replacement for a request generation.",
+        "Propose an alias account-recovery replacement controller, given as canonical Norito AccountController bytes, for a request generation.",
     ),
     (
         "ledger::account::register",

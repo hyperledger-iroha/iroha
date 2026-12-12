@@ -68,7 +68,7 @@ pub mod mode {
     pub const KNOWN: u8 = ZK | VECTOR;
 }
 
-/// ABI descriptor hash of the baseline profile (`7531b45d…`).
+/// ABI descriptor hash of the baseline profile (`9efc1799…`).
 #[must_use]
 pub fn abi_hash() -> [u8; 32] {
     crate::syscalls::compute_baseline_abi_hash()

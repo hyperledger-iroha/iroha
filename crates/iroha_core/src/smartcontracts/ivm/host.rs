@@ -6919,6 +6919,19 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         decode_canonical_norito(tlv.payload)
             .map_err(decode_refusal::codec_failure(VmTrap::DecodeError))
     }
+    /// Decode the replacement controller of `ACCOUNT_RECOVERY_PROPOSE` (r11).
+    ///
+    /// An account ID commits to its controller without embedding it, so the ABI passes the
+    /// controller itself as `&NoritoBytes(AccountController)` (`specs/account_id_commitment.md`
+    /// §6.6). A pointer of another type, including the former `&AccountId`, is `NoritoInvalid`;
+    /// a payload that is not exactly one canonical controller is `DecodeError`. The recovery
+    /// handler validates the controller's policy and derives the replacement account ID.
+    fn decode_recovery_controller(
+        vm: &dyn ivm::host::SyscallContext,
+        ptr: u64,
+    ) -> Result<iroha_data_model::account::AccountController, ivm::VMError> {
+        Self::decode_tlv_typed(vm, ptr, PointerType::NoritoBytes)
+    }
     fn decode_quantity(
         vm: &dyn ivm::host::SyscallContext,
         ptr: u64,
@@ -11087,17 +11100,14 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         .get()
                         .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?
                         .parse_account_alias(alias_literal)?;
-                    let replacement: AccountId = Self::decode_tlv_typed(
-                        vm,
-                        vm.public_register(11)?,
-                        PointerType::AccountId,
-                    )?;
+                    let new_controller =
+                        Self::decode_recovery_controller(vm, vm.public_register(11)?)?;
                     let request_generation = std::num::NonZeroU64::new(vm.public_register(12)?)
                         .ok_or(ivm::VMError::Trap(VmTrap::DecodeError))?;
                     let instruction =
                         iroha_data_model::isi::account_recovery::ProposeAccountRecovery {
                             alias,
-                            new_controller: replacement.controller().clone(),
+                            new_controller,
                             request_generation,
                         };
                     self.queue_instruction_after_preflight(vm, InstructionBox::from(instruction))
@@ -15974,6 +15984,42 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             expected_gas
         );
         assert_eq!(host.queued, vec![expected]);
+    }
+    #[test]
+    fn recovery_controller_decoder_takes_canonical_norito_controller_bytes() {
+        let mut vm = IVM::new(10_000);
+        let controller = iroha_data_model::account::AccountController::single(checked_public_key());
+        let controller_ptr =
+            store_tlv(&mut vm, PointerType::NoritoBytes, &norito_blob(&controller));
+        assert_eq!(
+            CoreHost::decode_recovery_controller(&vm, controller_ptr)
+                .expect("decode canonical controller bytes"),
+            controller
+        );
+        // The former `&AccountId(replacement)` argument and an unnormalized `Blob` carrier are
+        // refused by pointer type before any payload decoding.
+        let account_ptr = store_tlv(
+            &mut vm,
+            PointerType::AccountId,
+            &norito_blob(&fixture_account("carol")),
+        );
+        let blob_ptr = store_tlv(&mut vm, PointerType::Blob, &norito_blob(&controller));
+        for pointer in [account_ptr, blob_ptr] {
+            assert!(matches!(
+                CoreHost::decode_recovery_controller(&vm, pointer),
+                Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+            ));
+        }
+        // `NoritoBytes` that are not one canonical controller fail decoding.
+        let foreign_ptr = store_tlv(
+            &mut vm,
+            PointerType::NoritoBytes,
+            &norito_blob(&Numeric::new(125_u32, 2)),
+        );
+        assert!(matches!(
+            CoreHost::decode_recovery_controller(&vm, foreign_ptr),
+            Err(ivm::VMError::Trap(VmTrap::DecodeError))
+        ));
     }
     #[test]
     fn quantity_decoder_requires_nominal_canonical_payloads() {
