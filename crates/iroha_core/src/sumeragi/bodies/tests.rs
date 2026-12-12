@@ -1,11 +1,77 @@
 //! Mandatory authenticated-body storage, original-owner retries and source-bound reads.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{
+        LazyLock, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
 
-use crate::sumeragi::crypto::BlsCrypto;
+use iroha_allocation::{AllocationRefusal, ChargedBuffer, release::ReleaseRegistration};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::*;
-use crate::sumeragi::{body_read::BodyReadPoll, body_record::tests::fixture};
+use crate::{
+    sumeragi::{body_read::BodyReadPoll, body_record::tests::fixture, crypto::BlsCrypto},
+    unit_test_support::release_registration,
+};
+
+fn fixture_slots(limit: Option<u64>) -> Semaphore {
+    // Two independent stores can each pin the full macOS temporary-directory
+    // ancestry and a lock. Include read jobs, operation locks and nested scans,
+    // and leave half the process limit for unrelated tests.
+    const PER_FIXTURE: usize = 32;
+    let available = limit
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(usize::MAX);
+    Semaphore::new((available / 2 / PER_FIXTURE).max(1))
+}
+
+struct TestRoot<'a> {
+    directory: tempfile::TempDir,
+    _slot: SemaphorePermit<'a>,
+}
+
+impl<'a> TestRoot<'a> {
+    fn acquire(slots: &'a Semaphore) -> Self {
+        // Charge once per root. Reopens and cooperating threads must never wait
+        // for a second slot while the first store is live.
+        let slot = slots.blocking_acquire().unwrap();
+        Self {
+            directory: tempfile::tempdir().unwrap(),
+            _slot: slot,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+}
+
+fn test_root() -> TestRoot<'static> {
+    static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+        #[cfg(unix)]
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+        #[cfg(not(unix))]
+        let limit = None;
+        fixture_slots(limit)
+    });
+    TestRoot::acquire(&SLOTS)
+}
+
+#[test]
+fn body_store_fixtures_share_the_descriptor_limit() {
+    let slots = fixture_slots(Some(256));
+    let root = TestRoot::acquire(&slots);
+    let _other_cases = slots.try_acquire_many(3).unwrap();
+    assert!(slots.try_acquire().is_err());
+    drop(root);
+    assert_eq!(slots.available_permits(), 1);
+    assert_eq!(fixture_slots(Some(32)).available_permits(), 1);
+    assert!(fixture_slots(None).available_permits() > 128);
+}
 
 fn open(root: &Path, source: &AvailabilitySource, budget: &AllocationBudget) -> FileBodyStore {
     FileBodyStore::open(
@@ -35,7 +101,7 @@ fn restored(
 
 #[test]
 fn durable_record_restores_through_actual_signature_and_rs16_verification() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(23572);
     let store = open(root.path(), &source, &budget);
     store.put(&source.block_hash(), &body).unwrap();
@@ -59,7 +125,7 @@ fn durable_record_restores_through_actual_signature_and_rs16_verification() {
 
 #[test]
 fn retirement_authority_is_local_monotonic_and_never_inferred_from_absence() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (_, source, budget) = fixture(1025);
     let store = open(root.path(), &source, &budget);
     assert!(!store.retirement_authorized(source.height()));
@@ -73,7 +139,7 @@ fn retirement_authority_is_local_monotonic_and_never_inferred_from_absence() {
 
 #[test]
 fn read_refusal_keeps_source_and_foreign_pool_is_rejected_before_allocation() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = open(root.path(), &source, &budget);
     store.put(&source.block_hash(), &body).unwrap();
@@ -105,7 +171,7 @@ fn read_refusal_keeps_source_and_foreign_pool_is_rejected_before_allocation() {
 
 #[test]
 fn corrupt_record_is_an_error_and_never_absence_or_available_custody() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = open(root.path(), &source, &budget);
     store.put(&source.block_hash(), &body).unwrap();
@@ -149,7 +215,7 @@ fn new_height_parent_sync_completes_publication_and_is_retried_on_refusal() {
         }
     }
 
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let faults = Arc::new(RefuseSync::default());
     let store = FileBodyStore::open_with_faults(
@@ -179,7 +245,7 @@ fn new_height_parent_sync_completes_publication_and_is_retried_on_refusal() {
 
 #[test]
 fn publication_refusal_keeps_the_actual_original_owners_and_encoded_pointer() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(23572);
     let faults = Arc::new(FailPublishedSync::default());
     let store = FileBodyStore::open_with_faults(
@@ -216,7 +282,7 @@ fn publication_refusal_keeps_the_actual_original_owners_and_encoded_pointer() {
 
 #[test]
 fn store_requires_the_independent_original_pool_and_source_instance() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let foreign = AllocationBudget::new(budget.limit_bytes());
     let store = open(root.path(), &source, &foreign);
@@ -236,7 +302,7 @@ fn store_requires_the_independent_original_pool_and_source_instance() {
 #[cfg(unix)]
 #[test]
 fn opened_body_store_refuses_replaced_instance_directory_and_retries_original() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = open(root.path(), &source, &budget);
     let original_path = store.dir().to_owned();
@@ -285,7 +351,7 @@ fn opened_body_store_refuses_replaced_instance_directory_and_retries_original() 
 #[test]
 fn body_store_lock_replacement_and_hardlinks_refuse_original_operations() {
     use std::os::unix::fs::PermissionsExt as _;
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = open(root.path(), &source, &budget);
     let selected = store.dir.join(LOCK_NAME);
@@ -349,7 +415,7 @@ fn body_publication_retains_original_bytes_across_root_and_height_substitution()
         (FsStep::CreateTemp, false),
         (FsStep::CreateTemp, true),
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root();
         let (body, source, budget) = fixture(1025);
         let instance = root
             .path()
@@ -435,7 +501,7 @@ fn body_publication_retains_original_bytes_across_root_and_height_substitution()
 #[cfg(unix)]
 #[test]
 fn retained_body_reader_refuses_replaced_root_and_same_byte_foreign_file_then_retries() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = open(root.path(), &source, &budget);
     store.put(&source.block_hash(), &body).unwrap();
@@ -486,7 +552,7 @@ fn retained_body_reader_refuses_replaced_root_and_same_byte_foreign_file_then_re
 
 #[test]
 fn original_body_read_can_be_pruned_and_reports_only_actual_missing_source() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = open(root.path(), &source, &budget);
     store.put(&source.block_hash(), &body).unwrap();
@@ -554,7 +620,7 @@ fn prune_during_child_validation<T>(
 #[cfg(unix)]
 #[test]
 fn body_read_open_serializes_child_validation_with_cooperative_prune() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = Arc::new(open(root.path(), &source, &budget));
     store.put(&source.block_hash(), &body).unwrap();
@@ -576,7 +642,7 @@ fn body_read_open_serializes_child_validation_with_cooperative_prune() {
 #[cfg(unix)]
 #[test]
 fn body_read_poll_serializes_child_validation_with_cooperative_prune() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = Arc::new(open(root.path(), &source, &budget));
     store.put(&source.block_hash(), &body).unwrap();
@@ -603,7 +669,7 @@ fn body_read_poll_serializes_child_validation_with_cooperative_prune() {
 #[cfg(unix)]
 #[test]
 fn body_read_validation_still_rejects_uncooperative_hardlinks() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let store = open(root.path(), &source, &budget);
     store.put(&source.block_hash(), &body).unwrap();
@@ -631,52 +697,86 @@ fn body_read_validation_still_rejects_uncooperative_hardlinks() {
     );
 }
 
-#[test]
-fn body_read_refund_callbacks_reenter_after_physical_read_lock_release() {
-    use iroha_allocation::{AllocationRefusal, ChargedBuffer, release::ReleaseRegistration};
-    use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
-        sync::atomic::AtomicUsize,
-        task::{Context, Poll, Wake, Waker},
-    };
+const READ_UNWIND: &str = "original physical read unwound";
+const PUBLICATION_UNWIND: &str = "original body refund callback unwound";
 
-    struct Probe {
-        store: Arc<FileBodyStore>,
-        calls: AtomicUsize,
-        operation_free: AtomicBool,
+struct RefundProbe {
+    store: Arc<FileBodyStore>,
+    operation: File,
+    calls: AtomicUsize,
+    observed: OnceLock<io::Result<u64>>,
+    unwind_on_wake: bool,
+}
+
+impl RefundProbe {
+    fn new(store: &Arc<FileBodyStore>, unwind_on_wake: bool) -> Arc<Self> {
+        // Pre-open an independent handle so the lock probe needs no new descriptor.
+        let operation = store
+            .custody
+            .directory
+            .open_existing_lock(LOCK_NAME)
+            .unwrap();
+        Arc::new(Self {
+            store: Arc::clone(store),
+            operation,
+            calls: AtomicUsize::new(0),
+            observed: OnceLock::new(),
+            unwind_on_wake,
+        })
     }
-    impl Wake for Probe {
-        fn wake(self: Arc<Self>) {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let operation = File::open(self.store.dir().join(LOCK_NAME)).unwrap();
-            let free = operation.try_lock().is_ok();
-            self.operation_free.store(free, Ordering::SeqCst);
-            drop(operation);
-            // Fail an assertion rather than deadlock if the callback ran under the lock.
-            if free {
-                assert!(self.store.bytes().unwrap() > 0);
-            }
+
+    fn reenter(&self) -> io::Result<u64> {
+        // Never block on a guard that the interrupted operation might still own.
+        let pending = self.store.pending_write.try_lock().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "refund ran under the pending write lock",
+            )
+        })?;
+        self.operation.try_lock()?;
+        self.operation.unlock()?;
+        drop(pending);
+        self.store.bytes()
+    }
+
+    fn observed_bytes(&self) -> Result<u64, &io::Error> {
+        assert_eq!(self.calls.load(Ordering::SeqCst), 1);
+        self.observed
+            .get()
+            .expect("refund probe completed")
+            .as_ref()
+            .copied()
+    }
+}
+
+impl Wake for RefundProbe {
+    fn wake(self: Arc<Self>) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        // The read may already be unwinding. Assert the result only after catch_unwind.
+        let _ = self.observed.set(self.reenter());
+        if self.unwind_on_wake && !std::thread::panicking() {
+            resume_unwind(Box::new(PUBLICATION_UNWIND));
         }
     }
+}
 
-    for unwind in [false, true] {
-        let root = tempfile::tempdir().unwrap();
+#[test]
+fn body_read_refund_callbacks_reenter_after_physical_read_lock_release() {
+    for (unwind, fail_scan) in [(false, false), (true, false), (true, true)] {
+        let root = test_root();
         let (body, source, budget) = fixture(1025);
         let store = Arc::new(open(root.path(), &source, &budget));
         store.put(&source.block_hash(), &body).unwrap();
         let mut read = store.begin_read(source).unwrap();
-        let refund = ChargedBuffer::<u8>::new(1, &budget).unwrap();
-        let mut registration = ReleaseRegistration::from_reservation(
-            &mut budget
-                .try_reserve(ReleaseRegistration::allocation_layout())
-                .unwrap(),
-        )
-        .unwrap();
-        let probe = Arc::new(Probe {
-            store: store.clone(),
-            calls: AtomicUsize::new(0),
-            operation_free: AtomicBool::new(false),
+        let scan_error = fail_scan.then(|| {
+            // A file in a height directory's place makes the real reentrant scan
+            // fail deterministically without exhausting other tests' descriptors.
+            fs::write(store.dir().join(height_name(body.header().height + 1)), []).unwrap();
+            store.bytes().unwrap_err().kind()
         });
+        let refund = ChargedBuffer::<u8>::new(1, &budget).unwrap();
+        let mut registration = release_registration(&budget);
+        let probe = RefundProbe::new(&store, false);
         let waker = Waker::from(probe.clone());
         let AllocationRefusal::Capacity { release, .. } =
             budget.try_reserve_bytes(budget.limit_bytes()).unwrap_err()
@@ -691,21 +791,26 @@ fn body_read_refund_callbacks_reenter_after_physical_read_lock_release() {
             crate::sumeragi::artifact_read::with_child_revalidation_hook(
                 move || {
                     drop(refund);
-                    assert!(!unwind, "original physical read unwound");
+                    if unwind {
+                        resume_unwind(Box::new(READ_UNWIND));
+                    }
                 },
                 || read.poll(&budget),
             )
         }));
         if unwind {
-            assert!(result.is_err());
+            let Err(payload) = result else {
+                panic!("the physical read must unwind");
+            };
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&READ_UNWIND));
         } else {
             assert!(matches!(result.unwrap().unwrap(), BodyReadPoll::Ready(_)));
         }
-        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-        assert!(
-            probe.operation_free.load(Ordering::SeqCst),
-            "original body-read refund ran under the operation lock"
-        );
+        if let Some(kind) = scan_error {
+            assert_eq!(probe.observed_bytes().unwrap_err().kind(), kind);
+        } else {
+            assert!(probe.observed_bytes().unwrap() > 0);
+        }
         assert_eq!(
             registration.poll_wait(&release, &mut Context::from_waker(&waker)),
             Poll::Ready(())
@@ -715,7 +820,7 @@ fn body_read_refund_callbacks_reenter_after_physical_read_lock_release() {
 
 #[test]
 fn distinct_body_handles_share_one_capacity_lock_and_retained_loser_retries_after_prune() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (first_body, first_source, first_budget) = fixture(1025);
     let (second_body, second_source, second_budget) = fixture(3000);
     assert_eq!(first_source.instance(), second_source.instance());
@@ -811,7 +916,7 @@ fn distinct_body_handles_share_one_capacity_lock_and_retained_loser_retries_afte
 
 #[test]
 fn explicit_retirement_releases_only_pending_height_and_preserves_original_publication_bytes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = test_root();
     let (body, source, budget) = fixture(1025);
     let faults = Arc::new(FailPublishedSync::default());
     let store = FileBodyStore::open_with_faults(
@@ -876,47 +981,8 @@ fn explicit_retirement_releases_only_pending_height_and_preserves_original_publi
 
 #[test]
 fn body_publication_refund_callbacks_reenter_only_after_both_original_locks_release() {
-    use iroha_allocation::{AllocationRefusal, release::ReleaseRegistration};
-    use std::{
-        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-        sync::atomic::AtomicUsize,
-        task::{Context, Poll, Wake, Waker},
-    };
-
-    struct Probe {
-        store: Arc<FileBodyStore>,
-        calls: AtomicUsize,
-        pending_free: AtomicBool,
-        operation_free: AtomicBool,
-        read_bytes: AtomicU64,
-        unwind: bool,
-    }
-    impl Wake for Probe {
-        fn wake(self: Arc<Self>) {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let pending = self.store.pending_write.try_lock();
-            let pending_free = pending.is_some();
-            self.pending_free.store(pending_free, Ordering::SeqCst);
-            // Probe the actual original operation lock without blocking. This path is
-            // unchanged throughout this test; namespace substitution is tested above.
-            let operation = File::open(self.store.dir().join(".custody.lock")).unwrap();
-            let operation_free = operation.try_lock().is_ok();
-            self.operation_free.store(operation_free, Ordering::SeqCst);
-            drop(operation);
-            drop(pending);
-            // The old cleanup order must fail an assertion, never hang this test.
-            if pending_free && operation_free {
-                self.read_bytes
-                    .store(self.store.bytes().unwrap(), Ordering::SeqCst);
-            }
-            if self.unwind {
-                resume_unwind(Box::new("original body refund callback unwound"));
-            }
-        }
-    }
-
     for unwind in [false, true] {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root();
         let (body, source, budget) = fixture(1025);
         let original_reserved = budget.reserved_bytes();
         let original_limit = budget.limit_bytes();
@@ -937,20 +1003,8 @@ fn body_publication_refund_callbacks_reenter_only_after_both_original_locks_rele
         let bytes = fs::read(store.body_path(source.height(), &source.block_hash())).unwrap();
         let charged = budget.reserved_bytes();
         assert!(charged > original_reserved);
-        let mut registration = ReleaseRegistration::from_reservation(
-            &mut budget
-                .try_reserve(ReleaseRegistration::allocation_layout())
-                .unwrap(),
-        )
-        .unwrap();
-        let probe = Arc::new(Probe {
-            store: store.clone(),
-            calls: AtomicUsize::new(0),
-            pending_free: AtomicBool::new(false),
-            operation_free: AtomicBool::new(false),
-            read_bytes: AtomicU64::new(0),
-            unwind,
-        });
+        let mut registration = release_registration(&budget);
+        let probe = RefundProbe::new(&store, unwind);
         let waker = Waker::from(probe.clone());
         budget.set_limit_bytes(budget.reserved_bytes());
         let AllocationRefusal::Capacity { release, .. } = budget.try_reserve_bytes(1).unwrap_err()
@@ -966,19 +1020,13 @@ fn body_publication_refund_callbacks_reenter_only_after_both_original_locks_rele
         if unwind {
             assert_eq!(
                 result.unwrap_err().downcast_ref::<&'static str>(),
-                Some(&"original body refund callback unwound")
+                Some(&PUBLICATION_UNWIND)
             );
         } else {
             result.unwrap().unwrap();
         }
-        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-        assert!(
-            probe.pending_free.load(Ordering::SeqCst)
-                && probe.operation_free.load(Ordering::SeqCst),
-            "original body publication refund ran under a storage lock"
-        );
         assert_eq!(
-            probe.read_bytes.load(Ordering::SeqCst),
+            probe.observed_bytes().unwrap(),
             u64::try_from(bytes.len()).unwrap()
         );
         assert!(store.pending_write.lock().is_none());
