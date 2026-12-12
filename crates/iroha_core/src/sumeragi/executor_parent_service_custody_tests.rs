@@ -1472,3 +1472,122 @@ fn parent_service_producer_copy_refusal_precedes_queue_lease_and_retries_same_in
         },
     );
 }
+
+/// The worker prepares a received proposal's parent service through
+/// `prepare_original_proposal_qc`, its only production caller. A proposal whose merge section
+/// counts a merged entrypoint is refused there as invalid, before the offered QC's header
+/// projection would rebuild the Merkle root over the retained prefix: the prefix's
+/// policy-denied input is never hashed (`specs/account_id_commitment.md` section 9.4, D2) and
+/// the offered QC is never admitted. The same tampered body with no merged entrypoint reaches
+/// that admission, so every check before it passes the tampered body. Both bodies travel as
+/// their raw resultless wire, which the worker decodes and compares without projecting: the
+/// proposal projection a leader normally encodes writes no merged count, so only a raw
+/// encoding carries this shape.
+#[test]
+fn worker_refuses_merged_entrypoints_in_a_received_proposal_before_projecting_its_header() {
+    use iroha_data_model::{
+        sumeragi_lanes::SumeragiLaneMergeSection,
+        transaction::{TransactionEntrypoint, signed::identity_probe::Watch},
+    };
+    use iroha_sumeragi::preimage::payload_hash;
+
+    let _epoch = crossbeam_epoch::pin();
+    publication_tests::with_worker_from(
+        executed_chain,
+        ConsensusMode::Permissioned,
+        |chain, worker, _blocks, events| {
+            let denied_key =
+                iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::MlDsa);
+            let mut inputs = None;
+            let carrier =
+                publication_tests::proposal_with_transactions(chain, worker, |chain, time| {
+                    let tick = chain.tick(time);
+                    let denied = chain.sign(
+                        &denied_key,
+                        [iroha_data_model::isi::InstructionBox::from(
+                            iroha_data_model::isi::Log::new(
+                                iroha_logger::Level::DEBUG,
+                                "refused prefix".to_owned(),
+                            ),
+                        )],
+                        time,
+                    );
+                    inputs = Some((tick.clone(), denied));
+                    vec![tick]
+                });
+            let (tick, denied) = inputs.unwrap();
+            let original = payload::decode(carrier.payload().as_slice()).unwrap();
+            assert!(original.header().height().get() > 2);
+            // The refused input first, then the original input; `merged_count` of them are
+            // counted as merged lane entrypoints.
+            let tampered = |merged_count: u32| {
+                let mut proposal = original.clone();
+                let mut context = proposal.execution_context().unwrap().clone();
+                let tick_context = context.external[0].clone();
+                context.external[0].entrypoint_hash = denied.hash_as_entrypoint();
+                context.external.push(tick_context);
+                context.lane_merge = Some(SumeragiLaneMergeSection {
+                    merges: Vec::new(),
+                    time_floor_ms: 0,
+                    merged_count,
+                });
+                proposal.set_external_entrypoints(vec![
+                    TransactionEntrypoint::External(denied.clone()),
+                    TransactionEntrypoint::External(tick.clone()),
+                ]);
+                proposal.set_execution_context(Some(context));
+                {
+                    let view = worker.state.view();
+                    let gate = crate::block::ValidBlock::gate_inputs_before_validation(
+                        &proposal, &view, None,
+                    )
+                    .unwrap();
+                    assert!(!gate.is_covered(0), "the ML-DSA input is policy-denied");
+                }
+                let bytes = proposal.encode_wire().unwrap();
+                let mut header = carrier.header().clone();
+                header.payload_hash =
+                    payload_hash(&**worker.context.crypto.as_ref().unwrap(), &bytes);
+                header.payload_len = u32::try_from(bytes.len()).unwrap();
+                chain.author_payload(header, bytes)
+            };
+            let malformed = tampered(1);
+            let control = tampered(0);
+            let height = worker.state.view().height();
+
+            let admitted = Rc::new(RefCell::new(false));
+            let observed = Rc::clone(&admitted);
+            let probe =
+                super::super::certified_chain::observe_parent_service_qc_admission(move |_, _| {
+                    *observed.borrow_mut() = true
+                });
+            let raw = Watch::new(denied.authority());
+            let hash = malformed.hash(&**worker.context.crypto.as_ref().unwrap());
+            let outcome = worker.run_execution(&malformed, hash, false);
+            assert_eq!(
+                raw.hashes(),
+                0,
+                "the header projection hashed the refused prefix"
+            );
+            assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+            assert!(!*admitted.borrow(), "the offered QC was admitted");
+            assert_eq!(worker.state.view().height(), height);
+            assert!(events.try_recv().is_err());
+            drop(raw);
+            drop(probe);
+
+            let reached = Rc::new(RefCell::new(false));
+            let observed = Rc::clone(&reached);
+            let _probe =
+                super::super::certified_chain::observe_parent_service_qc_admission(move |_, _| {
+                    *observed.borrow_mut() = true
+                });
+            let hash = control.hash(&**worker.context.crypto.as_ref().unwrap());
+            let _ = worker.run_execution(&control, hash, false);
+            assert!(
+                *reached.borrow(),
+                "the tampered body without merged entrypoints reaches the offered QC admission"
+            );
+        },
+    );
+}

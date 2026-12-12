@@ -465,8 +465,25 @@ fn expand_from_view<'state>(
     };
     step.executed
         .insert(GLOBAL_LANE, u64::try_from(own.len()).unwrap_or(u64::MAX));
+    // The block's gate over its own signed inputs, before routing derives any digest from
+    // one (`specs/account_id_commitment.md` section 9.4, D2). Only an input it covers is
+    // routed. With the caller's held refusals, or with no gate (an unreadable policy, which
+    // the merge below or validation refuses at its own place), no own signed input is
+    // routed: such a block is never accepted, so its rescue counts are never used.
+    let checked = if held.is_empty() && (routing.has_lanes() || proposal.lane_merge().is_some()) {
+        crate::block::ValidBlock::gate_inputs_before_validation(
+            proposal,
+            view,
+            state.pipeline_parallelism().pool().as_deref(),
+        )
+    } else {
+        None
+    };
     if routing.has_lanes() {
         for entrypoint in own {
+            if !own_input_covered(entrypoint, checked.as_ref()) {
+                continue;
+            }
             let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(entrypoint));
             let lane = inputs.route(&accepted, height)?.ok_or_else(|| {
                 MergeError::Invalid("concrete dataspace has no active native execution lane".into())
@@ -477,6 +494,11 @@ fn expand_from_view<'state>(
         }
     }
     let Some(section) = proposal.lane_merge() else {
+        // The fresh gate's refusals are the block's held refusals without a merge too, so the
+        // rescue counts above and static validation see the same refusals.
+        if let Some(inputs) = checked {
+            held = inputs.into_refusals();
+        }
         return Ok(Expansion {
             state,
             generation,
@@ -537,22 +559,16 @@ fn expand_from_view<'state>(
     // Certified lane candidates are independent of the proposed global prefix.
     // Keep the full original scratch charge and all candidate checks, even when
     // the prefix is refused. No candidate in that case can ever be materialized.
-    let checked = if held.is_empty() {
-        crate::block::ValidBlock::gate_inputs_before_validation(
-            proposal,
-            view,
-            state.pipeline_parallelism().pool().as_deref(),
-        )
-    } else {
-        None
-    };
+    let admission = Admissibility::of(view)?;
+    // Each candidate's own checks before its identity (time, L, W1 to W4, bundle and A)
+    // run before anything hashes or routes it. A refused candidate is dropped unhashed.
     let mut identities = MergeIdentityIndex::new(
         own,
         &candidates,
+        |tx| admission.checks_before_identity(tx, proposal),
         &state.ivm_execution_budget(),
         checked.as_ref(),
     )?;
-    let admission = Admissibility::of(view)?;
     if let Some(inputs) = checked {
         held = inputs.into_refusals();
     } else if held.is_empty() {
@@ -570,11 +586,14 @@ fn expand_from_view<'state>(
         held,
     };
     for (index, (lane, tx)) in candidates.into_iter().enumerate() {
-        // A signerless ballot routes to lane zero of the global chain only, so one a lane
-        // block carried fails the route check below and is dropped like any other
-        // inadmissible merged input (`specs/parliament_private_ballot_design.md` §3.6).
+        // A candidate refused before its identity was never hashed: drop it. A signerless
+        // ballot executes on lane zero of the global chain only, so one a lane block carried
+        // is dropped there like any other inadmissible merged input
+        // (`specs/parliament_private_ballot_design.md` §3.6).
+        let Some(cached) = identities.candidates.as_slice()[index] else {
+            continue;
+        };
         let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(&tx));
-        let cached = identities.candidates.as_slice()[index];
         let hash = cached.carrier;
         if inputs.route(&accepted, height)? != Some(lane)
             || view.has_entrypoint(hash)
@@ -619,6 +638,24 @@ fn expand_from_view<'state>(
     Ok(expansion)
 }
 
+/// Whether an own input of the proposal may be routed or hashed in the merge: a signed input
+/// (an external transaction or a reveal's inner transaction) only if `prefix`, the block's gate
+/// over the proposal's own signed inputs, covered it; a sealed commitment or a ballot always.
+fn own_input_covered(
+    entrypoint: &TransactionEntrypoint,
+    prefix: Option<&crate::tx::BlockInputsChecked<'_>>,
+) -> bool {
+    match entrypoint {
+        TransactionEntrypoint::External(tx) => prefix.is_some_and(|gate| gate.covers(tx)),
+        TransactionEntrypoint::SealedReveal(reveal) => {
+            prefix.is_some_and(|gate| gate.covers(reveal.signed_transaction()))
+        }
+        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => {
+            true
+        }
+    }
+}
+
 /// The work identity checked by global static validation. This is distinct from
 /// the original carrier hash retained in `LaneResult` and Expansion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -653,14 +690,19 @@ struct MergeCandidateIdentity {
 
 /// Fixed original-budget scratch: linear source hashing, in-place O(N log N)
 /// key ordering and logarithmic lookups. No key or backing grows during admission.
+///
+/// Only inputs whose checks before identity passed are hashed: an own signed input the
+/// prefix gate covered, and a candidate that `gate` admits
+/// ([`Admissibility::checks_before_identity`]). Every other candidate has no identity.
 struct MergeIdentityIndex {
     rows: ChargedBuffer<(MergeWorkIdentity, bool)>,
-    candidates: ChargedBuffer<MergeCandidateIdentity>,
+    candidates: ChargedBuffer<Option<MergeCandidateIdentity>>,
 }
 impl MergeIdentityIndex {
     fn new(
         own: &[TransactionEntrypoint],
         candidates: &[(LaneId, TransactionEntrypoint)],
+        mut gate: impl FnMut(&TransactionEntrypoint) -> Result<bool, MergeError>,
         budget: &AllocationBudget,
         prefix: Option<&crate::tx::BlockInputsChecked<'_>>,
     ) -> Result<Self, MergeError> {
@@ -671,19 +713,15 @@ impl MergeIdentityIndex {
         let mut cached =
             ChargedBuffer::new(candidates.len(), budget).map_err(merge_buffer_refusal)?;
         for entrypoint in own {
-            let covered = match entrypoint {
-                TransactionEntrypoint::External(tx) => prefix.is_some_and(|gate| gate.covers(tx)),
-                TransactionEntrypoint::SealedReveal(reveal) => {
-                    prefix.is_some_and(|gate| gate.covers(reveal.signed_transaction()))
-                }
-                TransactionEntrypoint::SealedCommitment(_)
-                | TransactionEntrypoint::AnonymousBallot(_) => true,
-            };
-            if covered {
+            if own_input_covered(entrypoint, prefix) {
                 rows.push_reserved((MergeWorkIdentity::of(entrypoint), true));
             }
         }
         for (_, entrypoint) in candidates {
+            if !gate(entrypoint)? {
+                cached.push_reserved(None);
+                continue;
+            }
             let identity = MergeWorkIdentity::of(entrypoint);
             let replay_alias = match entrypoint {
                 TransactionEntrypoint::SealedReveal(reveal) => {
@@ -693,11 +731,11 @@ impl MergeIdentityIndex {
                 | TransactionEntrypoint::SealedCommitment(_)
                 | TransactionEntrypoint::AnonymousBallot(_) => None,
             };
-            cached.push_reserved(MergeCandidateIdentity {
+            cached.push_reserved(Some(MergeCandidateIdentity {
                 carrier: entrypoint.hash(),
                 work: identity,
                 replay_alias,
-            });
+            }));
             rows.push_reserved((identity, false));
         }
         rows.as_mut_slice().sort_unstable_by_key(|row| row.0);
@@ -941,6 +979,65 @@ impl<'policy> Admissibility<'policy> {
         })
     }
 
+    /// The candidate's checks that precede its identity at the block's creation time
+    /// (`specs/account_id_commitment.md` section 9.4, D2): its creation time, then for a
+    /// signed transaction or a reveal's inner transaction the checks before step S (the
+    /// envelope checks, L, W1 to W4 with the bundle checks, and A), for a sealed commitment
+    /// its checks before its key is decoded. No lane carries a ballot, so one is refused here,
+    /// unhashed. `Ok(false)` drops the candidate; a local refusal defers the merge.
+    fn checks_before_identity(
+        &self,
+        tx: &TransactionEntrypoint,
+        block: &SignedBlock,
+    ) -> Result<bool, MergeError> {
+        let now = block.header().creation_time();
+        if tx
+            .creation_time_ms()
+            .is_some_and(|created| Duration::from_millis(created) >= now)
+        {
+            return Ok(false);
+        }
+        let verdict = match tx {
+            TransactionEntrypoint::AnonymousBallot(_) => return Ok(false),
+            TransactionEntrypoint::External(signed) => AcceptedTransaction::pre_signature_checks(
+                crate::tx::Candidate::bare(signed),
+                &self.network,
+                self.max_clock_drift,
+                self.limits,
+                self.policy,
+                now,
+            )
+            .map(drop),
+            TransactionEntrypoint::SealedReveal(reveal) => {
+                AcceptedTransaction::pre_signature_checks(
+                    crate::tx::Candidate::bare(reveal.signed_transaction()),
+                    &self.network,
+                    self.max_clock_drift,
+                    self.limits,
+                    self.policy,
+                    now,
+                )
+                .map(drop)
+            }
+            TransactionEntrypoint::SealedCommitment(commitment) => {
+                crate::tx::sealed_commitment_checks_before_identity(
+                    commitment,
+                    &self.network,
+                    self.policy,
+                )
+            }
+        };
+        match verdict {
+            Ok(()) => Ok(true),
+            Err(error) => match error.into_execution_deferred() {
+                Ok(original) => Err(MergeError::RoutingDeferred(original)),
+                Err(_completed) => Ok(false),
+            },
+        }
+    }
+
+    /// Full admission of a candidate whose checks before identity passed
+    /// ([`Self::checks_before_identity`]), at the block's creation time.
     fn admits(&self, tx: &TransactionEntrypoint, block: &SignedBlock) -> Result<bool, MergeError> {
         let now = block.header().creation_time();
         if tx

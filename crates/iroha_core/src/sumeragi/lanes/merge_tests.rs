@@ -983,6 +983,268 @@ fn merge_never_hashes_a_refused_global_input() {
     }
 }
 
+/// A certified lane candidate that fails its own checks before identity (here A: the global
+/// policy denies its algorithm, which the lane does not check) is dropped unhashed and
+/// unrouted, although the lane policy routes its account to the lane it came from. The lane
+/// account's candidate in the same lane block is the admitted control.
+#[test]
+fn merge_never_hashes_a_lane_candidate_before_its_own_checks() {
+    use crate::sumeragi::lanes::routing::{RoutingSnapshot, route_probe};
+    use iroha_data_model::transaction::signed::identity_probe::Watch;
+
+    let denied_key = KeyPair::random_with_algorithm(Algorithm::MlDsa);
+    let mut policy = policy();
+    policy.routes.push(SumeragiLaneRoute {
+        lane: LANE,
+        account: Some(AccountId::new(denied_key.public_key().clone()).to_string()),
+        instruction: None,
+    });
+    let mut fixture = Fixture::start_with_policy_and_configure(policy, |_| {});
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    let denied = fixture.log(&denied_key, "denied candidate", GENESIS_MS - 7);
+    let admitted = fixture.log(&lane_user(), "admitted candidate", GENESIS_MS - 6);
+    fixture.certify(1, 3, vec![denied.clone(), admitted.clone()]);
+    let proposal = fixture.chain.proposal(
+        None,
+        vec![fixture.log(&other_user(), "global", GENESIS_MS - 1)],
+    );
+    assert_eq!(proposal.lane_merge().unwrap().merges.len(), 1);
+    let state = fixture.chain.state();
+    {
+        // The denied candidate's own route is the lane it was certified in.
+        let view = state.view();
+        let candidate = TransactionEntrypoint::External(denied.clone());
+        let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(&candidate));
+        assert_eq!(
+            RoutingSnapshot::of(&view)
+                .unwrap()
+                .inputs(view.world())
+                .route(&accepted, proposal.header().height().get())
+                .unwrap(),
+            Some(LANE)
+        );
+    }
+    let raw = Watch::new(denied.authority());
+    let control = Watch::new(admitted.authority());
+    let routes = route_probe::Watch::new(denied.authority());
+    let control_routes = route_probe::Watch::new(admitted.authority());
+    let expansion = expand(
+        state,
+        &proposal,
+        &*fixture.stores,
+        Duration::ZERO,
+        &mut ProposalReadScope::new(),
+    )
+    .unwrap();
+    assert_eq!(raw.hashes(), 0, "merge candidate identity index");
+    assert_eq!(routes.routes(), 0, "the denied candidate was routed");
+    assert!(control.hashes() > 0, "the admitted candidate is identified");
+    assert!(
+        control_routes.routes() > 0,
+        "the admitted candidate is routed"
+    );
+    let block = expansion
+        .apply(proposal, state, state.state_view_generation())
+        .unwrap()
+        .0;
+    assert_eq!(raw.hashes(), 0, "merge root materialization");
+    let merged: Vec<_> = block
+        .external_entrypoints_slice()
+        .iter()
+        .filter_map(|entrypoint| match entrypoint {
+            TransactionEntrypoint::External(tx) => Some(tx.authority().clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(block.merged_entrypoint_count(), 1);
+    assert!(merged.contains(admitted.authority()));
+    assert!(!merged.contains(denied.authority()));
+}
+
+/// A proposal's own signed input that the block's gate refuses is never routed in the merge:
+/// routing derives digests from an input's content. Under a decode budget that covers only
+/// the committed routing snapshot, routing this input's custom instruction would defer. The
+/// proposal has no merge section, and the gate's refusal is still the expansion's held
+/// refusal, so the rescue counts and static validation see the same refusal.
+#[test]
+fn merge_never_routes_a_refused_own_input() {
+    use crate::sumeragi::lanes::routing::RoutingSnapshot;
+    use iroha_data_model::{isi::CustomInstruction, transaction::signed::identity_probe::Watch};
+    use iroha_executor_data_model::isi::multisig::{
+        MultisigInstructionBox, MultisigProposalNonce, MultisigPropose,
+    };
+
+    let mut fixture = Fixture::start();
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    let original = fixture.chain.proposal(
+        None,
+        vec![fixture.log(&other_user(), "original", GENESIS_MS - 1)],
+    );
+    assert!(original.lane_merge().is_none());
+    let denied_key = KeyPair::random_with_algorithm(Algorithm::MlDsa);
+    let denied = fixture.chain.sign(
+        &denied_key,
+        [InstructionBox::from(CustomInstruction::new(
+            iroha_primitives::json::Json::new(MultisigInstructionBox::Propose(
+                MultisigPropose::new(
+                    AccountId::new(other_user().public_key().clone()),
+                    MultisigProposalNonce::new([0x72; 32]).unwrap(),
+                    vec![],
+                    None,
+                ),
+            )),
+        ))],
+        GENESIS_MS - 1,
+    );
+    let mut proposal = original.clone();
+    let mut context = proposal.execution_context().unwrap().clone();
+    context.external[0].entrypoint_hash = denied.hash_as_entrypoint();
+    proposal.set_external_entrypoints(vec![TransactionEntrypoint::External(denied.clone())]);
+    proposal.set_execution_context(Some(context));
+    let state = fixture.chain.state();
+    let height = proposal.header().height().get();
+    let budget = |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 64);
+    let snapshot_bytes = {
+        let view = state.view();
+        let snapshot_bytes = norito::with_decode_limits_scope(budget(usize::MAX), || {
+            RoutingSnapshot::of(&view).unwrap();
+            usize::MAX
+                - norito::core::active_decode_limits_remaining()
+                    .unwrap()
+                    .max_total_allocated_bytes()
+        });
+        // The control: under this budget the same route defers.
+        norito::with_decode_limits_scope(budget(snapshot_bytes), || {
+            let routing = RoutingSnapshot::of(&view).unwrap();
+            let entry = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(
+                &proposal.external_entrypoints_slice()[0],
+            ));
+            let reason = routing
+                .inputs(view.world())
+                .route(&entry, height)
+                .unwrap_err();
+            assert!(reason.decode_refusal().is_some());
+        });
+        snapshot_bytes
+    };
+    let raw = Watch::new(denied.authority());
+    let expansion = norito::with_decode_limits_scope(budget(snapshot_bytes), || {
+        expand(
+            state,
+            &proposal,
+            &*fixture.stores,
+            Duration::ZERO,
+            &mut ProposalReadScope::new(),
+        )
+    });
+    assert!(
+        expansion.is_ok(),
+        "the refused input was routed: {:?}",
+        expansion.as_ref().err()
+    );
+    assert_eq!(raw.hashes(), 0);
+    let expansion = expansion.unwrap();
+    assert!(
+        !expansion.held.is_empty() && expansion.held.fits(1),
+        "the gate's refusal was dropped without a merge section"
+    );
+}
+
+/// Above height two the parent-service preparation projects the proposal's header, which
+/// rebuilds the Merkle root over the retained prefix when the merge section counts merged
+/// entrypoints. A proposal as received never carries them, so the executor's preparation of
+/// the original proposal refuses that shape before the projection, with the merge's own
+/// reason: a refused input in the prefix is never hashed. The well-formed original passes the
+/// same preparation.
+#[test]
+fn a_proposal_carrying_merged_entrypoints_is_refused_before_its_prefix_is_hashed() {
+    use crate::sumeragi::certified_chain::{
+        ParentServiceError, ParentServicePreparation, admit_parent_service_fixture,
+    };
+    use iroha_data_model::transaction::signed::identity_probe::Watch;
+
+    let _epoch = crossbeam_epoch::pin();
+    let mut fixture = Fixture::start();
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    let routed = fixture.log(&lane_user(), "certified", GENESIS_MS - 10);
+    fixture.certify(1, 3, vec![routed.clone()]);
+    let mut proposal = fixture.chain.proposal(
+        None,
+        vec![fixture.log(&other_user(), "original", GENESIS_MS - 9)],
+    );
+    let height = proposal.header().height().get();
+    assert!(height > 2);
+    let mut well_formed = proposal.clone();
+    let denied_key = KeyPair::random_with_algorithm(Algorithm::MlDsa);
+    let denied = fixture.log(&denied_key, "refused prefix", GENESIS_MS - 9);
+    // The refused input, then one entrypoint the merge section counts as merged.
+    let mut context = proposal.execution_context().unwrap().clone();
+    context.external[0].entrypoint_hash = denied.hash_as_entrypoint();
+    context.external.push(ExternalExecutionContext::new(
+        routed.hash_as_entrypoint(),
+        LANE,
+        DataSpaceId::new(0),
+    ));
+    context.lane_merge.as_mut().unwrap().merged_count = 1;
+    proposal.set_external_entrypoints(vec![
+        TransactionEntrypoint::External(denied.clone()),
+        TransactionEntrypoint::External(routed),
+    ]);
+    proposal.set_execution_context(Some(context));
+    let state = Arc::clone(fixture.chain.state());
+    admit_parent_service_fixture(&mut proposal, &state.ivm_execution_budget()).unwrap();
+    admit_parent_service_fixture(&mut well_formed, &state.ivm_execution_budget()).unwrap();
+    {
+        let view = state.view();
+        let mut control = ParentServicePreparation::default();
+        control.prepare(&view, height - 1).unwrap();
+        control
+            .prepare_original_proposal_qc(
+                &view,
+                &well_formed,
+                crate::block::ValidBlock::gate_inputs_before_validation(&well_formed, &view, None)
+                    .as_ref(),
+            )
+            .unwrap();
+        let mut prepared = ParentServicePreparation::default();
+        prepared.prepare(&view, height - 1).unwrap();
+        let inputs =
+            crate::block::ValidBlock::gate_inputs_before_validation(&proposal, &view, None)
+                .unwrap();
+        assert!(!inputs.is_covered(0));
+        let raw = Watch::new(denied.authority());
+        let outcome = prepared.prepare_original_proposal_qc(&view, &proposal, Some(&inputs));
+        assert_eq!(raw.hashes(), 0, "the projection hashed the refused prefix");
+        let error = outcome
+            .err()
+            .expect("a proposal never carries merged entrypoints");
+        assert!(
+            matches!(&error, ParentServiceError::Invalid(reason)
+                if reason == "a proposal carries merged entrypoints"),
+            "{error:?}"
+        );
+    }
+    let raw = Watch::new(denied.authority());
+    let error = expand(
+        &state,
+        &proposal,
+        &*fixture.stores,
+        Duration::ZERO,
+        &mut ProposalReadScope::new(),
+    )
+    .err()
+    .expect("the merge refuses the same shape");
+    assert!(
+        matches!(&error, MergeError::Invalid(reason)
+            if reason == "a proposal carries merged entrypoints"),
+        "{error:?}"
+    );
+    assert_eq!(raw.hashes(), 0);
+}
+
 /// A complete retry must compare the original proposal before installing new
 /// execution roots. A genuine merge cannot repair a foreign global Merkle root.
 #[test]

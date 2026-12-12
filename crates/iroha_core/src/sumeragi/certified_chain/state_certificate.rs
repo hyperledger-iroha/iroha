@@ -1372,6 +1372,28 @@ impl ParentServicePreparation {
             .prepare(proposal, &view.execution_budget())?;
         self.prepare_signers(view, proposal)
     }
+    /// [`Self::prepare_proposal_qc`] for the original proposal as received, which never
+    /// carries merged entrypoints; the lanes merge refuses that shape with the same reason.
+    /// It is refused first: the projection would rebuild the Merkle root over the retained
+    /// prefix and so hash inputs the block's gate refused (`specs/account_id_commitment.md`
+    /// section 9.4, D2). A locally expanded block carries them and is prepared through
+    /// [`Self::prepare_proposal_qc`].
+    pub(crate) fn prepare_original_proposal_qc(
+        &mut self,
+        view: &(impl StateReadOnly + ?Sized),
+        proposal: &SignedBlock,
+        inputs: Option<&crate::tx::BlockInputsChecked<'_>>,
+    ) -> Result<(), ParentServiceError> {
+        if proposal
+            .lane_merge()
+            .is_some_and(|section| section.merged_count != 0)
+        {
+            return Err(ParentServiceError::Invalid(
+                "a proposal carries merged entrypoints".into(),
+            ));
+        }
+        self.prepare_proposal_qc(view, proposal, inputs)
+    }
     /// Reauthenticate offered bytes against the same retained native cut and exact proposal.
     pub(crate) fn authenticate(
         &self,

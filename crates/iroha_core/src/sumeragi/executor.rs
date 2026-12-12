@@ -2215,7 +2215,9 @@ impl<'s> Worker<'s> {
                 &original_view,
                 pool.as_deref(),
             );
-            match attempt.parent_service.prepare_proposal_qc(
+            // The original proposal as received: one that carries merged entrypoints is refused
+            // before the parent-service projection could hash its retained prefix.
+            match attempt.parent_service.prepare_original_proposal_qc(
                 &original_view,
                 proposal,
                 inputs.as_ref(),

@@ -787,6 +787,17 @@ pub(crate) fn validate_sealed_commitment_stateless(
         error => refused(&error),
     })
 }
+/// A sealed commitment's checks before its key is decoded
+/// ([`sealed_commitment_checks_before_decode`]), for the lane merge, which runs them before it
+/// identifies a merged commitment (`specs/account_id_commitment.md` section 9.4, D2).
+pub(crate) fn sealed_commitment_checks_before_identity(
+    commitment: &SignedSealedTransactionCommitment,
+    expected_network_id: &NetworkId,
+    admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+) -> Result<(), AcceptTransactionFail> {
+    sealed_commitment_checks_before_decode(commitment, expected_network_id, admission_policy)
+        .map(drop)
+}
 pub(crate) fn sealed_reveal_execution_key(
     state_block: &StateBlock<'_>,
     reveal: &SealedTransactionReveal,
