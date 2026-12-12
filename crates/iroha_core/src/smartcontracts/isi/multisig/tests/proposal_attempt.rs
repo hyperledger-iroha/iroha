@@ -803,3 +803,34 @@ fn assert_original_depth_refusal(actual: &ExecutionDeferred, expected_limit: usi
             if limit == expected_limit && depth > limit
     ));
 }
+
+// B15: a proposal's nested multisig instruction is classified under one observer that covers its
+// parse, so a local refusal inside a tolerant envelope it carries defers instead of making the
+// child "not a multisig instruction".
+#[test]
+fn nested_tolerant_refusal_in_a_proposal_instruction_defers_at_every_ceiling() {
+    use crate::tx::parse_fixtures::{ceilings, proposal, tolerant_instruction, within};
+    let child = proposal(
+        iroha_test_samples::ALICE_ID.clone(),
+        vec![tolerant_instruction()],
+    );
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let selection = &catalog.baseline;
+    let mut deferred = 0_usize;
+    let ceiling = ceilings()
+        .find(|ceiling| {
+            match within(*ceiling, || proposal_instruction_attempt(&child, selection)) {
+                Err(ExecutionAttemptError::Deferred(_)) => {
+                    deferred += 1;
+                    false
+                }
+                Ok(Some(MultisigInstructionBox::Propose(_))) => true,
+                other => panic!("a local refusal at allocation ceiling {ceiling} became {other:?}"),
+            }
+        })
+        .expect("the proposal never parsed");
+    assert!(
+        deferred > 0,
+        "the sweep never reached the parse (first complete at {ceiling})"
+    );
+}

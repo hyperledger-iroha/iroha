@@ -17,9 +17,7 @@
 
 use crate::{
     execution_attempt::ExecutionAttemptError as Attempt,
-    smartcontracts::isi::multisig::{
-        live_proposal_instructions_for_approval, multisig_instruction_decode_attempt,
-    },
+    smartcontracts::isi::multisig::live_proposal_instructions_for_approval,
     state::StateTransaction,
 };
 use core::fmt;
@@ -332,15 +330,13 @@ where
             }
             .into());
         }
-        let multisig =
-            match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)
-            {
-                Ok(multisig) => Some(multisig),
-                Err(error) => match multisig_instruction_decode_attempt(error, |_| ()) {
-                    Attempt::Deferred(reason) => return Err(Attempt::Deferred(reason)),
-                    Attempt::Rejected(()) => None,
-                },
-            };
+        // One observer covers the parse and its classification (B15): a local refusal inside a
+        // nested tolerant envelope defers instead of skipping the proposal's instructions.
+        let multisig = match crate::tx::multisig_instruction_attempt(instruction, selection) {
+            Ok(multisig) => Some(multisig),
+            Err(Attempt::Deferred(reason)) => return Err(Attempt::Deferred(reason)),
+            Err(Attempt::Rejected(_)) => None,
+        };
         if let Some(multisig) = multisig {
             match multisig {
                 MultisigInstructionBox::Propose(proposal) => {
@@ -857,6 +853,36 @@ mod tests {
             }
             .to_string()
             .contains("derived `RecordSccpMessage` at instruction 3; an outbound SCCP record must be a signed transaction instruction")
+        );
+    }
+
+    // B15: the scan classifies a proposal's parse under one observer that covers it. A local
+    // refusal inside the tolerant envelope the proposal carries used to count as "not a multisig
+    // instruction", so the scan skipped the proposal and its outbound record.
+    #[test]
+    fn nested_tolerant_refusal_defers_the_proposal_scan_at_every_ceiling() {
+        use crate::tx::parse_fixtures::{ceilings, tolerant_instruction, within};
+        let instructions = [propose(vec![sccp_record(), tolerant_instruction()])];
+        let mut deferred = 0_usize;
+        let ceiling = ceilings()
+            .find(
+                |ceiling| match within(*ceiling, || check(&instructions, None)) {
+                    Err(Attempt::Deferred(_)) => {
+                        deferred += 1;
+                        false
+                    }
+                    Err(Attempt::Rejected(OpaqueDeferredAuthorityError::SccpOutboundRecord {
+                        instruction_index: 0,
+                    })) => true,
+                    other => {
+                        panic!("a local refusal at allocation ceiling {ceiling} became {other:?}")
+                    }
+                },
+            )
+            .expect("the proposal never parsed");
+        assert!(
+            deferred > 0,
+            "the sweep never reached the parse (first complete at {ceiling})"
         );
     }
 

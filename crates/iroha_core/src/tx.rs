@@ -36,10 +36,15 @@ use crate::{
         StateBlock, StateReadOnly, StateReadOnlyWithTransactions, StateTransaction, WorldReadOnly,
     },
 };
-pub(crate) use authority_admission::instructions_allow_multisig_envelope_authority_with_selection;
+#[cfg(test)]
+pub(crate) use authority_admission::parse_fixtures;
 pub use authority_admission::{
     allows_unregistered_authority, allows_unregistered_authority_with_selection,
     executable_self_registers_authority,
+};
+pub(crate) use authority_admission::{
+    instructions_allow_multisig_envelope_authority_with_selection, multisig_envelope_attempt,
+    multisig_instruction_attempt,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use core::{fmt, str::FromStr as _};
@@ -4863,12 +4868,8 @@ impl StateBlock<'_> {
             ));
         }
         let authority_exists = state_transaction.world.accounts.get(&authority).is_some();
-        let allow_unregistered_authority = !authority_exists
-            && allows_unregistered_authority_with_selection(
-                tx.instructions(),
-                &authority,
-                state_transaction.world.runtime_selection.get(),
-            );
+        let allow_unregistered_authority =
+            !authority_exists && absent_authority_admitted(state_transaction, tx, &authority)?;
         // Multisig propose/approve envelopes may use an unmaterialized authority because
         // authorization is derived from multisig membership rather than account storage. All
         // other transactions must originate from an existing account.
@@ -4965,20 +4966,9 @@ impl StateBlock<'_> {
                 .is_some();
             let has_multisig_controller =
                 authority.class() == iroha_data_model::account::AccountClass::Multisig;
-            let allows_multisig_envelope_authority = match tx.instructions() {
-                Executable::Instructions(instructions) => {
-                    instructions_allow_multisig_envelope_authority_with_selection(
-                        instructions,
-                        state_transaction.world.runtime_selection.get(),
-                    )
-                }
-                Executable::ContractCall(_)
-                | Executable::Batch(_)
-                | Executable::IvmProved(_)
-                | Executable::Ivm(_) => false,
-            };
+            // Only a multisig account's transaction needs the envelope answer.
             if (has_multisig_state || has_multisig_metadata || has_multisig_controller)
-                && !allows_multisig_envelope_authority
+                && !multisig_envelopes_only(state_transaction, tx)?
             {
                 warn!(
                     authority = %authority,
@@ -5757,17 +5747,57 @@ fn collect_lane_privacy_proofs(
     // lane policy that requires one refuses it.
     tx.lane_privacy_proofs_v1().unwrap_or_default()
 }
+/// Whether `authority`, absent from world state, may submit `tx` (an exempt shape such as a
+/// multisig envelope).
+///
+/// A local refusal while recognizing a multisig envelope is no verdict on the authority: the
+/// deferral is recorded in `state_transaction` instead of `AccountDoesNotExist`.
+fn absent_authority_admitted(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    tx: &SignedTransaction,
+    authority: &AccountId,
+) -> Result<bool, TransactionRejectionReason> {
+    allows_unregistered_authority_with_selection(
+        tx.instructions(),
+        authority,
+        state_transaction.world.runtime_selection.get(),
+    )
+    .map_err(|reason| {
+        TransactionRejectionReason::Validation(state_transaction.defer_execution(reason))
+    })
+}
+/// Whether every instruction of `tx` is a multisig envelope, the only transaction a multisig
+/// account may sign directly.
+///
+/// A local refusal while recognizing an envelope is no verdict: the deferral is recorded in
+/// `state_transaction` instead of refusing the multisig account as a direct signer.
+fn multisig_envelopes_only(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    tx: &SignedTransaction,
+) -> Result<bool, TransactionRejectionReason> {
+    match tx.instructions() {
+        Executable::Instructions(instructions) => {
+            instructions_allow_multisig_envelope_authority_with_selection(
+                instructions,
+                state_transaction.world.runtime_selection.get(),
+            )
+            .map_err(|reason| {
+                TransactionRejectionReason::Validation(state_transaction.defer_execution(reason))
+            })
+        }
+        Executable::ContractCall(_)
+        | Executable::Batch(_)
+        | Executable::IvmProved(_)
+        | Executable::Ivm(_) => Ok(false),
+    }
+}
+/// The caller does not call this for a multisig envelope (and defers a local refusal while it
+/// recognizes one), so this only counts approvals.
 fn enforce_manifest_quorum(
     alias: &str,
     rules: &GovernanceRules,
     tx: &SignedTransaction,
-    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
 ) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
-    if let Executable::Instructions(instructions) = tx.instructions()
-        && instructions_allow_multisig_envelope_authority_with_selection(instructions, selection)
-    {
-        return Ok(());
-    }
     let Some(quorum) = rules.quorum else {
         return Ok(());
     };
@@ -6381,18 +6411,6 @@ fn enforce_lane_policies(
         || format!("lane-{}", lane_id.as_u32()),
         |status| status.alias.clone(),
     );
-    let allows_multisig_envelope_authority = match tx.instructions() {
-        Executable::Instructions(instructions) => {
-            instructions_allow_multisig_envelope_authority_with_selection(
-                instructions,
-                state_transaction.world.runtime_selection.get(),
-            )
-        }
-        Executable::ContractCall(_)
-        | Executable::Batch(_)
-        | Executable::IvmProved(_)
-        | Executable::Ivm(_) => false,
-    };
     let eligible_lanes = crate::state::nexus_manifest_authority_eligible_lanes_at_height(
         lane_id,
         dataspace_id,
@@ -6419,6 +6437,24 @@ fn enforce_lane_policies(
         let governance_sensitive =
             governance_manifest && tx_requires_manifest_validator_gating(rules, tx);
         if governance_sensitive {
+            // A multisig envelope's authority comes from multisig membership, so it is exempt
+            // from validator gating and the lane quorum. Every governance-sensitive shape has a
+            // typed top-level instruction, so no all-envelope transaction gets here today
+            // (`an_all_envelope_transaction_is_never_governance_sensitive`); the recognizer is
+            // asked only where its answer is used.
+            let allows_multisig_envelope_authority = match tx.instructions() {
+                Executable::Instructions(instructions) => {
+                    instructions_allow_multisig_envelope_authority_with_selection(
+                        instructions,
+                        state_transaction.world.runtime_selection.get(),
+                    )
+                    .map_err(ExecutionAttemptError::Deferred)?
+                }
+                Executable::ContractCall(_)
+                | Executable::Batch(_)
+                | Executable::IvmProved(_)
+                | Executable::Ivm(_) => false,
+            };
             let manifest_validators = dataspace_authority_rules
                 .map(|rules| canonical_manifest_validators(&lane_alias, rules))
                 .transpose()?;
@@ -6444,12 +6480,7 @@ fn enforce_lane_policies(
                 && let Some(authority_rules) = dataspace_authority_rules
                 && authority_rules.quorum.unwrap_or(0).saturating_sub(1) > 0
             {
-                enforce_manifest_quorum(
-                    &lane_alias,
-                    authority_rules,
-                    tx,
-                    state_transaction.world.runtime_selection.get(),
-                )?;
+                enforce_manifest_quorum(&lane_alias, authority_rules, tx)?;
             }
         }
         if governance_manifest {
@@ -8934,6 +8965,199 @@ pub mod tests {
         assert_eq!(overlay.current_dataspace_id, None);
     }
 
+    // B15: the multisig envelope exemption from lane validator gating and the manifest quorum is
+    // unreachable today. Gating applies to a runtime upgrade instruction, a contract target or
+    // code registration (typed top-level instructions), a contract call, or IVM bytecode with
+    // contract metadata, so an all-envelope transaction is never governance sensitive, whatever
+    // its metadata or the lane's protected namespaces. The exemption stays; its rows need
+    // regressions only once this premise fails.
+    #[test]
+    fn an_all_envelope_transaction_is_never_governance_sensitive() {
+        let (authority, keypair) = gen_ed25519_account();
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            (*GOV_CONTRACT_ADDRESS_METADATA_KEY).clone(),
+            Json::new("governance contract".to_owned()),
+        );
+        metadata.insert(
+            (*CONTRACT_ADDRESS_METADATA_KEY).clone(),
+            Json::new("contract".to_owned()),
+        );
+        let tx = TransactionBuilder::new(
+            test_network_id(),
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_metadata(metadata)
+        .with_instructions([crate::tx::parse_fixtures::proposal(
+            authority,
+            vec![Log::new(Level::INFO, "envelope".into()).into()],
+        )])
+        .sign(keypair.private_key());
+        let Executable::Instructions(instructions) = tx.instructions() else {
+            panic!("an instruction transaction");
+        };
+        assert!(
+            instructions_allow_multisig_envelope_authority_with_selection(
+                instructions,
+                &crate::runtime::release_catalog().unwrap().baseline,
+            )
+            .unwrap()
+        );
+        let mut rules = runtime_upgrade_rules(true);
+        rules.protected_namespaces.insert("apps".parse().unwrap());
+        assert!(
+            !super::tx_requires_manifest_validator_gating(&rules, &tx),
+            "an all-envelope transaction became governance sensitive: the multisig envelope \
+             exemption in `enforce_lane_policies` (validator gating and the guarded \
+             `enforce_manifest_quorum`) is now live and needs regressions for a local refusal \
+             while it recognizes the envelope"
+        );
+    }
+
+    /// Stateful admission of `tx` in a fresh overlay of `block`, under `limits` when given, and
+    /// whether the overlay recorded a deferral.
+    fn stateful_admission_within(
+        block: &mut StateBlock<'_>,
+        tx: &SignedTransaction,
+        limits: Option<norito::DecodeLimits>,
+    ) -> (Result<(), TransactionRejectionReason>, bool) {
+        let mut overlay = block.transaction();
+        let native =
+            crate::queue::RoutingDecision::new(TestLaneId::SINGLE, TestDataSpaceId::UNIVERSAL);
+        let accepted = AcceptedTransaction::new_unchecked(Cow::Borrowed(tx));
+        let policy_route = CapturedNetworkPolicyRoute::for_component(&accepted, &overlay, native)
+            .expect("completed original physical policy capture");
+        let result = if let Some(limits) = limits {
+            norito::with_decode_limits_scope(limits, || {
+                StateBlock::validate_stateful_admission(
+                    tx,
+                    &mut overlay,
+                    native,
+                    &policy_route,
+                    None,
+                )
+                .map(|_| ())
+            })
+        } else {
+            StateBlock::validate_stateful_admission(tx, &mut overlay, native, &policy_route, None)
+                .map(|_| ())
+        };
+        (result, overlay.is_execution_deferred())
+    }
+
+    fn zero_allocation_scope() -> Option<norito::DecodeLimits> {
+        Some(norito::DecodeLimits::new(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            0,
+            usize::MAX,
+        ))
+    }
+
+    // B15: a local refusal while stateful admission recognizes the multisig envelope that exempts
+    // an absent authority is no verdict on that authority. The deferral is recorded instead of
+    // `AccountDoesNotExist`; before, the recognizer's error counted as "not an envelope".
+    #[test]
+    fn absent_authority_envelope_refusal_defers_stateful_admission() {
+        let (world, member, _) = world_with_authority("wonderland");
+        let (absent, keypair) = gen_ed25519_account();
+        let tx = TransactionBuilder::new(
+            test_network_id(),
+            absent,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([crate::tx::parse_fixtures::proposal(
+            member,
+            vec![Log::new(Level::INFO, "absent authority".into()).into()],
+        )])
+        .sign(keypair.private_key());
+        let state = State::new(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+        let absent = |result: &Result<(), TransactionRejectionReason>| {
+            matches!(
+                result,
+                Err(TransactionRejectionReason::AccountDoesNotExist(_))
+            )
+        };
+        let (refused, deferred) =
+            stateful_admission_within(&mut block, &tx, zero_allocation_scope());
+        assert!(
+            deferred && refused.is_err() && !absent(&refused),
+            "{refused:?}"
+        );
+        let (admitted, deferred) = stateful_admission_within(&mut block, &tx, None);
+        assert!(!deferred && !absent(&admitted), "{admitted:?}");
+    }
+
+    // B15: a local refusal while stateful admission recognizes the multisig envelopes a multisig
+    // account may sign directly is no verdict on the signer. The deferral is recorded instead of
+    // the direct-signature rejection; before, the recognizer's error counted as "not an envelope".
+    #[test]
+    fn multisig_signer_envelope_refusal_defers_stateful_admission() {
+        use iroha_model_base::domain::DomainId;
+        let domain_id = DomainId::try_new("multisig", "universal").unwrap();
+        let signer = checked_random_tx_keypair();
+        let signer_id = AccountId::new(signer.public_key().clone());
+        let multisig_key = checked_random_tx_keypair();
+        let multisig_id = AccountId::new(multisig_key.public_key().clone());
+        let spec = MultisigSpec {
+            signatories: BTreeMap::from([(signer_id.clone(), 1)]),
+            quorum: NonZeroU16::new(1).expect("nonzero quorum"),
+            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
+                .expect("nonzero multisig ttl"),
+        };
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            crate::smartcontracts::isi::multisig::spec_key(),
+            Json::new(spec),
+        );
+        let domain = Domain::new(domain_id.clone()).build(&signer_id);
+        let world = World::with(
+            [domain],
+            [
+                new_account_in_domain(&signer_id, &domain_id).build(&signer_id),
+                new_account_in_domain(&multisig_id, &domain_id)
+                    .with_metadata(metadata)
+                    .build(&multisig_id),
+            ],
+            [],
+        );
+        let tx = TransactionBuilder::new(
+            test_network_id(),
+            multisig_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([crate::tx::parse_fixtures::proposal(
+            multisig_id,
+            vec![Log::new(Level::INFO, "multisig signer".into()).into()],
+        )])
+        .sign(multisig_key.private_key());
+        let state = State::new(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+        let direct = |result: &Result<(), TransactionRejectionReason>| {
+            matches!(result, Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)))
+                if reason == MULTISIG_DIRECT_SIGN_REJECTION)
+        };
+        let (refused, deferred) =
+            stateful_admission_within(&mut block, &tx, zero_allocation_scope());
+        assert!(
+            deferred && refused.is_err() && !direct(&refused),
+            "{refused:?}"
+        );
+        let (admitted, deferred) = stateful_admission_within(&mut block, &tx, None);
+        assert!(!deferred && !direct(&admitted), "{admitted:?}");
+    }
+
     #[test]
     fn lane_validator_gating_inherits_same_dataspace_manifest_authority() {
         let chain: ChainId = "same-dataspace-lane-validator-gating".parse().unwrap();
@@ -9364,7 +9588,7 @@ pub mod tests {
             .into(),
         );
         assert!(executable_self_registers_authority(&exact, &authority));
-        assert!(allows_unregistered_authority(&exact, &authority));
+        assert!(allows_unregistered_authority(&exact, &authority).unwrap());
         let registers_other = Executable::Instructions(
             vec![InstructionBox::from(Register::account(Account::new(other)))].into(),
         );
@@ -9372,7 +9596,7 @@ pub mod tests {
             &registers_other,
             &authority
         ));
-        assert!(!allows_unregistered_authority(&registers_other, &authority));
+        assert!(!allows_unregistered_authority(&registers_other, &authority).unwrap());
         let registration_is_not_first = Executable::Instructions(
             vec![
                 InstructionBox::from(Log::new(Level::INFO, "before registration".into())),
@@ -9384,14 +9608,14 @@ pub mod tests {
             &registration_is_not_first,
             &authority
         ));
-        assert!(!allows_unregistered_authority(
-            &registration_is_not_first,
-            &authority
-        ));
-        assert!(!allows_unregistered_authority(
-            &Executable::Instructions(Vec::<InstructionBox>::new().into()),
-            &authority,
-        ));
+        assert!(!allows_unregistered_authority(&registration_is_not_first, &authority).unwrap());
+        assert!(
+            !allows_unregistered_authority(
+                &Executable::Instructions(Vec::<InstructionBox>::new().into()),
+                &authority,
+            )
+            .unwrap()
+        );
     }
     #[test]
     fn missing_authority_self_register_allows_transaction() {
@@ -18838,13 +19062,8 @@ pub mod tests {
         )
         .with_instructions([Log::new(Level::INFO, "noop".into())])
         .sign(primary_keypair.private_key());
-        match enforce_manifest_quorum(
-            lane_alias,
-            &rules,
-            &tx,
-            &crate::runtime::release_catalog().unwrap().baseline,
-        )
-        .map_err(crate::execution_attempt::expect_completed_rejection)
+        match enforce_manifest_quorum(lane_alias, &rules, &tx)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
         {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 assert!(
@@ -18868,21 +19087,15 @@ pub mod tests {
         .with_metadata(metadata)
         .sign(primary_keypair.private_key());
         let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-        let selection = &crate::runtime::release_catalog().unwrap().baseline;
         let refusal = norito::with_decode_limits_scope(budget, || {
-            enforce_manifest_quorum(lane_alias, &rules, &tx, selection)
+            enforce_manifest_quorum(lane_alias, &rules, &tx)
         });
         assert!(
             matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
             if original.decode_refusal().is_some()),
             "{refusal:?}"
         );
-        let result = enforce_manifest_quorum(
-            lane_alias,
-            &rules,
-            &tx,
-            &crate::runtime::release_catalog().unwrap().baseline,
-        );
+        let result = enforce_manifest_quorum(lane_alias, &rules, &tx);
         assert!(result.is_ok(), "quorum satisfied should pass: {result:?}");
     }
     #[test]
@@ -18927,13 +19140,8 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "noop".into())])
         .with_metadata(metadata)
         .sign(primary_keypair.private_key());
-        match enforce_manifest_quorum(
-            "gov",
-            &rules,
-            &tx,
-            &crate::runtime::release_catalog().unwrap().baseline,
-        )
-        .map_err(crate::execution_attempt::expect_completed_rejection)
+        match enforce_manifest_quorum("gov", &rules, &tx)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
         {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 assert!(

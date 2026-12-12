@@ -3023,18 +3023,16 @@ fn proposal_instruction_attempt(
     instruction: &InstructionBox,
     selection: &iroha_data_model::runtime::definition::RootSelectionV1,
 ) -> Result<Option<MultisigInstructionBox>, Attempt<ValidationFail>> {
-    match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection) {
+    // One observer covers the parse and its classification (B15), so a local refusal inside a
+    // nested tolerant envelope is still recognized as local.
+    match crate::tx::multisig_instruction_attempt(instruction, selection) {
         Ok(instruction) => Ok(Some(instruction)),
-        Err(error) => match multisig_instruction_decode_attempt(error, |value| {
-            multisig_state_decode_error(&value)
-        }) {
-            Attempt::Deferred(reason) if !cfg!(all(test, sumeragi_core_mutation = "HC69")) => {
-                Err(Attempt::Deferred(reason))
-            }
-            // Non-multisig instructions are valid proposal contents. Only a completed decode
-            // can determine that; an original local refusal cannot become a nonmatch.
-            _ => Ok(None),
-        },
+        Err(Attempt::Deferred(reason)) if !cfg!(all(test, sumeragi_core_mutation = "HC69")) => {
+            Err(Attempt::Deferred(reason))
+        }
+        // Non-multisig instructions are valid proposal contents. Only a completed decode
+        // can determine that; an original local refusal cannot become a nonmatch.
+        Err(_) => Ok(None),
     }
 }
 fn proposal_state_value(proposal_state: &MultisigProposalState) -> MultisigProposalValue {

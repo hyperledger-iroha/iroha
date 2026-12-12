@@ -2587,21 +2587,16 @@ fn fee_sponsor_instruction_operation(
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
     use crate::execution_attempt::ExecutionAttemptError;
-    let multisig =
-        match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
-                    error,
-                    |_| (),
-                ) {
-                    ExecutionAttemptError::Deferred(reason) => {
-                        return Err(ExecutionAttemptError::Deferred(reason));
-                    }
-                    ExecutionAttemptError::Rejected(()) => None,
-                }
-            }
-        };
+    // One observer covers the parse and its classification: a local refusal inside a nested
+    // tolerant envelope defers sponsor validation instead of making the proposal a native
+    // instruction that the program may not permit.
+    let multisig = match crate::tx::multisig_instruction_attempt(instruction, selection) {
+        Ok(value) => Some(value),
+        Err(ExecutionAttemptError::Deferred(reason)) => {
+            return Err(ExecutionAttemptError::Deferred(reason));
+        }
+        Err(ExecutionAttemptError::Rejected(_)) => None,
+    };
     if let Some(multisig) = multisig {
         let (operation, account_id) = match multisig {
             MultisigInstructionBox::Propose(propose) => {
@@ -9332,7 +9327,10 @@ impl Executor {
                 "executing instruction (Initial executor)"
             );
         }
-        match crate::runtime::ironwood::admission::multisig_instruction(
+        // One observer covers the parse and its classification: a local refusal inside a nested
+        // tolerant envelope defers instead of refusing the proposal as an ordinary custom
+        // instruction.
+        match crate::tx::multisig_instruction_attempt(
             instruction,
             state_transaction.world.runtime_selection.get(),
         ) {
@@ -9343,17 +9341,10 @@ impl Executor {
                     multisig,
                 );
             }
-            Err(err) => {
-                let err =
-                    match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
-                        err,
-                        std::convert::identity,
-                    ) {
-                        crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                            return Err(state_transaction.defer_execution(reason));
-                        }
-                        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
-                    };
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(reason)) => {
+                return Err(state_transaction.defer_execution(reason));
+            }
+            Err(crate::execution_attempt::ExecutionAttemptError::Rejected(err)) => {
                 if let Some(custom) = instruction.as_any().downcast_ref::<CustomInstruction>() {
                     iroha_logger::error!(
                         ?err,
@@ -10182,11 +10173,15 @@ fn execute_multisig_custom_instruction_if_present(
     {
         return Ok(false);
     }
-    let Ok(multisig) = crate::runtime::ironwood::admission::multisig_instruction(
+    // A local refusal while parsing the envelope is no verdict: defer instead of handing a
+    // multisig proposal to the ordinary custom-instruction path.
+    let multisig = match crate::tx::multisig_envelope_attempt(
         instruction,
         state_transaction.world.runtime_selection.get(),
-    ) else {
-        return Ok(false);
+    ) {
+        Ok(Some(multisig)) => multisig,
+        Ok(None) => return Ok(false),
+        Err(reason) => return Err(state_transaction.defer_execution(reason)),
     };
     crate::smartcontracts::isi::multisig::execute_multisig_instruction(
         state_transaction,

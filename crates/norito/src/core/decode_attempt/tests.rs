@@ -164,6 +164,121 @@ fn nested_attempts_preserve_protocol_precedence_before_consumers_project_errors(
     }
 }
 
+// B15 (review finding 1): every observer of one root inherits the root's protocol start, so an
+// inner attempt reports a refusal by its enclosing decoder's protocol layer as `Invalid`, like a
+// refusal by its own layer. `refused_by_enclosing_layer` tells them apart, whether or not an outer
+// observer encloses the inner attempt.
+#[test]
+fn enclosing_layer_refusal_is_reported_whatever_the_inherited_protocol_start() {
+    let refusal = |caller: usize, protocol: usize, own: usize| {
+        with_decode_limits_scope(allocation_limit(caller), || {
+            classify_decode_attempt(|| {
+                with_decode_limits_scope(allocation_limit(protocol), || {
+                    let inner = classify_decode_attempt(|| {
+                        with_decode_limits_scope(allocation_limit(own), || {
+                            super::super::reserve_decode_allocation(2)
+                        })
+                    })
+                    .unwrap_err();
+                    let observed = (inner.kind(), inner.refused_by_enclosing_layer());
+                    // A non-local attempt comes back unchanged, accessor included.
+                    let returned = inner.into_local_refusal().map_or_else(
+                        |attempt| (attempt.kind(), attempt.refused_by_enclosing_layer()),
+                        |_| observed,
+                    );
+                    assert_eq!(returned, observed);
+                    Ok::<_, Error>(observed)
+                })
+            })
+        })
+        .unwrap()
+    };
+    // The enclosing decoder's protocol layer: a verdict about its input, not about these bytes.
+    assert_eq!(
+        refusal(usize::MAX, 1, 8),
+        (DecodeAttemptErrorKind::Invalid, true)
+    );
+    // The caller's scope.
+    assert_eq!(
+        refusal(0, 8, 8),
+        (DecodeAttemptErrorKind::EnclosingLimit, true)
+    );
+    // The inner attempt's own layer.
+    assert_eq!(
+        refusal(usize::MAX, 8, 1),
+        (DecodeAttemptErrorKind::Invalid, false)
+    );
+    // Without an outer observer the inner attempt is the root: the enclosing layer is the
+    // caller's as far as it can tell, and it is still reported as enclosing.
+    let root = with_decode_limits_scope(allocation_limit(1), || {
+        classify_decode_attempt(|| {
+            with_decode_limits_scope(allocation_limit(8), || {
+                super::super::reserve_decode_allocation(2)
+            })
+        })
+    })
+    .unwrap_err();
+    assert_eq!(
+        (root.kind(), root.refused_by_enclosing_layer()),
+        (DecodeAttemptErrorKind::EnclosingLimit, true)
+    );
+    // An allocator report is no layer's refusal.
+    let allocator =
+        classify_decode_attempt(|| Err::<(), _>(Error::AllocationFailed { bytes: 1 })).unwrap_err();
+    assert_eq!(allocator.kind(), DecodeAttemptErrorKind::Allocator);
+    assert!(!allocator.refused_by_enclosing_layer());
+}
+
+// B15 (Ruling 51, finding 1): a frame's own canonical limits judge its bytes first. When the
+// enclosing decoder's protocol layer and the inner attempt's own layer both refuse, the inner
+// attempt reports its own layer's refusal, with or without an outer observer, as main did. Before,
+// an outer observer made the walk meet the enclosing layer first, so the same bytes were the
+// enclosing decoder's failure under an outer observer and the inner frame's own invalidity without
+// one. The walk charges nothing more: the enclosing layer keeps its whole budget either way.
+#[test]
+fn own_layer_refusal_takes_precedence_over_an_enclosing_layer_whatever_the_observer() {
+    // The enclosing protocol layer admits one byte and the inner attempt's own layer `own`.
+    let nested = |own: usize| {
+        let inner = classify_decode_attempt(|| {
+            with_decode_limits_scope(allocation_limit(own), || {
+                super::super::reserve_decode_allocation(2)
+            })
+        })
+        .unwrap_err();
+        let limit = match inner.error().decode_resource_error() {
+            Some(DecodeResourceError::TotalAllocationExceeded { limit, .. }) => limit,
+            other => panic!("not a layer refusal: {other:?}"),
+        };
+        // Nothing was charged to the enclosing layer: it still admits its one byte.
+        super::super::reserve_decode_allocation(1).expect("the enclosing layer kept its budget");
+        (inner.kind(), inner.refused_by_enclosing_layer(), limit)
+    };
+    let observed = |own: usize| {
+        with_decode_limits_scope(allocation_limit(usize::MAX), || {
+            classify_decode_attempt(|| {
+                with_decode_limits_scope(allocation_limit(1), || Ok::<_, Error>(nested(own)))
+            })
+        })
+        .unwrap()
+    };
+    let unobserved = |own: usize| {
+        with_decode_limits_scope(allocation_limit(usize::MAX), || {
+            with_decode_limits_scope(allocation_limit(1), || nested(own))
+        })
+    };
+    // Both refuse: the inner frame's own layer (limit 0), never the enclosing layer's.
+    let own = (DecodeAttemptErrorKind::Invalid, false, 0);
+    assert_eq!(observed(0), own);
+    assert_eq!(unobserved(0), own);
+    // Only the enclosing layer refuses: still its refusal, reported as enclosing. Without an
+    // outer observer the inner attempt is the root, so that layer is a caller's to it.
+    assert_eq!(observed(8), (DecodeAttemptErrorKind::Invalid, true, 1));
+    assert_eq!(
+        unobserved(8),
+        (DecodeAttemptErrorKind::EnclosingLimit, true, 1)
+    );
+}
+
 #[test]
 fn swallowed_reconstructed_and_previous_attempt_errors_do_not_gain_origin() {
     let protocol = allocation_limit(8);

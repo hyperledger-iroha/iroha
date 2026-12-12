@@ -1266,6 +1266,14 @@ pub fn decode_error_matches_active_limits(error: &Error) -> bool {
 fn limit_to_u64(limit: usize) -> u64 {
     u64::try_from(limit).unwrap_or(u64::MAX)
 }
+/// The total [`charge_atomic_budget`] would report refusing `amount`, without charging it.
+fn uncharged_refusal(counter: &AtomicU64, amount: u64, limit: u64) -> Option<u64> {
+    let current = counter.load(Ordering::Relaxed);
+    current
+        .checked_add(amount)
+        .is_none_or(|next| next > limit)
+        .then(|| current.saturating_add(amount))
+}
 fn charge_atomic_budget(counter: &AtomicU64, amount: u64, limit: u64) -> Result<u64, u64> {
     counter
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -1293,17 +1301,23 @@ pub(crate) fn checked_decode_depth(additional_depth: usize) -> Result<usize, Err
         return Ok(depth);
     }
     budget_scope::with_active(|layers| {
-        for (index, layer) in decode_attempt::layers_in_order(layers) {
+        let refusal = |layer: &ActiveDecodeBudgetLayer| {
             let relative_depth = depth.saturating_sub(layer.base_depth);
-            if relative_depth > layer.budget.limits.max_nesting_depth() {
-                return Err(decode_attempt::budget_error(
+            let limit = layer.budget.limits.max_nesting_depth();
+            (relative_depth > limit).then_some(Error::NestingDepthExceeded {
+                depth: relative_depth,
+                limit,
+                context: "decode budget",
+            })
+        };
+        for (index, layer) in decode_attempt::layers_in_order(layers) {
+            if let Some(error) = refusal(layer) {
+                return Err(decode_attempt::walk_refusal(
+                    layers,
                     index,
                     &layer.budget.counters,
-                    Error::NestingDepthExceeded {
-                        depth: relative_depth,
-                        limit: layer.budget.limits.max_nesting_depth(),
-                        context: "decode budget",
-                    },
+                    error,
+                    refusal,
                 ));
             }
         }
@@ -1411,13 +1425,18 @@ pub fn with_decode_limits_scope<T>(limits: DecodeLimits, decode: impl FnOnce() -
 #[inline]
 pub(crate) fn enforce_decode_sequence_length(length: u64) -> Result<(), Error> {
     budget_scope::with_active(|layers| {
-        for (index, layer) in decode_attempt::layers_in_order(layers) {
+        let refusal = |layer: &ActiveDecodeBudgetLayer| {
             let limit = limit_to_u64(layer.budget.limits.max_sequence_elements());
-            if length > limit {
-                return Err(decode_attempt::budget_error(
+            (length > limit).then_some(Error::SequenceLengthExceeded { length, limit })
+        };
+        for (index, layer) in decode_attempt::layers_in_order(layers) {
+            if let Some(error) = refusal(layer) {
+                return Err(decode_attempt::walk_refusal(
+                    layers,
                     index,
                     &layer.budget.counters,
-                    Error::SequenceLengthExceeded { length, limit },
+                    error,
+                    refusal,
                 ));
             }
         }
@@ -1426,10 +1445,16 @@ pub(crate) fn enforce_decode_sequence_length(length: u64) -> Result<(), Error> {
             if let Err(attempted) =
                 charge_atomic_budget(&layer.budget.counters.total_elements, length, limit)
             {
-                return Err(decode_attempt::budget_error(
+                return Err(decode_attempt::walk_refusal(
+                    layers,
                     index,
                     &layer.budget.counters,
                     Error::TotalElementsExceeded { attempted, limit },
+                    |own| {
+                        let limit = limit_to_u64(own.budget.limits.max_total_elements());
+                        uncharged_refusal(&own.budget.counters.total_elements, length, limit)
+                            .map(|attempted| Error::TotalElementsExceeded { attempted, limit })
+                    },
                 ));
             }
         }
@@ -1451,13 +1476,18 @@ pub(crate) fn check_decode_sequence_length(length: u64) -> Result<(), Error> {
 #[cold]
 fn refuse_decode_sequence_length(length: u64) -> Result<(), Error> {
     budget_scope::with_active(|layers| {
-        for (index, layer) in decode_attempt::layers_in_order(layers) {
+        let refusal = |layer: &ActiveDecodeBudgetLayer| {
             let limit = limit_to_u64(layer.budget.limits.max_sequence_elements());
-            if length > limit {
-                return Err(decode_attempt::budget_error(
+            (length > limit).then_some(Error::SequenceLengthExceeded { length, limit })
+        };
+        for (index, layer) in decode_attempt::layers_in_order(layers) {
+            if let Some(error) = refusal(layer) {
+                return Err(decode_attempt::walk_refusal(
+                    layers,
                     index,
                     &layer.budget.counters,
-                    Error::SequenceLengthExceeded { length, limit },
+                    error,
+                    refusal,
                 ));
             }
         }
@@ -1480,13 +1510,18 @@ pub(crate) fn check_decode_field_length(length: u64) -> Result<(), Error> {
 #[cold]
 fn refuse_decode_field_length(length: u64) -> Result<(), Error> {
     budget_scope::with_active(|layers| {
-        for (index, layer) in decode_attempt::layers_in_order(layers) {
+        let refusal = |layer: &ActiveDecodeBudgetLayer| {
             let limit = limit_to_u64(layer.budget.limits.max_field_bytes());
-            if length > limit {
-                return Err(decode_attempt::budget_error(
+            (length > limit).then_some(Error::FieldLengthExceeded { length, limit })
+        };
+        for (index, layer) in decode_attempt::layers_in_order(layers) {
+            if let Some(error) = refusal(layer) {
+                return Err(decode_attempt::walk_refusal(
+                    layers,
                     index,
                     &layer.budget.counters,
-                    Error::FieldLengthExceeded { length, limit },
+                    error,
+                    refusal,
                 ));
             }
         }
@@ -1535,10 +1570,16 @@ fn reserve_decode_allocation_u64(length: u64) -> Result<(), Error> {
             if let Err(attempted) =
                 charge_atomic_budget(&layer.budget.counters.total_allocated_bytes, length, limit)
             {
-                return Err(decode_attempt::budget_error(
+                return Err(decode_attempt::walk_refusal(
+                    layers,
                     index,
                     &layer.budget.counters,
                     Error::TotalAllocationExceeded { attempted, limit },
+                    |own| {
+                        let limit = limit_to_u64(own.budget.limits.max_total_allocated_bytes());
+                        uncharged_refusal(&own.budget.counters.total_allocated_bytes, length, limit)
+                            .map(|attempted| Error::TotalAllocationExceeded { attempted, limit })
+                    },
                 ));
             }
         }

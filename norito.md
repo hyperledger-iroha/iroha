@@ -687,6 +687,31 @@ public `Error::AllocationFailed` reports are accepted by `classify_decode_attemp
 so retained bytes do not prove an unforgeable physical allocator origin. This
 non-wire ownership API changes no encoding, layout or protocol validity rule.
 
+`DecodeAttemptError::refused_by_enclosing_layer` reports whether the refusing
+budget layer was already live when the attempt's observer was entered: a caller's
+scope or the canonical budget of a frame that carries the attempt's input. A nested
+observer inherits the outermost observer's protocol boundary, so under an outer
+observer such a carrying frame's limit is classified `Invalid`, like the attempt's
+own protocol limits; the kind alone cannot tell the two apart. A tolerant decoder
+that keeps an invalid input opaque must propagate an attempt for which this
+accessor is true: the carrying frame failed, whether or not an outer observer
+encloses the decode. The accessor is false for the allocator and for a layer the
+attempt installed itself, and `into_local_refusal` preserves it. The answer is
+the same on every node for a limit derived from the bytes (a frame's canonical
+budget); a refusal by a caller's scope depends on the limits that caller set,
+and the kind of such a refusal is `EnclosingLimit` only below the root's
+protocol boundary.
+
+A frame's own limits judge its bytes first. When a budget walk is refused by a
+layer that was live before the current attempt began, the attempt's own layers
+that the walk has not reached are checked without charging, and the first of
+them that would refuse the same operation is reported instead. A frame invalid
+in itself is therefore the attempt's own `Invalid` refusal under any observer,
+also when the frame that carries it would refuse the same operation; only a
+refusal its own limits admit is reported as the enclosing layer's. The check
+charges nothing: the layers the walk charged before the refusal keep that
+charge, as they do without it.
+
 
 Closed named and tuple records can opt into `#[norito(decode_fields)]`. Their ordinary
 `DeserializePayload` and caller-prepared destination then use one generated

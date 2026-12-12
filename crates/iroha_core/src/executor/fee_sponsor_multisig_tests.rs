@@ -597,3 +597,32 @@ fn enrolled_multisig_standalone_settlement_requires_exact_successful_tx_and_bloc
         ));
     });
 }
+
+// B15: native sponsored multisig validation classifies the parse under one observer that covers
+// it, so a local refusal inside a nested tolerant envelope defers instead of making the proposal
+// "not a multisig instruction".
+#[test]
+fn decode_multisig_defers_a_nested_tolerant_refusal_at_every_ceiling() {
+    use crate::tx::parse_fixtures::{ceilings, proposal, tolerant_instruction, within};
+    let account = iroha_test_samples::ALICE_ID.clone();
+    let proposal = proposal(account, vec![tolerant_instruction()]);
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let selection = &catalog.baseline;
+    let mut deferred = 0_usize;
+    let ceiling = ceilings()
+        .find(
+            |ceiling| match within(*ceiling, || decode_multisig(&proposal, selection)) {
+                Err(Attempt::Deferred(_)) => {
+                    deferred += 1;
+                    false
+                }
+                Ok(Some(MultisigInstructionBox::Propose(_))) => true,
+                other => panic!("a local refusal at allocation ceiling {ceiling} became {other:?}"),
+            },
+        )
+        .expect("the proposal never parsed");
+    assert!(
+        deferred > 0,
+        "the sweep never reached the parse (first complete at {ceiling})"
+    );
+}

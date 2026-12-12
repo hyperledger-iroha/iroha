@@ -723,7 +723,8 @@ fn only_an_eligible_advance_admits_an_absent_authority() {
             crate::tx::allows_unregistered_authority(
                 transaction.instructions(),
                 transaction.authority()
-            ),
+            )
+            .unwrap(),
             sccp
         );
         sccp
