@@ -28,6 +28,18 @@ fn key(algorithm: Algorithm, index: u32) -> PublicKey {
 fn member(key: PublicKey, weight: u16) -> MultisigMember {
     MultisigMember::new(key, weight).unwrap()
 }
+fn single_case(public_key: &PublicKey) -> Value {
+    let (algorithm, payload) = public_key.try_to_bytes().unwrap();
+    let account = AccountId::new(public_key.clone());
+    assert_eq!(account.bind_signer_key(public_key), Ok(public_key));
+    let mut vector = account_case(algorithm.as_static_str(), &account, None);
+    // The commitment deliberately does not reveal the key. Supply its opening separately.
+    vector
+        .as_object_mut()
+        .unwrap()
+        .insert("public_key_hex".to_owned(), text(hex::encode(payload)));
+    vector
+}
 fn multisig_case(name: &str, policy: &MultisigPolicy) -> Value {
     account_case(name, &AccountId::new_multisig(policy.clone()), Some(policy))
 }
@@ -159,10 +171,7 @@ pub fn emit() {
         .collect();
     let mut positives = Vec::new();
     for public_key in &keys {
-        let algorithm = public_key.try_algorithm().unwrap();
-        let account = AccountId::new(public_key.clone());
-        assert_eq!(account.bind_signer_key(public_key), Ok(public_key));
-        positives.push(account_case(algorithm.as_static_str(), &account, None));
+        positives.push(single_case(public_key));
     }
     let negatives = malformed_ids(&AccountId::new(keys[0].clone()));
     let base = MultisigPolicy::new(
@@ -231,8 +240,14 @@ mod tests {
 
     #[test]
     fn account_vectors_cover_valid_and_malformed_commitments() {
-        let account = AccountId::new(key(Algorithm::Ed25519, 0));
-        let value = account_case("ed25519", &account, None);
+        let public_key = key(Algorithm::Ed25519, 0);
+        let account = AccountId::new(public_key.clone());
+        let value = single_case(&public_key);
+        let expected = hex::encode(public_key.try_to_bytes().unwrap().1);
+        assert_eq!(
+            value.get("public_key_hex").unwrap().as_str(),
+            Some(expected.as_str())
+        );
         assert_eq!(
             value
                 .get("canonical_address_hex")

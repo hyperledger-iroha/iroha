@@ -21,7 +21,7 @@ class CanonicalMultisigWireParityTest {
             val vector = raw as Map<*, *>
             val literal = vector["i105"] as String
             val payload = hex(vector["account_id_payload_hex"] as String)
-            assertEquals(2, (vector["layout_flags"] as Number).toInt())
+            assertEquals(0, (vector["layout_flags"] as Number).toInt())
             assertContentEquals(payload, TransferWirePayloadEncoder.encodeAccountIdPayload(literal), vector["name"] as String)
             assertEquals(literal, TransferWirePayloadEncoder.decodeAccountIdPayload(payload, 753))
             assertContentEquals(hex(vector["canonical_address_hex"] as String), AccountAddress.fromI105(literal, 753).canonicalBytes)

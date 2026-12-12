@@ -101,8 +101,8 @@ public sealed class ToriiTransactionSubmissionContractTests
     }
 
     [Theory]
-    [InlineData(3)]
-    [InlineData(5)]
+    [InlineData(4)]
+    [InlineData(6)]
     public async Task SubmitTransactionAsyncRejectsMismatchedDataModelVersionBeforePost(
         int advertisedVersion)
     {

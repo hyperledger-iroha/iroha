@@ -103,9 +103,11 @@ internal object NativeAccountFixtures {
     }
 
     fun singleKey(name: String): ByteArray {
-        val canonical = bytes(positives.single { it["name"] == name }["canonical_address_hex"] as String)
-        check(canonical[1].toInt() == 0 || canonical[1].toInt() == 2)
-        return canonical.copyOfRange(if (canonical[1].toInt() == 0) 4 else 5, canonical.size)
+        val vector = positives.single { it["name"] == name }
+        val key = bytes(vector["public_key_hex"] as String)
+        val expected = bytes(vector["canonical_address_hex"] as String)
+        check(AccountIdBytes.singleKey(name, key).bytes.contentEquals(expected))
+        return key
     }
 }
 
