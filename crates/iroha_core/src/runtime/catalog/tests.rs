@@ -13,8 +13,7 @@ const PINNED: &str = concat!(
     "/../../specs/runtime_baseline_catalog.json"
 );
 
-/// The installed baseline host profile is built from frozen constants, which are the frozen
-/// baseline engine's own descriptors and the phase-1 descriptor fixture.
+/// Verify both the pre-C10 anchor and the live profile after the recovery ABI change.
 #[test]
 fn baseline_host_profile_is_the_frozen_engine_descriptor() {
     const HOST_PROFILE_DESCRIPTOR: &[u8] = include_bytes!(
@@ -40,10 +39,21 @@ fn baseline_host_profile_is_the_frozen_engine_descriptor() {
         abi_hash: BASELINE_HOST_PROFILE_ABI_HASH,
         metering: BASELINE_HOST_PROFILE_METERING,
     });
+    let anchor = DefinitionDescriptorV1::HostProfile(HostProfileDescriptorV1 {
+        abi_version: 1,
+        abi_hash: include_bytes!(
+            "../../../../ivm/tests/fixtures/baseline_v1/artifacts/asm/arith_all.to.bin"
+        )[17..49]
+            .try_into()
+            .expect("anchor header ABI hash"),
+        metering: BASELINE_HOST_PROFILE_METERING,
+    });
     assert_eq!(
-        descriptor.canonical_bytes().expect("encode host profile"),
+        anchor
+            .canonical_bytes()
+            .expect("encode anchor host profile"),
         HOST_PROFILE_DESCRIPTOR,
-        "the descriptor bytes are the anchor's"
+        "the anchor differs from the live profile only in its ABI hash"
     );
     let catalog = release_catalog().expect("catalog");
     let id = descriptor.id().expect("host profile id");

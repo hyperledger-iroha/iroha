@@ -2,16 +2,10 @@
 //!
 //! Every record of `tests/fixtures/baseline_v1/oracle/oracle.jsonl` was produced by the pre-C10
 //! anchor `77600a4840` (`scripts/ivm_baseline_v1/capture/oracle.rs`). This test rebuilds each
-//! record with today's [`ivm::IvmEngine::Baseline`] engine, reached only through the explicit
-//! [`IvmProfileId::BASELINE_ABI_V1`] identity, and requires every recorded field to be equal:
-//! artifact bytes, VM and Core admission verdicts, results, internal error text, fault kinds and
-//! their original wire bytes, the canonical fault frame, PC, cycles, gas, the 256-register file,
-//! private tags, register and memory roots, output, the complete execution summary, return
-//! records, prelude runs, the shared cycle allowance, every dispatched syscall, host state and
-//! contract events, and the PC trace of traced cases.
-//!
-//! Wire values are the data model's restored original `IvmFaultKindV1`, `IvmFaultV1` and
-//! `IvmAdmissionError`; the comparison is byte-for-byte against the anchor's encoding.
+//! record using the explicit baseline engine. The expected record is the
+//! original capture plus the deterministic identity substitutions and exact
+//! reviewed field differences in `fixtures/baseline_cutover`. Compare every
+//! field, including admission, gas, faults, traces, host effects and state.
 use std::{
     collections::BTreeMap,
     fs,
@@ -348,7 +342,55 @@ impl<H: IVMHost + 'static> IVMHost for Recorder<H> {
 fn fixture_account() -> AccountId {
     AccountId::new(FIXTURE_SIGNATORY.parse().expect("fixture public key"))
 }
-fn public_inputs(setup: &Value) -> BTreeMap<Name, Vec<u8>> {
+const ANCHOR_ACCOUNT: &str = "sorauﾛ1Nﾋﾋｳﾁｿﾄ5Rx3ｼｳﾘwDkﾑｾｾafTﾚGAﾅﾘvnﾌﾉﾏﾈUCﾎodHQKQS8";
+
+fn public_inputs(setup: &Value, program: &[u8]) -> BTreeMap<Name, Vec<u8>> {
+    // The capture supplies the same fixture account to thirteen entrypoints.
+    // Rebuild just those argument records, using the same signatory and network.
+    if let Some(args) = setup.get("arguments_json").and_then(Value::as_str)
+        && args.contains(ANCHOR_ACCOUNT)
+    {
+        use ivm_abi::arguments::{
+            ENTRYPOINT_ARGUMENT_RECORD_PUBLIC_INPUT_KEY, encode_argument_record_from_json,
+        };
+        let inputs = setup.get("public_inputs").unwrap().as_array().unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(
+            text(&inputs[0], &["name"]),
+            ENTRYPOINT_ARGUMENT_RECORD_PUBLIC_INPUT_KEY
+        );
+        let call = setup
+            .get("steps")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| text(step, &["op"]) == "select_entrypoint")
+            .unwrap();
+        let schema = ProgramMetadata::parse_for_profile(program, PROFILE)
+            .expect("program metadata")
+            .contract_interface
+            .unwrap()
+            .entrypoints
+            .into_iter()
+            .find(|entry| entry.name == text(call, &["name"]))
+            .unwrap()
+            .argument_schema
+            .unwrap();
+        let current = fixture_account()
+            .to_i105_for_discriminant(753)
+            .expect("SORA account");
+        let payload =
+            iroha_primitives::json::Json::from_str_norito(&args.replace(ANCHOR_ACCOUNT, &current))
+                .unwrap();
+        let record = encode_argument_record_from_json(&schema, &payload)
+            .expect("entrypoint argument record");
+        let tlv = ivm::pointer_abi::encode_tlv(ivm::PointerType::NoritoBytes, &record).unwrap();
+        return BTreeMap::from([(
+            ENTRYPOINT_ARGUMENT_RECORD_PUBLIC_INPUT_KEY.parse().unwrap(),
+            tlv,
+        )]);
+    }
     member(setup, &["public_inputs"])
         .and_then(Value::as_array)
         .expect("public inputs")
@@ -643,6 +685,7 @@ struct Replay {
 
 fn loaded_run<H: IVMHost + 'static>(
     record: &Value,
+    program: &[u8],
     vm: &mut IVM,
     host: H,
     trace_mode: TraceMode,
@@ -723,11 +766,10 @@ fn loaded_run<H: IVMHost + 'static>(
     let entrypoint = steps.iter().find_map(|step| {
         (text(step, &["op"]) == "select_entrypoint").then(|| text(step, &["name"]))
     });
-    let program = fs::read(fixture_root().join(text(record, &["artifact"]))).expect("artifact");
     out.insert(
         "return".to_owned(),
         match &outcome {
-            Ok(Ok(())) => return_json(vm, &program, entrypoint),
+            Ok(Ok(())) => return_json(vm, program, entrypoint),
             _ => Value::Null,
         },
     );
@@ -812,7 +854,7 @@ fn replay(record: &Value, program: &[u8], trace_mode: TraceMode) -> Replay {
     if host_kind == "wsv_contract" {
         let account = fixture_account();
         let mut host = WsvHost::new_with_subject(MockWorldStateView::new(), account.clone())
-            .with_public_inputs(public_inputs(setup));
+            .with_public_inputs(public_inputs(setup, program));
         let hash = ivm::contract_code_hash(program);
         let address = ContractAddress::derive(
             &FIXTURE_NETWORK.parse().expect("fixture network"),
@@ -857,7 +899,7 @@ fn replay(record: &Value, program: &[u8], trace_mode: TraceMode) -> Replay {
             .to_owned();
         host.bind_contract_runtime_context(account, address, entrypoint)
             .expect("bind fixture runtime context");
-        return loaded_run(record, &mut vm, host, trace_mode, wsv_events);
+        return loaded_run(record, program, &mut vm, host, trace_mode, wsv_events);
     }
     if let Err(error) = vm.load_program_for_profile(program, PROFILE) {
         return Replay {
@@ -868,17 +910,26 @@ fn replay(record: &Value, program: &[u8], trace_mode: TraceMode) -> Replay {
     match host_kind {
         "default" => loaded_run(
             record,
+            program,
             &mut vm,
-            DefaultHost::new().with_public_inputs(public_inputs(setup)),
+            DefaultHost::new().with_public_inputs(public_inputs(setup, program)),
             trace_mode,
             |_| Vec::new(),
         ),
-        "core" => loaded_run(record, &mut vm, CoreHost::new(), trace_mode, core_state),
+        "core" => loaded_run(
+            record,
+            program,
+            &mut vm,
+            CoreHost::new(),
+            trace_mode,
+            core_state,
+        ),
         "wsv" => loaded_run(
             record,
+            program,
             &mut vm,
             WsvHost::new_with_subject(MockWorldStateView::new(), fixture_account())
-                .with_public_inputs(public_inputs(setup)),
+                .with_public_inputs(public_inputs(setup, program)),
             trace_mode,
             wsv_events,
         ),
@@ -927,6 +978,200 @@ fn differences(path: &str, expected: &Value, actual: &Value, out: &mut Vec<Strin
     }
 }
 
+#[path = "fixtures/baseline_cutover/mod.rs"]
+mod cutover;
+
+/// Use the original case inputs and an independently rebound program, except
+/// for the nine programs that encode account constants in their literal pools.
+fn cutover_program(path: &str, anchor: &[u8]) -> Vec<u8> {
+    let Some(expected) = cutover::literal_hash(path) else {
+        return cutover::rebind(anchor.to_vec());
+    };
+    let source = path
+        .replace("artifacts/", "sources/")
+        .replace(".to.bin", ".ko.txt");
+    let original = fs::read_to_string(fixture_root().join(source)).expect("anchor source");
+    let source = cutover::source(original);
+    let program = kotodama_lang::compiler::Compiler::new_with_options(Default::default())
+        .compile_source(&source)
+        .expect("compile with account commitments");
+    assert_eq!(
+        hex::encode(iroha_crypto::Hash::new(&program).as_ref()),
+        expected,
+        "{path}"
+    );
+    program
+}
+
+/// Rebind deterministic identities before applying the reviewed replay differences.
+/// In particular, derive the frame and checksum from the original fault bytes,
+/// without asking the interpreter which kind or position it reported.
+fn rebind_oracle(record: &mut Value, anchor: &[u8], program: &[u8]) {
+    if let Some(summary) = member(record, &["run", "summary"]) {
+        let code_hash = |bytes: &[u8]| {
+            iroha_crypto::Hash::new_from_chunks(&[b"iroha:ivm:contract-artifact:v1\0", bytes])
+        };
+        let old = code_hash(anchor);
+        let new = code_hash(program);
+        let before = hex::encode(old.as_ref());
+        let after = hex::encode(new.as_ref());
+        assert_eq!(text(summary, &["code_hash"]), before);
+        let run = record.get_mut("run").unwrap();
+        *run.get_mut("summary")
+            .unwrap()
+            .get_mut("code_hash")
+            .unwrap() = s(&after);
+        let fault = run.get_mut("result").unwrap().get_mut("fault");
+        if let Some(Value::Object(fields)) = fault {
+            let encoded = fields.get_mut("bare_hex").unwrap();
+            let bytes = encoded.as_str().unwrap();
+            assert_eq!(bytes.matches(&before).count(), 1);
+            let bare = hex::decode(bytes.replace(&before, &after)).unwrap();
+            *encoded = h(&bare);
+            let frame = norito::core::frame_bare_with_header_flags::<IvmFaultV1>(
+                &bare,
+                norito::core::default_encode_flags(),
+            )
+            .expect("canonical fault frame");
+            *fields.get_mut("canonical_hex").unwrap() = h(&frame);
+            let display = fields.get_mut("display").unwrap();
+            *display = s(display.as_str().unwrap().replace(&before, &after));
+            let json = fields
+                .get_mut("json")
+                .unwrap()
+                .get_mut("site")
+                .unwrap()
+                .get_mut("code_hash")
+                .unwrap();
+            assert_eq!(*json, norito::json::to_value(&old).unwrap());
+            *json = norito::json::to_value(&new).unwrap();
+        }
+    } else if matches!(
+        text(record, &["id"]),
+        "asm/admission_abi_hash_zero" | "asm/admission_abi_hash_mismatch"
+    ) {
+        // These two refusals quote the runtime ABI in their JSON, debug text,
+        // bare error and human-readable message. The invalid input stays intact.
+        let old = cutover::anchor_abi();
+        let new = base::abi_hash();
+        let hash_text = |bytes: &[u8]| {
+            norito::json::to_string(&iroha_crypto::Hash::prehashed(bytes.try_into().unwrap()))
+                .unwrap()
+        };
+        let expected = norito::json::to_string(record)
+            .unwrap()
+            .replace(&hash_text(old), &hash_text(&new))
+            .replace(&hex::encode(old), &hex::encode(new))
+            .replace(&format!("{old:?}"), &format!("{new:?}"));
+        *record = norito::json::from_str(&expected).unwrap();
+    }
+}
+
+/// Read only the reviewed changes, keyed by original case ID. A removed or
+/// renamed case, stale path, repeated key or redundant substitution is an error.
+fn reviewed_changes() -> BTreeMap<String, Value> {
+    let mut cases = BTreeMap::new();
+    for line in include_str!("fixtures/baseline_cutover/replay.jsonl").lines() {
+        let row: Value = norito::json::from_str(line).expect("reviewed difference");
+        let id = text(&row, &["id"]).to_owned();
+        assert!(cases.insert(id, row).is_none());
+    }
+    cases
+}
+
+/// A review cannot change an admission decision, fault kind, instruction
+/// count, output or return value. Only recompiled literals move the code PC.
+fn reviewed_field(record: &Value, reason: &str, path: &str) -> bool {
+    let id = text(record, &["id"]);
+    if reason == "self-summary" {
+        return id == "asm/sys_scall_execution_summary"
+            && matches!(
+                path,
+                "run.summary.final_memory_root"
+                    | "run.syscall_trace.sha256"
+                    | "run.syscalls.3.pointer_args.0.payload.sha256"
+            );
+    }
+    if !id.starts_with("kotodama/") {
+        return false;
+    }
+    let literal = cutover::literal_hash(text(record, &["artifact"])).is_some();
+    let arguments = member(record, &["setup", "arguments_json"])
+        .and_then(Value::as_str)
+        .is_some_and(|args| args.contains(ANCHOR_ACCOUNT));
+    let memory = path == "run.summary.final_memory_root";
+    match reason {
+        "interface" => return memory,
+        "contract-address" => {
+            return text(record, &["setup", "host"]) == "wsv_contract"
+                && (memory || path == "run.events.0.contract");
+        }
+        "account-literal" if literal => {}
+        "account-argument" if arguments => {}
+        "account-host" if !literal && !arguments => {}
+        _ => return false,
+    }
+    if memory || (literal && matches!(path, "run.pc" | "trace.pc_sha256")) {
+        return true;
+    }
+    // The returned integer occupies a TLV after the authority account.
+    // Its pointer moves, while the entire return record and the rendered
+    // policy version must still match the original capture.
+    if id == "kotodama/koto_v1/state_name_map_runtime/009#main@core" && path == "run.return.words.0"
+    {
+        return true;
+    }
+    let parts = path.split('.').collect::<Vec<_>>();
+    matches!(
+        parts.as_slice(),
+        ["run", "gas_remaining" | "register_root"]
+            | [
+                "run",
+                "summary",
+                "gas_remaining" | "gas_used" | "final_register_root"
+            ]
+            | ["run", "syscall_trace", "sha256"]
+            | ["run", "registers", _, "1"]
+            | ["run", "prelude", _, "gas_remaining"]
+            | ["run", "host_state", _, "value", "len" | "sha256"]
+            | ["run", "syscalls", _, "gas_before" | "gas_after"]
+            | ["run", "syscalls", _, "quote" | "result", "ok"]
+            | ["run", "syscalls", _, "args" | "ret", _]
+            | [
+                "run",
+                "syscalls",
+                _,
+                "pointer_args",
+                _,
+                "payload",
+                "len" | "sha256"
+            ]
+    )
+}
+
+fn apply_review(record: &mut Value, row: &Value) {
+    let changes = row.get("changes").unwrap().as_object().unwrap();
+    assert!(!changes.is_empty());
+    let reason = text(row, &["reason"]);
+    for (path, expected) in changes {
+        assert!(
+            reviewed_field(record, reason, path),
+            "unexpected {reason} change at {path}"
+        );
+        let mut value = &mut *record;
+        for part in path.split('.') {
+            value = if let Ok(index) = part.parse::<usize>() {
+                value.get_mut(index)
+            } else {
+                value.get_mut(part)
+            }
+            .unwrap_or_else(|| panic!("missing anchor field {path}"));
+        }
+        assert_ne!(value, expected, "stale difference at {path}");
+        *value = expected.clone();
+    }
+}
+
 fn oracle_records() -> Vec<Value> {
     let path = fixture_root().join("oracle/oracle.jsonl");
     fs::read_to_string(&path)
@@ -943,13 +1188,24 @@ fn baseline_engine_reproduces_every_oracle_case_exactly() {
     assert_eq!(records.len(), 499, "the phase-1 corpus has 499 cases");
     let mut mismatched = BTreeMap::<String, Vec<String>>::new();
     let mut by_field = BTreeMap::<String, usize>::new();
-    for record in &records {
-        let id = text(record, &["id"]).to_owned();
-        let program = fs::read(fixture_root().join(text(record, &["artifact"]))).expect("artifact");
-        let mut diffs = Vec::new();
-        if sha256_hex(&program) != text(record, &["artifact_sha256"]) {
-            diffs.push("artifact_sha256".to_owned());
+    let mut reviewed = reviewed_changes();
+    for original in &records {
+        let id = text(original, &["id"]).to_owned();
+        let path = text(original, &["artifact"]);
+        let anchor = fs::read(fixture_root().join(path)).expect("artifact");
+        assert_eq!(
+            sha256_hex(&anchor),
+            text(original, &["artifact_sha256"]),
+            "{id}"
+        );
+        let program = cutover_program(path, &anchor);
+        let mut expected = original.clone();
+        rebind_oracle(&mut expected, &anchor, &program);
+        if let Some(changes) = reviewed.remove(&id) {
+            apply_review(&mut expected, &changes);
         }
+        let record = &expected;
+        let mut diffs = Vec::new();
         let setup = member(record, &["setup"]).expect("setup");
         let upper_bound = number(setup, &["policy", "max_cycles_upper_bound"]);
         let fuel = number(setup, &["policy", "fuel"]);
@@ -994,6 +1250,11 @@ fn baseline_engine_reproduces_every_oracle_case_exactly() {
             mismatched.insert(id, diffs);
         }
     }
+    assert!(
+        reviewed.is_empty(),
+        "unexpected review rows: {:?}",
+        reviewed.keys()
+    );
     if !mismatched.is_empty() {
         let mut report = format!(
             "{} of {} oracle cases differ on the baseline engine\nby field: {by_field:#?}\n",
@@ -1011,18 +1272,44 @@ fn baseline_engine_reproduces_every_oracle_case_exactly() {
 }
 
 #[test]
-fn baseline_engine_descriptors_are_the_frozen_fixture_bytes() {
+fn baseline_engine_descriptors_differ_only_in_recovery_arguments() {
     let root = fixture_root().join("descriptors");
     let abi = fs::read(root.join("abi_v1.descriptor.bin")).expect("ABI descriptor fixture");
     let schedule =
         fs::read(root.join("gas_schedule_v1.descriptor.bin")).expect("gas schedule fixture");
     let engine_abi =
         ivm_abi::syscalls::baseline_abi_surface_descriptor().expect("baseline ABI descriptor");
-    assert_eq!(engine_abi.len(), abi.len(), "ABI descriptor length");
-    assert!(engine_abi == abi.as_slice(), "ABI descriptor bytes");
     assert_eq!(
-        hex::encode(iroha_crypto::Hash::new(engine_abi).as_ref()),
-        "7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7"
+        iroha_crypto::Hash::new(&abi).as_ref(),
+        cutover::anchor_abi()
+    );
+    // Each descriptor field carries a little-endian u64 length. Only the
+    // arguments, item and syscalls lengths grow by the replacement size.
+    let old = b"r10=&Blob(alias), r11=&AccountId(replacement), r12=request_generation";
+    let new = b"r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation";
+    let mut expected = abi;
+    let start = expected
+        .windows(old.len())
+        .position(|s| s == old)
+        .expect("anchor recovery descriptor");
+    for name in [b"syscalls".as_slice(), b"item", b"arguments"] {
+        let offset = expected[..start]
+            .windows(name.len())
+            .rposition(|s| s == name)
+            .unwrap()
+            + name.len();
+        let length = &mut expected[offset..offset + 8];
+        let before = u64::from_le_bytes(length.try_into().unwrap());
+        length.copy_from_slice(&(before + (new.len() - old.len()) as u64).to_le_bytes());
+    }
+    expected.splice(start..start + old.len(), new.iter().copied());
+    assert!(
+        engine_abi == expected.as_slice(),
+        "only the recovery controller changes"
+    );
+    assert_eq!(
+        iroha_crypto::Hash::new(engine_abi).as_ref(),
+        &base::abi_hash()
     );
     assert_eq!(IvmProfileId::BASELINE_ABI_V1.abi_hash(), base::abi_hash());
     let engine_schedule = ivm::gas::baseline::schedule_descriptor();
