@@ -129,6 +129,7 @@ const TRANSACTION_ARTIFACT_NAMES = new Set([
 export const REQUIRED_NATIVE_EXPORTS = Object.freeze([
   "accountAddressParseEncoded",
   "accountAddressRender",
+  "accountPublicKeyAdmit",
   "blockProofsVerifyAuthenticatedV1",
   "connectNoritoBridgeAbiVersion",
   "noritoEncodeInstruction",
@@ -151,7 +152,7 @@ export const REQUIRED_NATIVE_EXPORTS = Object.freeze([
   "securePrivateFileRead",
   "securePrivateFileWriteAtomic",
 ]);
-export const REQUIRED_NATIVE_BRIDGE_ABI_VERSION = 33;
+export const REQUIRED_NATIVE_BRIDGE_ABI_VERSION = 34;
 export const REQUIRED_NATIVE_EXPORT_RESULTS = Object.freeze({
   connectNoritoBridgeAbiVersion: REQUIRED_NATIVE_BRIDGE_ABI_VERSION,
   securePrivateFileAbiVersion: 1,

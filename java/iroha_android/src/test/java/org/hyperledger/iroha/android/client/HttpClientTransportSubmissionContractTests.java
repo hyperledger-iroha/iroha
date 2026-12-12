@@ -73,7 +73,8 @@ public final class HttpClientTransportSubmissionContractTests {
     final ToriiCanonicalRequestAuth auth =
         new ToriiCanonicalRequestAuth(
             "alice@universal", message -> Arrays.copyOf(message, 64), 1_717_171_717_000L,
-            "canonical-one-shot-nonce");
+            "canonical-one-shot-nonce",
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
     for (final int status : new int[] {307, 308, 503}) {
       assertCanonicalAliasFailsOnce(auth, OutcomeExecutor.forStatus(status));
     }

@@ -235,8 +235,8 @@ enum TransactionFeePaymentValidation {
         guard key.isFinished,
               let algorithmByte = bytes.first,
               let algorithm = SigningAlgorithm(noritoDiscriminant: algorithmByte),
-              (try? AccountAddress.fromAccount(
-                  publicKey: Data(bytes.dropFirst()),
+              (try? AccountAddress.admitPublicKey(
+                  Data(bytes.dropFirst()),
                   algorithm: algorithm.wireName
               )) != nil else {
             throw invalid("fee_payment sponsor public key is invalid")

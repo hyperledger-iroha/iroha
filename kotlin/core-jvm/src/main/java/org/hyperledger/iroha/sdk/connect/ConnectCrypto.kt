@@ -26,9 +26,17 @@ import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.address.algorithmForCurveId
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.AccountAddressErrorCode
+import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
+import org.hyperledger.iroha.sdk.address.AccountIdCommitment
+import org.hyperledger.iroha.sdk.address.PublicKeyPayload
+import org.hyperledger.iroha.sdk.address.canonicalPublicKeyFrame
+import org.hyperledger.iroha.sdk.address.decodeCanonicalPublicKeyFrame
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 
 /** Cryptographic helpers for the wallet-role Connect session. */
 object ConnectCrypto {
@@ -196,6 +204,59 @@ object ConnectCrypto {
         return runAead(false, key, nonce, aad, ciphertext)
     }
 
+    /**
+     * The approving account's key in the form an approval carries and signs:
+     * `norito::encode_canonical(&PublicKey)` (`specs/account_id_commitment.md` section 6.4).
+     */
+    @JvmStatic
+    @Throws(ConnectProtocolException::class)
+    fun accountPublicKeyFrame(algorithm: SigningAlgorithm, publicKey: ByteArray): ByteArray = try {
+        canonicalPublicKeyFrame(AccountIdCommitment.curveIdOf(algorithm.wireName), publicKey)
+    } catch (ex: AccountAddressException) {
+        if (ex.code == AccountAddressErrorCode.NATIVE_BRIDGE_UNAVAILABLE) throw ex
+        throw ConnectProtocolException("accountPublicKey is not a valid ${algorithm.wireName} key", ex)
+    } catch (ex: IllegalArgumentException) {
+        throw ConnectProtocolException("accountPublicKey is not a valid ${algorithm.wireName} key", ex)
+    }
+
+    /** An approval key decoded from its canonical frame and bound to the approving account. */
+    internal class ApprovalKey(
+        @JvmField val account: String,
+        @JvmField val algorithm: SigningAlgorithm,
+        @JvmField val key: PublicKeyPayload,
+    )
+
+    /**
+     * Section 6.4 binding: the account literal is canonical and single key, the key frame is
+     * canonical, and `AccountId::new(key)` is the account. Nothing is signed or verified before.
+     */
+    @Throws(ConnectProtocolException::class)
+    internal fun boundApprovalKey(accountId: String?, accountPublicKey: ByteArray?): ApprovalKey {
+        val canonicalAccount = try {
+            requireCanonicalI105Address(accountId ?: "", "accountId")
+        } catch (ex: IllegalArgumentException) {
+            throw ConnectProtocolException(
+                ex.message ?: "accountId must use a canonical I105 encoded account literal",
+                ex,
+            )
+        }
+        val account = AccountAddress.fromI105(canonicalAccount, null)
+        if (AccountIdCodec.singleKeyAlgorithm(account) == null) {
+            throw ConnectProtocolException("Approval requires a single-key account")
+        }
+        val key = decodeCanonicalPublicKeyFrame(accountPublicKey)
+            ?: throw ConnectProtocolException("accountPublicKey must be one canonical Norito PublicKey frame")
+        val algorithm = SigningAlgorithm.fromAlgorithmName(algorithmForCurveId(key.curveId))
+        if (!AuthorityWitness.single(algorithm, key.keyBytes).binds(account)) {
+            throw ConnectProtocolException("accountPublicKey does not control the approving account")
+        }
+        return ApprovalKey(canonicalAccount, algorithm, key)
+    }
+
+    /**
+     * Builds the approval preimage. [accountPublicKey] is the approving account's key as one
+     * canonical Norito `PublicKey` frame ([accountPublicKeyFrame]); it must build [accountId].
+     */
     @JvmStatic
     @Throws(ConnectProtocolException::class)
     fun buildApprovePreimage(
@@ -204,6 +265,7 @@ object ConnectCrypto {
         appPublicKey: ByteArray,
         walletCiphertext: ByteArray,
         accountId: String?,
+        accountPublicKey: ByteArray,
         permissionsHash: ByteArray?,
         proofHash: ByteArray?,
         relayAuthHash: ByteArray,
@@ -214,14 +276,11 @@ object ConnectCrypto {
         if (permissionsHash != null) requireLength(permissionsHash, KEY_LENGTH, "permissionsHash")
         if (proofHash != null) requireLength(proofHash, KEY_LENGTH, "proofHash")
         requireLength(relayAuthHash, KEY_LENGTH, "relayAuthHash")
-        val normalizedAccountId = try {
-            requireCanonicalI105Address(accountId ?: "", "accountId")
-        } catch (ex: IllegalArgumentException) {
-            throw ConnectProtocolException(
-                ex.message ?: "accountId must use a canonical I105 encoded account literal",
-                ex,
-            )
-        }
+        val approvalKey = boundApprovalKey(accountId, accountPublicKey)
+        val normalizedAccountId = approvalKey.account
+        // The preimage signs the canonical frame of the decoded key, never the caller's bytes
+        // (`specs/account_id_commitment.md` section 6.4).
+        val keyFrame = canonicalPublicKeyFrame(approvalKey.key.curveId, approvalKey.key.keyBytes)
 
         val prefix = "iroha-connect|approve|v1".toByteArray(StandardCharsets.UTF_8)
         val accountBytes = normalizedAccountId.toByteArray(StandardCharsets.UTF_8)
@@ -234,6 +293,7 @@ object ConnectCrypto {
             "app_pk" to appPublicKey,
             "wallet_ct" to walletCiphertext,
             "account_id" to accountBytes,
+            "account_public_key" to keyFrame,
         )
         if (permissionsHash != null) fields += "permissions" to permissionsHash
         if (proofHash != null) fields += "proof" to proofHash
@@ -254,7 +314,11 @@ object ConnectCrypto {
         return buffer.array()
     }
 
-    /** Verifies an approval against the exact single-key account and session bindings. */
+    /**
+     * Verifies an approval: the account is single key, [accountPublicKey] is one canonical
+     * `PublicKey` frame of [algorithm] that builds the account, and [signature] verifies over the
+     * preimage under that key (`specs/account_id_commitment.md` section 6.4).
+     */
     @JvmStatic
     fun verifyApprovalSignature(
         networkId: NetworkId,
@@ -262,6 +326,7 @@ object ConnectCrypto {
         appPublicKey: ByteArray,
         walletCiphertext: ByteArray,
         accountId: String?,
+        accountPublicKey: ByteArray,
         permissionsHash: ByteArray?,
         proofHash: ByteArray?,
         relayAuthHash: ByteArray,
@@ -271,26 +336,32 @@ object ConnectCrypto {
         val suite = SigningAlgorithm.entries.firstOrNull { it.wireName == algorithm } ?: return false
         return try {
             val canonicalAccount = requireCanonicalI105Address(accountId ?: "", "accountId")
-            val signatory = AccountAddress.fromI105(canonicalAccount, null)
-                .singleKeyPayload() ?: return false
-            if (algorithmForCurveId(signatory.curveId) != suite.wireName) return false
+            if (AccountIdCodec.singleKeyAlgorithm(AccountAddress.fromI105(canonicalAccount, null)) == null) {
+                return false
+            }
+            val key = decodeCanonicalPublicKeyFrame(accountPublicKey) ?: return false
+            parseAppPublicKey(appPublicKey)
+            requireLength(walletCiphertext, WALLET_CT_BYTES, "walletCiphertext")
+            if (algorithmForCurveId(key.curveId) != suite.wireName) return false
             val preimage = buildApprovePreimage(
                 networkId,
                 sessionId,
                 appPublicKey,
                 walletCiphertext,
                 canonicalAccount,
+                accountPublicKey,
                 permissionsHash,
                 proofHash,
                 relayAuthHash,
             )
+            val publicKey = key.keyBytes
             if (suite != SigningAlgorithm.ED25519) {
                 return NativeSignerBridge.isNativeAvailable() &&
-                    NativeSignerBridge.verifyDetached(suite, signatory.publicKey, preimage, signature)
+                    NativeSignerBridge.verifyDetached(suite, publicKey, preimage, signature)
             }
-            if (signature.size != 64 || !Ed25519PublicKeyAdmission.isValid(signatory.publicKey)) return false
+            if (signature.size != 64 || !Ed25519PublicKeyAdmission.isValid(publicKey)) return false
             val verifier = Ed25519Signer()
-            verifier.init(false, Ed25519PublicKeyParameters(signatory.publicKey, 0))
+            verifier.init(false, Ed25519PublicKeyParameters(publicKey, 0))
             verifier.update(preimage, 0, preimage.size)
             verifier.verifySignature(signature)
         } catch (_: Exception) {

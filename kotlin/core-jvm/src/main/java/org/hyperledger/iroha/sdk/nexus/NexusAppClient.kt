@@ -15,6 +15,7 @@ import org.hyperledger.iroha.sdk.core.model.TransactionPayload
 import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoCodecAdapter
@@ -230,7 +231,8 @@ class NexusAppClient @JvmOverloads constructor(
         val signed = SignedTransaction.builder()
             .setEncodedPayload(signable.payloadBytes)
             .setSignature(signature.signature)
-            .setPublicKey(signable.signingPublicKey)
+            // The authority's single-key witness (spec section 5.2); the checks above bind it.
+            .setAuthorityWitness(AuthorityWitness.single(algorithm, controller.publicKey))
             .setSchemaName(codecAdapter.schemaName())
             .build()
         val transactionHashHex = SignedTransactionHasher.hashHex(signed)

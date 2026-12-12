@@ -140,6 +140,7 @@ def test_explorer_rwa_list_optionally_signs_exact_final_uri() -> None:
         signer=lambda message: captured.append(message) or b"\x5a" * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="python-explorer-final-uri",
+        public_key=bytes(32),
     )
     client = ToriiClient(
         "https://torii.example",

@@ -18288,6 +18288,19 @@ test("proposeMultisig rejects malformed success responses", async () => {
   );
 });
 
+/** A `/v1/multisig/spec` `spec`: the controller record's policy and the TTL (spec section 7.3). */
+const MULTISIG_SPEC = Object.freeze({
+  policy: {
+    version: 1,
+    threshold: 2,
+    members: [
+      { public_key: `ed0120${"A1".repeat(32)}`, weight: 1 },
+      { public_key: `ed0120${"B2".repeat(32)}`, weight: 1 },
+    ],
+  },
+  transaction_ttl_ms: 60000,
+});
+
 test("multisig response decoders reject non-exact resolved account ids", async () => {
   const paddedAccountId = `${FIXTURE_ALICE_ID} `;
   const clientWithResponse = (jsonData) =>
@@ -18323,7 +18336,7 @@ test("multisig response decoders reject non-exact resolved account ids", async (
     () =>
       clientWithResponse({
         resolved_multisig_account_id: paddedAccountId,
-        spec: { quorum: 2 },
+        spec: MULTISIG_SPEC,
       }).getMultisigSpec(selector, canonicalReadOptions()),
     pattern,
   );
@@ -18581,15 +18594,11 @@ test("getMinistryAgendaProposal rejects an unmarked transaction hash", async () 
   );
 });
 
-test("getMultisigSpec posts selector and returns raw spec payload", async () => {
+test("getMultisigSpec posts selector and returns the exact policy spec", async () => {
   let captured;
   const responsePayload = {
     resolved_multisig_account_id: FIXTURE_ALICE_ID,
-    spec: {
-      signatories: [FIXTURE_ALICE_ID, FIXTURE_BOB_ID],
-      quorum: 2,
-      transaction_ttl_ms: 60000,
-    },
+    spec: MULTISIG_SPEC,
   };
   const fetchImpl = async (url, init) => {
     captured = { url, init };
@@ -18611,6 +18620,35 @@ test("getMultisigSpec posts selector and returns raw spec payload", async () => 
     multisig_account_alias: "cbdc@bankb",
   });
   assert.deepEqual(result, responsePayload);
+});
+
+test("getMultisigSpec refuses the retired signatories/quorum shape and malformed policies", async () => {
+  const policy = MULTISIG_SPEC.policy;
+  for (const spec of [
+    { signatories: [FIXTURE_ALICE_ID], quorum: 1, transaction_ttl_ms: 60000 },
+    { ...MULTISIG_SPEC, extra: true },
+    { policy, transaction_ttl_ms: 0 },
+    { policy: { ...policy, version: 2 } , transaction_ttl_ms: 1 },
+    { policy: { ...policy, threshold: 0 }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, threshold: 3 }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ ...policy.members[0], weight: 0x1_0000 }] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ account_id: FIXTURE_ALICE_ID, weight: 1 }] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ public_key: "", weight: 1 }] }, transaction_ttl_ms: 1 },
+  ]) {
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async () => createResponse({
+        status: 200,
+        jsonData: { resolved_multisig_account_id: FIXTURE_ALICE_ID, spec },
+        headers: { "content-type": "application/json" },
+      }),
+    });
+    await assert.rejects(
+      client.getMultisigSpec({ multisig_account_alias: "cbdc@bankb" }, canonicalReadOptions()),
+      /multisig spec response\.spec/u,
+      JSON.stringify(spec),
+    );
+  }
 });
 
 test("ToriiClient source and dist use only first-release multisig proposal routes", () => {
@@ -18654,7 +18692,7 @@ test("TypeScript declarations expose only first-release multisig proposal names"
 test("multisig read selectors reject another exact account and duplicated occurrence IDs", async () => {
   const entry = {proposal_id: "ab".repeat(32), instructions_hash: "cd".repeat(32), operation_type: "MINT",
     intent: null, proposal: {}, status: "COLLECTING_SIGNATURES", terminal_at_ms: null};
-  let payload = {resolved_multisig_account_id: FIXTURE_BOB_ID, spec: {quorum: 2}, proposals: [entry], next_cursor: null};
+  let payload = {resolved_multisig_account_id: FIXTURE_BOB_ID, spec: MULTISIG_SPEC, proposals: [entry], next_cursor: null};
   const client = new ToriiClient(BASE_URL, {fetchImpl: async () => createResponse({status: 200,
     jsonData: payload, headers: {"content-type": "application/json"}})});
   const request = {multisigAccountId: FIXTURE_ALICE_ID};
@@ -18932,7 +18970,7 @@ test("getMultisigSpec accepts domain-scoped aliases and rejects unsupported alia
         status: 200,
         jsonData: {
           resolved_multisig_account_id: FIXTURE_ALICE_ID,
-          spec: { quorum: 2, transaction_ttl_ms: 60000 },
+          spec: MULTISIG_SPEC,
         },
         headers: { "content-type": "application/json" },
       });

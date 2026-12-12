@@ -109,6 +109,7 @@ def _contract_auth(
         signer=signer,
         timestamp_ms=4_102_444_801_000,
         nonce="public-contract-prepare-test",
+        public_key=bytes(32),
     )
 
 
@@ -262,6 +263,7 @@ def _governance_auth(captured: Optional[List[bytes]] = None) -> ToriiCanonicalRe
         signer=signer,
         timestamp_ms=4_102_444_801_000,
         nonce="low-python-governance-test",
+        public_key=bytes(32),
     )
 
 
@@ -919,6 +921,7 @@ def _vpn_auth(captured: List[bytes]) -> ToriiCanonicalRequestAuth:
         signer=signer,
         timestamp_ms=1_700_000_001_000,
         nonce="vpn-test-nonce",
+        public_key=bytes(32),
     )
 
 
@@ -1172,6 +1175,7 @@ def test_canonical_request_auth_rejects_padded_fields_before_send() -> None:
             body=b"{}",
             timestamp_ms=1,
             nonce="",
+            public_key=bytes(32),
         )
     with pytest.raises(ValueError, match="surrounding whitespace"):
         build_canonical_request_headers(
@@ -1183,6 +1187,7 @@ def test_canonical_request_auth_rejects_padded_fields_before_send() -> None:
             body=b"{}",
             timestamp_ms=1,
             nonce="nonce",
+            public_key=bytes(32),
         )
     session = RecordingSession()
     client = ToriiClient("https://node.test", session=session)
@@ -1198,6 +1203,7 @@ def test_canonical_request_auth_rejects_padded_fields_before_send() -> None:
                 signer=signer,
                 timestamp_ms=1,
                 nonce="nonce ",
+                public_key=bytes(32),
             ),
         )
     assert session.calls == []
@@ -1939,6 +1945,7 @@ def test_fee_quote_posts_exact_payload_with_authority_signature() -> None:
         signer=lambda message: signed_messages.append(message) or b"signature",
         timestamp_ms=123,
         nonce="fee-quote-nonce",
+        public_key=bytes(32),
     )
     client = ToriiClient("https://node.test", session=session)
     draft = {"authority": CANONICAL_OWNER, "fee_payment": _authority_fee_payment()}
@@ -2023,6 +2030,7 @@ def test_fee_quote_uses_controller_identity_and_allows_alias_auth() -> None:
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=alternate_owner,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
     assert client.quote_fees(draft, canonical_auth=alternate_auth) == quote
 
@@ -2030,6 +2038,7 @@ def test_fee_quote_uses_controller_identity_and_allows_alias_auth() -> None:
         network_id=GOVERNANCE_NETWORK_ID,
         account_id="payer@taira",
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
     assert client.quote_fees(draft, canonical_auth=alias_auth) == quote
     assert session.calls[1]["headers"]["X-Iroha-Account"] == "payer@taira"
@@ -2081,6 +2090,7 @@ def test_fee_quote_rejects_non_exact_bounded_json_response(
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(RuntimeError, match=pattern):
@@ -2104,6 +2114,7 @@ def test_fee_quote_enforces_actual_response_body_ceiling(extra_byte: bool) -> No
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     if extra_byte:
@@ -2401,6 +2412,7 @@ def test_fee_quote_rejects_authority_substitution_before_dispatch() -> None:
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=OTHER_CANONICAL_ACCOUNT,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(ValueError, match="must identify the payload authority"):
@@ -2450,6 +2462,7 @@ def test_fee_quote_rejects_substituted_selection(
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(RuntimeError, match="changed the requested payer"):
@@ -2477,6 +2490,7 @@ def test_fee_sponsor_program_lookup_is_account_signed_and_exact() -> None:
         signer=lambda _message: b"signature",
         timestamp_ms=124,
         nonce="program-lookup-nonce",
+        public_key=bytes(32),
     )
     client = ToriiClient("https://node.test", session=session)
 
@@ -2540,6 +2554,7 @@ def test_fee_sponsor_program_lookup_pins_sponsor_by_controller_identity() -> Non
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     result = client.get_fee_sponsor_program(
@@ -2569,6 +2584,7 @@ def test_fee_sponsor_program_lookup_rejects_substituted_response_id() -> None:
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(RuntimeError, match="does not match the requested program"):
@@ -6560,7 +6576,7 @@ def test_contract_prepare_signs_exact_public_request_and_requires_matching_autho
     expected = client_module.build_canonical_request_headers(
         account_id=auth.account_id, network_id=auth.network_id, method="POST",
         path="/v1/contracts/call", body=call["data"], signer=lambda message: b"\x44" * 64,
-        timestamp_ms=auth.timestamp_ms, nonce=auth.nonce,
+        timestamp_ms=auth.timestamp_ms, nonce=auth.nonce, public_key=auth.public_key,
     )
     for field, value in expected.items():
         assert call["headers"][field] == value

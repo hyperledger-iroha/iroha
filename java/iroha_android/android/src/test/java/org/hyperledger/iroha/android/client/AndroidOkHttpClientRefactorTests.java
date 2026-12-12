@@ -43,7 +43,9 @@ import org.hyperledger.iroha.android.telemetry.TelemetryObserver;
 import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
 import org.hyperledger.iroha.android.telemetry.TelemetryRecord;
 import org.hyperledger.iroha.android.telemetry.TelemetrySink;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.junit.Test;
 
 public final class AndroidOkHttpClientRefactorTests {
@@ -235,7 +237,11 @@ public final class AndroidOkHttpClientRefactorTests {
     final byte[] publicKey = new byte[32];
     Arrays.fill(signature, (byte) (seed + 1));
     Arrays.fill(publicKey, (byte) (seed + 2));
-    return new SignedTransaction(encoded, signature, publicKey, codec.schemaName());
+    return new SignedTransaction(
+        encoded,
+        signature,
+        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        codec.schemaName());
   }
 
   private static TelemetryOptions telemetryOptions() {

@@ -1816,6 +1816,130 @@ public sealed record class ToriiAccountReadResponse
         get => ToriiListSnapshots.CopyRequired(opaqueIds);
         init => opaqueIds = ToriiListSnapshots.CopyRequired(value);
     }
+
+    /// <summary>The account's controller record, or why the response does not carry it.</summary>
+    [JsonRequired, JsonPropertyName("controller")]
+    public ToriiAccountControllerRead Controller { get; init; } = ToriiAccountControllerRead.Absent;
+}
+
+/// <summary>
+/// The <c>controller</c> of an account object Torii returns (<c>specs/account_id_commitment.md</c>
+/// section 7.1): the account's committed controller record, or why the response does not carry it.
+/// Its JSON is exactly <c>{"status":"recorded","record":...}</c>, <c>{"status":"absent"}</c> or
+/// <c>{"status":"too_large"}</c>, never <c>null</c>; <c>too_large</c> means the record exists but the
+/// route's response with it would exceed the route's byte bound (read it with
+/// <c>FindAccountController</c>).
+/// </summary>
+[JsonConverter(typeof(ToriiAccountControllerReadJsonConverter))]
+public sealed record class ToriiAccountControllerRead
+{
+    /// <summary>Status of a response that carries the record.</summary>
+    public const string RecordedStatus = "recorded";
+
+    /// <summary>Status of an account without a controller record.</summary>
+    public const string AbsentStatus = "absent";
+
+    /// <summary>Status of a record left out because of the route's byte bound.</summary>
+    public const string TooLargeStatus = "too_large";
+
+    private readonly JsonElement? record;
+
+    private ToriiAccountControllerRead(string status, JsonElement? record)
+    {
+        Status = status;
+        this.record = record;
+    }
+
+    /// <summary>No controller record exists for the account.</summary>
+    public static ToriiAccountControllerRead Absent { get; } = new(AbsentStatus, null);
+
+    /// <summary>A record exists but was left out of this response.</summary>
+    public static ToriiAccountControllerRead TooLarge { get; } = new(TooLargeStatus, null);
+
+    /// <summary><c>recorded</c>, <c>absent</c> or <c>too_large</c>.</summary>
+    public string Status { get; }
+
+    /// <summary>The committed <c>AccountController</c> JSON when <see cref="Status"/> is <c>recorded</c>; otherwise null.</summary>
+    public JsonElement? Record => record?.Clone();
+
+    /// <summary>A response that carries the committed record.</summary>
+    /// <param name="record">The record's JSON; it must not be JSON <c>null</c>.</param>
+    public static ToriiAccountControllerRead Recorded(JsonElement record)
+    {
+        if (record.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            throw new ArgumentException("A recorded controller carries its record.", nameof(record));
+        }
+        return new(RecordedStatus, record.Clone());
+    }
+}
+
+internal sealed class ToriiAccountControllerReadJsonConverter : JsonConverter<ToriiAccountControllerRead>
+{
+    private const string Shape =
+        "account controller must be {\"status\":\"recorded\",\"record\":...}, {\"status\":\"absent\"} or {\"status\":\"too_large\"}.";
+
+    public override bool HandleNull => true;
+
+    public override ToriiAccountControllerRead Read(
+        ref Utf8JsonReader reader,
+        Type typeToConvert,
+        JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            throw new JsonException(Shape);
+        }
+        using var document = JsonDocument.ParseValue(ref reader);
+        string? status = null;
+        JsonElement? record = null;
+        var seenStatus = false;
+        var seenRecord = false;
+        foreach (var property in document.RootElement.EnumerateObject())
+        {
+            if (property.NameEquals("status") && !seenStatus)
+            {
+                seenStatus = true;
+                if (property.Value.ValueKind != JsonValueKind.String)
+                {
+                    throw new JsonException(Shape);
+                }
+                status = property.Value.GetString();
+            }
+            else if (property.NameEquals("record") && !seenRecord)
+            {
+                seenRecord = true;
+                record = property.Value.ValueKind == JsonValueKind.Null ? null : property.Value.Clone();
+            }
+            else
+            {
+                throw new JsonException($"account controller has an unexpected or duplicate field '{property.Name}'.");
+            }
+        }
+        return (status, record) switch
+        {
+            (ToriiAccountControllerRead.RecordedStatus, { } value) => ToriiAccountControllerRead.Recorded(value),
+            (ToriiAccountControllerRead.AbsentStatus, null) => ToriiAccountControllerRead.Absent,
+            (ToriiAccountControllerRead.TooLargeStatus, null) => ToriiAccountControllerRead.TooLarge,
+            _ => throw new JsonException(Shape),
+        };
+    }
+
+    public override void Write(
+        Utf8JsonWriter writer,
+        ToriiAccountControllerRead value,
+        JsonSerializerOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        writer.WriteStartObject();
+        writer.WriteString("status", value.Status);
+        if (value.Record is { } record)
+        {
+            writer.WritePropertyName("record");
+            record.WriteTo(writer);
+        }
+        writer.WriteEndObject();
+    }
 }
 
 [JsonConverter(typeof(ToriiAssetAliasBindingJsonConverter))]

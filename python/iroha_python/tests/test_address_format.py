@@ -900,3 +900,33 @@ def test_canonical_decoder_reports_the_fault_rust_reports_first(canonical, pytho
         address_module.require_account_codec_v1()._validate_account_address_v1(canonical)
     with pytest.raises(AccountAddressError, match=python_message):
         AccountAddress.from_canonical_bytes(canonical)
+
+
+def test_controller_keys_are_admitted_alone_by_the_native_key_check(monkeypatch):
+    """PY-30 (spec 6.7): a controller or member key is admitted through Rust
+    ``CurveId::admit_public_key`` and never wrapped in an account address."""
+
+    calls = []
+
+    class Codec:
+        def _admit_account_public_key_v1(self, curve, public_key):
+            calls.append((curve, public_key))
+            if public_key == bytes(32):
+                raise ValueError("invalid account public key: invalid public key payload for declared curve")
+
+        def _validate_account_address_v1(self, canonical):
+            raise AssertionError("a key is never admitted as an account address")
+
+    monkeypatch.setattr(address_module, "require_account_codec_v1", lambda: Codec())
+    key = bytes(range(1, 33))
+    payload = address_module.ControllerPayload.single_key(key, "ed25519")
+    assert payload.public_key == key
+    address_module.MultisigMember(address_module.CurveId.ED25519, key, 1)
+    assert calls == [(1, key), (1, key)]
+    assert all(type(curve) is int and type(public_key) is bytes for curve, public_key in calls)
+    with pytest.raises(AccountAddressError, match="invalid account public key"):
+        address_module.ControllerPayload.single_key(bytes(32), "ed25519")
+    # The tag and length rules still run before the key check.
+    with pytest.raises(AccountAddressError, match="controller tag 2"):
+        address_module.ControllerPayload(0, address_module.CurveId.ED25519, bytes(range(1, 255)) * 2)
+    assert len(calls) == 3

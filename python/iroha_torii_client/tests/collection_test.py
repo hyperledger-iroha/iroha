@@ -20,6 +20,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 from client_test_support import CANONICAL_OWNER  # noqa: E402
 from iroha_torii_client import (  # noqa: E402  (import depends on sys.path mutation)
     Account,
+    AccountControllerRead,
     AccountAsset,
     AggregateMetric,
     AggregateSpec,
@@ -213,9 +214,9 @@ def test_list_sends_the_canonical_body_and_decodes_typed_rows() -> None:
 
 def test_iter_follows_cursors_lazily_and_pages_reuse_the_query() -> None:
     client, session = _client(
-        _response(payload={"items": [{"id": "a"}], "next_cursor": "c1"}),
-        _response(payload={"items": [{"id": "b"}], "next_cursor": "c2"}),
-        _response(payload={"items": [{"id": "c"}], "next_cursor": None}),
+        _response(payload={"items": [{"id": "a", "controller": {"status": "absent"}}], "next_cursor": "c1"}),
+        _response(payload={"items": [{"id": "b", "controller": {"status": "too_large"}}], "next_cursor": "c2"}),
+        _response(payload={"items": [{"id": "c", "controller": {"status": "absent"}}], "next_cursor": None}),
     )
 
     iterator = client.accounts.iter(filter="label is not null", limit=1)
@@ -334,6 +335,7 @@ def test_configured_credentials_sign_queries_once_without_redirects() -> None:
         network_id=NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda message: captured.append(message) or b"\x5a" * 64,
+        public_key=bytes(32),
     )
     client, session = _client(_response(), canonical_request_auth=auth)
 
@@ -672,3 +674,49 @@ def test_explorer_collection_rejects_retired_or_oversized_pages(payload: dict) -
     client, _ = _client(_response(payload=payload))
     with pytest.raises(ValueError, match="malformed page"):
         client.explorer_accounts.list(limit=1)
+
+
+_RECORDED_SINGLE = {"status": "recorded", "record": {"kind": "Single", "payload": "ed0120" + "AB" * 32}}
+_RECORDED_MULTISIG = {
+    "status": "recorded",
+    "record": {
+        "kind": "Multisig",
+        "payload": {"version": 1, "threshold": 1, "members": [{"public_key": "ed0120" + "CD" * 32, "weight": 1}]},
+    },
+}
+
+
+@pytest.mark.parametrize("controller", [_RECORDED_SINGLE, _RECORDED_MULTISIG, {"status": "absent"}, {"status": "too_large"}])
+def test_account_rows_carry_the_three_state_controller(controller: dict) -> None:
+    client, _ = _client(
+        _response(payload={"items": [{"id": "a", "controller": controller}], "next_cursor": None}),
+        _response(payload={"items": [{"id": "a", "controller": controller}], "next_cursor": None}),
+    )
+    account = client.accounts.list().items[0]
+    assert account.controller == AccountControllerRead(controller["status"], controller.get("record"))
+    assert client.explorer_accounts.list().items == ({"id": "a", "controller": controller},)
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "a"},
+    {"id": "a", "controller": None},
+    {"id": "a", "controller": {"status": "unknown"}},
+    {"id": "a", "controller": {"status": "Recorded", "record": _RECORDED_SINGLE["record"]}},
+    {"id": "a", "controller": {"status": "recorded"}},
+    {"id": "a", "controller": {"status": "absent", "record": _RECORDED_SINGLE["record"]}},
+    {"id": "a", "controller": {"status": "too_large", "extra": 1}},
+    {"id": "a", "controller": {**_RECORDED_SINGLE, "extra": 1}},
+    {"id": "a", "controller": {"status": "recorded", "record": {"kind": "Single", "payload": ""}}},
+    {"id": "a", "controller": {"status": "recorded", "record": {"kind": "Multisig", "payload": []}}},
+    {"id": "a", "controller": {"status": "recorded", "record": {"kind": "Protocol", "payload": "x"}}},
+])
+def test_account_rows_refuse_a_missing_or_unknown_controller(row: dict) -> None:
+    for name in ("accounts", "explorer_accounts"):
+        client, _ = _client(_response(payload={"items": [row], "next_cursor": None}))
+        with pytest.raises(ValueError, match="controller"):
+            getattr(client, name).list()
+
+
+def test_projected_account_rows_need_no_controller() -> None:
+    client, _ = _client(_response(payload={"items": [{"id": "a"}], "next_cursor": None}))
+    assert client.accounts.rows(select=["id"]).items == ({"id": "a"},)

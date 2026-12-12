@@ -13536,6 +13536,7 @@ mod evidence_http_tests {
             label: None,
             uaid: None,
             opaque_ids: Vec::new(),
+            controller: iroha_torii_shared::AccountControllerRead::Absent,
         };
         let body = norito::json::to_string(
             &norito::json::to_value(&payload).expect("account payload value"),
@@ -13593,6 +13594,7 @@ mod evidence_http_tests {
             label: None,
             uaid: None,
             opaque_ids: Vec::new(),
+            controller: iroha_torii_shared::AccountControllerRead::Absent,
         };
         let body = norito::json::to_string(
             &norito::json::to_value(&payload).expect("account payload value"),
@@ -15197,27 +15199,18 @@ impl Client {
         let account = canonical_request_account_header_value(&self.account)?;
         let signature_b64 = canonical_request_signature_header_value(&signature)?;
         let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
-        // A single-key account names its signing key, which Torii verifies
-        // the signature with instead of deriving a key from the account
-        // (`specs/account_id_commitment.md` section 6.3). Torii treats the
-        // header as optional until the cutover. A multisig account
-        // authenticates with `X-Iroha-Witness` and sends no key.
-        let public_key =
-            if self.account.class() == iroha_data_model::account::AccountClass::SingleKey {
-                Some(canonical_request_public_key_header_value(
-                    self.key_pair.public_key(),
-                )?)
-            } else {
-                None
-            };
+        // Every signature names the key that made it: the single-key
+        // account's key, or the account's registered off-chain signing key.
+        // Torii requires the header beside `X-Iroha-Signature` and never
+        // derives a key from the account (`specs/account_id_commitment.md`
+        // section 6.3).
+        let public_key = canonical_request_public_key_header_value(self.key_pair.public_key())?;
         let mut headers = self.headers_without_canonical_account_auth();
         headers.insert(HEADER_ACCOUNT.to_owned(), account);
         headers.insert(HEADER_SIGNATURE.to_owned(), signature_b64);
         headers.insert(HEADER_TIMESTAMP_MS.to_owned(), timestamp);
         headers.insert(HEADER_NONCE.to_owned(), nonce);
-        if let Some(public_key) = public_key {
-            headers.insert(HEADER_PUBLIC_KEY.to_owned(), public_key);
-        }
+        headers.insert(HEADER_PUBLIC_KEY.to_owned(), public_key);
         Ok(headers)
     }
     fn enforce_alias_policy(&self, response: &Response<Vec<u8>>) -> Result<()> {
@@ -15602,16 +15595,21 @@ impl AccountClient {
                 "fee-quote witness subject differs from the payload authority"
             ));
         }
-        // TODO(account-id cutover): an ID no longer carries its policy. The
-        // witness then carries `policy` (`CanonicalRequestWitnessV1`,
-        // `specs/account_id_commitment.md` section 6.3), bound here with
-        // `payload.authority().bind_signer_policy(Some(&witness.policy))`, and
-        // its entries name members by index.
-        let AccountController::Multisig(policy) = payload.authority().controller() else {
+        // The witness carries the authority's policy, bound to the ID before
+        // any signature is checked; its entries name members by index
+        // (`specs/account_id_commitment.md` section 6.3).
+        if payload.authority().class() != iroha_data_model::account::AccountClass::Multisig {
             return Err(eyre!(
                 "multisig-witness fee quoting requires a multisig payload authority"
             ));
-        };
+        }
+        let policy = payload
+            .authority()
+            .bind_signer_policy(Some(&witness.policy))
+            .map_err(|error| {
+                eyre!("fee-quote witness policy does not bind the authority: {error}")
+            })?
+            .ok_or_else(|| eyre!("fee-quote witness policy does not bind the authority"))?;
         if witness.signatures.len() < 2 || witness.signatures.len() > policy.members().len() {
             return Err(eyre!(
                 "fee-quote witness must contain at least two and no more than the policy member count"
@@ -15620,10 +15618,10 @@ impl AccountClient {
         if witness
             .signatures
             .windows(2)
-            .any(|pair| pair[0].signer >= pair[1].signer)
+            .any(|pair| pair[0].member >= pair[1].member)
         {
             return Err(eyre!(
-                "fee-quote witness signers must be distinct and in canonical public-key order"
+                "fee-quote witness members must be distinct and in increasing member order"
             ));
         }
         let message = canonical_request_witness_message(witness)?;
@@ -15631,11 +15629,14 @@ impl AccountClient {
         for entry in &witness.signatures {
             let member = policy
                 .members()
-                .iter()
-                .find(|member| member.public_key() == &entry.signer)
-                .ok_or_else(|| eyre!("fee-quote witness includes a nonmember signer"))?;
-            iroha_crypto::verify_signature_for_admission(&entry.signature, &entry.signer, &message)
-                .wrap_err("fee-quote witness signature failed verification")?;
+                .get(usize::from(entry.member))
+                .ok_or_else(|| eyre!("fee-quote witness names a member outside the policy"))?;
+            iroha_crypto::verify_signature_for_admission(
+                &entry.signature,
+                member.public_key(),
+                &message,
+            )
+            .wrap_err("fee-quote witness signature failed verification")?;
             total_weight = total_weight
                 .checked_add(u32::from(member.weight()))
                 .ok_or_else(|| eyre!("fee-quote witness weight overflow"))?;
@@ -25974,20 +25975,16 @@ mod tests {
             .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER_PUBLIC_KEY))
             .map(|(_, value)| value.as_str())
             .collect();
-        if client.account.class() == iroha_data_model::account::AccountClass::SingleKey {
-            let expected = canonical_request_public_key_header_value(client.key_pair.public_key())
-                .expect("client signing key has a canonical header value");
-            assert_eq!(
-                public_key_headers,
-                [expected.as_str()],
-                "a single-key request names its signing key exactly once",
-            );
-        } else {
-            assert!(
-                public_key_headers.is_empty(),
-                "a multisig request sends no signing key",
-            );
-        }
+        // Every signed request names its signing key exactly once, whatever
+        // the account's class (a multisig account signs with its registered
+        // off-chain signing key).
+        let expected = canonical_request_public_key_header_value(client.key_pair.public_key())
+            .expect("client signing key has a canonical header value");
+        assert_eq!(
+            public_key_headers,
+            [expected.as_str()],
+            "a signed request names its signing key exactly once",
+        );
         assert_eq!(
             headers.get(HEADER_ACCOUNT),
             Some(
@@ -29609,9 +29606,8 @@ mod tests {
                     .expect("valid multisig member")
             })
             .collect();
-        config.account = AccountId::new_multisig(
-            MultisigPolicy::new(3, members).expect("three-member threshold policy"),
-        );
+        let policy = MultisigPolicy::new(3, members).expect("three-member threshold policy");
+        config.account = AccountId::new_multisig(policy.clone());
         config.torii_api_url = "http://127.0.0.1:8080/"
             .parse()
             .expect("loopback fee-quote URL");
@@ -29646,6 +29642,7 @@ mod tests {
             )
             .expect("hash exact canonical fee-quote request"),
             signatures: Vec::new(),
+            policy,
         };
         let message = canonical_request_witness_message(&witness)
             .expect("encode multisig fee-quote witness message");
@@ -29653,7 +29650,7 @@ mod tests {
             .iter()
             .map(
                 |key_pair| iroha_data_model::soracloud::CanonicalRequestSignatureWitnessV1 {
-                    signer: key_pair.public_key().clone(),
+                    member: fee_quote_member_index(&witness.policy, key_pair.public_key()),
                     signature: Signature::try_new(key_pair.private_key(), &message)
                         .expect("sign multisig fee-quote witness"),
                 },
@@ -29661,7 +29658,7 @@ mod tests {
             .collect();
         witness
             .signatures
-            .sort_unstable_by(|left, right| left.signer.cmp(&right.signer));
+            .sort_unstable_by_key(|entry| entry.member);
 
         MultisigFeeQuoteFixture {
             client,
@@ -29670,6 +29667,18 @@ mod tests {
             body,
             message,
         }
+    }
+
+    /// The index of `key` in `policy`'s canonical member order.
+    fn fee_quote_member_index(policy: &MultisigPolicy, key: &iroha_crypto::PublicKey) -> u16 {
+        u16::try_from(
+            policy
+                .members()
+                .iter()
+                .position(|member| member.public_key() == key)
+                .expect("signer is a policy member"),
+        )
+        .expect("member index fits u16")
     }
 
     fn assert_multisig_fee_quote_request(requests: &SnapshotStore, body: &[u8]) {
@@ -29726,11 +29735,7 @@ mod tests {
             })
             .await
             .expect_err("noncanonical witness order must fail before transport");
-        assert!(
-            order_error
-                .to_string()
-                .contains("canonical public-key order")
-        );
+        assert!(order_error.to_string().contains("increasing member order"));
 
         let mut below_threshold = witness.clone();
         below_threshold.signatures.pop();
@@ -29745,15 +29750,13 @@ mod tests {
 
         let nonmember = checked_random_keypair();
         let mut nonmember_witness = witness.clone();
-        nonmember_witness.signatures[0] =
+        let last = nonmember_witness.signatures.len() - 1;
+        nonmember_witness.signatures[last] =
             iroha_data_model::soracloud::CanonicalRequestSignatureWitnessV1 {
-                signer: nonmember.public_key().clone(),
+                member: u16::try_from(witness.policy.members().len()).expect("member count"),
                 signature: Signature::try_new(nonmember.private_key(), &message)
                     .expect("sign nonmember witness fixture"),
             };
-        nonmember_witness
-            .signatures
-            .sort_unstable_by(|left, right| left.signer.cmp(&right.signer));
         let member_error = account
             .quote_fees(FeeQuoteRequest::MultisigWitness {
                 payload: &payload,
@@ -29761,7 +29764,26 @@ mod tests {
             })
             .await
             .expect_err("nonmember witness must fail before transport");
-        assert!(member_error.to_string().contains("nonmember signer"));
+        assert!(member_error.to_string().contains("outside the policy"));
+
+        let mut foreign_policy = witness.clone();
+        foreign_policy.policy = MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(nonmember.public_key().clone(), 1).expect("member")],
+        )
+        .expect("foreign policy");
+        let binding_error = account
+            .quote_fees(FeeQuoteRequest::MultisigWitness {
+                payload: &payload,
+                witness: &foreign_policy,
+            })
+            .await
+            .expect_err("a policy that does not bind the authority must fail before transport");
+        assert!(
+            binding_error
+                .to_string()
+                .contains("does not bind the authority")
+        );
         assert_eq!(
             requests.lock().expect("fee quote request store").len(),
             1,

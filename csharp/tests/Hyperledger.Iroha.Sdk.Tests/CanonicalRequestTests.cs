@@ -16,6 +16,9 @@ public sealed class CanonicalRequestTests
     private static readonly byte[] FixturePrivateKeySeed =
         Convert.FromHexString("616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032");
 
+    private static readonly string FixturePublicKeyBase64 =
+        Convert.ToBase64String(Ed25519Signer.GetPublicKey(FixturePrivateKeySeed));
+
     private static readonly NetworkId FixtureNetworkId = NetworkId.Parse(
         "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0");
 
@@ -538,7 +541,8 @@ public sealed class CanonicalRequestTests
             FixtureAccountId,
             headers.SignatureBase64,
             1,
-            headers.Nonce);
+            headers.Nonce,
+            headers.PublicKeyBase64);
 
         Assert.Equal(1, headers.TimestampMs);
         Assert.Contains("\n1\n", Encoding.UTF8.GetString(message), StringComparison.Ordinal);
@@ -547,6 +551,75 @@ public sealed class CanonicalRequestTests
             AccountAddress.Parse(FixtureAccountId, AccountAddress.DefaultChainDiscriminant).CanonicalHex,
             manualHeaders.ToDictionary()["X-Iroha-Account"]);
         Assert.Equal("1", manualHeaders.ToDictionary()["X-Iroha-Timestamp-Ms"]);
+    }
+
+    [Fact]
+    public void EverySignedRequestCarriesItsPublicKeyOutsideTheSignedMessage()
+    {
+        var headers = CanonicalRequest.BuildHeaders(
+            FixtureNetworkId,
+            FixtureAccountId,
+            FixturePrivateKeySeed,
+            "GET",
+            "/v1/accounts",
+            timestampMs: 1735000000123,
+            nonce: "abcdef0123456789abcdef0123456789");
+
+        // specs/account_id_commitment.md section 6.3: strict padded base64 of the raw key.
+        var dictionary = headers.ToDictionary();
+        Assert.Equal(5, dictionary.Count);
+        Assert.Equal(FixturePublicKeyBase64, headers.PublicKeyBase64);
+        Assert.Equal(FixturePublicKeyBase64, dictionary[CanonicalRequestHeaders.PublicKeyHeaderName]);
+        Assert.Equal(44, headers.PublicKeyBase64.Length);
+
+        // The key is not signed: the same signature verifies the message the builder signed.
+        var message = CanonicalRequest.BuildSignatureMessage(
+            FixtureNetworkId,
+            "GET",
+            "/v1/accounts",
+            null,
+            ReadOnlySpan<byte>.Empty,
+            1735000000123,
+            "abcdef0123456789abcdef0123456789");
+        Assert.True(Ed25519Signer.Verify(
+            message,
+            Convert.FromBase64String(headers.SignatureBase64),
+            Ed25519Signer.GetPublicKey(FixturePrivateKeySeed)));
+
+        // The bound is MAX_PUBLIC_KEY_PAYLOAD_BYTES (8,258 bytes, 11,012 characters).
+        _ = new CanonicalRequestHeaders(
+            FixtureAccountId,
+            FixtureSignatureBase64,
+            1735000000123,
+            "abcdef0123456789abcdef0123456789",
+            Convert.ToBase64String(new byte[CanonicalRequestHeaders.MaxPublicKeyBytes]));
+        Assert.Equal(
+            CanonicalRequestHeaders.MaxPublicKeyBase64Length,
+            Convert.ToBase64String(new byte[CanonicalRequestHeaders.MaxPublicKeyBytes]).Length);
+        foreach (var publicKey in new[]
+        {
+            "",
+            " ",
+            Convert.ToBase64String(new byte[CanonicalRequestHeaders.MaxPublicKeyBytes + 1]),
+            FixturePublicKeyBase64.TrimEnd('='),
+            $" {FixturePublicKeyBase64}",
+            FixturePublicKeyBase64.Replace('+', '-').Replace('/', '_'),
+            FixturePublicKeyBase64[..20] + "\n" + FixturePublicKeyBase64[20..],
+        })
+        {
+            if (publicKey == FixturePublicKeyBase64)
+            {
+                continue;
+            }
+
+            var error = Assert.ThrowsAny<ArgumentException>(() => new CanonicalRequestHeaders(
+                FixtureAccountId,
+                FixtureSignatureBase64,
+                1735000000123,
+                "abcdef0123456789abcdef0123456789",
+                publicKey));
+            Assert.Equal("publicKeyBase64", error.ParamName);
+        }
     }
 
     [Fact]
@@ -595,7 +668,8 @@ public sealed class CanonicalRequestTests
             FixtureAccountId,
             FixtureSignatureBase64,
             timestampMs,
-            "abcdef0123456789abcdef0123456789"));
+            "abcdef0123456789abcdef0123456789",
+            FixturePublicKeyBase64));
     }
 
     [Fact]
@@ -639,19 +713,22 @@ public sealed class CanonicalRequestTests
                 $" {FixtureAccountId}",
                 FixtureSignatureBase64,
                 1735000000123,
-                "abcdef0123456789abcdef0123456789"));
+                "abcdef0123456789abcdef0123456789",
+                FixturePublicKeyBase64));
         Assert.Throws<ArgumentException>(
             () => new CanonicalRequestHeaders(
                 FixtureAccountId,
                 " signature ",
                 1735000000123,
-                "abcdef0123456789abcdef0123456789"));
+                "abcdef0123456789abcdef0123456789",
+                FixturePublicKeyBase64));
         Assert.Throws<ArgumentException>(
             () => new CanonicalRequestHeaders(
                 FixtureAccountId,
                 FixtureSignatureBase64,
                 1735000000123,
-                " abcdef0123456789abcdef0123456789 "));
+                " abcdef0123456789abcdef0123456789 ",
+                FixturePublicKeyBase64));
     }
 
     [Fact]
@@ -716,14 +793,16 @@ public sealed class CanonicalRequestTests
                 FixtureAccountId,
                 "sig nature",
                 1735000000123,
-                "abcdef0123456789abcdef0123456789"));
+                "abcdef0123456789abcdef0123456789",
+                FixturePublicKeyBase64));
         AssertArgumentException(
             "nonce",
             () => new CanonicalRequestHeaders(
                 FixtureAccountId,
                 FixtureSignatureBase64,
                 1735000000123,
-                "abcdef0123456789 abcdef0123456789"));
+                "abcdef0123456789 abcdef0123456789",
+                FixturePublicKeyBase64));
     }
 
     [Theory]
@@ -738,7 +817,8 @@ public sealed class CanonicalRequestTests
             FixtureAccountId,
             signatureBase64,
             1735000000123,
-            "abcdef0123456789abcdef0123456789"));
+            "abcdef0123456789abcdef0123456789",
+            FixturePublicKeyBase64));
 
         Assert.Equal("signatureBase64", error.ParamName);
         Assert.Contains(expectedMessage, error.Message);
@@ -773,7 +853,8 @@ public sealed class CanonicalRequestTests
             FixtureAccountId,
             headers.SignatureBase64,
             1735000000123,
-            nonce);
+            nonce,
+            headers.PublicKeyBase64);
 
         Assert.NotEmpty(message);
         Assert.Equal(nonce, headers.Nonce);
@@ -809,7 +890,8 @@ public sealed class CanonicalRequestTests
                 FixtureAccountId,
                 FixtureSignatureBase64,
                 1735000000123,
-                tooLong));
+                tooLong,
+                FixturePublicKeyBase64));
     }
 
     [Theory]
@@ -851,7 +933,8 @@ public sealed class CanonicalRequestTests
             accountId,
             FixtureSignatureBase64,
             1735000000123,
-            "abcdef0123456789abcdef0123456789"));
+            "abcdef0123456789abcdef0123456789",
+            FixturePublicKeyBase64));
     }
 
     [Theory]

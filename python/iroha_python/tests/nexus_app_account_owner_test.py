@@ -29,6 +29,7 @@ def nexus(monkeypatch):
     from iroha_python import address, nexus_app
 
     monkeypatch.setattr(address, "_admit_canonical_address", lambda canonical: None)
+    monkeypatch.setattr(address, "_admit_account_public_key", lambda curve, public_key: None)
     monkeypatch.setattr(
         address.AccountAddress,
         "from_i105",

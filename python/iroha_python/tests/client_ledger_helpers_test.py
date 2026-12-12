@@ -302,6 +302,7 @@ def onboarding_canonical_auth(
         network_id=network_id.literal,
         account_id=ONBOARDING_ACCOUNT_ID,
         signer=signer or (lambda _message: b"\x55" * 64),
+        public_key=ONBOARDING_KEY_PAIR.public_key,
     )
 
 
@@ -2766,6 +2767,7 @@ def test_accounts_list_returns_a_typed_cursor_page() -> None:
                             "uaid": None,
                             "metadata": {"tier": 1},
                             "added_later": True,
+                            "controller": {"status": "absent"},
                         }
                     ],
                     "next_cursor": "q1_next",
@@ -2789,6 +2791,7 @@ def test_accounts_list_returns_a_typed_cursor_page() -> None:
         {"tier": 1},
     )
     assert account.raw["added_later"] is True
+    assert account.controller is not None and account.controller.status == "absent"
     call = session.calls[0]
     assert (call["method"], call["path"]) == ("POST", "/v1/accounts/query")
     assert json.loads(call["data"]) == {

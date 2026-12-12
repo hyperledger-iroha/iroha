@@ -298,13 +298,9 @@ enum ToriiPreparedAccountProtocolV1 {
     let address = try AccountAddress.parseEncoded(exactAuthority)
     let expectedAuthorityWire = try AccountIdCodec.encode(address)
     let expectedFeePayment = try feePayment.compactNorito()
-    // TODO(account-id cutover, step 6): the signer key comes from the transaction's carried
-    // `authority_witness`, bound to the authority, and this read of a key out of an account id
-    // is deleted.
-    guard let controller = AccountIdCodec.singleKey(of: address),
-      controller.algorithm == .ed25519,
-      controller.publicKey == transaction.signerPublicKey,
-      transaction.payload.authority == expectedAuthorityWire,
+    // The signer is the transaction's authority witness, which inspection bound to the
+    // payload's authority; no key is read out of the account id.
+    guard transaction.payload.authority == expectedAuthorityWire,
       transaction.payload.networkId == expectedNetworkId,
       transaction.payload.feePayment == expectedFeePayment
     else {

@@ -104,14 +104,18 @@ enum PrivacyX509WireV1 {
 
     /// Exact current versioned wire length for the sole supported Ed25519 signer.
     /// Count the signature's vector, newtype and outer field, the payload field,
-    /// the absent proof field and the version byte before requesting a signature.
+    /// the absent multisig bundle field, the Ed25519 authority witness field and the
+    /// version byte before requesting a signature.
     static func signedTransactionByteCount(payloadBytes: Int) throws -> Int {
         guard payloadBytes >= 0, payloadBytes <= maximumTransactionBytes else {
             throw PrivacyX509TransactionErrorV1.transactionBounds
         }
         let signatureVectorBytes = 8 + 64 * fieldLength(1)
+        // `AuthorityWitness::Single`: the u32 variant tag, the algorithm field (its u32 tag)
+        // and the key field (a u64 count and 32 key bytes): 50 bytes.
+        let ed25519WitnessBytes = 4 + fieldLength(4) + fieldLength(8 + 32)
         return 1 + fieldLength(fieldLength(signatureVectorBytes))
-            + fieldLength(payloadBytes) + fieldLength(1)
+            + fieldLength(payloadBytes) + fieldLength(1) + fieldLength(ed25519WitnessBytes)
     }
     private static var instructionTupleLimit: Int {
         fieldLength(string(wireId).count) + fieldLength(8 + requestLimit)
@@ -175,8 +179,10 @@ enum PrivacyX509WireV1 {
                   publicKey.isValidSignature(signature, for: message) else {
                 throw PrivacyX509TransactionErrorV1.authorityMismatch
             }
-            let envelope = SingleInstructionSwiftNoritoEncoder.signedEnvelope(
-                transactionPayload: payload, signature: signature
+            let envelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+                transactionPayload: payload,
+                signature: signature,
+                authorityWitness: .single(algorithm: .ed25519, publicKey: controller.publicKey)
             )
             // Charge the actual versioned signature and field framing, just as the
             // native transaction owner does; the payload alone is not the wire cap.

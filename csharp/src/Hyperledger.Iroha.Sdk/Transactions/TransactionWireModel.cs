@@ -7,8 +7,14 @@ namespace Hyperledger.Iroha.Transactions;
 // one explicit Norito layout. Identities are raw bytes and text: nothing here has passed the
 // native account, name or domain validators, so a decoded value is never an admitted identity.
 
-/// <summary>A signed single-signature transaction in the layout of its payload.</summary>
-internal sealed record WireSignedTransaction(byte[] Signature, WireTransactionPayload Payload);
+/// <summary>
+/// A signed single-signature transaction in the layout of its payload, with the authority
+/// witness it carries outside the payload (<c>specs/account_id_commitment.md</c> section 5.2).
+/// </summary>
+internal sealed record WireSignedTransaction(
+    byte[] Signature,
+    WireTransactionPayload Payload,
+    WireAuthorityWitness AuthorityWitness);
 
 /// <summary>
 /// The signature-bound transaction payload. <see cref="Layout"/> belongs to the value because

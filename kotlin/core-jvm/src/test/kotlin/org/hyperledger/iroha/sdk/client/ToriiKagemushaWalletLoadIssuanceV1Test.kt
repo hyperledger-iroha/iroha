@@ -47,7 +47,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
             update(message, 0, message.size)
             generateSignature()
         }
-    })
+    }, publicKey)
 
     private class RecordingExecutor : HttpTransportExecutor {
         val requests = ArrayList<TransportRequest>()
@@ -125,7 +125,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         val signer = RequestSigner { error("must not sign") }
         assertFailsWith<IllegalStateException> {
             client(executor, networkConfigured = false).getKagemushaWalletLoadIssuanceOriginalV1(
-                selection(), ToriiCanonicalRequestAuth(payer, signer), Runnable { error("owner changed") },
+                selection(), ToriiCanonicalRequestAuth(payer, signer, publicKey), Runnable { error("owner changed") },
             )
         }
         assertTrue(executor.requests.isEmpty())
@@ -136,7 +136,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         val executor = RecordingExecutor()
         assertFailsWith<IllegalStateException> {
             client(executor, networkConfigured = false).getKagemushaWalletLoadIssuanceOriginalV1(
-                selection(), ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") }), Runnable {},
+                selection(), ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") }, publicKey), Runnable {},
             )
         }
         assertTrue(executor.requests.isEmpty())
@@ -147,14 +147,14 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         val executor = RecordingExecutor()
         val neverSign = RequestSigner { error("must not sign") }
         assertFailsWith<IllegalArgumentException> {
-            client(executor).buildKagemushaWalletLoadIssuanceRequestV1(selection(), ToriiCanonicalRequestAuth("alice@universal", neverSign))
+            client(executor).buildKagemushaWalletLoadIssuanceRequestV1(selection(), ToriiCanonicalRequestAuth("alice@universal", neverSign, publicKey))
         }
         for (header in listOf("x-iroha-account", "X-Iroha-Signature", "x-iroha-timestamp-ms", "X-Iroha-Nonce",
             "x-iroha-witness", "x-iroha-operator-public-key", "X-Iroha-Operator-Signature", "x-iroha-operator-timestamp-ms",
             "X-Iroha-Operator-Nonce", "Accept", "Accept-Encoding", "Cache-Control", "Content-Type", "Content-Encoding")) {
             assertFailsWith<IllegalArgumentException> {
                 client(executor, headers = mapOf(header to "offered")).buildKagemushaWalletLoadIssuanceRequestV1(
-                    selection(), ToriiCanonicalRequestAuth(payer, neverSign),
+                    selection(), ToriiCanonicalRequestAuth(payer, neverSign, publicKey),
                 )
             }
         }
@@ -164,7 +164,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
     @Test
     fun insecureOrAmbiguousBaseAndZeroTimeoutRejectBeforeSigning() {
         val executor = RecordingExecutor()
-        val neverSign = ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") })
+        val neverSign = ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") }, publicKey)
         for (base in listOf("http://example.test", "https://user@example.test", "https://example.test?query=1", "https://example.test#fragment")) {
             assertFailsWith<IllegalArgumentException> { client(executor, base).buildKagemushaWalletLoadIssuanceRequestV1(selection(), neverSign) }
         }
@@ -448,7 +448,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
     @Test
     fun epochReadRejectsInvalidU64BoundaryBeforeSigning() {
         val executor = RecordingExecutor()
-        val signer = ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") })
+        val signer = ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") }, publicKey)
         for (height in listOf(BigInteger.valueOf(-1), BigInteger.ZERO, BigInteger.ONE, BigInteger.ONE.shiftLeft(64))) {
             assertFailsWith<IllegalArgumentException> {
                 client(executor).getKagemushaWalletLoadEpochOriginalV1(selection(), height, signer, Runnable {})
@@ -465,7 +465,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         val executor = RecordingExecutor()
         assertFailsWith<IllegalStateException> {
             client(executor).getKagemushaWalletLoadEpochOriginalV1(selection(), BigInteger.TEN,
-                ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") }), Runnable { error("retired") })
+                ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") }, publicKey), Runnable { error("retired") })
         }
         assertTrue(executor.requests.isEmpty())
         var current = true
@@ -490,7 +490,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         val executor = RecordingExecutor()
         assertFailsWith<IllegalStateException> {
             client(executor).getKagemushaWalletLoadFinalityOriginalV1(selection(),
-                ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") }), Runnable { error("retired") })
+                ToriiCanonicalRequestAuth(payer, RequestSigner { error("must not sign") }, publicKey), Runnable { error("retired") })
         }
         assertTrue(executor.requests.isEmpty())
         var current = true
@@ -560,7 +560,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         val executor = RecordingExecutor()
         var owner = true
         val realSigner = auth().signer
-        val changingAuth = ToriiCanonicalRequestAuth(payer, RequestSigner { message -> realSigner.sign(message).also { owner = false } })
+        val changingAuth = ToriiCanonicalRequestAuth(payer, RequestSigner { message -> realSigner.sign(message).also { owner = false } }, publicKey)
         val result = client(executor).getKagemushaWalletLoadIssuanceOriginalV1(selection(), changingAuth, Runnable { check(owner) })
         assertFailsWith<CompletionException> { result.join() }
         assertTrue(executor.requests.isEmpty())

@@ -9,7 +9,7 @@ public integration guidance.
 
 The pure `iroha-python` wheel depends on the separate `iroha-native` wheel,
 whose `iroha_native._crypto` extension owns all cryptographic identity admission.
-Account constructors and exact I105 parsers require ABI 33 and preserve all eleven
+Account constructors and exact I105 parsers require ABI 34 and preserve all eleven
 key algorithms and complete weighted multisig policies. `AccountId` is always
 domainless. Missing native validation fails explicitly, and canonical parsers
 reject surrounding whitespace.
@@ -829,6 +829,7 @@ client = ToriiClient(
         network_id=network_id.literal,
         account_id="<authority-account>",
         signer=wallet.sign,
+        public_key=wallet.public_key,
     ),
 )
 status = client.smoke_dataspace("boi")
@@ -1183,6 +1184,7 @@ billing_auth = ToriiCanonicalRequestAuth(
     network_id=NetworkId.parse(os.environ["IROHA_NETWORK_ID"]).literal,
     account_id=os.environ["IROHA_ACCOUNT_ID"],
     signer=external_request_signer,
+    public_key=external_request_signer_public_key,
 )
 checkpoint = os.environ["SORAFS_BILLING_CHECKPOINT_HEX"]
 statements = client.list_sorafs_billing_statements(
@@ -1396,6 +1398,7 @@ auth = ToriiCanonicalRequestAuth(
     network_id=NetworkId.parse(os.environ["IROHA_NETWORK_ID"]).literal,
     account_id="merchant@paynet",
     signer=wallet_key.sign,
+    public_key=wallet_key.public_key,
 )
 
 quote = client.create_vpn_quote(
@@ -1543,7 +1546,7 @@ atomically with the accepted application result. The low-level
 inputs with exact committed-query response bytes for offline consumers. Both
 helpers authenticate rejected results; check `result_ok` before treating an
 operation as successful. Header signatures alone do not authenticate outputs.
-The ABI-33 native call returns projection JSON and checkpoint bytes separately.
+The ABI-34 native call returns projection JSON and checkpoint bytes separately.
 An authenticated contract rejection includes a nullable `message` from the
 contract's static error catalog, preserving its exact Unicode text and spacing.
 
@@ -2098,6 +2101,7 @@ canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
     account_id=canonical_i105_account_id,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 
 client.set_protected_namespaces(["apps", "system"])
@@ -2172,6 +2176,7 @@ canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
     account_id=canonical_i105_account_id,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 
 # ABI policy and change-set counters advertised by the node
@@ -2534,7 +2539,7 @@ Connect frame encoding and crypto helpers require the compiled
 `iroha-native` wheel from `../iroha_native` before running tests that exercise Connect payloads.
 
 From the repository root, the SoraFS V1 native parity lane uses exact Python
-3.12 and rebuilds the ABI-33 extension from the current clean source revision:
+3.12 and rebuilds the ABI-34 extension from the current clean source revision:
 
 ```bash
 SORAFS_PYTHON_SDK_PYTHON_BIN=/path/to/python3.12 \
@@ -2714,7 +2719,7 @@ The workflow now:
 
 1. Builds exactly one wheel candidate with `python -m build` and seals and structurally preflights it before installation.
 2. Installs the wheel into a fresh virtualenv, authenticates the complete installed package and native-extension provenance against that seal, and rejects path or file aliases.
-3. Requires the installed native extension to expose bridge ABI 33 and a non-empty compiled-profile catalog accepted by its native validator, then runs the Norito RPC parity suite.
+3. Requires the installed native extension to expose bridge ABI 34 and a non-empty compiled-profile catalog accepted by its native validator, then runs the Norito RPC parity suite.
 4. Runs `twine check` followed by a `twine upload --dry-run` call so PyPI metadata and credentials are validated ahead of time.
 
 The smoke harness accepts no signing, provenance, key, or manifest-output

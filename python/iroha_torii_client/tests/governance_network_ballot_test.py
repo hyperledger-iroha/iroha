@@ -55,6 +55,7 @@ def _governance_auth(captured: Optional[List[bytes]] = None) -> ToriiCanonicalRe
         signer=signer,
         timestamp_ms=4_102_444_801_000,
         nonce="low-python-governance-test",
+        public_key=bytes(32),
     )
 
 
@@ -191,6 +192,7 @@ def test_governance_ballot_rejects_retired_key_and_principal_mismatch_before_tra
         network_id=GOVERNANCE_NETWORK_ID,
         account_id="sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
         signer=lambda _message: b"\x55" * 64,
+        public_key=bytes(32),
     )
     with pytest.raises(ValueError, match="must equal payload authority"):
         client.submit_plain_ballot(

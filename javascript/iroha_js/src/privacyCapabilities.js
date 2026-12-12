@@ -578,7 +578,7 @@ function requirePrivacyExact12NativeV1() {
       { cause },
     );
   }
-  if (abiVersion !== 33) {
+  if (abiVersion !== 34) {
     manifestFailV1("requires the exact bridge ABI", "native binding");
   }
   for (const method of PRIVACY_EXACT12_NATIVE_METHODS_V1) {

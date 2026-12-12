@@ -270,15 +270,18 @@ function replaceTransferExecutable(payload, { wireId, numericArchive } = {}) {
   return replacePayloadField(payload, 3, rewrittenExecutable);
 }
 
+// A signed transaction is four fields: signature, payload, multisig
+// signatures and the authority witness (specs/account_id_commitment.md
+// section 5.2).
 function replaceSignedPayload(versioned, payload) {
   const fields = [];
   let offset = 1;
-  for (let index = 0; index < 3; index += 1) {
+  for (let index = 0; index < 4; index += 1) {
     const decoded = readField(versioned, offset);
     fields.push(decoded.value);
     offset = decoded.next;
   }
-  assert.equal(offset, versioned.length, "test transaction must contain exactly three fields");
+  assert.equal(offset, versioned.length, "test transaction must contain exactly four fields");
   fields[1] = payload;
   return Buffer.concat([Buffer.of(1), struct(fields)]);
 }

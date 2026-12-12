@@ -82,6 +82,9 @@ def _rust_owner(monkeypatch, literals):
         def _validate_account_address_v1(self, canonical):
             return None
 
+        def _admit_account_public_key_v1(self, curve, public_key):
+            return None
+
     monkeypatch.setattr(address_module, "require_account_codec_v1", lambda: Codec())
 
 

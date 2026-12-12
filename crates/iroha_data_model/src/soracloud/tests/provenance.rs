@@ -2357,16 +2357,18 @@ fn canonical_request_witness_roundtrips_through_norito() {
     signature
         .verify(signer.public_key(), b"canonical-request-witness")
         .expect("checked canonical request witness fixture signature verifies");
+    let policy = sample_witness_policy(&signer);
     let witness = CanonicalRequestWitnessV1 {
         schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
-        subject_account: sample_account_id(9),
+        subject_account: AccountId::new_multisig(policy.clone()),
         timestamp_ms: 1_717_171_717,
         nonce: "witness-roundtrip".to_owned(),
         canonical_request_hash: sample_hash(61),
         signatures: vec![CanonicalRequestSignatureWitnessV1 {
-            signer: signer.public_key().clone(),
+            member: 0,
             signature,
         }],
+        policy,
     };
     let encoded = norito::to_bytes(&witness).expect("encode witness");
     let decoded: CanonicalRequestWitnessV1 =
@@ -2374,15 +2376,84 @@ fn canonical_request_witness_roundtrips_through_norito() {
     assert_eq!(decoded, witness);
 }
 
+/// A 1-of-1 multisig policy of `signer`, as a canonical request witness
+/// carries it.
+fn sample_witness_policy(signer: &KeyPair) -> crate::account::MultisigPolicy {
+    crate::account::MultisigPolicy::new(
+        1,
+        vec![
+            crate::account::MultisigMember::new(signer.public_key().clone(), 1)
+                .expect("witness policy member"),
+        ],
+    )
+    .expect("witness policy")
+}
+
 #[test]
-fn canonical_request_witness_v1_json_requires_explicit_signatures_and_closed_fields() {
+fn canonical_request_witness_policy_is_the_last_field_and_entries_name_members() {
+    let signer = KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Ed25519)
+        .expect("witness policy fixture keypair");
+    let policy = sample_witness_policy(&signer);
     let witness = CanonicalRequestWitnessV1 {
         schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
-        subject_account: sample_account_id(9),
+        subject_account: AccountId::new_multisig(policy.clone()),
+        timestamp_ms: 7,
+        nonce: "witness-field-order".to_owned(),
+        canonical_request_hash: sample_hash(63),
+        signatures: vec![CanonicalRequestSignatureWitnessV1 {
+            member: 0,
+            signature: Signature::from_bytes(&[0x22; 64]),
+        }],
+        policy: policy.clone(),
+    };
+    let json = norito::json::to_value(&witness).expect("serialize witness");
+    assert!(json.get("policy").is_some());
+    let entry = json
+        .get("signatures")
+        .and_then(norito::json::Value::as_array)
+        .and_then(|entries| entries.first())
+        .expect("one signature entry");
+    assert_eq!(entry.get("member"), Some(&norito::json!(0)));
+    assert!(
+        entry.get("signer").is_none(),
+        "entries name members, not keys"
+    );
+    assert_eq!(
+        norito::json::from_value::<CanonicalRequestWitnessV1>(json).expect("JSON round trip"),
+        witness
+    );
+
+    // The policy is the last field of the bare payload: the encoding of every
+    // other field is followed by the policy's own encoding.
+    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let mut whole = Vec::new();
+    norito::core::SerializePayload::serialize(
+        &witness,
+        &mut norito::core::Encoder::for_buffer(&mut whole),
+    )
+    .expect("encode witness payload");
+    let mut policy_bytes = Vec::new();
+    norito::core::SerializePayload::serialize(
+        &policy,
+        &mut norito::core::Encoder::for_buffer(&mut policy_bytes),
+    )
+    .expect("encode policy payload");
+    assert!(whole.ends_with(&policy_bytes));
+}
+
+#[test]
+fn canonical_request_witness_v1_json_requires_explicit_signatures_and_closed_fields() {
+    let signer = KeyPair::try_from_seed(vec![0x32; 32], Algorithm::Ed25519)
+        .expect("witness policy fixture keypair");
+    let policy = sample_witness_policy(&signer);
+    let witness = CanonicalRequestWitnessV1 {
+        schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
+        subject_account: AccountId::new_multisig(policy.clone()),
         timestamp_ms: 1_717_171_717,
         nonce: "witness-json-closure".to_owned(),
         canonical_request_hash: sample_hash(62),
         signatures: Vec::new(),
+        policy,
     };
     let canonical = norito::json::to_value(&witness).expect("serialize canonical request witness");
     assert_eq!(
@@ -2430,7 +2501,7 @@ fn canonical_request_witness_v1_json_requires_explicit_signatures_and_closed_fie
     let signature = Signature::try_new(signer.private_key(), b"canonical-request-signature-json")
         .expect("create canonical request signature witness fixture");
     let mut signature_json = norito::json::to_value(&CanonicalRequestSignatureWitnessV1 {
-        signer: signer.public_key().clone(),
+        member: 0,
         signature,
     })
     .expect("serialize canonical request signature witness");

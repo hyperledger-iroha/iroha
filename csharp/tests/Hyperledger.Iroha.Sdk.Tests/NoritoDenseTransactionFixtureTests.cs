@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Norito;
 using Hyperledger.Iroha.Transactions;
@@ -10,7 +11,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 /// (<c>fixtures/norito_rpc/transaction_fixtures.dense.json</c>) and their current-layout twins
 /// (<c>transaction_fixtures.manifest.json</c>): the typed transaction decoder reads both layouts
 /// and re-encodes each byte-identically. A dense instruction body is admitted only as the typed
-/// instruction its wire id registers, which the ABI-33 native bridge decodes, so the dense suite
+/// instruction its wire id registers, which the ABI-34 native bridge decodes, so the dense suite
 /// needs the same-source bridge.
 /// </summary>
 public sealed class NoritoDenseTransactionFixtureTests
@@ -89,7 +90,11 @@ public sealed class NoritoDenseTransactionFixtureTests
             Assert.Equal(dense.Signature, signature);
             Assert.Equal(
                 fixture.DenseSigned,
-                TransactionWireCodec.EncodeSignedTransaction(NoritoWireLayout.Dense, signature, fixture.DensePayload));
+                TransactionWireCodec.EncodeSignedTransaction(
+                    NoritoWireLayout.Dense,
+                    signature,
+                    fixture.DensePayload,
+                    new WireSingleKeyWitness(CurveId.Ed25519, publicKey)));
         }
     }
 

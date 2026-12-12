@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define CONNECT_NORITO_BRIDGE_ABI_VERSION 33
+#define CONNECT_NORITO_BRIDGE_ABI_VERSION 34
 
 #define CONNECT_NORITO_ERR_ACCOUNT_ADDRESS -200
 #define CONNECT_NORITO_ERR_UNSUPPORTED_ALGORITHM -21
@@ -486,7 +486,7 @@ int32_t connect_norito_domain_id_validate_v1(const char* input, unsigned long in
 // No normalization is performed. Returns 0 when valid, 1 when invalid, -1 for
 // null input, -2 for invalid UTF-8, and -3 for a native panic. Lengths outside
 // 1..255 are rejected before input is read. No output allocation is returned.
-// This additive ABI-33 export must be admitted explicitly by native consumers.
+// Native consumers must admit this export explicitly, not by ABI version alone.
 int32_t connect_norito_name_validate_v1(const char* input, unsigned long input_len);
 
 // ---------------- Account address helpers ----------------
@@ -511,6 +511,13 @@ int32_t connect_norito_account_address_render(
     unsigned long* out_i105_len,
     uint8_t** out_error_json_ptr,
     unsigned long* out_error_json_len);
+
+// Admit one account controller key without building an account: curve_id is
+// the account curve identifier, key the algorithm's canonical public-key bytes.
+// Returns 0 when admitted, -1 for a null key, and otherwise -200 with the
+// account-address error JSON object in out_error_json (free it with
+// connect_norito_free). This replaces validating a key by building an account.
+int32_t connect_norito_account_public_key_admit_v1(uint8_t curve_id, const uint8_t* key, unsigned long key_len, uint8_t** out_error_json_ptr, unsigned long* out_error_json_len);
 
 // ---------------- Ciphertext frame ----------------
 int32_t connect_norito_encode_ciphertext_frame(
@@ -1179,6 +1186,14 @@ int32_t connect_norito_decode_control_approve_account(
     const uint8_t* inp, unsigned long inp_len,
     uint8_t** out_ptr, unsigned long* out_len);
 
+// Return the Approve frame's account public key as one canonical Norito
+// PublicKey frame (free with connect_norito_free). The Connect approval exports
+// take that key in the same form after account_id; it must control the
+// single-key account, and is checked before any signature.
+int32_t connect_norito_decode_control_approve_public_key(
+    const uint8_t* inp, unsigned long inp_len,
+    uint8_t** out_ptr, unsigned long* out_len);
+
 int32_t connect_norito_decode_control_approve_signature_bytes(
     const uint8_t* inp, unsigned long inp_len,
     uint8_t** out_ptr, unsigned long* out_len);
@@ -1251,6 +1266,7 @@ int32_t connect_norito_connect_approval_preimage(
     const uint8_t* nonce, unsigned long nonce_len,
     const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id, unsigned long account_id_len,
+    const uint8_t* account_public_key, unsigned long account_public_key_len,
     const uint8_t* permissions_json, unsigned long permissions_len,
     const uint8_t* proof_json, unsigned long proof_len,
     const char* relay_token, unsigned long relay_token_len,
@@ -1263,6 +1279,7 @@ int32_t connect_norito_connect_verify_approval(
     const uint8_t* nonce, unsigned long nonce_len,
     const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id, unsigned long account_id_len,
+    const uint8_t* account_public_key, unsigned long account_public_key_len,
     const uint8_t* permissions_json, unsigned long permissions_len,
     const uint8_t* proof_json, unsigned long proof_len,
     const char* relay_token, unsigned long relay_token_len,
@@ -1310,6 +1327,9 @@ int32_t connect_norito_encode_control_open_ext(
     const uint8_t* permissions_json, unsigned long permissions_len,
     uint8_t** out_ptr, unsigned long* out_len);
 
+// account_public_key is one canonical Norito PublicKey frame (-3 if malformed).
+// A key that does not control account_id, or whose algorithm is not alg, is
+// refused (-411) before any frame is produced.
 int32_t connect_norito_encode_control_mlkem768_approve_with_alg(
     const uint8_t* sid,
     uint8_t dir,
@@ -1317,6 +1337,8 @@ int32_t connect_norito_encode_control_mlkem768_approve_with_alg(
     const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id,
     unsigned long account_len,
+    const uint8_t* account_public_key,
+    unsigned long account_public_key_len,
     const char* permissions_json,
     unsigned long permissions_json_len,
     const char* proof_json,
@@ -1418,13 +1440,20 @@ int32_t connect_norito_open_confidential_memo_v1(
 // -34  missing or invalid typed fee-payment JSON
 /* One wallet-signed CanReadAccountData(authority) grant (change=1) or revoke
  * (change=2) to an exact reporting account. The authority must be a 1-of-1
- * multisig account controlled by the supplied Ed25519 key. The output is a
+ * multisig account. authority_policy is its MultisigPolicy as one exact
+ * canonical Norito frame (at most 4096 bytes; malformed or not 1-of-1: -4); a
+ * policy that is not the authority's own is refused (-32) before any signature
+ * is read. The signer is the policy's member at index 0, an Ed25519 key; the
+ * signing exports refuse a private key whose public key is not that member
+ * (-32), as the single-key exports refuse a key that does not control the
+ * authority. The output is a
  * canonical versioned SignedTransaction and its 32-byte transaction hash.
  * fee_payment_json is required and must contain explicit signed charge limits;
  * the reviewed release policy selects the exact authority or sponsor payer. */
 int32_t connect_norito_account_read_permission_multisig_payload_hash(
     const char* network_id, unsigned long network_id_len,
     const char* authority, unsigned long authority_len,
+    const uint8_t* authority_policy, unsigned long authority_policy_len,
     const char* reporting_account, unsigned long reporting_account_len,
     uint8_t change, uint64_t creation_time_ms,
     const uint8_t* fee_payment_json, unsigned long fee_payment_json_len,
@@ -1433,6 +1462,7 @@ int32_t connect_norito_account_read_permission_multisig_payload_hash(
 int32_t connect_norito_account_read_permission_multisig_finalize(
     const char* network_id, unsigned long network_id_len,
     const char* authority, unsigned long authority_len,
+    const uint8_t* authority_policy, unsigned long authority_policy_len,
     const char* reporting_account, unsigned long reporting_account_len,
     uint8_t change, uint64_t creation_time_ms,
     const uint8_t* fee_payment_json, unsigned long fee_payment_json_len,
@@ -1443,6 +1473,7 @@ int32_t connect_norito_account_read_permission_multisig_finalize(
 int32_t connect_norito_encode_account_read_permission_multisig_signed_transaction(
     const char* network_id, unsigned long network_id_len,
     const char* authority, unsigned long authority_len,
+    const uint8_t* authority_policy, unsigned long authority_policy_len,
     const char* reporting_account, unsigned long reporting_account_len,
     uint8_t change, uint64_t creation_time_ms,
     const uint8_t* fee_payment_json, unsigned long fee_payment_json_len,
@@ -1453,6 +1484,7 @@ int32_t connect_norito_encode_account_read_permission_multisig_signed_transactio
 int32_t connect_norito_encode_account_read_permission_multisig_signed_transaction_alg(
     const char* network_id, unsigned long network_id_len,
     const char* authority, unsigned long authority_len,
+    const uint8_t* authority_policy, unsigned long authority_policy_len,
     const char* reporting_account, unsigned long reporting_account_len,
     uint8_t change, uint64_t creation_time_ms,
     const uint8_t* fee_payment_json, unsigned long fee_payment_json_len,

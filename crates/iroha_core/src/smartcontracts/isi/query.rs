@@ -828,6 +828,7 @@ impl ExecuteSingularQuery for SingularQueryBox {
             FindExecutorDataModel,
             FindParameters,
             FindAccountById,
+            FindAccountController,
             FindAccountByAlias,
             FindAliasesByAccountId,
             FindAccountRecoveryPolicyByAlias,
@@ -4113,6 +4114,177 @@ mod tests {
             error,
             QueryAttemptError::Rejected(Error::NotFound)
         ));
+    }
+    fn multisig_policy_of(
+        members: impl IntoIterator<Item = KeyPair>,
+        threshold: u16,
+    ) -> iroha_data_model::account::MultisigPolicy {
+        iroha_data_model::account::MultisigPolicy::new(
+            threshold,
+            members
+                .into_iter()
+                .map(|pair| {
+                    iroha_data_model::account::MultisigMember::new(pair.public_key().clone(), 1)
+                        .expect("member")
+                })
+                .collect(),
+        )
+        .expect("policy")
+    }
+    #[test]
+    fn find_account_controller_returns_the_record_and_refuses_without_one() {
+        use iroha_data_model::{
+            account::{AccountController, prelude::Account},
+            query::{account::prelude::FindAccountController, error::FindError},
+        };
+        let policy = multisig_policy_of(
+            [0x51_u8, 0x52].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)),
+            2,
+        );
+        let multisig = AccountId::new_multisig(policy.clone());
+        let world = World::with(
+            [],
+            [
+                Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                Account::new(multisig.clone()).build(&ALICE_ID),
+            ],
+            [],
+        );
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let view = state.view();
+        assert_eq!(
+            FindAccountController::new(ALICE_ID.clone())
+                .execute(&view)
+                .expect("single-key record"),
+            AccountController::Single(ALICE_KEYPAIR.public_key().clone())
+        );
+        assert_eq!(
+            FindAccountController::new(multisig.clone())
+                .execute(&view)
+                .expect("multisig record"),
+            AccountController::Multisig(policy)
+        );
+        // No record: an ID that never registered or signed. Nothing is
+        // derived from the ID or defaulted.
+        assert_eq!(
+            FindAccountController::new(BOB_ID.clone())
+                .execute(&view)
+                .expect_err("no record"),
+            Error::Find(FindError::AccountController(BOB_ID.clone()))
+        );
+        // The boxed query routes to the same handler and output variant.
+        let boxed =
+            SingularQueryBox::FindAccountController(FindAccountController::new(ALICE_ID.clone()));
+        let budget = QueryExecutionBudget::from_weighted_limit(u64::MAX, 0, 1);
+        let record = view
+            .world()
+            .account_controller(&ALICE_ID)
+            .expect("stored record");
+        assert_eq!(
+            ordinary_memory::preflight_server_singular_source_materialization(
+                &boxed, &view, budget, false,
+            )
+            .expect("the record is a proven-bounded source"),
+            bounded_bare_encoded_len(record, u64::MAX).expect("record length"),
+        );
+        let absent =
+            SingularQueryBox::FindAccountController(FindAccountController::new(BOB_ID.clone()));
+        assert_eq!(
+            ordinary_memory::preflight_server_singular_source_materialization(
+                &absent, &view, budget, false,
+            )
+            .expect("an absent record charges nothing"),
+            0,
+        );
+    }
+    /// No policy record is longer than its policy bound
+    /// (`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, open item 45), which keeps
+    /// every record under the transaction floor. The largest ML-DSA-87 record
+    /// (50 members) materializes under a budget of its own length, and of the
+    /// default transaction cap, and is refused one byte below its length.
+    #[test]
+    fn find_account_controller_admits_the_largest_record_the_policy_bound_allows() {
+        use iroha_data_model::{
+            account::{
+                AccountController, MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigMember,
+                MultisigPolicy, MultisigPolicyError, prelude::Account,
+            },
+            query::account::prelude::FindAccountController,
+        };
+        let cap = iroha_data_model::parameter::system::TransactionParameters::default()
+            .max_tx_bytes()
+            .get();
+        // ML-DSA-87 members, the largest keys: add members until the policy
+        // bound refuses one more.
+        let members: Vec<MultisigMember> = (0_u32..=50)
+            .map(|index| {
+                let mut seed = vec![0x87; 32];
+                seed[..4].copy_from_slice(&index.to_le_bytes());
+                let pair = KeyPair::from_seed(seed, Algorithm::MlDsa87);
+                MultisigMember::new(pair.public_key().clone(), 1).expect("member")
+            })
+            .collect();
+        let policy_of = |count: usize| MultisigPolicy::new(1, members[..count].to_vec());
+        let count = (1..=members.len())
+            .take_while(|&count| policy_of(count).is_ok())
+            .last()
+            .expect("one member fits");
+        assert_eq!(
+            count, 50,
+            "50 ML-DSA-87 members fit the bound (section 7.1)"
+        );
+        assert!(matches!(
+            policy_of(count + 1),
+            Err(MultisigPolicyError::PolicyTooLarge { max_bytes, .. })
+                if max_bytes == MULTISIG_POLICY_MAX_ENCODED_BYTES_V1
+        ));
+        let policy = policy_of(count).expect("the largest policy");
+        assert!(policy.canonical_encoded_len() <= MULTISIG_POLICY_MAX_ENCODED_BYTES_V1);
+        let controller = AccountController::Multisig(policy.clone());
+        let record_len = bounded_bare_encoded_len(&controller, u64::MAX).expect("record length");
+        assert!(
+            record_len < cap,
+            "{record_len} bytes under the transaction cap {cap}"
+        );
+        let multisig = AccountId::new_multisig(policy);
+        let world = World::with([], [Account::new(multisig.clone()).build(&ALICE_ID)], []);
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let view = state.view();
+        let query =
+            SingularQueryBox::FindAccountController(FindAccountController::new(multisig.clone()));
+        for budget in [cap, record_len] {
+            assert_eq!(
+                ordinary_memory::preflight_server_singular_source_materialization(
+                    &query,
+                    &view,
+                    QueryExecutionBudget::from_weighted_limit(budget, 0, 1),
+                    false,
+                )
+                .expect("the largest record materializes"),
+                record_len,
+            );
+        }
+        ordinary_memory::preflight_server_singular_source_materialization(
+            &query,
+            &view,
+            QueryExecutionBudget::from_weighted_limit(record_len - 1, 0, 1),
+            false,
+        )
+        .expect_err("one byte below the record refuses before materialization");
+        assert_eq!(
+            FindAccountController::new(multisig)
+                .execute(&view)
+                .expect("record"),
+            controller
+        );
     }
     #[test]
     fn server_singular_preflight_charges_synthesized_account_and_asset_shapes() {

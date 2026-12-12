@@ -16,6 +16,8 @@ import org.hyperledger.iroha.sdk.client.ClientResponse;
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
 import org.hyperledger.iroha.sdk.crypto.IrohaHash;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter;
@@ -173,7 +175,7 @@ final class NexusModelsJavaConsumerTest {
     verifier.update(message, 0, message.length);
     assertTrue(verifier.verifySignature(signature));
     return SignedTransaction.builder().setEncodedPayload(draft.signable.getPayloadBytes())
-        .setSignature(signature).setPublicKey(key)
+        .setSignature(signature).setAuthorityWitness(AuthorityWitness.single(SigningAlgorithm.ED25519, key))
         .setSchemaName(new NoritoJavaCodecAdapter(AccountAddress.DEFAULT_I105_DISCRIMINANT).schemaName())
         .build();
   }

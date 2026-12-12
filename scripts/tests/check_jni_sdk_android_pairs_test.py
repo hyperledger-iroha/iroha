@@ -57,10 +57,12 @@ class JniSdkAndroidPairGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(GUARD.AuditError, "signature/body contract changed"):
             GUARD.audit_source(mutated)
 
-    def test_multisig_pairs_keep_network_fee_and_signature_binding(self) -> None:
+    def test_multisig_pairs_keep_network_policy_fee_and_signature_binding(self) -> None:
         for method, old, new in (
-            ("payload", "env,\n            network_id,\n            authority,\n            reporting_account,\n            change,\n            creation_time_ms,",
-             "env,\n            authority,\n            network_id,\n            reporting_account,\n            change,\n            creation_time_ms,"),
+            ("payload", "env,\n            network_id,\n            authority,\n            authority_policy,\n            reporting_account,\n            change,\n            creation_time_ms,",
+             "env,\n            authority,\n            network_id,\n            authority_policy,\n            reporting_account,\n            change,\n            creation_time_ms,"),
+            ("policy", "authority,\n            authority_policy,\n            reporting_account,",
+             "authority_policy,\n            authority,\n            reporting_account,"),
             ("finalize", "fee_payment_json,\n            signature,", "signature,\n            fee_payment_json,"),
         ):
             with self.subTest(method=method):

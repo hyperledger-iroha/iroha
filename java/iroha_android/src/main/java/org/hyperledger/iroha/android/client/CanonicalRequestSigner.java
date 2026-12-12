@@ -235,7 +235,10 @@ public final class CanonicalRequestSigner {
   }
 
   /**
-   * Build canonical signing headers including freshness metadata.
+   * Build the five canonical signing headers including freshness metadata, naming the signer's
+   * canonical public-key bytes from {@code canonicalAuth} in {@link
+   * org.hyperledger.iroha.sdk.client.CanonicalRequestSigner#HEADER_PUBLIC_KEY} (strict padded
+   * base64, the Kotlin owner's encoding).
    *
    * <p>Canonical I105 identities are emitted as lowercase canonical hex in {@link
    * #HEADER_ACCOUNT}; canonical lowercase ASCII aliases are emitted unchanged.
@@ -257,7 +260,9 @@ public final class CanonicalRequestSigner {
   }
 
   /**
-   * Build canonical signing headers with explicit freshness metadata.
+   * Build the five canonical signing headers with explicit freshness metadata, naming the signer's
+   * canonical public-key bytes from {@code canonicalAuth} in {@link
+   * org.hyperledger.iroha.sdk.client.CanonicalRequestSigner#HEADER_PUBLIC_KEY}.
    *
    * <p>Canonical I105 identities are emitted as lowercase canonical hex in {@link
    * #HEADER_ACCOUNT}; canonical lowercase ASCII aliases are emitted unchanged.
@@ -281,7 +286,8 @@ public final class CanonicalRequestSigner {
         canonicalAuth.accountId(),
         canonicalAuth::sign,
         timestampMs,
-        nonce);
+        nonce,
+        canonicalAuth.publicKey());
   }
 
   private static Map<String, String> buildHeaders(
@@ -292,9 +298,12 @@ public final class CanonicalRequestSigner {
       final String accountId,
       final CanonicalRequestSignatureProvider signatureProvider,
       final long timestampMs,
-      final String nonce) {
+      final String nonce,
+      final byte[] publicKey) {
     final String canonicalAccountId = requireCanonicalAccountId(accountId);
     requireExactNonBlank(nonce, "nonce");
+    final String publicKeyHeader =
+        org.hyperledger.iroha.sdk.client.CanonicalRequestSigner.publicKeyHeaderValue(publicKey);
     final String accountHeader = canonicalAccountHeaderValue(canonicalAccountId);
     final byte[] message =
         canonicalRequestSignatureMessage(networkId, method, uri, body, timestampMs, nonce);
@@ -304,6 +313,8 @@ public final class CanonicalRequestSigner {
     headers.put(HEADER_SIGNATURE, Base64.getEncoder().encodeToString(signatureBytes));
     headers.put(HEADER_TIMESTAMP_MS, Long.toString(timestampMs));
     headers.put(HEADER_NONCE, nonce);
+    headers.put(
+        org.hyperledger.iroha.sdk.client.CanonicalRequestSigner.HEADER_PUBLIC_KEY, publicKeyHeader);
     return headers;
   }
 

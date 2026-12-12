@@ -15,6 +15,8 @@ import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.SignedTransaction
 
 /** Canonical hash and onboarding-authority signature verification for stateless receipts. */
 object AccountOnboardingReceiptVerifier {
@@ -116,19 +118,22 @@ object AccountOnboardingReceiptVerifier {
     }
 
     /**
-     * Verifies a prepared transaction's own signature under the key embedded in its authority.
-     *
-     * TODO(account-id cutover, step 6): the key comes from the transaction's carried
-     * `authority_witness`, bound to the authority, and this read of a key out of an account id
-     * is deleted.
+     * Verifies [transaction]'s signature over its payload under the key of its single-key
+     * authority witness, after checking that the witness binds [authority]
+     * (`specs/account_id_commitment.md` sections 5.1 and 5.2). A multisig witness is refused.
      */
-    internal fun verifyAuthoritySignature(authority: String, message: ByteArray, signature: ByteArray): Boolean =
+    @JvmStatic
+    fun verifyTransactionSignature(authority: String, transaction: SignedTransaction): Boolean =
         try {
-            val address = AccountAddress.fromI105(authority, null)
-            val signatory = address.singleKeyPayload() ?: return false
-            when (signatory.curveId) {
-                0x01 -> verifyEd25519(signatory.publicKey, message, signature)
-                else -> verifyNative(signatory.curveId, signatory.publicKey, message, signature)
+            val witness = transaction.authorityWitness() as? AuthorityWitness.Single
+            if (witness == null || !witness.binds(AccountAddress.fromI105(authority, null))) {
+                false
+            } else {
+                val message = IrohaHash.prehash(transaction.encodedPayload())
+                when (witness.algorithm) {
+                    SigningAlgorithm.ED25519 -> verifyEd25519(witness.key(), message, transaction.signature())
+                    else -> verifyNative(witness.algorithm, witness.key(), message, transaction.signature())
+                }
             }
         } catch (_: Exception) {
             false
@@ -182,6 +187,15 @@ object AccountOnboardingReceiptVerifier {
         signature: ByteArray,
     ): Boolean {
         val algorithm = signingAlgorithm(curveId) ?: return false
+        return verifyNative(algorithm, publicKey, message, signature)
+    }
+
+    private fun verifyNative(
+        algorithm: SigningAlgorithm,
+        publicKey: ByteArray,
+        message: ByteArray,
+        signature: ByteArray,
+    ): Boolean {
         if (!NativeSignerBridge.isNativeAvailable()) return false
         return try {
             NativeSignerBridge.verifyDetached(algorithm, publicKey, message, signature)

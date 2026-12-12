@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from itertools import pairwise
 from typing import (
@@ -1198,9 +1198,10 @@ class ToriiCanonicalRequestAuth:
     """Signer configuration for app-facing Torii endpoints.
 
     ``signer`` only signs; it may be a remote or hardware signer that cannot name its
-    key. ``public_key`` is the signer's canonical public-key bytes without an algorithm
-    tag; when set, requests also send it in ``X-Iroha-Public-Key``. It is never read
-    from ``account_id``.
+    key. ``public_key`` (required, keyword-only) is the signer's canonical public-key
+    bytes without an algorithm tag; requests send it in ``X-Iroha-Public-Key``, because
+    Torii never derives the key from ``account_id``
+    (``specs/account_id_commitment.md`` sections 6.3 and 6.7).
     """
 
     network_id: str
@@ -1208,9 +1209,7 @@ class ToriiCanonicalRequestAuth:
     signer: Callable[[bytes], Union[bytes, bytearray, memoryview]]
     timestamp_ms: Optional[int] = None
     nonce: Optional[str] = None
-    # TODO(account-id cutover): required for single-key requests once Torii requires
-    # X-Iroha-Public-Key (specs/account_id_commitment.md section 6.3).
-    public_key: Optional[bytes] = None
+    public_key: bytes = field(kw_only=True)
 
     def __post_init__(self) -> None:
         _offline_hash_literal(self.network_id, "ToriiCanonicalRequestAuth.network_id")
@@ -1230,15 +1229,14 @@ class ToriiCanonicalRequestAuth:
                 self.nonce,
                 "ToriiCanonicalRequestAuth.nonce",
             )
-        if self.public_key is not None:
-            object.__setattr__(
-                self,
-                "public_key",
-                _require_canonical_public_key_bytes(
-                    self.public_key,
-                    "ToriiCanonicalRequestAuth.public_key",
-                ),
-            )
+        object.__setattr__(
+            self,
+            "public_key",
+            _require_canonical_public_key_bytes(
+                self.public_key,
+                "ToriiCanonicalRequestAuth.public_key",
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -1346,22 +1344,18 @@ def build_canonical_request_headers(
     network_id: str,
     timestamp_ms: Optional[int] = None,
     nonce: Optional[str] = None,
-    public_key: Optional[Union[bytes, bytearray, memoryview]] = None,
+    public_key: Union[bytes, bytearray, memoryview],
 ) -> Dict[str, str]:
     """Build exact-network headers for the target spelling Requests will send.
 
-    With ``public_key`` (the signer's canonical key bytes) the headers also carry
-    ``X-Iroha-Public-Key``; the signed message is the same either way.
+    ``public_key`` is the signer's canonical key bytes, sent unsigned in
+    ``X-Iroha-Public-Key``; it is not part of the signed message.
     """
 
     account = _require_canonical_account_literal(account_id, "account_id")
     if not callable(signer):
         raise TypeError("signer must be callable")
-    public_key_header = (
-        canonical_request_public_key_header_value(public_key, "public_key")
-        if public_key is not None
-        else None
-    )
+    public_key_header = canonical_request_public_key_header_value(public_key, "public_key")
     effective_timestamp = _require_u64(
         timestamp_ms if timestamp_ms is not None else int(time.time() * 1000),
         "timestamp_ms",
@@ -1392,9 +1386,8 @@ def build_canonical_request_headers(
         HEADER_SIGNATURE: base64.b64encode(signature).decode("ascii"),
         HEADER_TIMESTAMP_MS: str(effective_timestamp),
         HEADER_NONCE: effective_nonce,
+        HEADER_PUBLIC_KEY: public_key_header,
     }
-    if public_key_header is not None:
-        headers[HEADER_PUBLIC_KEY] = public_key_header
     return headers
 
 

@@ -21,7 +21,8 @@ import org.hyperledger.iroha.android.client.okhttp.OkHttpTransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchOptions;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchRequest;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchSummary;
@@ -30,8 +31,9 @@ import org.hyperledger.iroha.android.sorafs.SorafsGatewayClient;
 import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
 import org.hyperledger.iroha.android.telemetry.TelemetryRecord;
 import org.hyperledger.iroha.android.telemetry.TelemetrySink;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.junit.Test;
 
 /** End-to-end coverage for OkHttp-backed transports across Android SDK clients. */
@@ -170,7 +172,11 @@ public final class OkHttpClientIntegrationTests {
     final byte[] publicKey = new byte[32];
     Arrays.fill(signature, (byte) (seed + 1));
     Arrays.fill(publicKey, (byte) (seed + 2));
-    return new SignedTransaction(encoded, signature, publicKey, codec.schemaName());
+    return new SignedTransaction(
+        encoded,
+        signature,
+        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        codec.schemaName());
   }
 
   private static final class RecordingTelemetrySink implements TelemetrySink {

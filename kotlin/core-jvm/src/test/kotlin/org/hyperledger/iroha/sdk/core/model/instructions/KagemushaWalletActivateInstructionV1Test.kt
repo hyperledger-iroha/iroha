@@ -19,10 +19,12 @@ import org.hyperledger.iroha.sdk.core.model.TransactionPayload
 import org.hyperledger.iroha.sdk.core.model.WirePayload
 import org.hyperledger.iroha.sdk.crypto.Ed25519Signer
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.SchemaHash
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.TransactionBuilder
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
 import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder
@@ -107,8 +109,8 @@ class KagemushaWalletActivateInstructionV1Test {
         assertContentEquals(exactWire, SignedTransactionEncoder.encodeVersioned(retained))
         assertContentEquals(signed.encodedPayload(), retained.encodedPayload())
         assertContentEquals(signed.signature(), retained.signature())
-        // The existing public key is retained independently; it is not in SignedTransaction wire.
-        assertContentEquals(signer.publicKey(), signed.publicKey())
+        // The signer's key rides the wire as the single-key authority witness (section 5.2).
+        assertEquals(AuthorityWitness.single(SigningAlgorithm.ED25519, signer.publicKey()), retained.authorityWitness())
         val decoded = codec.decodeTransaction(retained.encodedPayload())
         assertEquals(instruction.toInstructionBox(), assertIs<Executable.Instructions>(decoded.executable).instructions.single())
         fun verify(bytes: ByteArray, signature: ByteArray = retained.signature()): Boolean = BcEd25519Signer().run {

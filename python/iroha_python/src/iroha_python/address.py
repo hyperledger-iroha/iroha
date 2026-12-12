@@ -119,6 +119,18 @@ def _admit_canonical_address(canonical: bytes) -> None:
         raise AccountAddressError(str(error)) from error
 
 
+def _admit_account_public_key(curve: int, public_key: bytes) -> None:
+    """Admit one account key through Rust ``CurveId::admit_public_key`` (spec 6.7).
+
+    The key alone is checked, never wrapped in an account address.
+    """
+
+    try:
+        require_account_codec_v1()._admit_account_public_key_v1(int(curve), bytes(public_key))
+    except ValueError as error:
+        raise AccountAddressError(str(error)) from error
+
+
 class AddressClass(IntEnum):
     SINGLE_KEY = 0
     MULTI_SIG = 1
@@ -258,9 +270,9 @@ class ControllerPayload:
         if not 1 <= memoryview(self.public_key).nbytes <= 65535:
             raise AccountAddressError("public key length must fit a positive u16")
         object.__setattr__(self, "public_key", bytes(self.public_key))
-        canonical = bytearray((2,))
-        self.encode_into(canonical)
-        _admit_canonical_address(bytes(canonical))
+        # The tag and length rules, then the key itself.
+        self.encode_into(bytearray())
+        _admit_account_public_key(self.curve, self.public_key)
 
     @classmethod
     def _validate_public_key(cls, curve: CurveId, public_key: bytes) -> None:

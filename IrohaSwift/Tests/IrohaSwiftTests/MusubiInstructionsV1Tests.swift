@@ -156,6 +156,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
 
         let payload = try signedReader.readCompactField()
         XCTAssertEqual(try signedReader.readCompactField(), Data([0]))
+        try XCTAssertBoundSingleKeyWitness(try signedReader.readCompactField(), payload: payload)
         XCTAssertEqual(signedReader.remaining(), 0)
         var payloadReader = CanonicalNoritoReader(data: payload)
         var payloadFields: [Data] = []

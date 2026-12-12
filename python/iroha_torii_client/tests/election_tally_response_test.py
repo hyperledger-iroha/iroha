@@ -92,6 +92,7 @@ def auth(signed):
         signer=lambda message: signed.append(message) or bytes([0x44]) * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="python-election-tally-test",
+        public_key=bytes(32),
     )
 
 

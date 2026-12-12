@@ -2322,6 +2322,7 @@ public sealed partial class ToriiClient : IDisposable
             foreach (var headerName in new[]
                      {
                          "X-Iroha-Account", "X-Iroha-Nonce", "X-Iroha-Signature", "X-Iroha-Timestamp-Ms",
+                         CanonicalRequestHeaders.PublicKeyHeaderName,
                      })
             {
                 if (HttpClient.DefaultRequestHeaders.Contains(headerName))
@@ -4786,7 +4787,8 @@ public sealed partial class ToriiClient : IDisposable
         byte[] FeePayment,
         byte[] Executable,
         byte[] Metadata,
-        byte[] Signature);
+        byte[] Signature,
+        WireSingleKeyWitness AuthorityWitness);
 
     private static PreparedTransactionWireV1 ValidatePreparedWire(
         string transactionHashHex,
@@ -4820,6 +4822,7 @@ public sealed partial class ToriiClient : IDisposable
 
         byte[] signature;
         byte[] payload;
+        WireSingleKeyWitness witness;
         try
         {
             var transaction = new CanonicalNoritoReader(
@@ -4829,6 +4832,7 @@ public sealed partial class ToriiClient : IDisposable
             signature = transaction.ReadField("signature").ToArray();
             payload = transaction.ReadField("payload").ToArray();
             var multisigSignatures = transaction.ReadField("multisig_signatures");
+            var authorityWitness = transaction.ReadField("authority_witness");
             transaction.RequireEnd();
             if (signature.Length == 0
                 || payload.Length == 0
@@ -4837,6 +4841,13 @@ public sealed partial class ToriiClient : IDisposable
                 throw new JsonException(
                     $"{context}.signed_transaction_wire_hex has a noncanonical signature, payload, or multisig field.");
             }
+
+            witness = AuthorityWitnessCodec.RequireSingleKeyBinding(
+                authorityWitness,
+                TransactionWireCodec.PayloadAuthorityField(payload, nameof(wireHex), NoritoWireLayout.Compact),
+                $"{context} SignedTransaction.authority_witness",
+                nameof(wireHex),
+                NoritoWireLayout.Compact);
         }
         catch (ArgumentException error)
         {
@@ -4905,7 +4916,8 @@ public sealed partial class ToriiClient : IDisposable
                 feePayment,
                 executable.ToArray(),
                 metadata,
-                signature);
+                signature,
+                witness);
         }
         catch (ArgumentException error)
         {
@@ -4951,7 +4963,6 @@ public sealed partial class ToriiClient : IDisposable
             throw new JsonException($"{context} metadata differs from its exact operation binding.");
         }
 
-        byte[] signerPublicKey;
         if (expectedAuthority is not null)
         {
             var exactAuthority = ToriiAccountOnboardingReceiptVerifier.RequireCanonicalAccountId(
@@ -4962,16 +4973,17 @@ public sealed partial class ToriiClient : IDisposable
             {
                 throw new JsonException($"{context} transaction authority differs from the signed receipt.");
             }
-            signerPublicKey = PreparedEd25519PublicKeyFromAccountId(
-                exactAuthority,
-                context);
         }
-        else
+
+        // The signer is the carried witness, which the wire reader bound to the authority
+        // (specs/account_id_commitment.md section 5.3); no key is read out of the account id.
+        if (transaction.AuthorityWitness.Curve != CurveId.Ed25519
+            || transaction.AuthorityWitness.PublicKey.Length != Ed25519Signer.PublicKeyLength)
         {
-            signerPublicKey = DecodePreparedEd25519Authority(
-                transaction.Authority,
-                context);
+            throw new JsonException($"{context} authority is not one Ed25519 signer.");
         }
+
+        var signerPublicKey = transaction.AuthorityWitness.PublicKey.ToArray();
 
         var signature = DecodePreparedEd25519Signature(transaction.Signature, context);
         if (!Ed25519Signer.Verify(
@@ -5334,36 +5346,6 @@ public sealed partial class ToriiClient : IDisposable
             throw new JsonException($"{context} authority is not one Ed25519 signer.");
         }
         return account.PublicKey;
-    }
-
-    private static byte[] DecodePreparedEd25519Authority(byte[] encodedAuthority, string context)
-    {
-        try
-        {
-            var authority = new CanonicalNoritoReader(
-                encodedAuthority,
-                $"{context} authority",
-                nameof(encodedAuthority));
-            if (authority.ReadUInt32LittleEndian("kind") != 0)
-            {
-                throw new JsonException($"{context} transaction authority must be one signer.");
-            }
-            var encodedController = authority.ReadField("controller").ToArray();
-            authority.RequireEnd();
-            var compactController = DecodePreparedConstVec(
-                encodedController,
-                33,
-                $"{context} authority controller");
-            if (compactController.Length != 33 || compactController[0] != 0)
-            {
-                throw new JsonException($"{context} transaction authority must use Ed25519.");
-            }
-            return compactController[1..];
-        }
-        catch (ArgumentException error)
-        {
-            throw new JsonException($"{context} transaction authority is noncanonical.", error);
-        }
     }
 
     private static byte[] DecodePreparedEd25519Signature(byte[] encodedSignature, string context)

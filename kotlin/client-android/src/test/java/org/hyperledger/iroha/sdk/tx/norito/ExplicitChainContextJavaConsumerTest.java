@@ -23,6 +23,7 @@ import org.hyperledger.iroha.sdk.core.model.TransactionPayload;
 import org.hyperledger.iroha.sdk.norito.NoritoCodec;
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder;
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
@@ -190,7 +191,8 @@ class ExplicitChainContextJavaConsumerTest {
   }
 
   private static SignedTransaction signed(final byte[] payload, final String schemaName) {
-    return new SignedTransaction(payload, fill(0x55, 64), new byte[0], schemaName);
+    final AuthorityWitness witness = AuthorityWitness.single(SigningAlgorithm.ED25519, fill(0x55, 32));
+    return new SignedTransaction(payload, fill(0x55, 64), witness, schemaName);
   }
 
   private static byte[] swapMetadataEntries(final byte[] canonicalPayload) {
@@ -212,7 +214,7 @@ class ExplicitChainContextJavaConsumerTest {
 
   private static byte[] replaceSizedField(
       final byte[] encoded, final int fieldIndex, final byte[] replacement) {
-    final byte[][] fields = decodeSizedFields(encoded, 3);
+    final byte[][] fields = decodeSizedFields(encoded, 4);
     fields[fieldIndex] = replacement.clone();
     return encodeSizedFields(fields);
   }

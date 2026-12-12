@@ -20,7 +20,12 @@ import org.hyperledger.iroha.android.crypto.MlDsaPublicKey;
 import org.hyperledger.iroha.android.crypto.MlDsaPublicKeyAdmission;
 import org.hyperledger.iroha.android.crypto.SignatureAdmission;
 import org.hyperledger.iroha.android.testing.SimpleJson;
-import org.hyperledger.iroha.android.tx.MultisigSignature;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember;
+import org.hyperledger.iroha.sdk.tx.MultisigSignature;
+import org.hyperledger.iroha.sdk.tx.MultisigSignatures;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.norito.Varint;
 
 public final class AccountAddressTests {
@@ -97,28 +102,28 @@ public final class AccountAddressTests {
       validateStrictEd25519AdmissionVector(asMap(entry, "vectors[]", "<vector>"));
     }
     final byte[] validEd25519Key = validEd25519Key();
-    MultisigSignature.fromCurveId(
+    admitMultisigMember(
         0x01,
         validEd25519Key,
         nonzeroMlDsaKey(SignatureAdmission.ED25519_SIGNATURE_LENGTH));
     expectInvalidEd25519Signature(
         "short Ed25519 signature",
         () ->
-            MultisigSignature.fromCurveId(
+            admitMultisigMember(
                 0x01,
                 validEd25519Key,
                 nonzeroMlDsaKey(SignatureAdmission.ED25519_SIGNATURE_LENGTH - 1)));
     expectInvalidEd25519Signature(
         "long Ed25519 signature",
         () ->
-            MultisigSignature.fromCurveId(
+            admitMultisigMember(
                 0x01,
                 validEd25519Key,
                 nonzeroMlDsaKey(SignatureAdmission.ED25519_SIGNATURE_LENGTH + 1)));
     expectInvalidEd25519Signature(
         "all-zero Ed25519 signature",
         () ->
-            MultisigSignature.fromCurveId(
+            admitMultisigMember(
                 0x01,
                 validEd25519Key,
                 new byte[SignatureAdmission.ED25519_SIGNATURE_LENGTH]));
@@ -188,11 +193,8 @@ public final class AccountAddressTests {
           : name + ": leading Unicode whitespace accepted";
       assert Arrays.equals(
           compact,
-          MultisigSignature.fromCurveId(
-                  0x01,
-                  key,
-                  nonzeroMlDsaKey(SignatureAdmission.ED25519_SIGNATURE_LENGTH))
-              .publicKeyNoritoPayload())
+          admitMultisigMember(
+              0x01, key, nonzeroMlDsaKey(SignatureAdmission.ED25519_SIGNATURE_LENGTH)))
           : name + ": multisig signature public-key encoding mismatch";
       assert decodedLiteral != null : name + ": valid multihash key rejected";
       assert decodedCompact != null : name + ": valid compact key rejected";
@@ -219,7 +221,7 @@ public final class AccountAddressTests {
       expectInvalidPublicKeyEncoding(
           name, () -> PublicKeyCodec.compactPublicKeyPayload(0x01, key));
       expectInvalidPublicKeyEncoding(
-          name, () -> MultisigSignature.fromCurveId(0x01, key, new byte[64]));
+          name, () -> admitMultisigMember(0x01, key, new byte[64]));
       assert decodedLiteral == null : name + ": invalid multihash key accepted";
       assert decodedCompact == null : name + ": invalid compact key accepted";
       expectInvalidPublicKey(name, () -> AccountAddress.fromAccount(key, "ed25519"));
@@ -462,11 +464,56 @@ public final class AccountAddressTests {
     try {
       action.run();
     } catch (final IllegalArgumentException ex) {
-      assert ex.getMessage().contains("Ed25519 signature")
+      assert ex.getMessage().contains("malformed ed25519 signature")
           : name + ": unexpected signature error " + ex.getMessage();
       return;
     }
     throw new AssertionError(name + ": invalid Ed25519 signature was accepted");
+  }
+
+  private static void expectInvalidMlDsaSignature(
+      final String name, final CheckedRunnable action) throws Exception {
+    try {
+      action.run();
+    } catch (final IllegalArgumentException ex) {
+      assert ex.getMessage().contains("malformed ml-dsa signature")
+          : name + ": unexpected signature error " + ex.getMessage();
+      return;
+    }
+    throw new AssertionError(name + ": invalid ML-DSA-65 signature was accepted");
+  }
+
+  /**
+   * Admits one multisig member and its signature the way a step-6 transaction does: the key
+   * through the compact public-key codec, the signature through the canonical Kotlin {@link
+   * SignedTransaction}'s per-member admission. Returns the member's compact key payload.
+   */
+  private static byte[] admitMultisigMember(
+      final int curveId, final byte[] key, final byte[] signature) {
+    final byte[] compact = PublicKeyCodec.compactPublicKeyPayload(curveId, key);
+    final SigningAlgorithm algorithm =
+        SigningAlgorithm.fromAlgorithmName(
+            org.hyperledger.iroha.sdk.address.PublicKeyCodecKt.algorithmForCurveId(curveId));
+    SignedTransaction.builder()
+        .setEncodedPayload(new byte[] {0x01})
+        .setSignature(signature)
+        .setAuthorityWitness(
+            AuthorityWitness.multisig(
+                1, 1, Collections.singletonList(new AuthorityWitnessMember(algorithm, key, 1))))
+        .setSchemaName("iroha.test.MultisigAdmission")
+        .setMultisigSignatures(MultisigSignatures.of(new MultisigSignature(0, signature)))
+        .build();
+    return compact;
+  }
+
+  private static byte[] admitMultisigMemberLiteral(
+      final String publicKeyLiteral, final byte[] signature) {
+    final PublicKeyCodec.PublicKeyPayload payload =
+        PublicKeyCodec.decodePublicKeyLiteral(publicKeyLiteral);
+    if (payload == null) {
+      throw new IllegalArgumentException("Invalid public key literal");
+    }
+    return admitMultisigMember(payload.curveId(), payload.keyBytes(), signature);
   }
 
   private static void expectInvalidPublicKeyLiteral(
@@ -949,17 +996,14 @@ public final class AccountAddressTests {
       assert compact[0] == 4 : "ML-DSA compact algorithm tag mismatch";
       assert Arrays.equals(valid, compactPayload.keyBytes());
 
-      final MultisigSignature directSignature =
-          MultisigSignature.fromCurveId(
-              0x02,
-              valid,
-              nonzeroMlDsaKey(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH));
-      final MultisigSignature literalSignature =
-          MultisigSignature.fromPublicKeyLiteral(
-              literal,
-              nonzeroMlDsaKey(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH));
-      assert Arrays.equals(valid, directSignature.publicKey());
-      assert Arrays.equals(valid, literalSignature.publicKey());
+      assert Arrays.equals(
+          compact,
+          admitMultisigMember(
+              0x02, valid, nonzeroMlDsaKey(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH)));
+      assert Arrays.equals(
+          compact,
+          admitMultisigMemberLiteral(
+              literal, nonzeroMlDsaKey(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH)));
 
       final AccountAddress multisig =
           AccountAddress.fromMultisigPolicy(mlDsaMultisigPolicy(valid));
@@ -1028,7 +1072,7 @@ public final class AccountAddressTests {
         expectInvalidMlDsaKey(
             name + " multisig signature",
             () ->
-                MultisigSignature.fromCurveId(
+                admitMultisigMember(
                     0x02,
                     invalid,
                     nonzeroMlDsaKey(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH)));
@@ -1047,12 +1091,12 @@ public final class AccountAddressTests {
       for (int index = 0; index < invalidSignatures.length; index++) {
         final String name = "ML-DSA-65 signature " + invalidSignatureNames[index];
         final byte[] invalidSignature = invalidSignatures[index];
-        expectInvalidMlDsaKey(
+        expectInvalidMlDsaSignature(
             name + " direct",
-            () -> MultisigSignature.fromCurveId(0x02, valid, invalidSignature));
-        expectInvalidMlDsaKey(
+            () -> admitMultisigMember(0x02, valid, invalidSignature));
+        expectInvalidMlDsaSignature(
             name + " literal",
-            () -> MultisigSignature.fromPublicKeyLiteral(literal, invalidSignature));
+            () -> admitMultisigMemberLiteral(literal, invalidSignature));
       }
 
       for (final int shortExtendedLength : new int[] {0, 32, 255}) {

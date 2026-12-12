@@ -464,14 +464,14 @@ public sealed class TransactionBuilder
         ValidateExecutableFeeIntent();
 
         var context = new TransactionEncodingContext(AuthorityAccountId, layout);
-        context.EnsureAuthorityMatchesPrivateKey(privateKeySeed);
+        var witness = context.EnsureAuthorityMatchesPrivateKey(privateKeySeed);
 
         var transactionPayload = BuildPayloadBytes(context, EffectiveCreationTimeMilliseconds());
         var payloadHash = IrohaHash.Hash(transactionPayload);
         var signature = Ed25519Signer.Sign(payloadHash, privateKeySeed);
         return (
             transactionPayload,
-            TransactionWireCodec.EncodeSignedTransaction(layout, signature, transactionPayload));
+            TransactionWireCodec.EncodeSignedTransaction(layout, signature, transactionPayload, witness));
     }
 
     internal byte[] BuildPayloadBytes(TransactionEncodingContext context, ulong creationTimeMilliseconds) =>

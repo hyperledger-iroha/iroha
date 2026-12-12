@@ -20,8 +20,9 @@ import org.hyperledger.iroha.sdk.core.model.NetworkId;
 import org.hyperledger.iroha.sdk.tx.norito.NoritoCodecAdapter;
 import org.hyperledger.iroha.sdk.tx.norito.NoritoException;
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 
 /** High-level SORA Nexus app facade for Connect wallet transfer flows. */
 public final class NexusAppClient {
@@ -199,7 +200,7 @@ public final class NexusAppClient {
     final SignedTransaction signed = SignedTransaction.builder()
         .setEncodedPayload(signable.payloadBytes())
         .setSignature(signature.signature())
-        .setPublicKey(signable.signingPublicKey())
+        .setAuthorityWitness(AuthorityWitness.single(algorithm, signable.signingPublicKey()))
         .setSchemaName(codecAdapter.schemaName())
         .build();
     final String transactionHashHex = SignedTransactionHasher.hashHex(signed);

@@ -18,7 +18,7 @@ enum NativeInstructionLayoutError: Error, Equatable, CustomStringConvertible {
     /// `CONNECT_NORITO_ERR_INSTRUCTION_PAYLOAD`.
     static let payloadStatus: Int32 = -517
 
-    /// The ABI-33 bridge or its transcoder export is not loaded.
+    /// The ABI-34 bridge or its transcoder export is not loaded.
     case bridgeUnavailable
     /// The fixed layout frames no instruction envelope.
     case invalidLayout
@@ -30,7 +30,7 @@ enum NativeInstructionLayoutError: Error, Equatable, CustomStringConvertible {
     var description: String {
         switch self {
         case .bridgeUnavailable:
-            return "dense instruction envelopes need the ABI-33 native instruction transcoder"
+            return "dense instruction envelopes need the ABI-34 native instruction transcoder"
         case .invalidLayout:
             return "instruction envelopes are framed in the compact or dense layout"
         case let .noncanonicalPayload(wireName, layout):

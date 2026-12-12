@@ -712,6 +712,7 @@ const REGISTER_ACCOUNT = {
   Register: {
     Account: {
       id: ACCOUNT_ID,
+      controller: null,
       label: null,
       uaid: null,
       opaque_ids: [],

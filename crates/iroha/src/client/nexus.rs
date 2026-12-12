@@ -443,6 +443,7 @@ mod tests {
             "x-iroha-signature",
             "x-iroha-timestamp-ms",
             "x-iroha-nonce",
+            "x-iroha-public-key",
             "x-iroha-witness",
         ] {
             builder
@@ -488,6 +489,7 @@ mod tests {
             "x-iroha-signature",
             "x-iroha-timestamp-ms",
             "x-iroha-nonce",
+            "x-iroha-public-key",
             "x-iroha-witness",
         ] {
             builder
@@ -537,6 +539,7 @@ mod tests {
             "x-iroha-signature",
             "x-iroha-timestamp-ms",
             "x-iroha-nonce",
+            "x-iroha-public-key",
             "x-iroha-witness",
         ] {
             assert!(!sent.headers.iter().any(|(key, _)| key == name));

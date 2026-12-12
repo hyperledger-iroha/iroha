@@ -98,7 +98,12 @@ export interface AtomicPrivateSettlementHeaderRequestV1 {
   readonly body: Uint8Array;
 }
 
-/** Exact header quartet returned by a sponsor, validator, or auditor signer. */
+/**
+ * Exact headers returned by a signer: a validator or auditor returns its four
+ * operator headers; a sponsor returns `x-iroha-account`, `x-iroha-signature`,
+ * `x-iroha-timestamp-ms`, `x-iroha-nonce` and `x-iroha-public-key`, its signing
+ * key as exact padded standard base64 of 1 to 8,258 bytes.
+ */
 export type AtomicPrivateSettlementHeaderProviderV1 = (
   request: AtomicPrivateSettlementHeaderRequestV1,
 ) => Readonly<Record<string, string>> | Promise<Readonly<Record<string, string>>>;

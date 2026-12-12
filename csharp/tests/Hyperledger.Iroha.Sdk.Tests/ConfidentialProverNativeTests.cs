@@ -22,7 +22,7 @@ public sealed class ConfidentialProverNativeTests
         var key = RandomNumberGenerator.GetBytes(32);
         try
         {
-            Assert.Equal(33u, ConfidentialWalletNative.Abi());
+            Assert.Equal(34u, ConfidentialWalletNative.Abi());
             Assert.Equal(1u, ConfidentialWalletNative.Revision());
             Assert.Equal(1u, ConfidentialWalletNative.DerivationRevision());
             var diversifier = ConfidentialNotes.DefaultDiversifier();

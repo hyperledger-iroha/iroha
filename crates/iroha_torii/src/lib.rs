@@ -187,8 +187,8 @@ type SorafsPotrFinalizedReaderInputs = (
 pub use crate::app_auth::{
     HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
     HEADER_WITNESS, Method, Uri, canonical_network_request_hash, canonical_network_request_message,
-    canonical_network_request_signature_message, canonical_request_message,
-    canonical_request_witness_message, signature_header_value,
+    canonical_network_request_signature_message, canonical_public_key_header_value,
+    canonical_request_message, canonical_request_witness_message, signature_header_value,
 };
 pub use crate::operator_signatures::{
     OperatorSignatureError, signed_request_headers as operator_signed_request_headers,
@@ -8784,6 +8784,9 @@ struct InternalAccountReadResponse {
     /// Opaque identifiers attached to the account.
     #[norito(default)]
     opaque_ids: Vec<iroha_data_model::account::OpaqueAccountId>,
+    /// The account's controller record, or why the response does not carry it
+    /// (`specs/account_id_commitment.md` section 7.1).
+    controller: iroha_torii_shared::AccountControllerRead,
 }
 #[cfg(feature = "app_api")]
 fn trusted_internal_read_source(app: &AppState, headers: &HeaderMap, remote_ip: IpAddr) -> bool {
@@ -17340,6 +17343,9 @@ fn target_scope_singular_query(
         }
         SingularQueryBox::FindParameters(_) => Some(SignedQueryScope::PublicControlPlane),
         SingularQueryBox::FindAccountById(query) => {
+            Some(SignedQueryScope::TargetAccount(query.account_id().clone()))
+        }
+        SingularQueryBox::FindAccountController(query) => {
             Some(SignedQueryScope::TargetAccount(query.account_id().clone()))
         }
         SingularQueryBox::FindAliasesByAccountId(query) => {

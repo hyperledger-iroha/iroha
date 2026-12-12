@@ -31,12 +31,14 @@ from iroha_torii_client._account_id import (  # noqa: E402
     AccountMultisigPolicy,
     account_curve_for_wire_tag,
     account_curve_wire_tag,
+    account_id_binds_single_key,
     account_id_class,
     account_id_is_single_key,
     decode_account_id_norito,
     encode_account_id_norito,
     read_account_controller,
     read_account_controller_prefix,
+    single_key_account_curve,
 )
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -280,3 +282,27 @@ def test_norito_decoder_reads_the_whole_input():
         decode_account_id_norito(empty_key)
     with pytest.raises(AccountIdLayoutError, match="unknown public-key algorithm tag"):
         decode_account_id_norito(encoded[:14] + b"\x0d" + encoded[15:])
+
+
+def test_binding_and_curve_accessor_compare_the_whole_single_key():
+    # AccountId::new(key) == account: the curve and every key byte, never a prefix.
+    for curve, length in CURVE_KEY_LENGTHS.items():
+        canonical = CORPUS[f"single-{curve:02x}"]
+        key = _key(curve, length)
+        assert single_key_account_curve(canonical) == curve
+        assert account_id_binds_single_key(canonical, curve, key)
+        assert not account_id_binds_single_key(canonical, curve, key[:-1])
+        assert not account_id_binds_single_key(canonical, curve, key + b"\x00")
+        assert not account_id_binds_single_key(canonical, curve, _key(curve, length, 1))
+        other = next(c for c, n in CURVE_KEY_LENGTHS.items() if c != curve and n == length) if (
+            sum(1 for n in CURVE_KEY_LENGTHS.values() if n == length) > 1
+        ) else (0x01 if curve != 0x01 else 0x04)
+        assert not account_id_binds_single_key(canonical, other, key)
+    long_key = _key(0x0F, 300)
+    assert account_id_binds_single_key(CORPUS["single-0f-long"], 0x0F, long_key)
+    # A multisig account, malformed bytes and an unknown header bind no key.
+    assert not account_id_binds_single_key(CORPUS["multisig-one"], 0x01, _key(0x01, 32, 1))
+    assert not account_id_binds_single_key(CORPUS["single-01"][:-1], 0x01, _key(0x01, 31))
+    assert not account_id_binds_single_key(b"\x07" + CORPUS["single-01"][1:], 0x01, _key(0x01, 32))
+    with pytest.raises(AccountIdLayoutError, match="not single-key"):
+        single_key_account_curve(CORPUS["multisig-one"])

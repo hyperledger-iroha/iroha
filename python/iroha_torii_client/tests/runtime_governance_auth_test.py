@@ -39,6 +39,7 @@ def _auth(network_id: str, messages: list[bytes]) -> ToriiCanonicalRequestAuth:
         signer=sign,
         timestamp_ms=4_102_444_801_000,
         nonce="runtime-governance-auth-test",
+        public_key=bytes(32),
     )
 
 

@@ -329,15 +329,21 @@ internal sealed class TransactionEncodingContext
         return writer.ToArray();
     }
 
-    public void EnsureAuthorityMatchesPrivateKey(ReadOnlySpan<byte> privateKeySeed)
+    /// <summary>
+    /// The single-key witness of the Ed25519 signing key, after checking that it builds the
+    /// authority (<c>specs/account_id_commitment.md</c> sections 5.1 and 5.2).
+    /// </summary>
+    public WireAuthorityWitness EnsureAuthorityMatchesPrivateKey(ReadOnlySpan<byte> privateKeySeed)
     {
-        var publicKey = Ed25519Signer.GetPublicKey(privateKeySeed);
+        var witness = new WireSingleKeyWitness(CurveId.Ed25519, Ed25519Signer.GetPublicKey(privateKeySeed));
         var authority = AccountIdCodec.Parse(AuthorityAccountId);
-        if (!AccountIdCodec.IsSingleKey(authority, CurveId.Ed25519, publicKey))
+        if (!AuthorityWitnessCodec.Binds(witness, authority))
         {
             throw new InvalidOperationException(
                 $"The signing key does not control transaction authority `{AuthorityAccountId}`.");
         }
+
+        return witness;
     }
 
     private static string WriteJsonNode(JsonNode? node)

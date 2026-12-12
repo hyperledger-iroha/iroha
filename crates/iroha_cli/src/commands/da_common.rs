@@ -238,9 +238,7 @@ impl DaPublisher {
             .header(HEADER_IROHA_TIMESTAMP_MS, auth.timestamp_ms)
             .header(HEADER_IROHA_NONCE, auth.nonce)
             .body(request_json);
-        if let Some(public_key) = auth.public_key {
-            request = request.header(HEADER_IROHA_PUBLIC_KEY, public_key);
-        }
+        request = request.header(HEADER_IROHA_PUBLIC_KEY, auth.public_key);
         if let Some((ref login, ref password)) = self.basic_auth {
             request = request.basic_auth(login, Some(password));
         }
@@ -316,13 +314,10 @@ impl DaPublisher {
             timestamp_ms: canonical_request_timestamp_header_value(timestamp_ms)
                 .wrap_err("failed to encode canonical DA request timestamp")?,
             nonce,
-            // A single-key owner names its signing key (`specs/account_id_commitment.md`
-            // section 6.3), as the Rust client does; Torii treats it as optional until the
-            // cutover.
-            public_key: (self.account.class()
-                == iroha_data_model::account::AccountClass::SingleKey)
-                .then(|| canonical_request_public_key_header_value(self.key_pair.public_key()))
-                .transpose()
+            // The signature names its signing key, which Torii requires and
+            // never derives from the account (`specs/account_id_commitment.md`
+            // section 6.3).
+            public_key: canonical_request_public_key_header_value(self.key_pair.public_key())
                 .wrap_err("failed to encode canonical DA request public key")?,
         })
     }
@@ -332,7 +327,7 @@ struct CanonicalAuthHeaders {
     signature: String,
     timestamp_ms: String,
     nonce: String,
-    public_key: Option<String>,
+    public_key: String,
 }
 struct DaIngestResponse {
     status: String,

@@ -4,14 +4,20 @@ import java.io.ByteArrayOutputStream
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKey
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.Varint
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
+import org.hyperledger.iroha.sdk.tx.MultisigSignatures
+import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -183,26 +189,24 @@ class MlDsa65KeyShapeTest {
     }
 
     @Test
-    fun multisigSignatureConstructionEnforcesProtocolShape() {
+    fun multisigWitnessAndBundleEnforceProtocolShape() {
         val valid = validMlDsa65Key()
         val signature = nonzeroBytes(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH)
-        val direct = MultisigSignature.fromCurveId(0x02, valid, signature)
-        assertContentEquals(valid, direct.publicKey())
-        assertContentEquals(byteArrayOf(4) + valid, direct.publicKeyNoritoPayload())
+        val transaction = mlDsaMultisigTransaction(valid, signature)
+        val member = assertIs<AuthorityWitness.Multisig>(transaction.authorityWitness()).members.single()
+        assertEquals(SigningAlgorithm.ML_DSA, member.algorithm)
+        assertContentEquals(valid, member.key())
+        assertTrue(mlDsaWitness(valid).binds(AccountAddress.fromMultisigPolicy(
+            MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(0x02, 1, valid))),
+        )))
 
-        val literal = encodePublicKeyMultihash(0x02, valid)
-        assertContentEquals(
-            valid,
-            MultisigSignature.fromPublicKeyLiteral(literal, signature).publicKey(),
-        )
-
+        // The witness carries key bytes unchecked; binding admits the key and builds no account
+        // from an inadmissible one (`specs/account_id_commitment.md` section 5.1).
         for ((name, invalid) in invalidMlDsa65Keys()) {
-            assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromCurveId(0x02, invalid, signature)
-            }
-            assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromPublicKeyLiteral(rawMlDsaLiteral(invalid), signature)
-            }
+            assertFailsWith<AccountAddressException>(name) { mlDsaWitness(invalid).account() }
+            assertFalse(mlDsaWitness(invalid).binds(AccountAddress.fromMultisigPolicy(
+                MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(0x02, 1, valid))),
+            )), name)
         }
 
         val invalidSignatures = listOf(
@@ -214,13 +218,23 @@ class MlDsa65KeyShapeTest {
         )
         for ((name, invalidSignature) in invalidSignatures) {
             assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromCurveId(0x02, valid, invalidSignature)
-            }
-            assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromPublicKeyLiteral(literal, invalidSignature)
+                mlDsaMultisigTransaction(valid, invalidSignature)
             }
         }
     }
+
+    private fun mlDsaWitness(key: ByteArray): AuthorityWitness =
+        AuthorityWitness.multisig(1, 1, listOf(AuthorityWitnessMember(SigningAlgorithm.ML_DSA, key, 1)))
+
+    /** A one-member ML-DSA-65 multisig transaction whose primary and only bundle entry is [signature]. */
+    private fun mlDsaMultisigTransaction(memberKey: ByteArray, signature: ByteArray): SignedTransaction =
+        SignedTransaction.builder()
+            .setEncodedPayload(byteArrayOf(0))
+            .setSignature(signature)
+            .setAuthorityWitness(mlDsaWitness(memberKey))
+            .setSchemaName("iroha.test.SignedTransaction")
+            .setMultisigSignatures(MultisigSignatures.of(MultisigSignature(0, signature)))
+            .build()
 
     private fun nonzeroBytes(length: Int): ByteArray =
         ByteArray(length) { ((it % 251) + 1).toByte() }

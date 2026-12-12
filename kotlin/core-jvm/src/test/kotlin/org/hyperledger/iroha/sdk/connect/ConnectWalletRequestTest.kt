@@ -131,11 +131,16 @@ class ConnectWalletRequestTest {
             .fromAccount(org.hyperledger.iroha.sdk.testing.TestEd25519Keys.publicKey(0x44), "ed25519")
             .toI105(org.hyperledger.iroha.sdk.address.AccountAddress.DEFAULT_I105_DISCRIMINANT)
 
+        val accountKey = ConnectCrypto.accountPublicKeyFrame(
+            org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.ED25519,
+            org.hyperledger.iroha.sdk.testing.TestEd25519Keys.publicKey(0x44),
+        )
+
         assertFailsWith<ConnectProtocolException> {
-            request.buildApprovePreimage(walletCiphertext, account, null, null)
+            request.buildApprovePreimage(walletCiphertext, account, accountKey, null, null)
         }
         request.acceptOpen(ConnectFrameCodec.encodeOpenFrame(sid, appPublicKey, networkId))
-        val preimage = request.buildApprovePreimage(walletCiphertext, account, null, null)
+        val preimage = request.buildApprovePreimage(walletCiphertext, account, accountKey, null, null)
         val expectedRelay = ConnectCrypto.relayAuthHash(sid, "relay-token")
 
         assertTrue(preimage.asList().windowed(expectedRelay.size).any { it == expectedRelay.asList() })

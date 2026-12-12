@@ -359,10 +359,13 @@ public struct SwiftNexusTransactionCodec: NexusTransactionCodec {
 
     public func finalizeSignedTransaction(signable: NexusSignableTransaction,
                                           signature: NexusWalletSignature) throws -> SignedTransactionEnvelope {
-        let envelope = SingleInstructionSwiftNoritoEncoder.signedEnvelope(
-            transactionPayload: signable.payloadBytes, signature: signature.signature
-        )
-        guard NoritoNativeBridge.shared.decodeSignedTransaction(envelope.norito) != nil else {
+        guard let algorithm = SigningAlgorithm.allCases.first(where: { $0.wireName == signable.signatureAlgorithm }),
+              let envelope = try? SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+                  transactionPayload: signable.payloadBytes,
+                  signature: signature.signature,
+                  authorityWitness: .single(algorithm: algorithm, publicKey: signable.signingPublicKey)
+              ),
+              NoritoNativeBridge.shared.decodeSignedTransaction(envelope.norito) != nil else {
             throw NexusAppError(code: "invalid_signature", message: "Wallet response cannot form a canonical signed transaction.")
         }
         return SignedTransactionEnvelope(norito: envelope.norito, signedTransaction: envelope.signedTransaction,

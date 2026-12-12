@@ -17,6 +17,12 @@ namespace Hyperledger.Iroha.Transactions;
 /// (<c>norito.md</c>, "Dense layout").
 /// </para>
 /// <para>
+/// A signed transaction carries its authority witness as its fourth field, outside the payload
+/// and the transaction hash (<c>specs/account_id_commitment.md</c> section 5.2). The decoder
+/// requires a single-key witness that builds the authority: a multisig authority needs a
+/// signature bundle, which is not modeled.
+/// </para>
+/// <para>
 /// Decoding is strict: each value has exactly one encoding, so a decoded transaction must
 /// re-encode to the input bytes. Instruction payloads stay uninterpreted and keep the layout they
 /// were read in. Multisig signature bundles, signed attachments and <c>IvmProved</c> executables
@@ -54,17 +60,19 @@ internal static class TransactionWireCodec
         return EncodeSignedTransaction(
             transaction.Payload.Layout,
             transaction.Signature,
-            EncodePayload(transaction.Payload));
+            EncodePayload(transaction.Payload),
+            transaction.AuthorityWitness);
     }
 
     /// <summary>
-    /// The single-signature signed transaction: the signature, the already encoded payload and an
-    /// absent multisig bundle.
+    /// The single-signature signed transaction: the signature, the already encoded payload, an
+    /// absent multisig bundle and the authority witness.
     /// </summary>
     internal static byte[] EncodeSignedTransaction(
         NoritoWireLayout layout,
         ReadOnlySpan<byte> signature,
-        ReadOnlySpan<byte> payload)
+        ReadOnlySpan<byte> payload,
+        WireAuthorityWitness authorityWitness)
     {
         var transactionSignature = new CanonicalNoritoWriter(layout);
         transactionSignature.WriteField(EncodeConstVec(layout, signature));
@@ -73,6 +81,7 @@ internal static class TransactionWireCodec
         writer.WriteField(transactionSignature.ToArray());
         writer.WriteField(payload);
         writer.WriteField(EncodeNone(layout));
+        writer.WriteField(AuthorityWitnessCodec.Encode(layout, authorityWitness));
         return writer.ToArray();
     }
 
@@ -399,6 +408,20 @@ internal static class TransactionWireCodec
     // ---- Decoding ----
 
     /// <summary>
+    /// The authority field of an encoded transaction payload (its second field), for the
+    /// witness binding check of a reader that keeps the payload opaque.
+    /// </summary>
+    internal static ReadOnlySpan<byte> PayloadAuthorityField(
+        ReadOnlySpan<byte> payload,
+        string parameterName,
+        NoritoWireLayout layout)
+    {
+        var reader = new CanonicalNoritoReader(payload, "TransactionPayload", parameterName, layout);
+        _ = reader.ReadField("domain");
+        return reader.ReadField("authority");
+    }
+
+    /// <summary>
     /// Strictly decodes one bare signed transaction in <paramref name="layout"/>. Truncated input,
     /// trailing bytes, another layout's bytes and every non-canonical encoding are refused.
     /// </summary>
@@ -418,6 +441,7 @@ internal static class TransactionWireCodec
         var signatureField = reader.ReadField("signature");
         var payloadField = reader.ReadField("payload");
         var multisigField = reader.ReadField("multisig_signatures");
+        var witnessField = reader.ReadField("authority_witness");
         reader.RequireEnd();
 
         var wrapper = new CanonicalNoritoReader(signatureField, "TransactionSignature", parameterName, layout);
@@ -432,7 +456,23 @@ internal static class TransactionWireCodec
             parameterName,
             layout);
 
-        var decoded = new WireSignedTransaction(signature, ReadPayload(payloadField, layout, parameterName));
+        var payload = ReadPayload(payloadField, layout, parameterName);
+        if (payload.Authority is WireMultisigController)
+        {
+            throw new ArgumentException(
+                "A multisig transaction authority requires a multisig signature bundle, which the managed decoder does not model.",
+                parameterName);
+        }
+
+        var witness = AuthorityWitnessCodec.Decode(witnessField, "SignedTransaction.authority_witness", parameterName, layout);
+        if (!AuthorityWitnessCodec.Binds(witness, payload.Authority))
+        {
+            throw new ArgumentException(
+                "SignedTransaction.authority_witness does not build the transaction authority.",
+                parameterName);
+        }
+
+        var decoded = new WireSignedTransaction(signature, payload, witness);
         RequireCanonical(EncodeSignedTransaction(decoded), bytes, "Signed transaction", parameterName);
         return decoded;
     }

@@ -57718,19 +57718,22 @@ pub async fn handle_v1_explorer_account_detail(
     }
     let owner = crate::history_producer::HistoryProducerOwner::current()?;
     owner.scope(|| {
-    let dto = world
+    let entry = world
         .account(&account_id)
-        .map(|entry| {
-            crate::explorer::ExplorerAccountDto::from_entry(
-                &(entry),
-                crate::explorer::account_counters_from_world(
-                    &visibility.in_world(&world),
-                    &account_id,
-                ),
-            )
-        })
         .map_err(|_| explorer_not_found())?;
-    owner.json(&dto)
+    let counts = crate::explorer::account_counters_from_world(
+        &visibility.in_world(&world),
+        &account_id,
+    );
+    // The detail object's controller is decided against the route's response
+    // bound by the same bounded writer (`specs/account_id_commitment.md`
+    // section 7.1).
+    crate::account_inspection::account_object_json(
+        &owner,
+        world.account_controller(&account_id),
+        owner.response_bytes(),
+        |controller| crate::explorer::ExplorerAccountDto::from_entry(&entry, counts, controller),
+    )
     })
 }
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]

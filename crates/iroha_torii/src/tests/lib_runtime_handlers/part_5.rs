@@ -1270,8 +1270,16 @@ async fn trusted_internal_account_handler_emits_exact_json_and_norito_projection
     let object = json.as_object().expect("account JSON object");
     assert_eq!(
         object.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BTreeSet::from(["id", "metadata", "opaque_ids", "uaid"]),
+        BTreeSet::from(["controller", "id", "metadata", "opaque_ids", "uaid"]),
         "the trusted projection must not expose account aliases or the legacy label field",
+    );
+    // Genesis committed the account's controller record, and it fits (section 7.1).
+    assert_eq!(
+        object.get("controller"),
+        Some(&norito::json!({
+            "status": "recorded",
+            "record": (norito::json::to_value(authority.controller()).expect("record JSON")),
+        }))
     );
     let decoded_json: super::InternalAccountReadResponse =
         norito::json::from_slice(&json_body).expect("decode typed account JSON");
@@ -1279,6 +1287,10 @@ async fn trusted_internal_account_handler_emits_exact_json_and_norito_projection
     assert_eq!(decoded_json.metadata, metadata);
     assert_eq!(decoded_json.uaid, Some(uaid));
     assert!(decoded_json.opaque_ids.is_empty());
+    assert_eq!(
+        decoded_json.controller,
+        iroha_torii_shared::AccountControllerRead::Recorded(authority.controller().clone())
+    );
     let norito_response = super::handler_internal_account_get(
         State(app),
         HeaderMap::new(),

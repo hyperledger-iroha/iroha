@@ -84,8 +84,8 @@ public sealed class LedgerClient
             throw new ArgumentOutOfRangeException(nameof(options), "Pipeline poll interval must be positive.");
         }
 
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(effective.Timeout);
+        using var deadline = new CancellationTokenSource(effective.Timeout, effective.TimeProvider);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
 
         try
         {
@@ -107,11 +107,11 @@ public sealed class LedgerClient
                         $"Pipeline transaction {transactionHashHex} failed with exact state {status.RawKind}.");
                 }
 
-                await Task.Delay(effective.PollInterval, timeout.Token);
+                await Task.Delay(effective.PollInterval, effective.TimeProvider, timeout.Token);
             }
         }
         catch (OperationCanceledException error)
-            when (!cancellationToken.IsCancellationRequested && timeout.IsCancellationRequested)
+            when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
         {
             throw new TimeoutException(
                 $"Pipeline transaction {transactionHashHex} did not reach authoritative finality within {effective.Timeout}.",

@@ -328,7 +328,7 @@ verified native artifact directory.
 ## Native SoraFS Reference Validation
 
 The repository SoraFS qualification runner pins
-`IROHA_JS_NATIVE_BUILD_PROFILE=release` for its authenticated ABI-33 host
+`IROHA_JS_NATIVE_BUILD_PROFILE=release` for its authenticated ABI-34 host
 artifact. Plain source-checkout builds remain `debug` unless the profile is
 selected explicitly.
 
@@ -908,7 +908,9 @@ caller.
 From Node.js 22 or later, `createConnectAppSession` from
 `@iroha/iroha-js/connect-browser` uses the global `WebSocket` and sends the
 token only as `Sec-WebSocket-Protocol: iroha-connect.token.v1.<b64url>`; Torii
-echoes that subprotocol. The SDK verifies wallet approvals against the canonical account controller.
+echoes that subprotocol. A wallet approval carries the approving account's
+`account_public_key`; the SDK requires the account ID to bind that key (a
+single-key account) and verifies the approval signature with it.
 
 Plain Connect frames use Torii’s Norito wire layout. Each byte of the 32-byte
 session ID has its own length prefix. `Open.app_pk` and `Approve.wallet_ct`
@@ -1833,11 +1835,12 @@ await torii.chargeSubscriptionNow("sub-001", {
 ```js
 import { MultisigSpecBuilder, buildProposeMultisigInstruction } from "@iroha/iroha-js";
 
+// Members are keys (`PublicKey` multihash text such as "ed0120…"), not account ids.
 const spec = new MultisigSpecBuilder()
-  .setQuorum(3)
+  .setThreshold(3)
   .setTransactionTtlMs(86_400_000)
-  .addSignatory("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB", 2)
-  .addSignatory("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", 1)
+  .addMember(alicePublicKey, 2)
+  .addMember(bobPublicKey, 1)
   .build();
 
 // Preview the effective TTL (clamped to the policy cap) and expiry time
@@ -1853,14 +1856,14 @@ const propose = buildProposeMultisigInstruction({
   transactionTtlMs: 45_000, // throws if above spec.transaction_ttl_ms
 });
 
-// Register the multisig controller with an explicit (non-derived) account id
+// Register the multisig account the policy commits to; any authority may pay for it
 const register = buildRegisterMultisigTransaction({
   networkId,
   feePayment,
   authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
-  accountId: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
+  accountId: multisigAccountId, // the policy's account (Rust `MultisigSpec::account_id`)
   spec,
-  privateKey: generateKeyPair({ algorithm: "ed25519" }).privateKey, // controller key is NOT used for signing
+  privateKey: authorityPrivateKey,
 });
 ```
 
@@ -1869,9 +1872,13 @@ const register = buildRegisterMultisigTransaction({
 surface the same error Torii would return. Use `previewProposalExpiry` when you
 only need a non-throwing preview for relayer TTL hints.
 
-> Multisig controllers must never use derived keys. Supply an explicit account id in the
-> signatory domain (random keys are fine; private halves should be discarded). Nodes will reject
-> derived multisig ids at admission.
+> A multisig account's id is its policy's commitment and the policy is its controller
+> (`specs/account_id_commitment.md` section 7.3): `spec.toPayload()` is
+> `{ policy: { version: 1, threshold, members: [{ public_key, weight }] }, transaction_ttl_ms }`
+> with members in the policy's canonical order (algorithm name, then key bytes), and the
+> executor refuses an `accountId` the policy does not commit to. Registration reveals the
+> policy as the account's controller; `buildRegisterAccountInstruction` sends
+> `controller: null` (a single-key account's key is recorded when it first signs).
 
 ## ExecuteTrigger and multisig helper builders
 
@@ -1923,7 +1930,8 @@ const request = buildMultisigContractCallProposeRequest({
 ```
 
 Use `isMultisigSignerAuthorized(spec, signerAccountId)` when you only need the
-membership check without building a payload, and `buildExecuteTriggerInstruction(...)`
+membership check without building a payload (the signer is a member when the single-key
+account of one member key is that signer), and `buildExecuteTriggerInstruction(...)`
 when you want the JSON form before Norito encoding.
 
 ```js
@@ -4119,7 +4127,7 @@ proofs while that relation remains incomplete.
 Validation-fee authority is ledger-native. Applications obtain bounded policy
 proof pages with `ToriiClient.getValidationFeeCurrentPolicyProofPage`, anchored
 to an immutable exact `NetworkId`/policy-chain binding and a durable checkpoint.
-The ABI 33 native bridge verifies the Norito proof against the complete
+The ABI 34 native bridge verifies the Norito proof against the complete
 independently selected native checkpoint and returns the policy projection together
 with its promoted canonical checkpoint bytes. A checkpoint is exactly
 `{ checkpointNorito: bytes }`; a height/context pair cannot replace it. Persist every
@@ -5182,6 +5190,12 @@ such as `"10.5"` or `KotodamaQuantity` values. Fractional JavaScript numbers
 are rejected because they are not exact; object and array literals are allowed
 only for `metadata.*` fields and travel in the JSON form.
 
+Complete `accounts` and `explorerAccounts` rows, browser `getAccount` and
+`getExplorerAccount` carry the account's `controller`: `{"status":"recorded",
+"record":<AccountController>}`, `{"status":"absent"}` or
+`{"status":"too_large"}` (read the record with `FindAccountController`). A
+missing controller or any other status is refused.
+
 `subscriptionPlans` and `subscriptions` are collections of flat rows keyed by
 `id`. `uaidManifests(uaid)` and `accountPermissions(accountId)` use the same
 filter, projection, ordering and cursor controls. Pages require `next_cursor`
@@ -5267,13 +5281,16 @@ Explorer health call is never signed by this context. Incomplete contexts,
 caller-precomputed canonical headers, and redirects are rejected.
 Browser I105 authentication uses `inspectAccountIdentity(accountId)` on an
 unsigned `ToriiBrowserClient` bound to its exact HTTPS URL and `NetworkId`.
-`POST /v1/accounts/inspect` runs the native Rust codec on the supplied identity,
-without consulting ledger accounts or granting read permissions. The SDK retains
-an opaque in-memory identity containing the native controller and ASCII header
-bytes. Pass the client's inspector as `createConnectAppSession`'s
+`POST /v1/accounts/inspect` runs the native Rust codec on the supplied identity
+and reports the ID's bytes (`account_id_hex`), its `kind`, `curve_id` and
+`algorithm`, and the account's recorded `controller` (`{"status":"recorded",
+"record":...}`, `{"status":"absent"}` or `{"status":"too_large"}`; any other
+status is refused). It grants no read permissions. The ID carries no key, so the
+SDK retains an opaque in-memory identity containing the ID bytes for the account
+header, never a key. Pass the client's inspector as `createConnectAppSession`'s
 `inspectAccountIdentity` callback, and retain the returned `nativeIdentity` in
-the canonical request auth context. Connect verifies wallet approval and every
-raw signature against that exact inspected Ed25519 key. Generic
+the canonical request auth context. Connect requires the wallet's approval key to
+bind that exact inspected ID before it verifies the approval signature. Generic
 `buildCanonicalJsonRequest` callers also pass the same `baseUrl`. Inspection
 failures stop the connection; browser code never substitutes its own I105 codec.
 Native `AccountAddress` APIs and native-runtime signing retain Rust admission.

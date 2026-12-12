@@ -24,6 +24,7 @@ import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.junit.jupiter.api.Test
 
 /** Real SDK request signing and cancellation against controlled HTTP responses; no ledger writes. */
@@ -36,8 +37,8 @@ class FeeQuoteRetryV1Test {
         "authority" to authority, "fee_payment" to FeePaymentIntent.authority(emptyList(), 9000).toJsonMap())
 
     private fun auth(explicit: Boolean = false) = if (explicit)
-        ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(key.private), 1_700_000_000_000L, "fixed-fee-quote")
-        else ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(key.private))
+        ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(key.private), 1_700_000_000_000L, "fixed-fee-quote", TestEd25519Keys.rawPublicKey(key.public))
+        else ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(key.private), TestEd25519Keys.rawPublicKey(key.public))
 
     private fun response(status: Int, retry: String? = null, typedSeconds: Int? = null): TransportResponse {
         val body = if (status == 200)

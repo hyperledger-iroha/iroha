@@ -101,6 +101,35 @@ internal static class AccountIdCodec
         return new WireSingleKeyController(TagPublicKey(account.CurveIdentifier!.Value, account.PublicKey));
     }
 
+    /// <summary>
+    /// The account id a witness builds (<c>AccountId::new(controller)</c>, section 5.1), in wire
+    /// form. The witness keys are not admitted here: the result is only compared with an id.
+    /// </summary>
+    internal static WireAccountController FromWitness(WireAuthorityWitness witness)
+    {
+        ArgumentNullException.ThrowIfNull(witness);
+        return witness switch
+        {
+            WireSingleKeyWitness single => new WireSingleKeyController(TagPublicKey(single.Curve, single.PublicKey)),
+            WireMultisigWitness multisig => new WireMultisigController(
+                multisig.Version,
+                multisig.Threshold,
+                multisig.Members
+                    .Select(static member => new WireMultisigMember(TagPublicKey(member.Curve, member.PublicKey), member.Weight))
+                    .ToList()
+                    .AsReadOnly()),
+            _ => throw new ArgumentException("Unknown authority witness.", nameof(witness)),
+        };
+    }
+
+    /// <summary>True when two wire-level account ids are the same id.</summary>
+    internal static bool SameAccount(WireAccountController left, WireAccountController right)
+    {
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        return Encode(NoritoWireLayout.Compact, left).AsSpan().SequenceEqual(Encode(NoritoWireLayout.Compact, right));
+    }
+
     /// <summary>Writes an account id (<c>AccountController</c>) in <paramref name="layout"/>.</summary>
     internal static byte[] Encode(NoritoWireLayout layout, WireAccountController controller)
     {

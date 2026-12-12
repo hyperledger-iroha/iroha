@@ -29,7 +29,7 @@ public enum AccountAddressError: Error, Equatable {
     case unsupportedAddressFormat
     case multisigMemberOverflow(Int)
     case invalidMultisigPolicy(String)
-    /// Complete account admission requires the ABI-33 Rust address codec.
+    /// Complete account admission requires the ABI-34 Rust address codec.
     case nativeBridgeUnavailable
 
     /// Stable Norito error code (`ERR_*`) that mirrors the Rust data model.
@@ -139,7 +139,16 @@ public struct AccountAddress {
         return try fromCanonicalBytes(canonical)
     }
 
-    /// Validate the complete controller with the mandatory ABI-33 Rust owner.
+    /// Admit one account controller key without building an account: the native owner checks
+    /// that `algorithm` names an account curve it implements and that `publicKey`, the curve's
+    /// canonical payload without an algorithm tag (an SM2 payload carries its distinguishing
+    /// identifier), is a valid key of that curve.
+    static func admitPublicKey(_ publicKey: Data, algorithm: String) throws {
+        let curve = try CurveId.from(algorithm: algorithm)
+        try NoritoNativeBridge.shared.admitAccountPublicKey(curveId: curve.rawValue, key: publicKey)
+    }
+
+    /// Validate the complete controller with the mandatory ABI-34 Rust owner.
     public static func fromCanonicalBytes(_ bytes: Data) throws -> AccountAddress {
         guard !bytes.isEmpty else { throw AccountAddressError.invalidLength }
         guard let _ = try NoritoNativeBridge.shared.renderAccountAddress(

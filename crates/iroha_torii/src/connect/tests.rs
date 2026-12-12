@@ -18,7 +18,7 @@ fn enabled_test_config() -> iroha_config::parameters::actual::Connect {
         ws_per_ip_max_sessions: 8,
         ws_rate_per_ip_per_min: 60,
         session_ttl: Duration::from_mins(5),
-        frame_max_bytes: 64_000,
+        frame_max_bytes: iroha_config::parameters::defaults::connect::FRAME_MAX_BYTES,
         session_buffer_max_bytes: 256_000,
         ping_interval: Duration::from_secs(30),
         ping_miss_tolerance: 3,
@@ -160,6 +160,7 @@ fn signed_approval_control(
         app_pk,
         &wallet_ct,
         &account_id,
+        key_pair.public_key(),
         None,
         None,
         &relay_auth,
@@ -171,6 +172,7 @@ fn signed_approval_control(
     proto::ConnectControlV1::Approve {
         wallet_ct,
         account_id,
+        account_public_key: key_pair.public_key().clone(),
         permissions: None,
         proof: None,
         sig_wallet,
@@ -2106,7 +2108,8 @@ async fn drops_oversized_frames_on_p2p_ingress() {
         seq: 1,
         kind: proto::FrameKind::Ciphertext(proto::ConnectCiphertextV1 {
             dir: proto::Dir::AppToWallet,
-            aead: vec![0u8; 70_000], // exceeds 64_000 default cap once encoded
+            // Exceeds the default frame cap once encoded.
+            aead: vec![0u8; iroha_config::parameters::defaults::connect::FRAME_MAX_BYTES],
         }),
     };
     bus.relay(oversized).await;
@@ -2183,7 +2186,13 @@ async fn execution_transport_config_relays_complete_large_frames_after_signed_ap
             )),
         };
         let wire = proto::encode_connect_frame_bare(&approval).expect("encode ML-DSA-87 approval");
-        assert!(wire.len() < 64_000);
+        // The ordinary case runs at the default frame bound, which admits the
+        // ML-DSA-87 approval and its account key.
+        assert!(
+            wire.len() <= cfg.frame_max_bytes,
+            "the ML-DSA-87 approval frame is {} bytes",
+            wire.len()
+        );
         bus.relay(proto::decode_connect_frame_bare(&wire).expect("exact approval"))
             .await;
         assert!(matches!(
@@ -2236,6 +2245,161 @@ async fn execution_transport_config_relays_complete_large_frames_after_signed_ap
             "encoded frame overhead cannot bypass the configured bound"
         );
     }
+}
+#[test]
+fn default_frame_bound_admits_the_largest_single_key_approval() {
+    // Measured size of the ML-DSA-87 approval below: its 2,592-byte account
+    // key and 4,627-byte signature in Connect's zero-flag layout, the wallet
+    // ciphertext and the SORA account literal.
+    const ML_DSA_87_APPROVAL_FRAME_BYTES: usize = 72_370;
+    // ML-DSA-87 has the largest public key and signature of every algorithm.
+    let largest_signature = Algorithm::ALL
+        .iter()
+        .copied()
+        .max_by_key(|algorithm| algorithm.signature_payload_len())
+        .expect("algorithms");
+    assert_eq!(largest_signature, Algorithm::MlDsa87);
+    // Pin the SORA discriminant (0x02F1) so the account literal has one size.
+    let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(0x02F1);
+    let (sid, app_pk, _) = test_session_identity(0x79);
+    let constraints = proto::Constraints {
+        network_id: test_network_id(),
+    };
+    let approval_frame_len = |algorithm: Algorithm| {
+        let key_pair = KeyPair::try_from_seed(vec![0x77; 32], algorithm).ok()?;
+        let approval = proto::ConnectFrameV1 {
+            sid,
+            dir: proto::Dir::WalletToApp,
+            seq: 1,
+            kind: proto::FrameKind::Control(signed_approval_control(
+                &key_pair,
+                &constraints,
+                &sid,
+                &app_pk,
+                [0x78; 1088],
+                "relay-token",
+            )),
+        };
+        let wire = proto::encode_connect_frame_bare(&approval).expect("encode approval");
+        Some((wire.len(), algorithm))
+    };
+    let (len, algorithm) = Algorithm::ALL
+        .iter()
+        .copied()
+        .filter_map(approval_frame_len)
+        .max()
+        .expect("approval frames");
+    assert_eq!(algorithm, Algorithm::MlDsa87, "largest single-key approval");
+    assert_eq!(
+        len, ML_DSA_87_APPROVAL_FRAME_BYTES,
+        "the ML-DSA-87 approval frame is {len} bytes"
+    );
+    assert!(len <= iroha_config::parameters::defaults::connect::FRAME_MAX_BYTES);
+}
+/// A frame of exactly the default bound reaches peers: the bus delivers and
+/// rebroadcasts it, and its relay envelope in a P2P broadcast frame, measured
+/// as the P2P layer admits outbound frames, fits the default P2P Connect cap.
+#[tokio::test]
+async fn frame_at_the_default_bound_is_relayed_within_the_p2p_connect_cap() {
+    use iroha_config::parameters::defaults;
+    let cfg = enabled_test_config();
+    assert_eq!(cfg.frame_max_bytes, defaults::connect::FRAME_MAX_BYTES);
+    let bus = Bus::from_config(&cfg, test_network_id());
+    *bus.p2p.write().await = Some(corelib::IrohaNetwork::closed_for_tests());
+    let (sid, app_pk, nonce) = test_session_identity(0x7A);
+    bus.register_tokens(
+        sid,
+        app_pk,
+        nonce,
+        crate::connect::SessionTokens {
+            app: "app-token".into(),
+            wallet: "wallet-token".into(),
+            management: "management-token".into(),
+            relay: "relay-token".into(),
+        },
+    )
+    .await
+    .expect("session registration");
+    let mut app_inbox = bus.attach(sid, proto::Role::App).await;
+    let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
+    let constraints = proto::Constraints {
+        network_id: test_network_id(),
+    };
+    bus.relay(proto::ConnectFrameV1 {
+        sid,
+        dir: proto::Dir::AppToWallet,
+        seq: 1,
+        kind: proto::FrameKind::Control(proto::ConnectControlV1::Open {
+            app_pk,
+            app_meta: None,
+            constraints,
+            permissions: None,
+        }),
+    })
+    .await;
+    wallet_inbox.recv().await.expect("wallet receives Open");
+    let key_pair =
+        KeyPair::try_from_seed(vec![0x7B; 32], Algorithm::Ed25519).expect("approval keypair");
+    bus.relay(proto::ConnectFrameV1 {
+        sid,
+        dir: proto::Dir::WalletToApp,
+        seq: 1,
+        kind: proto::FrameKind::Control(signed_approval_control(
+            &key_pair,
+            &constraints,
+            &sid,
+            &app_pk,
+            [0x78; 1088],
+            "relay-token",
+        )),
+    })
+    .await;
+    app_inbox.recv().await.expect("app receives the approval");
+    // An opaque ciphertext frame is the largest relay for its bare size: its
+    // payload bytes are raw in both the Connect and the P2P layout, and the
+    // Connect layout's fixed 8-byte length prefixes are never shorter than the
+    // P2P layout's compact ones.
+    let frame_with = |aead_len: usize| proto::ConnectFrameV1 {
+        sid,
+        dir: proto::Dir::AppToWallet,
+        seq: 2,
+        kind: proto::FrameKind::Ciphertext(proto::ConnectCiphertextV1 {
+            dir: proto::Dir::AppToWallet,
+            aead: vec![0xA5; aead_len],
+        }),
+    };
+    let header = encoded_len(&frame_with(0)).expect("encode the frame header");
+    let frame = frame_with(cfg.frame_max_bytes - header);
+    assert_eq!(encoded_len(&frame), Some(cfg.frame_max_bytes));
+    let rebroadcasts = bus.status().await.p2p_rebroadcasts_total;
+    bus.relay(frame.clone()).await;
+    let delivered = timeout(Duration::from_secs(1), wallet_inbox.recv())
+        .await
+        .expect("a frame at the bound is delivered")
+        .expect("frame");
+    assert_eq!(delivered, frame);
+    assert_eq!(
+        bus.status().await.p2p_rebroadcasts_total,
+        rebroadcasts + 1,
+        "a frame at the bound is rebroadcast to peers"
+    );
+    let envelope = connect_sdk::seal_relay_envelope(&[0x5A; 32], frame, cfg.p2p_ttl_hops)
+        .expect("seal the relay envelope");
+    let message = corelib::NetworkMessage::Connect(Box::new(
+        proto::ConnectP2pMessageV1::RelayEnvelope(envelope),
+    ));
+    let payload_len = norito::core::encoded_payload_len(&message).expect("relay payload length");
+    let relayed = iroha_p2p::network::broadcast_data_frame_wire_len_from_payload_len::<
+        corelib::NetworkMessage,
+    >(payload_len);
+    assert!(
+        relayed <= cfg.frame_max_bytes + defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES,
+        "the relayed frame at the bound is {relayed} bytes"
+    );
+    assert!(
+        relayed <= defaults::network::MAX_FRAME_BYTES_CONNECT.get(),
+        "the relayed frame at the bound is {relayed} bytes"
+    );
 }
 
 #[tokio::test]
@@ -2330,6 +2494,7 @@ async fn drops_plaintext_control_after_approve() {
         &app_pk,
         &wallet_ct,
         &account_id,
+        key_pair.public_key(),
         None,
         None,
         &relay_auth,
@@ -2346,6 +2511,7 @@ async fn drops_plaintext_control_after_approve() {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Approve {
             wallet_ct,
             account_id,
+            account_public_key: key_pair.public_key().clone(),
             permissions: None,
             proof: None,
             sig_wallet,
@@ -2510,6 +2676,171 @@ async fn substituted_wallet_approval_is_rejected_before_app_delivery() {
     ));
     assert!(!bus.inner.read().await.contains_key(&sid.to_vec()));
 }
+/// Registers a session, sends Open, relays `approve` from the wallet and returns
+/// the first frame the app receives.
+async fn relay_one_approval(
+    identity_seed: u8,
+    approve: impl FnOnce(&proto::Constraints, &Sid, &proto::AppPublicKey) -> proto::ConnectControlV1,
+) -> (proto::ConnectFrameV1, bool) {
+    let bus = Bus::new();
+    let (sid, app_pk, nonce) = test_session_identity(identity_seed);
+    bus.register_tokens(
+        sid,
+        app_pk,
+        nonce,
+        crate::connect::SessionTokens {
+            app: "app-token".into(),
+            wallet: "wallet-token".into(),
+            management: "management-token".into(),
+            relay: "relay-token".into(),
+        },
+    )
+    .await
+    .expect("register approval-binding fixture session");
+    let mut app_inbox = bus.attach(sid, proto::Role::App).await;
+    let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
+    let constraints = proto::Constraints {
+        network_id: test_network_id(),
+    };
+    bus.relay(proto::ConnectFrameV1 {
+        sid,
+        dir: proto::Dir::AppToWallet,
+        seq: 1,
+        kind: proto::FrameKind::Control(proto::ConnectControlV1::Open {
+            app_pk,
+            app_meta: None,
+            constraints,
+            permissions: None,
+        }),
+    })
+    .await;
+    wallet_inbox.recv().await.expect("wallet receives Open");
+    bus.relay(proto::ConnectFrameV1 {
+        sid,
+        dir: proto::Dir::WalletToApp,
+        seq: 1,
+        kind: proto::FrameKind::Control(approve(&constraints, &sid, &app_pk)),
+    })
+    .await;
+    let received = timeout(Duration::from_millis(50), app_inbox.recv())
+        .await
+        .expect("app receives a frame")
+        .expect("frame");
+    let open = bus.inner.read().await.contains_key(&sid.to_vec());
+    (received, open)
+}
+fn is_invalid_approval_close(frame: &proto::ConnectFrameV1) -> bool {
+    matches!(
+        &frame.kind,
+        proto::FrameKind::Control(proto::ConnectControlV1::Close { reason, .. })
+            if reason == CLOSE_REASON_APPROVAL_INVALID
+    )
+}
+#[tokio::test]
+async fn wallet_approval_key_must_bind_the_account() {
+    let wallet = KeyPair::try_from_seed(vec![0xB1; 32], Algorithm::Ed25519)
+        .expect("approval wallet keypair");
+    let other =
+        KeyPair::try_from_seed(vec![0xB2; 32], Algorithm::Ed25519).expect("approval other keypair");
+    // Positive control: the account's own key, signed by that key, is delivered.
+    let (delivered, open) = relay_one_approval(0xB3, |constraints, sid, app_pk| {
+        signed_approval_control(
+            &wallet,
+            constraints,
+            sid,
+            app_pk,
+            [0xB4; 1088],
+            "relay-token",
+        )
+    })
+    .await;
+    assert!(matches!(
+        delivered.kind,
+        proto::FrameKind::Control(proto::ConnectControlV1::Approve { .. })
+    ));
+    assert!(open, "a bound approval keeps the session");
+    // The same account with another key that signs its own preimage: the
+    // signature is valid for that key, so only the binding refuses it.
+    let (closed, open) = relay_one_approval(0xB5, |constraints, sid, app_pk| {
+        let account_id = AccountId::new(wallet.public_key().clone()).to_string();
+        let relay_auth = connect_sdk::relay_auth_hash(sid, "relay-token");
+        let wallet_ct = [0xB6; 1088];
+        let preimage = connect_sdk::build_approve_preimage(
+            constraints,
+            sid,
+            app_pk,
+            &wallet_ct,
+            &account_id,
+            other.public_key(),
+            None,
+            None,
+            &relay_auth,
+        );
+        proto::ConnectControlV1::Approve {
+            wallet_ct,
+            account_id,
+            account_public_key: other.public_key().clone(),
+            permissions: None,
+            proof: None,
+            sig_wallet: proto::WalletSignatureV1::new(
+                Algorithm::Ed25519,
+                Signature::try_new(other.private_key(), &preimage).expect("other key signs"),
+            ),
+        }
+    })
+    .await;
+    assert!(
+        is_invalid_approval_close(&closed),
+        "unexpected frame: {closed:?}"
+    );
+    assert!(!open, "a non-binding key terminates the session");
+}
+#[tokio::test]
+async fn multisig_account_cannot_approve_a_session() {
+    let member = KeyPair::try_from_seed(vec![0xC1; 32], Algorithm::Ed25519)
+        .expect("multisig member keypair");
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(member.public_key().clone(), 1)
+                .expect("member"),
+        ],
+    )
+    .expect("1-of-1 policy");
+    let (closed, open) = relay_one_approval(0xC2, |constraints, sid, app_pk| {
+        let account_id = AccountId::new_multisig(policy).to_string();
+        let relay_auth = connect_sdk::relay_auth_hash(sid, "relay-token");
+        let wallet_ct = [0xC3; 1088];
+        let preimage = connect_sdk::build_approve_preimage(
+            constraints,
+            sid,
+            app_pk,
+            &wallet_ct,
+            &account_id,
+            member.public_key(),
+            None,
+            None,
+            &relay_auth,
+        );
+        proto::ConnectControlV1::Approve {
+            wallet_ct,
+            account_id,
+            account_public_key: member.public_key().clone(),
+            permissions: None,
+            proof: None,
+            sig_wallet: proto::WalletSignatureV1::new(
+                Algorithm::Ed25519,
+                Signature::try_new(member.private_key(), &preimage).expect("member signs"),
+            ),
+        }
+    })
+    .await;
+    assert!(
+        is_invalid_approval_close(&closed),
+        "unexpected frame: {closed:?}"
+    );
+    assert!(!open, "a multisig approval terminates the session");
+}
 #[tokio::test]
 async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
     let bus = Bus::new();
@@ -2557,6 +2888,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
         &app_pk,
         &wallet_ct,
         &account_id,
+        key_pair.public_key(),
         None,
         None,
         &relay_auth,
@@ -2573,6 +2905,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Approve {
             wallet_ct,
             account_id,
+            account_public_key: key_pair.public_key().clone(),
             permissions: None,
             proof: None,
             sig_wallet,

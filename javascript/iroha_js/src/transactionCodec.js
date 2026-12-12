@@ -16,6 +16,13 @@ import {
 import { blake3 } from "@noble/hashes/blake3.js";
 import { AccountAddress, validatePublicKeyForCurve } from "./address.js";
 import { accountCurveForWireTag, accountCurveWireTag } from "./accountId.js";
+import {
+  AuthorityWitnessError,
+  checkAuthorityWitnessStructure,
+  decodeAuthorityWitness,
+  encodeAuthorityWitness,
+  singleAuthorityWitness,
+} from "./authorityWitness.js";
 import { blake2b256 } from "./blake2b.js";
 import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
 import { crc64Xz } from "./crc64Xz.js";
@@ -2415,7 +2422,15 @@ function validateTransactionPayloadEnvelope(
     );
   }
   reader.assertEof();
-  return assertedAuthority ?? { algorithm: accountArchiveAlgorithm(authorityPublicKey[0]), publicKey: authorityPublicKey.subarray(1) };
+  // `archive` is the payload's canonical Norito `AccountId`, which an authority
+  // witness binds (step W4).
+  return {
+    ...(assertedAuthority ?? {
+      algorithm: accountArchiveAlgorithm(authorityPublicKey[0]),
+      publicKey: authorityPublicKey.subarray(1),
+    }),
+    archive: Buffer.from(authorityArchive),
+  };
 }
 
 /**
@@ -2747,8 +2762,26 @@ function signatureArchive(signature) {
   return field(constVecBytes(signature));
 }
 
-function bareSignedTransaction(payload, signature) {
-  return struct([signatureArchive(signature), payload, Buffer.of(0)]);
+// The fourth and last field is the authority witness (specs/account_id_commitment.md
+// section 5.2). Callers pass only a witness that binds the payload authority.
+function bareSignedTransaction(payload, signature, witness) {
+  return struct([
+    signatureArchive(signature),
+    payload,
+    Buffer.of(0),
+    encodeAuthorityWitness(witness, { layout: getNoritoWireLayout() }),
+  ]);
+}
+
+// Step W4 for the single-key authorities this codec admits:
+// `AccountId::new(key) == authority`, compared as canonical Norito `AccountId`
+// bytes. `accountArchive` is the one writer of those bytes, so this comparison
+// is unchanged when the account-ID flip moves that writer to the commitment.
+function witnessBindsAuthority(witness, authorityArchive) {
+  return (
+    witness.kind === "single" &&
+    accountArchive({ algorithm: witness.algorithm, publicKey: witness.publicKey }).equals(authorityArchive)
+  );
 }
 
 function transactionHashFromPayload(payload) {
@@ -3077,7 +3110,14 @@ function finalizeBrowserTransaction(
       );
     }
   }
-  if (!publicKey.equals(authority.publicKey)) {
+  const witness = singleAuthorityWitness(authority.algorithm, publicKey);
+  try {
+    checkAuthorityWitnessStructure(witness);
+  } catch (error) {
+    if (error instanceof AuthorityWitnessError) fail(INVALID_PUBLIC_KEY, error.message);
+    throw error;
+  }
+  if (!witnessBindsAuthority(witness, authority.archive)) {
     fail(AUTHORITY_MISMATCH, ARGUMENT_CONTROLLER_MISMATCH_MESSAGE);
   }
   const payloadHash = irohaHash(payload);
@@ -3100,7 +3140,7 @@ function finalizeBrowserTransaction(
   if (!verified) {
     fail(INVALID_SIGNATURE, SIGNATURE_VERIFY_MESSAGE);
   }
-  const bare = bareSignedTransaction(payload, signatureBytes);
+  const bare = bareSignedTransaction(payload, signatureBytes, witness);
   const signedTransaction = format === "bare" ? bare : Buffer.concat([Buffer.of(1), bare]);
   const hash = transactionHashFromPayload(payload);
   return {
@@ -3147,8 +3187,11 @@ export function finalizeBrowserExecutableBatchTransaction(
 
 /**
  * Read the signed envelope before interpreting its payload under a specific admission policy.
+ * The authority witness is decoded and checked for its variant and structure
+ * (steps W2 and W3); callers check that it binds the payload authority (W4)
+ * once the payload names it.
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
- * @returns {{payload: Buffer, signatureLength: number}}
+ * @returns {{payload: Buffer, signatureLength: number, witness: object}}
  */
 function signedTransactionParts(signedTransaction, format = "versioned") {
   const versioned = bytes(signedTransaction, "signedTransaction", {
@@ -3177,6 +3220,7 @@ function signedTransactionParts(signedTransaction, format = "versioned") {
   signatureValue.assertEof();
   const payload = reader.readField("payload");
   const multisig = reader.readField("multisigSignatures");
+  const witnessBytes = reader.readField("authorityWitness");
   reader.assertEof();
   if (
     !multisig.equals(Buffer.of(0)) ||
@@ -3188,7 +3232,31 @@ function signedTransactionParts(signedTransaction, format = "versioned") {
       "signedTransaction is not a supported single-signature external transaction",
     );
   }
-  return { payload, signatureLength: rawSignature.length };
+  let witness;
+  try {
+    witness = decodeAuthorityWitness(witnessBytes, {
+      layout: getNoritoWireLayout(),
+      context: "signed transaction.authorityWitness",
+    });
+    // This codec admits single-key authorities only, so a multisig witness
+    // never matches the authority's class (step W2).
+    if (witness.kind !== "single") {
+      fail(MALFORMED_SIGNED_TRANSACTION, "signed transaction authority witness must be a single key");
+    }
+    checkAuthorityWitnessStructure(witness);
+  } catch (error) {
+    if (error instanceof AuthorityWitnessError) {
+      fail(MALFORMED_SIGNED_TRANSACTION, error.message);
+    }
+    throw error;
+  }
+  return { payload, signatureLength: rawSignature.length, witness };
+}
+
+function requireSignedTransactionWitness(witness, authority) {
+  if (!witnessBindsAuthority(witness, authority.archive)) {
+    fail(AUTHORITY_MISMATCH, "signed transaction authority witness does not bind its authority");
+  }
 }
 
 function requireSignedTransactionSignatureLength(signatureLength, authority) {
@@ -3199,8 +3267,9 @@ function requireSignedTransactionSignatureLength(signatureLength, authority) {
 
 /** @internal Exact Transfer::Asset hash for the transfer-only Nexus contract. */
 export function _browserSignedTransferTransactionHashHex(signedTransaction, networkPrefix) {
-  const { payload, signatureLength } = signedTransactionParts(signedTransaction);
+  const { payload, signatureLength, witness } = signedTransactionParts(signedTransaction);
   const authority = validateTransactionPayload(payload, null, null, networkPrefix);
+  requireSignedTransactionWitness(witness, authority);
   requireSignedTransactionSignatureLength(signatureLength, authority);
   return transactionHashFromPayload(payload).toString(HEX_ENCODING);
 }
@@ -3214,7 +3283,7 @@ export function browserSignedTransactionHashHex(signedTransaction, networkPrefix
 }
 
 function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, format) {
-  const { payload, signatureLength } = signedTransactionParts(signedTransaction, format);
+  const { payload, signatureLength, witness } = signedTransactionParts(signedTransaction, format);
   let transferError;
   let authority;
   try {
@@ -3243,6 +3312,7 @@ function signedTransactionHashHexWithLayout(signedTransaction, networkPrefix, fo
       );
     }
   }
+  requireSignedTransactionWitness(witness, authority);
   requireSignedTransactionSignatureLength(signatureLength, authority);
   return transactionHashFromPayload(payload).toString(HEX_ENCODING);
 }

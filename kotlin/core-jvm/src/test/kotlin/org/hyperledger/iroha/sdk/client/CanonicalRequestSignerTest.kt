@@ -6,6 +6,7 @@ import java.security.KeyPairGenerator
 import java.security.Signature
 import java.util.Base64
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -226,7 +227,7 @@ class CanonicalRequestSignerTest {
             longestLexicalAlias,
             RequestSigner.ed25519(keyPair.private),
             timestampMs,
-            "account-limit",
+            "account-limit", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val excessiveAccount = "a".repeat(
             CanonicalRequestSigner.CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1 + 1,
@@ -240,7 +241,7 @@ class CanonicalRequestSignerTest {
                 excessiveAccount,
                 RequestSigner.ed25519(keyPair.private),
                 timestampMs,
-                "account-limit-plus-one",
+                "account-limit-plus-one", TestEd25519Keys.rawPublicKey(keyPair.public),
             )
         }
 
@@ -264,7 +265,7 @@ class CanonicalRequestSignerTest {
                     invalidAccount,
                     RequestSigner.ed25519(keyPair.private),
                     timestampMs,
-                    "invalid-account",
+                    "invalid-account", TestEd25519Keys.rawPublicKey(keyPair.public),
                 )
             }
             assertFailsWith<IllegalArgumentException>(invalidAccount) {
@@ -324,7 +325,7 @@ class CanonicalRequestSignerTest {
             i105,
             RequestSigner.ed25519(keyPair.private),
             timestampMs,
-            "i105-header-hex",
+            "i105-header-hex", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
 
         assertEquals(canonicalHex, i105Headers[CanonicalRequestSigner.HEADER_ACCOUNT])
@@ -365,7 +366,7 @@ class CanonicalRequestSignerTest {
                 alias,
                 RequestSigner.ed25519(keyPair.private),
                 timestampMs,
-                "alias-header-$index",
+                "alias-header-$index", TestEd25519Keys.rawPublicKey(keyPair.public),
             )
             assertEquals(alias, aliasHeaders[CanonicalRequestSigner.HEADER_ACCOUNT])
         }
@@ -470,7 +471,7 @@ class CanonicalRequestSignerTest {
                 "alice ",
                 RequestSigner.ed25519(keyPair.private),
                 timestampMs,
-                "nonce",
+                "nonce", TestEd25519Keys.rawPublicKey(keyPair.public),
             )
         }
         assertFailsWith<IllegalArgumentException> {
@@ -482,7 +483,7 @@ class CanonicalRequestSignerTest {
                 "alice@universal",
                 RequestSigner.ed25519(keyPair.private),
                 timestampMs,
-                "\nnonce",
+                "\nnonce", TestEd25519Keys.rawPublicKey(keyPair.public),
             )
         }
         assertFailsWith<IllegalArgumentException> {

@@ -165,7 +165,7 @@ export const SM2_PRIVATE_KEY_LENGTH: number;
 export const SM2_PUBLIC_KEY_LENGTH: number;
 export const SM2_SIGNATURE_LENGTH: number;
 export const SM2_DEFAULT_DISTINGUISHED_ID: string;
-export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: 33;
+export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: 34;
 
 export interface SignedTransactionResult {
   /** Exact canonical VersionedSignedTransaction V1 bytes. */
@@ -323,9 +323,17 @@ export interface MultisigProposalTtlPreview {
   wasCapped: boolean;
 }
 
+/**
+ * The data model's `MultisigSpec`: the account's multisig policy (its controller, whose
+ * commitment is the account ID) and the proposal TTL cap. Members are keys in the policy's
+ * canonical order (algorithm name, then key bytes).
+ */
 export class MultisigSpec {
-  readonly signatories: ReadonlyMap<string, number>;
-  readonly quorum: number;
+  readonly policy: Readonly<{
+    version: 1;
+    threshold: number;
+    members: ReadonlyArray<Readonly<MultisigSpecMember>>;
+  }>;
   readonly transactionTtlMs: number;
   previewProposalExpiry(options?: {
     requestedTtlMs?: number | bigint | null;
@@ -335,26 +343,32 @@ export class MultisigSpec {
     requestedTtlMs?: number | bigint | null;
     nowMs?: number | bigint;
   }): MultisigProposalTtlPreview;
-  toPayload(): {
-    signatories: Record<string, number>;
-    quorum: number;
-    transaction_ttl_ms: number;
-  };
+  toPayload(): MultisigSpecPayload;
   toJSON(prettyPrinted?: boolean): string;
 }
 
 export class MultisigSpecBuilder {
-  setQuorum(quorum: number | bigint): this;
+  /** A u16 of at least 1, at most the members' total weight. */
+  setThreshold(threshold: number | bigint): this;
   setTransactionTtlMs(ttlMs: number | bigint): this;
-  addSignatory(accountId: string, weight: number | bigint): this;
-  removeSignatory(accountId: string): this;
+  /** A member key (`PublicKey` multihash text) and its u16 weight (at least 1). */
+  addMember(publicKey: string, weight: number | bigint): this;
+  removeMember(publicKey: string): this;
+  hasMember(publicKey: string): boolean;
   build(): MultisigSpec;
   toJSON(prettyPrinted?: boolean): string;
 }
 
+/** A version-1 multisig policy: threshold and members, in canonical member order. */
+export interface MultisigPolicyPayload {
+  version: 1;
+  threshold: number;
+  members: MultisigSpecMember[];
+}
+
+/** The data model's `MultisigSpec` JSON, as instruction builders send it. */
 export interface MultisigSpecPayload {
-  signatories: Record<string, number>;
-  quorum: number;
+  policy: MultisigPolicyPayload;
   transaction_ttl_ms: number;
 }
 
@@ -601,9 +615,21 @@ export interface MultisigContractCallResponse {
   signing_message_b64: string | null;
 }
 
+/** A multisig policy member: its key's multihash and its u16 weight (at least 1). */
+export interface MultisigSpecMember {
+  public_key: string;
+  weight: number;
+}
+
+/** The data model's `MultisigSpec`, assembled from the account's controller record. */
+export interface MultisigSpecRead {
+  policy: MultisigPolicyPayload;
+  transaction_ttl_ms: number | bigint;
+}
+
 export interface MultisigSpecResponse {
   resolved_multisig_account_id: string;
-  spec: JsonValue;
+  spec: MultisigSpecRead;
 }
 
 /**
@@ -9888,7 +9914,8 @@ export declare class ToriiCollection<
   constructor(
     path: string,
     execute: (path: string, query: ListQuery, options?: O) => Promise<Page<unknown>>,
-    options?: { history?: boolean },
+    /** `decode` checks each complete row (not projected or aggregate rows) after the page checks. */
+    options?: { history?: boolean; decode?: (row: unknown) => T },
   );
   /** The collection path, e.g. `/v1/assets/definitions`. */
   readonly path: string;
@@ -10016,11 +10043,29 @@ export interface ToriiDomainRow extends ToriiCollectionRowExtras {
 }
 
 /** `/v1/accounts` row. */
+/**
+ * An account's controller as account reads carry it (`specs/account_id_commitment.md`
+ * section 7.1): the recorded `AccountController` JSON, `absent` when no controller is
+ * recorded, or `too_large` when the record exceeds the route's bound (read it with
+ * `FindAccountController`). Any other status is refused.
+ */
+export type ToriiAccountControllerRead =
+  | {
+      readonly status: "recorded";
+      readonly record:
+        | { readonly kind: "Single"; readonly payload: string }
+        | { readonly kind: "Multisig"; readonly payload: ToriiJsonObject };
+    }
+  | { readonly status: "absent" }
+  | { readonly status: "too_large" };
+
 export interface ToriiAccountRow extends ToriiCollectionRowExtras {
   readonly id: string;
   readonly label?: string | null;
   readonly uaid?: string | null;
   readonly metadata?: ToriiJsonObject | null;
+  /** Required on complete rows; a `select` projection carries only the selected fields. */
+  readonly controller: ToriiAccountControllerRead;
 }
 
 /** `/v1/assets/definitions` row: the complete definition record. */
@@ -10337,6 +10382,11 @@ export interface ToriiBrowserCanonicalRequestAuth {
   readonly sign: (
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
+  /**
+   * Canonical bytes of the key `sign` signs with (1 to 8,258 bytes); Torii never
+   * derives it from the account (`specs/account_id_commitment.md` section 6.3).
+   */
+  readonly publicKey: Uint8Array;
 }
 
 export interface ToriiBrowserContractDeploymentStateOptions
@@ -10346,6 +10396,11 @@ export interface ToriiBrowserContractDeploymentStateOptions
   sign?: (
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
+  /**
+   * Canonical bytes of the key `sign` signs with (1 to 8,258 bytes); Torii never
+   * derives it from the account (`specs/account_id_commitment.md` section 6.3).
+   */
+  publicKey?: Uint8Array;
   timestampMs?: number;
   nonce?: string;
 }
@@ -10357,6 +10412,11 @@ export interface ToriiBrowserCanonicalRequestOptions
   sign: (
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
+  /**
+   * Canonical bytes of the key `sign` signs with (1 to 8,258 bytes); Torii never
+   * derives it from the account (`specs/account_id_commitment.md` section 6.3).
+   */
+  publicKey: Uint8Array;
   timestampMs?: number;
   nonce?: string;
 }
@@ -12485,7 +12545,7 @@ export function signQuotedIvmProvedTransactionPayload(
 export const VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH: "/v1/validation-fee/policy/current/proof";
 export const VALIDATION_FEE_LEDGER_BINDING_SCHEMA: "iroha.validation-fee-ledger-binding.v1";
 export const VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES: 4194304;
-export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION: 33;
+export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION: 34;
 export const VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA: "iroha.validation_fee.verified_policy_projection.v1";
 
 export function normalizeValidationFeeCheckpointV1(
@@ -13281,7 +13341,8 @@ export function buildMultisigExecuteTriggerNorito(
 ): Buffer;
 
 /**
- * Build a multisig registration instruction payload.
+ * Build a multisig registration instruction payload. `accountId` must be the account the
+ * spec's policy commits to; the executor refuses any other.
  */
 export function buildRegisterMultisigInstruction({
   accountId,

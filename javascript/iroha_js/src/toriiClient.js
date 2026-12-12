@@ -1,6 +1,8 @@
 import { explorerAccountQrPath, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
 import { kagemushaWalletReadSelection, requireKagemushaWalletReadEndpoint, validateKagemushaWalletOriginalResponse } from "./kagemushaWalletRead.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
+import { normalizeMultisigSpecPayload } from "./multisigSpecResponse.js";
+import { requireAccountRowController } from "./accountControllerRead.js";
 import { deriveMultisigProposalId } from "./multisigOccurrence.js";
 import { normalizeContractEmissionV1 } from "./contractEmissions.js";
 import { normalizeContractEventsV1 } from "./contractDeclarations.js";
@@ -1610,7 +1612,8 @@ export class ToriiClient {
           normalizeExplorerRwaRecord(row, "explorer rwa row");
           return row;
         },
-
+        accounts: (row) => requireAccountRowController(row, "account row"),
+        explorerAccounts: (row) => requireAccountRowController(row, "explorer account row"),
       },
     );
   }
@@ -19612,7 +19615,7 @@ function normalizeMultisigSpecResponse(payload, context = "multisig spec respons
       record.resolved_multisig_account_id,
       `${context}.resolved_multisig_account_id`,
     ),
-    spec: cloneJsonValue(record.spec, `${context}.spec`),
+    spec: normalizeMultisigSpecPayload(record.spec, `${context}.spec`),
   };
 }
 

@@ -157,7 +157,7 @@ Completed checks for this refresh include:
   passed `pip-audit`.
 - Kotlin/Java: all 57 pure Norito codec tests passed with the new zstd binding.
   An additional native adapter run could not load the required authenticated
-  ABI-33 bridge; its ten failures are not counted as passes or bypassed.
+  ABI-34 bridge; its ten failures are not counted as passes or bypassed.
 - .NET: the official SDK archive passed SHA-512 verification, solution restore
   and build passed with zero warnings/errors, and the Petal lane-render regression
   passed. A C# 14 reserved-keyword local was renamed without changing behavior.

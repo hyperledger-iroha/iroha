@@ -18,8 +18,9 @@ use iroha_crypto::{
 use iroha_data_model::{
     NetworkId,
     account::{
-        AccountId,
+        AccountId, MultisigPolicy, SignerPolicyError,
         address::{AccountAddress, AccountAddressError, ChainDiscriminantGuard},
+        curve::CurveId,
     },
     asset::id::{AssetBalanceScope, AssetDefinitionId, AssetId},
     confidential::{
@@ -179,7 +180,9 @@ const CONNECT_NORITO_BRIDGE_ABI_VERSION: u32 = PRIVACY_BRIDGE_ABI_VERSION_V1;
 // Increment for NativeSignerBridge JNI descriptor changes that the bridge-wide ABI cannot distinguish.
 // Revision 4 narrowed RegisterZkAsset bindings; revision 5 replaced the chain label with the exact
 // 32-byte genesis-derived NetworkId; revision 6 hard-cut reporting permissions; revision 7
-// removes the retired shield verifier parameter.
+// removes the retired shield verifier parameter. Bridge ABI 34 changes JNI descriptors (the
+// read-permission policy argument, key admission) in the same step as the bridge-wide ABI,
+// which distinguishes them, so the revision stays 7.
 #[cfg(any(
     test,
     target_os = "android",
@@ -2089,7 +2092,6 @@ mod domain_id_ffi_tests {
 // ---------------- Canonical Name identity ----------------
 /// Validate an already canonical UTF-8 `Name` using the pinned native NFC owner.
 ///
-/// This additive export leaves existing ABI-33 calling conventions unchanged.
 /// Callers must admit the symbol as well as the bridge ABI. The 255-byte input
 /// bound is checked before reading or allocating; no normalization is performed.
 /// Returns zero for valid input, one for invalid/noncanonical input, `-1` for
@@ -2240,6 +2242,36 @@ pub unsafe extern "C" fn connect_norito_account_address_render(
         }
     }
     0
+}
+/// Admit one account controller key without building an account.
+///
+/// `curve_id` is the account curve identifier and `key` the algorithm's
+/// canonical public-key bytes. The check is the one account construction
+/// performs on its key (`CurveId::admit_public_key`,
+/// `specs/account_id_commitment.md` section 6.7): the curve is assigned and
+/// implemented, and the bytes are a valid canonical key of its algorithm.
+/// Returns 0 when the key is admitted, `ERR_NULL_PTR` for a null key, and
+/// otherwise `ERR_ACCOUNT_ADDRESS` with the address error JSON object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn connect_norito_account_public_key_admit_v1(
+    curve_id: u8,
+    key_ptr: *const c_uchar,
+    key_len: c_ulong,
+    out_error_json_ptr: *mut *mut c_uchar,
+    out_error_json_len: *mut c_ulong,
+) -> c_int {
+    write_optional_error(out_error_json_ptr, out_error_json_len);
+    if key_ptr.is_null() {
+        return ERR_NULL_PTR;
+    }
+    let key = unsafe { slice::from_raw_parts(key_ptr, key_len as usize) };
+    match CurveId::try_from(curve_id)
+        .map_err(AccountAddressError::from)
+        .and_then(|curve| curve.admit_public_key(key))
+    {
+        Ok(_) => 0,
+        Err(err) => write_account_address_error(err, out_error_json_ptr, out_error_json_len),
+    }
 }
 unsafe fn read_distid_or_default(
     distid_ptr: *const c_char,
@@ -4165,6 +4197,41 @@ pub unsafe extern "C" fn connect_norito_decode_control_mlkem768_wallet_ciphertex
         }
     }
 }
+/// Return the account public key of an Approve frame as one canonical Norito
+/// `PublicKey` frame (`specs/account_id_commitment.md` section 6.4). The caller
+/// frees the output with `connect_norito_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn connect_norito_decode_control_approve_public_key(
+    inp_ptr: *const c_uchar,
+    inp_len: c_ulong,
+    out_ptr: *mut *mut c_uchar,
+    out_len: *mut c_ulong,
+) -> c_int {
+    unsafe {
+        if inp_ptr.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return -1;
+        }
+        *out_ptr = ptr::null_mut();
+        *out_len = 0;
+        let inp = std::slice::from_raw_parts(inp_ptr, inp_len as usize);
+        let frame = match decode_connect_frame(inp) {
+            Ok(f) => f,
+            Err(_) => return -2,
+        };
+        match frame.kind {
+            proto::FrameKind::Control(proto::ConnectControlV1::Approve {
+                account_public_key,
+                ..
+            }) => write_encoded_result(
+                norito::encode_canonical(&account_public_key),
+                out_ptr,
+                out_len,
+                -3,
+            ),
+            _ => -4,
+        }
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn connect_norito_decode_control_approve_account(
     inp_ptr: *const c_uchar,
@@ -4581,6 +4648,8 @@ pub unsafe extern "C" fn connect_norito_encode_control_mlkem768_approve_with_alg
     wallet_ct_len: c_ulong,
     account_ptr: *const c_char,
     account_len: c_ulong,
+    account_public_key_ptr: *const c_uchar,
+    account_public_key_len: c_ulong,
     permissions_json_ptr: *const c_char,
     permissions_json_len: c_ulong,
     proof_json_ptr: *const c_char,
@@ -4597,6 +4666,7 @@ pub unsafe extern "C" fn connect_norito_encode_control_mlkem768_approve_with_alg
             || wallet_ct_ptr.is_null()
             || wallet_ct_len != 1088
             || account_ptr.is_null()
+            || account_public_key_ptr.is_null()
             || sig_ptr.is_null()
             || out_ptr.is_null()
             || out_len.is_null()
@@ -4621,6 +4691,23 @@ pub unsafe extern "C" fn connect_norito_encode_control_mlkem768_approve_with_alg
             Ok(s) => s.to_string(),
             Err(_) => return -3,
         };
+        // The account's key travels in the frame as one canonical Norito
+        // `PublicKey` (`specs/account_id_commitment.md` section 6.4).
+        let account_public_key = match norito::decode_canonical::<PublicKey>(
+            std::slice::from_raw_parts(account_public_key_ptr, account_public_key_len as usize),
+        ) {
+            Ok(key) => key,
+            Err(_) => return -3,
+        };
+        // No producer emits an Approve whose key does not bind its account
+        // (`specs/account_id_commitment.md` section 6.4): the key must control
+        // `account_id` and `alg` must be its algorithm. Both refusals use the
+        // code the approval exports give a key that does not control the
+        // account (`ERR_CONNECT_APPROVAL`); the verifier keeps its own checks.
+        match AccountId::parse_encoded(&account_id) {
+            Ok(account) if account.bind_signer_key(&account_public_key).is_ok() => {}
+            _ => return ERR_CONNECT_APPROVAL,
+        }
         let permissions = match parse_permissions_bytes(
             permissions_json_ptr as *const u8,
             permissions_json_len,
@@ -4636,6 +4723,9 @@ pub unsafe extern "C" fn connect_norito_encode_control_mlkem768_approve_with_alg
             Ok(a) => a,
             Err(code) => return code,
         };
+        if algorithm != account_public_key.algorithm() {
+            return ERR_CONNECT_APPROVAL;
+        }
         let sig_bytes = std::slice::from_raw_parts(sig_ptr, sig_len as usize);
         let sig_wallet = match connect_wallet_signature_from_algorithm_bytes(algorithm, sig_bytes) {
             Some(signature) => signature,
@@ -4644,6 +4734,7 @@ pub unsafe extern "C" fn connect_norito_encode_control_mlkem768_approve_with_alg
         let ctrl = proto::ConnectControlV1::Approve {
             wallet_ct: wallet_ct_arr,
             account_id,
+            account_public_key,
             permissions,
             proof,
             sig_wallet,
@@ -6778,9 +6869,33 @@ pub unsafe extern "C" fn connect_norito_encode_envelope_sign_result_err(
         write_encoded_result(encode_envelope_framed(&env), out_ptr, out_len, -3)
     }
 }
+/// Largest canonical Norito `MultisigPolicy` frame the read-permission exports
+/// copy before decoding. It covers the only admitted shape, a threshold-1
+/// policy with one Ed25519 member, whose frame has one fixed size well under the
+/// bound (checked by a test); any larger frame is refused before it is decoded.
+const ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES: usize = 4096;
+/// Read the authority's multisig policy: one exact canonical Norito frame.
+///
+/// # Safety
+/// A non-null `policy_ptr` must be readable for `policy_len` bytes.
+unsafe fn read_account_read_permission_policy_bridge(
+    policy_ptr: *const c_uchar,
+    policy_len: c_ulong,
+) -> BridgeResult<MultisigPolicy> {
+    if policy_ptr.is_null() {
+        return Err(BridgeError::NullPtr);
+    }
+    let policy_len = usize::try_from(policy_len).map_err(|_| BridgeError::Authority)?;
+    if policy_len == 0 || policy_len > ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES {
+        return Err(BridgeError::Authority);
+    }
+    let bytes = unsafe { slice::from_raw_parts(policy_ptr, policy_len) };
+    norito::decode_canonical::<MultisigPolicy>(bytes).map_err(|_| BridgeError::Authority)
+}
 fn account_read_permission_multisig_builder(
     network_id: NetworkId,
     authority: AccountId,
+    policy: &MultisigPolicy,
     reporting: AccountId,
     change: u8,
     creation_time_ms: u64,
@@ -6789,11 +6904,21 @@ fn account_read_permission_multisig_builder(
     if creation_time_ms == 0 || reporting == authority {
         return Err(BridgeError::Authority);
     }
-    // TODO(account-id cutover): an ID no longer carries its policy, so the
-    // exports take the multisig policy and bind it with
-    // `authority.bind_signer_policy(Some(&policy))`
-    // (`specs/account_id_commitment.md` section 6.7, bridge ABI 34).
-    let policy = authority.multisig_policy().ok_or(BridgeError::Authority)?;
+    // The caller names the authority's policy. It is admitted only if it is
+    // the authority's own, before anything is built or signed, and only a
+    // 1-of-1 policy is admitted, so the signer is its member at index 0
+    // (`specs/account_id_commitment.md` section 6.7). A policy that is not the
+    // authority's own is refused with the code the single-key exports give a key
+    // that does not control the authority (`ERR_TRANSACTION_SIGN`); an
+    // authority that is not a multisig account stays `ERR_AUTHORITY_PARSE`.
+    authority
+        .bind_signer_policy(Some(policy))
+        .map_err(|error| match error {
+            SignerPolicyError::PolicyMismatch => BridgeError::TransactionSign,
+            SignerPolicyError::ProtocolAccount | SignerPolicyError::PolicyPresence(_) => {
+                BridgeError::Authority
+            }
+        })?;
     if policy.threshold() != 1 || policy.members().len() != 1 {
         return Err(BridgeError::Authority);
     }
@@ -6823,38 +6948,48 @@ unsafe fn account_read_permission_multisig_builder_from_c(
     network_id_len: c_ulong,
     authority_ptr: *const c_char,
     authority_len: c_ulong,
+    authority_policy_ptr: *const c_uchar,
+    authority_policy_len: c_ulong,
     reporting_account_ptr: *const c_char,
     reporting_account_len: c_ulong,
     change: c_uchar,
     creation_time_ms: u64,
     fee_payment_json_ptr: *const c_uchar,
     fee_payment_json_len: c_ulong,
-) -> BridgeResult<TransactionBuilder> {
+) -> BridgeResult<(TransactionBuilder, MultisigPolicy)> {
     let network_id = unsafe { read_network_id_bridge(network_id_ptr, network_id_len) }?;
     let authority = parse_account_id(unsafe { read_string_bridge(authority_ptr, authority_len) }?)?;
+    let policy = unsafe {
+        read_account_read_permission_policy_bridge(authority_policy_ptr, authority_policy_len)
+    }?;
     let reporting = parse_account_id(unsafe {
         read_string_bridge(reporting_account_ptr, reporting_account_len)
     }?)?;
     let fee_payment =
         unsafe { parse_fee_payment_intent_bridge(fee_payment_json_ptr, fee_payment_json_len) }?;
-    account_read_permission_multisig_builder(
+    let builder = account_read_permission_multisig_builder(
         network_id,
         authority,
+        &policy,
         reporting,
         change,
         creation_time_ms,
         fee_payment,
-    )
+    )?;
+    Ok((builder, policy))
 }
 /// Prepare the exact payload prehash for a wallet-controlled 1-of-1 multisig
-/// permission change. The application must independently authenticate the
-/// reporter identity before passing it here.
+/// permission change. The authority's policy is one canonical Norito
+/// `MultisigPolicy` frame and must be the authority's own. The application must
+/// independently authenticate the reporter identity before passing it here.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn connect_norito_account_read_permission_multisig_payload_hash(
     network_id_ptr: *const c_char,
     network_id_len: c_ulong,
     authority_ptr: *const c_char,
     authority_len: c_ulong,
+    authority_policy_ptr: *const c_uchar,
+    authority_policy_len: c_ulong,
     reporting_account_ptr: *const c_char,
     reporting_account_len: c_ulong,
     change: c_uchar,
@@ -6871,12 +7006,14 @@ pub unsafe extern "C" fn connect_norito_account_read_permission_multisig_payload
         unsafe { ptr::write_bytes(out_hash_ptr, 0, clear_len) };
     }
     let result = (|| {
-        let builder = unsafe {
+        let (builder, _) = unsafe {
             account_read_permission_multisig_builder_from_c(
                 network_id_ptr,
                 network_id_len,
                 authority_ptr,
                 authority_len,
+                authority_policy_ptr,
+                authority_policy_len,
                 reporting_account_ptr,
                 reporting_account_len,
                 change,
@@ -6890,14 +7027,17 @@ pub unsafe extern "C" fn connect_norito_account_read_permission_multisig_payload
     bridge_result_to_code(result)
 }
 /// Finalize one exact wallet permission change from an external Ed25519
-/// signature over the prehash above. The signer key comes solely from the
-/// authority's encoded one-member policy; verification is mandatory.
+/// signature over the prehash above. The authority's policy is bound to the
+/// authority before the signature is read; the signer is the policy's member at
+/// index 0, and verification is mandatory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn connect_norito_account_read_permission_multisig_finalize(
     network_id_ptr: *const c_char,
     network_id_len: c_ulong,
     authority_ptr: *const c_char,
     authority_len: c_ulong,
+    authority_policy_ptr: *const c_uchar,
+    authority_policy_len: c_ulong,
     reporting_account_ptr: *const c_char,
     reporting_account_len: c_ulong,
     change: c_uchar,
@@ -6919,12 +7059,14 @@ pub unsafe extern "C" fn connect_norito_account_read_permission_multisig_finaliz
         if signature_len != 64 {
             return Err(BridgeError::TransactionSign);
         }
-        let builder = unsafe {
+        let (builder, policy) = unsafe {
             account_read_permission_multisig_builder_from_c(
                 network_id_ptr,
                 network_id_len,
                 authority_ptr,
                 authority_len,
+                authority_policy_ptr,
+                authority_policy_len,
                 reporting_account_ptr,
                 reporting_account_len,
                 change,
@@ -6933,14 +7075,6 @@ pub unsafe extern "C" fn connect_norito_account_read_permission_multisig_finaliz
                 fee_payment_json_len,
             )
         }?;
-        // TODO(account-id cutover): the member key comes from the policy the
-        // export then takes (see `account_read_permission_multisig_builder`).
-        let policy = builder
-            .payload()
-            .authority
-            .multisig_policy()
-            .ok_or(BridgeError::Authority)?
-            .clone();
         if policy.members()[0].public_key().algorithm() != Algorithm::Ed25519 {
             return Err(BridgeError::UnsupportedAlgorithm);
         }
@@ -6975,6 +7109,8 @@ define_ed25519_signed_transaction_wrapper! {
             network_id_len: c_ulong,
             authority_ptr: *const c_char,
             authority_len: c_ulong,
+            authority_policy_ptr: *const c_uchar,
+            authority_policy_len: c_ulong,
             reporting_account_ptr: *const c_char,
             reporting_account_len: c_ulong,
             change: c_uchar,
@@ -7010,24 +7146,23 @@ define_ed25519_signed_transaction_wrapper! {
         let fee_payment = unsafe {
             parse_fee_payment_intent_bridge(fee_payment_json_ptr, fee_payment_json_len)
         }?;
+        let policy = unsafe {
+            read_account_read_permission_policy_bridge(authority_policy_ptr, authority_policy_len)
+        }?;
         let builder = account_read_permission_multisig_builder(
             network_id,
             authority,
+            &policy,
             reporting,
             change,
             creation_time_ms,
             fee_payment,
         )?;
-        // TODO(account-id cutover): the member key comes from the policy the
-        // export then takes (see `account_read_permission_multisig_builder`).
-        let policy = builder
-            .payload()
-            .authority
-            .multisig_policy()
-            .ok_or(BridgeError::Authority)?
-            .clone();
+        // The private key signs only as the bound policy's member at index 0;
+        // any other key does not control the authority, the single-key
+        // exports' `ERR_TRANSACTION_SIGN` case.
         if policy.members()[0].public_key() != &PublicKey::from(private_key.clone()) {
-            return Err(BridgeError::Authority);
+            return Err(BridgeError::TransactionSign);
         }
         let signed = builder
             .try_sign_multisig_with_policy(&policy, [&private_key])
@@ -8154,8 +8289,10 @@ mod accel_tests {
         let network = network_id_cstring("account-read-permission");
         let signer = fixture_key_pair(72);
         let member = MultisigMember::new(signer.public_key().clone(), 1).expect("member");
-        let wallet = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+        let wallet_policy = MultisigPolicy::new(1, vec![member]).expect("policy");
+        let wallet = AccountId::new_multisig(wallet_policy.clone());
         let wallet_literal = cstring(&wallet.to_string());
+        let policy_bytes = norito::encode_canonical(&wallet_policy).expect("canonical policy");
         let reporter = AccountId::new(fixture_key_pair(73).public_key().clone());
         let reporter_literal = cstring(&reporter.to_string());
         let (_, private_key) = signer.private_key().to_bytes();
@@ -8182,6 +8319,8 @@ mod accel_tests {
                     network.as_bytes().len() as c_ulong,
                     wallet_literal.as_ptr(),
                     wallet_literal.as_bytes().len() as c_ulong,
+                    policy_bytes.as_ptr(),
+                    policy_bytes.len() as c_ulong,
                     reporter_literal.as_ptr(),
                     reporter_literal.as_bytes().len() as c_ulong,
                     change,
@@ -8226,6 +8365,8 @@ mod accel_tests {
                     network.as_bytes().len() as c_ulong,
                     wallet_literal.as_ptr(),
                     wallet_literal.as_bytes().len() as c_ulong,
+                    policy_bytes.as_ptr(),
+                    policy_bytes.len() as c_ulong,
                     reporter_literal.as_ptr(),
                     reporter_literal.as_bytes().len() as c_ulong,
                     change,
@@ -8248,6 +8389,8 @@ mod accel_tests {
                     network.as_bytes().len() as c_ulong,
                     wallet_literal.as_ptr(),
                     wallet_literal.as_bytes().len() as c_ulong,
+                    policy_bytes.as_ptr(),
+                    policy_bytes.len() as c_ulong,
                     reporter_literal.as_ptr(),
                     reporter_literal.as_bytes().len() as c_ulong,
                     change,
@@ -8297,6 +8440,8 @@ mod accel_tests {
                     network.as_bytes().len() as c_ulong,
                     wallet_literal.as_ptr(),
                     wallet_literal.as_bytes().len() as c_ulong,
+                    policy_bytes.as_ptr(),
+                    policy_bytes.len() as c_ulong,
                     reporter_literal.as_ptr(),
                     reporter_literal.as_bytes().len() as c_ulong,
                     change,
@@ -8330,6 +8475,8 @@ mod accel_tests {
                 network.as_bytes().len() as c_ulong,
                 wallet_literal.as_ptr(),
                 wallet_literal.as_bytes().len() as c_ulong,
+                policy_bytes.as_ptr(),
+                policy_bytes.len() as c_ulong,
                 reporter_literal.as_ptr(),
                 reporter_literal.as_bytes().len() as c_ulong,
                 0,
@@ -8359,6 +8506,8 @@ mod accel_tests {
                 network.as_bytes().len() as c_ulong,
                 wallet_literal.as_ptr(),
                 wallet_literal.as_bytes().len() as c_ulong,
+                policy_bytes.as_ptr(),
+                policy_bytes.len() as c_ulong,
                 reporter_literal.as_ptr(),
                 reporter_literal.as_bytes().len() as c_ulong,
                 1,
@@ -8396,6 +8545,8 @@ mod accel_tests {
                     network.as_bytes().len() as c_ulong,
                     wallet_literal.as_ptr(),
                     wallet_literal.as_bytes().len() as c_ulong,
+                    policy_bytes.as_ptr(),
+                    policy_bytes.len() as c_ulong,
                     reporter_literal.as_ptr(),
                     reporter_literal.as_bytes().len() as c_ulong,
                     1,
@@ -8409,6 +8560,274 @@ mod accel_tests {
             assert_eq!(code, 0);
         }
         assert_ne!(authority_prehash, sponsor_prehash);
+    }
+    #[test]
+    fn account_public_key_admission_checks_the_key_without_an_account() {
+        let admit = |curve_id: u8, key: &[u8]| {
+            let mut error_ptr = ptr::null_mut();
+            let mut error_len = 0;
+            let code = unsafe {
+                connect_norito_account_public_key_admit_v1(
+                    curve_id,
+                    key.as_ptr(),
+                    key.len() as c_ulong,
+                    &mut error_ptr,
+                    &mut error_len,
+                )
+            };
+            let error = if error_ptr.is_null() {
+                None
+            } else {
+                let json: JsonValue = norito::json::from_slice(unsafe {
+                    slice::from_raw_parts(error_ptr, error_len as usize)
+                })
+                .expect("error JSON");
+                connect_norito_free(error_ptr);
+                Some(json["code"].as_str().expect("code").to_owned())
+            };
+            (code, error)
+        };
+        let key = fixture_key_pair(81);
+        let (_, ed25519) = key.public_key().to_bytes();
+        assert_eq!(admit(0x01, &ed25519), (0, None));
+        assert_eq!(
+            admit(0xFF, &ed25519),
+            (ERR_ACCOUNT_ADDRESS, Some("ERR_UNKNOWN_CURVE".to_owned()))
+        );
+        assert_eq!(
+            admit(0x01, &[0_u8; 32]),
+            (
+                ERR_ACCOUNT_ADDRESS,
+                Some("ERR_INVALID_PUBLIC_KEY".to_owned())
+            )
+        );
+        assert_eq!(admit(0x01, &ed25519[..31]).0, ERR_ACCOUNT_ADDRESS);
+        assert_eq!(admit(0x01, &[]).0, ERR_ACCOUNT_ADDRESS);
+        let mut error_ptr = ptr::dangling_mut();
+        let mut error_len = c_ulong::MAX;
+        let null = unsafe {
+            connect_norito_account_public_key_admit_v1(
+                0x01,
+                ptr::null(),
+                32,
+                &mut error_ptr,
+                &mut error_len,
+            )
+        };
+        assert_eq!(null, ERR_NULL_PTR);
+        assert!(error_ptr.is_null());
+        assert_eq!(error_len, 0);
+        let header: String = include_str!("../include/connect_norito_bridge.h")
+            .split_whitespace()
+            .collect();
+        assert!(header.contains(
+            "int32_tconnect_norito_account_public_key_admit_v1(uint8_tcurve_id,constuint8_t*key,unsignedlongkey_len,uint8_t**out_error_json_ptr,unsignedlong*out_error_json_len);"
+        ));
+    }
+    #[test]
+    fn account_read_permission_multisig_exports_bind_the_policy_before_any_signature() {
+        use iroha_data_model::{
+            account::{MultisigMember, MultisigPolicy},
+            asset::AssetDefinitionId,
+            transaction::{FeeChargeKind, FeeChargeLimit},
+        };
+
+        let _chain = super::test_support::ChainDiscriminantScope::enter(0xA2F1);
+        let network = network_id_cstring("account-read-permission-binding");
+        let one_member = |seed: u8| {
+            let key = fixture_key_pair(seed);
+            let member = MultisigMember::new(key.public_key().clone(), 1).expect("member");
+            (key, MultisigPolicy::new(1, vec![member]).expect("policy"))
+        };
+        let (signer, wallet_policy) = one_member(72);
+        let (foreign, foreign_policy) = one_member(74);
+        let wallet = cstring(&AccountId::new_multisig(wallet_policy.clone()).to_string());
+        let reporter =
+            cstring(&AccountId::new(fixture_key_pair(73).public_key().clone()).to_string());
+        let own = norito::encode_canonical(&wallet_policy).expect("canonical policy");
+        let other = norito::encode_canonical(&foreign_policy).expect("canonical policy");
+        let mut trailing = own.clone();
+        trailing.push(0);
+        let mut fee_asset_bytes = [0_u8; 16];
+        fee_asset_bytes[6] = 0x40;
+        fee_asset_bytes[8] = 0x80;
+        let fee_json = norito::json::to_vec(&FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                AssetDefinitionId::from_uuid_bytes(fee_asset_bytes).expect("fee asset"),
+                Quantity::from(10_u64),
+            )],
+            None,
+        ))
+        .expect("fee payment JSON");
+        let prehash = |policy: *const u8, policy_len: usize| {
+            let mut hash = [0xA5_u8; 32];
+            let code = unsafe {
+                connect_norito_account_read_permission_multisig_payload_hash(
+                    network.as_ptr(),
+                    network.as_bytes().len() as c_ulong,
+                    wallet.as_ptr(),
+                    wallet.as_bytes().len() as c_ulong,
+                    policy,
+                    policy_len as c_ulong,
+                    reporter.as_ptr(),
+                    reporter.as_bytes().len() as c_ulong,
+                    1,
+                    1_700_000_000_000,
+                    fee_json.as_ptr(),
+                    fee_json.len() as c_ulong,
+                    hash.as_mut_ptr(),
+                    hash.len() as c_ulong,
+                )
+            };
+            (code, hash)
+        };
+        let finalize = |policy: &[u8], signature: &[u8]| {
+            let mut signed_ptr = ptr::dangling_mut();
+            let mut signed_len = c_ulong::MAX;
+            let mut hash = [0xA5_u8; 32];
+            let code = unsafe {
+                connect_norito_account_read_permission_multisig_finalize(
+                    network.as_ptr(),
+                    network.as_bytes().len() as c_ulong,
+                    wallet.as_ptr(),
+                    wallet.as_bytes().len() as c_ulong,
+                    policy.as_ptr(),
+                    policy.len() as c_ulong,
+                    reporter.as_ptr(),
+                    reporter.as_bytes().len() as c_ulong,
+                    1,
+                    1_700_000_000_000,
+                    fee_json.as_ptr(),
+                    fee_json.len() as c_ulong,
+                    signature.as_ptr(),
+                    signature.len() as c_ulong,
+                    &mut signed_ptr,
+                    &mut signed_len,
+                    hash.as_mut_ptr(),
+                    hash.len() as c_ulong,
+                )
+            };
+            if code == 0 {
+                connect_norito_free(signed_ptr);
+            } else {
+                assert!(signed_ptr.is_null());
+                assert_eq!(signed_len, 0);
+                assert_eq!(hash, [0_u8; 32]);
+            }
+            code
+        };
+        let sign = |policy: &[u8], key: &KeyPair| {
+            let (_, private_key) = key.private_key().to_bytes();
+            let mut signed_ptr = ptr::dangling_mut();
+            let mut signed_len = c_ulong::MAX;
+            let mut hash = [0xA5_u8; 32];
+            let code = unsafe {
+                connect_norito_encode_account_read_permission_multisig_signed_transaction(
+                    network.as_ptr(),
+                    network.as_bytes().len() as c_ulong,
+                    wallet.as_ptr(),
+                    wallet.as_bytes().len() as c_ulong,
+                    policy.as_ptr(),
+                    policy.len() as c_ulong,
+                    reporter.as_ptr(),
+                    reporter.as_bytes().len() as c_ulong,
+                    1,
+                    1_700_000_000_000,
+                    fee_json.as_ptr(),
+                    fee_json.len() as c_ulong,
+                    private_key.as_ptr(),
+                    private_key.len() as c_ulong,
+                    &mut signed_ptr,
+                    &mut signed_len,
+                    hash.as_mut_ptr(),
+                    hash.len() as c_ulong,
+                )
+            };
+            if code == 0 {
+                connect_norito_free(signed_ptr);
+            } else {
+                assert!(signed_ptr.is_null());
+                assert_eq!(signed_len, 0);
+                assert_eq!(hash, [0_u8; 32]);
+            }
+            code
+        };
+
+        let (code, own_prehash) = prehash(own.as_ptr(), own.len());
+        assert_eq!(code, 0);
+        let own_signature = Signature::try_new(signer.private_key(), &own_prehash).expect("sign");
+        assert_eq!(finalize(&own, own_signature.payload()), 0);
+        assert_eq!(sign(&own, &signer), 0);
+
+        // Another account's policy is refused by the binding, before any
+        // signature is read, with the single-key exports' code for a key that
+        // does not control the authority: the foreign member's own signature
+        // changes nothing.
+        assert_eq!(
+            prehash(other.as_ptr(), other.len()),
+            (ERR_TRANSACTION_SIGN, [0_u8; 32])
+        );
+        let foreign_signature =
+            Signature::try_new(foreign.private_key(), &own_prehash).expect("sign");
+        assert_eq!(
+            finalize(&other, foreign_signature.payload()),
+            ERR_TRANSACTION_SIGN
+        );
+        assert_eq!(finalize(&other, &[0_u8; 64]), ERR_TRANSACTION_SIGN);
+        assert_eq!(sign(&other, &foreign), ERR_TRANSACTION_SIGN);
+        // The bound policy's member 0 is the only key that signs.
+        assert_eq!(sign(&own, &foreign), ERR_TRANSACTION_SIGN);
+        // Malformed frames stay `ERR_AUTHORITY_PARSE`.
+        assert_eq!(
+            prehash(trailing.as_ptr(), trailing.len()).0,
+            ERR_AUTHORITY_PARSE
+        );
+        assert_eq!(
+            finalize(&trailing, own_signature.payload()),
+            ERR_AUTHORITY_PARSE
+        );
+        assert_eq!(sign(&trailing, &signer), ERR_AUTHORITY_PARSE);
+        // A policy that binds its authority but is not 1-of-1 stays
+        // `ERR_AUTHORITY_PARSE`.
+        let two_of_two = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(signer.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(foreign.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let refused = account_read_permission_multisig_builder(
+            unsafe {
+                read_network_id_bridge(network.as_ptr(), network.as_bytes().len() as c_ulong)
+            }
+            .expect("network"),
+            AccountId::new_multisig(two_of_two.clone()),
+            &two_of_two,
+            AccountId::new(fixture_key_pair(73).public_key().clone()),
+            1,
+            1_700_000_000_000,
+            norito::json::from_slice(&fee_json).expect("fee payment"),
+        );
+        assert!(matches!(refused, Err(BridgeError::Authority)));
+        // The only admitted shape fits the bound at its largest: one Ed25519
+        // member with the largest weight.
+        let largest = MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(signer.public_key().clone(), u16::MAX).expect("member")],
+        )
+        .expect("policy");
+        let largest = norito::encode_canonical(&largest).expect("canonical policy");
+        assert_eq!(largest.len(), own.len());
+        assert!(largest.len() <= ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES);
+        let oversize = vec![0_u8; ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES + 1];
+        assert_eq!(
+            prehash(oversize.as_ptr(), oversize.len()).0,
+            ERR_AUTHORITY_PARSE
+        );
+        assert_eq!(prehash(own.as_ptr(), 0).0, ERR_AUTHORITY_PARSE);
+        assert_eq!(prehash(ptr::null(), own.len()).0, ERR_NULL_PTR);
     }
     #[test]
     fn governance_deploy_v1_boundary_requires_exact_hashes_and_explicit_provenance() {
@@ -14459,10 +14878,103 @@ mod tests {
         }
     }
     #[test]
+    fn encode_control_approve_refuses_an_unbound_key_and_carries_the_bound_one() {
+        let sid = [0x11_u8; 32];
+        let wallet_ct = [0x22_u8; 1088];
+        let approval_key =
+            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("approval key");
+        let account = AccountId::new(approval_key.public_key().clone()).to_string();
+        let own = norito::encode_canonical(approval_key.public_key()).expect("canonical key");
+        let foreign = norito::encode_canonical(
+            KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519)
+                .expect("foreign key")
+                .public_key(),
+        )
+        .expect("canonical key");
+        let signature = Signature::try_new(approval_key.private_key(), b"approve")
+            .expect("fixture signature")
+            .payload()
+            .to_vec();
+        let other_algorithm = Algorithm::ALL
+            .iter()
+            .copied()
+            .find(|algorithm| *algorithm != Algorithm::Ed25519)
+            .expect("a second algorithm")
+            .as_static_str();
+        let encode = |key: &[u8], algorithm: &[u8]| {
+            let mut out_ptr: *mut c_uchar = ptr::null_mut();
+            let mut out_len: c_ulong = 0;
+            let rc = unsafe {
+                connect_norito_encode_control_mlkem768_approve_with_alg(
+                    sid.as_ptr(),
+                    1,
+                    7,
+                    wallet_ct.as_ptr(),
+                    wallet_ct.len() as c_ulong,
+                    account.as_ptr().cast::<c_char>(),
+                    account.len() as c_ulong,
+                    key.as_ptr(),
+                    key.len() as c_ulong,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    algorithm.as_ptr().cast::<c_char>(),
+                    algorithm.len() as c_ulong,
+                    signature.as_ptr(),
+                    signature.len() as c_ulong,
+                    &mut out_ptr,
+                    &mut out_len,
+                )
+            };
+            let frame = if out_ptr.is_null() {
+                Vec::new()
+            } else {
+                let frame = unsafe { slice::from_raw_parts(out_ptr, out_len as usize) }.to_vec();
+                connect_norito_free(out_ptr);
+                frame
+            };
+            (rc, frame)
+        };
+        let (rc, frame) = encode(&own, b"ed25519");
+        assert_eq!(rc, 0);
+        let mut key_ptr: *mut c_uchar = ptr::null_mut();
+        let mut key_len: c_ulong = 0;
+        let decoded = unsafe {
+            connect_norito_decode_control_approve_public_key(
+                frame.as_ptr(),
+                frame.len() as c_ulong,
+                &mut key_ptr,
+                &mut key_len,
+            )
+        };
+        assert_eq!(decoded, 0);
+        assert_eq!(
+            unsafe { slice::from_raw_parts(key_ptr, key_len as usize) },
+            own.as_slice()
+        );
+        connect_norito_free(key_ptr);
+        assert_eq!(
+            encode(&foreign, b"ed25519"),
+            (ERR_CONNECT_APPROVAL, Vec::new())
+        );
+        assert_eq!(
+            encode(&own, other_algorithm.as_bytes()),
+            (ERR_CONNECT_APPROVAL, Vec::new())
+        );
+        let mut trailing = own.clone();
+        trailing.push(0);
+        assert_eq!(encode(&trailing, b"ed25519"), (-3, Vec::new()));
+    }
+    #[test]
     fn encode_control_approve_ext_with_alg_rejects_all_zero_signature_material() {
         let sid = [0x11_u8; 32];
         let wallet_ct = [0x22_u8; 1088];
-        let account = b"wallet-account";
+        let approval_key =
+            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("approval key");
+        let account = AccountId::new(approval_key.public_key().clone()).to_string();
+        let account_key =
+            norito::encode_canonical(approval_key.public_key()).expect("canonical key");
         let algorithm = b"ed25519";
         let signature = [0_u8; 64];
         let mut out_ptr: *mut c_uchar = ptr::null_mut();
@@ -14476,6 +14988,8 @@ mod tests {
                 wallet_ct.len() as c_ulong,
                 account.as_ptr().cast::<c_char>(),
                 account.len() as c_ulong,
+                account_key.as_ptr(),
+                account_key.len() as c_ulong,
                 ptr::null(),
                 0,
                 ptr::null(),
@@ -14498,7 +15012,11 @@ mod tests {
     fn encode_control_approve_ext_with_alg_rejects_malformed_ed25519_signature_r() {
         let sid = [0x11_u8; 32];
         let wallet_ct = [0x22_u8; 1088];
-        let account = b"wallet-account";
+        let approval_key =
+            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("approval key");
+        let account = AccountId::new(approval_key.public_key().clone()).to_string();
+        let account_key =
+            norito::encode_canonical(approval_key.public_key()).expect("canonical key");
         let algorithm = b"ed25519";
         let key_pair =
             KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519).expect("fixture keypair");
@@ -14526,6 +15044,8 @@ mod tests {
                     wallet_ct.len() as c_ulong,
                     account.as_ptr().cast::<c_char>(),
                     account.len() as c_ulong,
+                    account_key.as_ptr(),
+                    account_key.len() as c_ulong,
                     ptr::null(),
                     0,
                     ptr::null(),

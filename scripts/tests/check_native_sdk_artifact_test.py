@@ -592,17 +592,17 @@ def test_retired_abi23_manifest_and_schema_are_rejected() -> None:
     }
     MODULE.validate_manifest(manifest)
     for field, retired, expected in (
-        ("bridge_abi_version", 23, "must be exactly 33"),
-        ("bridge_abi_version", 24, "must be exactly 33"),
-        ("bridge_abi_version", 25, "must be exactly 33"),
-        ("bridge_abi_version", 26, "must be exactly 33"),
-        ("bridge_abi_version", 27, "must be exactly 33"),
-        ("bridge_abi_version", 28, "must be exactly 33"),
-        ("bridge_abi_version", 29, "must be exactly 33"),
-        ("bridge_abi_version", 30, "must be exactly 33"),
-        ("bridge_abi_version", 31, "must be exactly 33"),
-        ("bridge_abi_version", 32, "must be exactly 33"),
-        ("bridge_abi_version", 34, "must be exactly 33"),
+        ("bridge_abi_version", 23, "must be exactly 34"),
+        ("bridge_abi_version", 24, "must be exactly 34"),
+        ("bridge_abi_version", 25, "must be exactly 34"),
+        ("bridge_abi_version", 26, "must be exactly 34"),
+        ("bridge_abi_version", 27, "must be exactly 34"),
+        ("bridge_abi_version", 28, "must be exactly 34"),
+        ("bridge_abi_version", 29, "must be exactly 34"),
+        ("bridge_abi_version", 30, "must be exactly 34"),
+        ("bridge_abi_version", 31, "must be exactly 34"),
+        ("bridge_abi_version", 32, "must be exactly 34"),
+        ("bridge_abi_version", 33, "must be exactly 34"),
         ("schema", "iroha.native-sdk-abi31-artifact.v1", "schema is unsupported"),
         ("schema", "iroha.native-sdk-abi29-artifact.v1", "schema is unsupported"),
         ("schema", "iroha.native-sdk-abi28-artifact.v1", "schema is unsupported"),
@@ -1269,7 +1269,7 @@ def test_native_abi_rejects_all_retired_timed_ovn_exports() -> None:
             except MODULE.ArtifactContractError as error:
                 assert "retired protocol symbols" in str(error)
             else:
-                raise AssertionError(f"ABI 33 accepted retired symbol: {symbol}")
+                raise AssertionError(f"ABI 34 accepted retired symbol: {symbol}")
 
 
 def test_csharp_x509_owner_exports_are_required_and_match_actual_imports() -> None:

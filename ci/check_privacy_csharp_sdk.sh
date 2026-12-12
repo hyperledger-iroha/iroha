@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run focused privacy tests with the pinned .NET SDK and authenticated ABI-33 input.
+# Run focused privacy tests with the pinned .NET SDK and authenticated ABI-34 input.
 # PRIVACY_CSHARP_NATIVE_ARTIFACT/MANIFEST and LD_LIBRARY_PATH must name that input.
 set -euo pipefail
 
@@ -27,7 +27,7 @@ if [[ "${PRIVACY_CSHARP_NATIVE_ARTIFACT}" != \
     "${NATIVE_DIRECTORY}/libconnect_norito_bridge.so" || \
   "${PRIVACY_CSHARP_NATIVE_MANIFEST}" != \
     "${NATIVE_DIRECTORY}/native-sdk-abi-csharp.json" ]]; then
-  echo "error: C# privacy native paths are not canonical Linux ABI-33 paths" >&2
+  echo "error: C# privacy native paths are not canonical Linux ABI-34 paths" >&2
   exit 1
 fi
 if [[ "${LD_LIBRARY_PATH:-}" != "${NATIVE_DIRECTORY}" ]]; then

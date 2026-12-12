@@ -48,6 +48,7 @@ test("capacity retries rebuild canonical signatures with fresh nonce and timesta
           messages.push(message);
           return ed25519.sign(message, privateKey);
         },
+        publicKey,
       });
       requests.push(request);
       if (attempt < 2) throw refusal();

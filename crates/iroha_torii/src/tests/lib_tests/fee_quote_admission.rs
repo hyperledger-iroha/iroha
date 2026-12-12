@@ -454,7 +454,7 @@ async fn fee_quote_admission_grows_an_insufficient_owner_before_consuming_multis
             .collect(),
     )
     .unwrap();
-    let account = AccountId::new_multisig(policy);
+    let account = AccountId::new_multisig(policy.clone());
     let app = mk_app_state_for_tests_with_world(world_with_account(&account));
     let payload = TransactionBuilder::new(
         *app.state.network_id_ref(),
@@ -483,15 +483,24 @@ async fn fee_quote_admission_grows_an_insufficient_owner_before_consuming_multis
         )
         .unwrap(),
         signatures: Vec::new(),
+        policy: policy.clone(),
     };
     let message = crate::app_auth::canonical_request_witness_message(&witness).unwrap();
     witness.signatures = signers
         .iter()
         .map(|key| CanonicalRequestSignatureWitnessV1 {
-            signer: key.public_key().clone(),
+            member: u16::try_from(
+                policy
+                    .members()
+                    .iter()
+                    .position(|member| member.public_key() == key.public_key())
+                    .expect("signer is a member"),
+            )
+            .expect("member index"),
             signature: IrohaSignature::try_new(key.private_key(), &message).unwrap(),
         })
         .collect();
+    witness.signatures.sort_by_key(|entry| entry.member);
     let mut headers = HeaderMap::new();
     headers.insert(
         crate::app_auth::HEADER_WITNESS,

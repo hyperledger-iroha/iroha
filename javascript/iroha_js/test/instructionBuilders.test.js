@@ -1206,6 +1206,9 @@ test("buildRegisterAccountInstruction defaults metadata and validates", () => {
   });
   const account = instruction.Register.Account;
   assert.equal(account.id, ACCOUNT_ID_CANONICAL);
+  // `NewAccount.controller` is a required JSON field; null reveals no controller.
+  assert.equal(Object.hasOwn(account, "controller"), true);
+  assert.equal(account.controller, null);
   assert.deepEqual(account.metadata, {});
   assert.equal(account.label ?? null, null);
   assert.equal(account.uaid ?? null, null);

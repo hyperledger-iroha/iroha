@@ -599,7 +599,9 @@ fn sorafs_storage_and_inventory_openapi_matches_authenticated_catalog() {
     for path in contract_words("/v1/sorafs/aliases /v1/sorafs/replication") {
         let operation = openapi_operation(&document, path, "get");
         assert_canonical_header_set(operation);
-        scalar_contracts! { operation.get("security") => Length(3); }
+        // The canonical signature set (with `X-Iroha-Public-Key`) or the witness
+        // (`specs/account_id_commitment.md` section 6.3).
+        scalar_contracts! { operation.get("security") => Length(2); }
         assert!(
             operation
                 .get("x-iroha-canonical-auth-v1")
@@ -899,7 +901,9 @@ fn moderation_dead_letter_openapi_is_typed_bounded_and_dual_control() {
         text_contracts! { operation_request_schema_ref(operation, path) => request_schema; operation_response_schema_ref(operation, "200", path) => response_schema; }
         scalar_contracts! { operation.get("x-iroha-max-request-bytes") => Unsigned(u64::try_from(max_bytes).expect("moderation request bound")); }
         assert_canonical_header_set(operation);
-        scalar_contracts! { operation.get("security") => Length(3); }
+        // The canonical signature set (with `X-Iroha-Public-Key`) or the witness
+        // (`specs/account_id_commitment.md` section 6.3).
+        scalar_contracts! { operation.get("security") => Length(2); }
         description_contracts! { operation.get("description").and_then(Value::as_str) => &["independent"]; }
         let responses = operation_responses(operation);
         member_contracts! { responses; Present => contract_words("200 400 401 403 404 409 429 503"); }

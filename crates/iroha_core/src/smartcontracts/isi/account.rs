@@ -1944,6 +1944,23 @@ pub mod query {
             singular_account_from_entry(world, account_id, account_value)
         }
     }
+    impl ValidSingularQuery for FindAccountController {
+        /// The account's controller record (`specs/account_id_commitment.md`
+        /// section 7.1). An account without one, or an ID never seen, is
+        /// refused with `FindError::AccountController`; no controller is
+        /// derived from the ID or defaulted.
+        #[metrics(+"find_account_controller")]
+        fn execute(
+            &self,
+            state_ro: &impl StateReadOnly,
+        ) -> Result<iroha_data_model::account::AccountController, Error> {
+            state_ro
+                .world()
+                .account_controller(self.account_id())
+                .cloned()
+                .ok_or_else(|| Error::Find(FindError::AccountController(self.account_id().clone())))
+        }
+    }
     impl ValidSingularQuery for FindAccountByAlias {
         #[metrics(+"find_account_by_alias")]
         fn execute(&self, state_ro: &impl StateReadOnly) -> Result<Account, Error> {

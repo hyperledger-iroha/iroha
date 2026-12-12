@@ -8,7 +8,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.hyperledger.iroha.android.client.JsonEncoder;
-import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.android.model.Executable;
 import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.InstructionBox;
@@ -16,9 +15,10 @@ import org.hyperledger.iroha.android.model.JsonValue;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoException;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 
 /** Fail-closed verification for onboarding prepare and exact-submit responses. */
 public final class AccountOnboardingPreparedVerifier {
@@ -82,19 +82,23 @@ public final class AccountOnboardingPreparedVerifier {
         throw new IllegalArgumentException(
             "prepared onboarding wire is not canonical fixed-V1 SignedTransaction");
       }
-    } catch (final NoritoException error) {
+    } catch (final org.hyperledger.iroha.sdk.tx.norito.NoritoException error) {
       throw new IllegalArgumentException("prepared onboarding wire is invalid", error);
     }
     if (!SignedTransactionHasher.hashHex(transaction).equals(prepared.transactionHashHex())) {
       throw new IllegalArgumentException(
           "prepared onboarding transaction hash differs from the envelope");
     }
-    final TransactionPayload payload = SignedTransactionEncoder.decodeCanonicalPayload(transaction);
+    final TransactionPayload payload;
+    try {
+      payload =
+          NoritoJavaCodecAdapter.decodeCanonicalTransactionPayload(transaction.encodedPayload());
+    } catch (final NoritoException error) {
+      throw new IllegalArgumentException("prepared onboarding transaction payload is invalid", error);
+    }
     binding.requireTransactionLifetime(payload);
-    if (!AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
-        payload.authority(),
-        IrohaHash.prehash(transaction.encodedPayload()),
-        transaction.signature())) {
+    if (!AccountOnboardingReceiptVerifier.verifyTransactionSignature(
+        payload.authority(), transaction)) {
       throw new IllegalArgumentException("prepared onboarding transaction signature is invalid");
     }
     if (!payload.networkId().equals(expectedNetworkId)

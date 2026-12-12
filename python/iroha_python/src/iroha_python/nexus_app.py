@@ -933,6 +933,7 @@ class DefaultNexusConnectTransport:
             ConnectSession,
             ConnectSessionKeys,
             ConnectSessionState,
+            decode_connect_account_public_key,
             generate_connect_sid,
             verify_connect_approval_signature,
         )
@@ -995,8 +996,14 @@ class DefaultNexusConnectTransport:
                     "The first wallet frame must be exactly one approval",
                 )
             approval = frame.control
+            # The approval names its account key (specs/account_id_commitment.md
+            # section 6.4); the native verifier below binds it to the account.
+            _, approval_public_key = decode_connect_account_public_key(
+                approval.account_public_key
+            )
             signing_public_key = _require_account_signing_key(
                 approval.account_id, config.account_chain_discriminant,
+                ("Connect approval account_public_key", approval_public_key),
                 ("config.signing_public_key", config.signing_public_key),
             )
             if not session.token_relay:
@@ -1012,6 +1019,7 @@ class DefaultNexusConnectTransport:
                     nonce=state.preview.nonce,
                     wallet_ciphertext=approval.wallet_ciphertext,
                     account_id=approval.account_id,
+                    account_public_key=approval.account_public_key,
                     permissions=approval.permissions,
                     proof=approval.proof,
                     relay_token=session.token_relay,

@@ -573,3 +573,176 @@ fn routed_read_blanket_rejection_is_absent_repo_wide() {
         }
     }
 }
+/// Route body bound with room for every controller-bound test object.
+const CONTROLLER_BOUND_TEST_PHASE: usize = 256 * 1024;
+/// A two-member ML-DSA-87 multisig account whose recorded controller fits
+/// [`CONTROLLER_BOUND_TEST_PHASE`].
+fn controller_bound_test_account() -> AccountId {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    let policy = MultisigPolicy::new(
+        1,
+        (1..=2_u8)
+            .map(|seed| {
+                let pair = iroha_crypto::KeyPair::try_from_seed(
+                    vec![seed; 32],
+                    iroha_crypto::Algorithm::MlDsa87,
+                )
+                .expect("ML-DSA-87 member key");
+                MultisigMember::new(pair.public_key().clone(), 1).expect("member")
+            })
+            .collect(),
+    )
+    .expect("policy");
+    AccountId::new_multisig(policy)
+}
+/// The local account object a route bounded at `limit` body bytes serves.
+fn controller_bound_test_response(
+    account: &AccountId,
+    record: Option<&iroha_data_model::account::AccountController>,
+    format: ResponseFormat,
+    limit: usize,
+) -> Response {
+    let no_label = None::<iroha_data_model::account::AccountAlias>;
+    let uaid = None::<iroha_data_model::nexus::UniversalAccountId>;
+    let opaque_ids = Vec::<iroha_data_model::account::OpaqueAccountId>::new();
+    let working_set = query_fanout_fixed_overhead_bytes()
+        .expect("fixed fanout overhead fits")
+        .checked_add(CONTROLLER_BOUND_TEST_PHASE * QUERY_FANOUT_PREBODY_UNITS)
+        .expect("test working set fits");
+    let budget = ToriiRoutedReadMemoryBudget::new(working_set, limit).expect("test geometry");
+    torii_account_object_source_response::<iroha_torii_shared::AccountReadResponse>(
+        [account, &no_label, &uaid, &opaque_ids],
+        record,
+        format,
+        budget,
+    )
+    .expect("account object response")
+}
+/// The `controller` of a routed account object (`specs/account_id_commitment.md`
+/// section 7.1) follows the configured route bound in both formats: the record
+/// up to the exact body length, `too_large` one byte below it with the other
+/// fields intact, and `absent` without a record whatever the bound.
+#[test]
+fn account_object_controller_state_follows_the_configured_route_bound() {
+    use iroha_torii_shared::{AccountControllerRead, AccountReadResponse};
+    let account = controller_bound_test_account();
+    let record = account.controller();
+    let respond = |record, format: ResponseFormat, limit: usize| {
+        let response = controller_bound_test_response(&account, record, format, limit);
+        let bytes =
+            futures::executor::block_on(http_body_util::BodyExt::collect(response.into_body()))
+                .expect("body")
+                .to_bytes();
+        assert!(bytes.len() <= limit);
+        let decoded: AccountReadResponse = match format {
+            ResponseFormat::Norito => norito::decode_from_bytes(&bytes).expect("Norito object"),
+            ResponseFormat::Json => norito::json::from_slice(&bytes).expect("JSON object"),
+        };
+        (decoded, bytes.len())
+    };
+    for format in [ResponseFormat::Norito, ResponseFormat::Json] {
+        let (carried, exact) = respond(Some(record), format, CONTROLLER_BOUND_TEST_PHASE);
+        assert_eq!(
+            carried.controller,
+            AccountControllerRead::Recorded(record.clone())
+        );
+        let (at_bound, _) = respond(Some(record), format, exact);
+        assert_eq!(at_bound, carried);
+        let (withheld, _) = respond(Some(record), format, exact - 1);
+        assert_eq!(withheld.controller, AccountControllerRead::TooLarge);
+        assert_eq!(withheld.account_id, account);
+        let (absent, _) = respond(None, format, CONTROLLER_BOUND_TEST_PHASE);
+        assert_eq!(absent.controller, AccountControllerRead::Absent);
+    }
+}
+/// Each peer decides an account's `controller` against its own configured
+/// route bound, so peers with different bounds can answer `recorded` and
+/// `too_large` for the same record. The App API account fan-out compares their
+/// canonical bytes and refuses the read with `409 route_conflict`; identically
+/// bounded peers merge.
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn account_fanout_over_different_route_bounds_is_a_route_conflict() {
+    use iroha_torii_shared::{AccountControllerRead, AccountReadResponse};
+    let account = controller_bound_test_account();
+    let record = account.controller();
+    let exact = http_body_util::BodyExt::collect(
+        controller_bound_test_response(
+            &account,
+            Some(record),
+            ResponseFormat::Json,
+            CONTROLLER_BOUND_TEST_PHASE,
+        )
+        .into_body(),
+    )
+    .await
+    .expect("body")
+    .to_bytes()
+    .len();
+    let merge = |bounds: [usize; 2]| {
+        let account = &account;
+        async move {
+            // Only the peers' response limits vary. The coordinator decodes
+            // and retains both responses within its ordinary working set.
+            let mut budget = ToriiRoutedReadMemoryBudget::new(
+                usize::try_from(
+                    iroha_config::parameters::defaults::torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES
+                        .get(),
+                )
+                .expect("default fanout working set fits"),
+                CONTROLLER_BOUND_TEST_PHASE,
+            )
+            .expect("test geometry");
+            let mut payloads = Vec::new();
+            for bound in bounds {
+                let response = controller_bound_test_response(
+                    account,
+                    Some(account.controller()),
+                    ResponseFormat::Json,
+                    bound,
+                );
+                payloads.push(
+                    torii_json_body::<AccountReadResponse>(
+                        response,
+                        "account get response",
+                        &mut budget,
+                    )
+                    .await
+                    .expect("peer account object"),
+                );
+            }
+            let states = payloads
+                .iter()
+                .map(|payload| payload.value.controller.clone())
+                .collect::<Vec<_>>();
+            (
+                states,
+                merged_account_read_response(payloads, ResponseFormat::Json, "proxy", budget),
+            )
+        }
+    };
+    let (states, merged) = merge([exact, exact - 1]).await;
+    assert_eq!(
+        states,
+        [
+            AccountControllerRead::Recorded(record.clone()),
+            AccountControllerRead::TooLarge
+        ]
+    );
+    let conflict = merged.expect_err("different route bounds conflict");
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        conflict
+            .headers()
+            .get("x-iroha-reject-code")
+            .and_then(|value| value.to_str().ok()),
+        Some("route_conflict")
+    );
+    for bound in [exact, exact - 1] {
+        let (_, merged) = merge([bound, bound]).await;
+        assert_eq!(
+            merged.expect("identically bounded peers merge").status(),
+            StatusCode::OK
+        );
+    }
+}

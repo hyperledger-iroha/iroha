@@ -176,20 +176,6 @@ function normalizeInstructionJsonValue(value) {
   if (value instanceof MultisigSpec) {
     return normalizeInstructionJsonValue(value.toPayload());
   }
-  if (
-    isPlainObject(value) &&
-    value.quorum !== undefined &&
-    value.signatories !== undefined &&
-    (value.transaction_ttl_ms !== undefined || value.transactionTtlMs !== undefined)
-  ) {
-    return {
-      quorum: normalizeInstructionJsonValue(value.quorum),
-      signatories: normalizeInstructionJsonValue(value.signatories),
-      transaction_ttl_ms: normalizeInstructionJsonValue(
-        value.transaction_ttl_ms ?? value.transactionTtlMs,
-      ),
-    };
-  }
   if (value instanceof Map) {
     return Object.fromEntries(
       Array.from(value.entries())
@@ -436,6 +422,26 @@ function encodeAccountIdValue(value, context) {
     default:
       rejectError(`${context}${TEXT_USES_UNSUPPORTED}account controller tag ${controller.tag}`);
   }
+}
+
+/**
+ * The Norito `AccountId` of the account one key controls, Rust
+ * `AccountId::new(key)`, for comparison with a carried authority (step W4 of
+ * specs/account_id_commitment.md section 5.3). The caller has already admitted
+ * the key; this loads no native code and checks nothing else.
+ *
+ * TODO(account-id flip): emit the 50-byte commitment
+ * `AccountIdBytes.singleKey(curve, key)` as one byte-string field.
+ */
+function encodeSingleKeyAccountIdValue(curve, publicKey, context) {
+  return Buffer.concat([
+    encodeNoritoEnumTag(0),
+    encodeNoritoField(
+      encodeConstVecU8Value(
+        Buffer.concat([Buffer.of(algorithmTagForCurveId(curve, context)), Buffer.from(publicKey)]),
+      ),
+    ),
+  ]);
 }
 
 function decodeAccountIdValue(payload, context) {
@@ -1254,6 +1260,7 @@ export {
   encodeMetadataValue,
   decodeMetadataValue,
   encodeAccountIdValue,
+  encodeSingleKeyAccountIdValue,
   decodeAccountIdValue,
   encodePublicKeyValue,
   decodePublicKeyValue,

@@ -81,9 +81,7 @@ pub(super) fn verify_draft(
         .header("X-Iroha-Nonce", nonce)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json");
-    if let Some(public_key) = draft_public_key_header(client)? {
-        request = request.header("X-Iroha-Public-Key", public_key);
-    }
+    request = request.header("X-Iroha-Public-Key", draft_public_key_header(client)?);
     let response = request.body(body).send()?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
@@ -119,17 +117,11 @@ fn is_reserved_draft_header(name: &str) -> bool {
     )
 }
 
-/// The signing key a single-key account names (`specs/account_id_commitment.md` section 6.3),
-/// as the Rust client sends it; a multisig account sends none. Torii treats the header as
-/// optional until the cutover.
-fn draft_public_key_header(client: &Client) -> Result<Option<String>> {
-    if client.account().class() == iroha_data_model::account::AccountClass::SingleKey {
-        Ok(Some(canonical_request_public_key_header_value(
-            client.key_pair().public_key(),
-        )?))
-    } else {
-        Ok(None)
-    }
+/// The key that signs the draft request, which Torii requires beside the
+/// signature and never derives from the account (`specs/account_id_commitment.md`
+/// section 6.3), as the Rust client sends it.
+fn draft_public_key_header(client: &Client) -> Result<String> {
+    canonical_request_public_key_header_value(client.key_pair().public_key())
 }
 
 fn check_frame(wire_id: &str, payload: &[u8], response: &[u8]) -> Result<()> {
@@ -150,9 +142,7 @@ mod tests {
         let client = Client::builder(crate::fallback_config()).build()?;
         assert_eq!(
             draft_public_key_header(&client)?,
-            Some(canonical_request_public_key_header_value(
-                client.key_pair().public_key()
-            )?)
+            canonical_request_public_key_header_value(client.key_pair().public_key())?
         );
         for name in [
             "X-Iroha-Public-Key",

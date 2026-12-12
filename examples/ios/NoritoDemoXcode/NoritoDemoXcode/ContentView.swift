@@ -640,7 +640,8 @@ final class ConnectViewModel: ObservableObject {
         try ConnectCrypto.verifyApprovalSignature(
           networkID: binding.network, sessionID: binding.sessionID,
           appPublicKey: binding.appPublicKey, walletCiphertext: approval.walletCiphertext,
-          accountID: approval.accountID, permissions: approval.permissions, proof: approval.proof,
+          accountID: approval.accountID, accountPublicKey: approval.accountPublicKey,
+          permissions: approval.permissions, proof: approval.proof,
           relayAuthHash: relayAuth, walletSignature: approval.walletSignature
         )
         let permissions = try approval.permissions.map {
@@ -867,11 +868,14 @@ final class ConnectViewModel: ObservableObject {
         domain: proofDomain, uri: proofUri, statement: proofStatement,
         issuedAt: ISO8601DateFormatter().string(from: Date()), nonce: proofNonce
       )
-      let preimage = try request.buildApprovalPreimage(walletCiphertext: walletCiphertext,
-        accountID: approveAccountId, permissions: permissions, proof: proof)
       let signer = try SigningKey.fromMultihashPrivateKey(privRaw)
+      // The approval carries and signs the account's key frame (`specs/account_id_commitment.md` 6.4).
+      let accountPublicKey = try ConnectCrypto.accountPublicKeyFrame(
+        algorithm: signer.algorithm, publicKey: signer.canonicalPublicKeyPayload())
+      let preimage = try request.buildApprovalPreimage(walletCiphertext: walletCiphertext,
+        accountID: approveAccountId, accountPublicKey: accountPublicKey, permissions: permissions, proof: proof)
       let signature = try signer.sign(preimage)
-      signedWalletApproval = ConnectApprove(walletCiphertext: walletCiphertext, accountID: approveAccountId,
+      signedWalletApproval = ConnectApprove(walletCiphertext: walletCiphertext, accountID: approveAccountId, accountPublicKey: accountPublicKey,
         permissions: permissions, proof: proof,
         walletSignature: ConnectWalletSignature(algorithm: signer.algorithm.wireName, signature: signature))
       signedApprovalPermissionsJSON = try permissions.map { try JSONEncoder().encode($0) }

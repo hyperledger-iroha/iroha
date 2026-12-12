@@ -19,7 +19,9 @@ import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /** Focused tests for the fresh transaction-submission compatibility guard. */
 public final class TransactionSubmissionCompatibilityTests {
@@ -177,7 +179,7 @@ public final class TransactionSubmissionCompatibilityTests {
           : "redirect/transient response must surface an ambiguous outcome";
       final AmbiguousTransactionSubmissionException ambiguous =
           (AmbiguousTransactionSubmissionException) failure.getCause();
-      assert org.hyperledger.iroha.android.tx.SignedTransactionHasher.hashHex(transaction)
+      assert org.hyperledger.iroha.sdk.tx.SignedTransactionHasher.hashHex(transaction)
           .equals(ambiguous.hashHex()) : "ambiguous outcome must carry canonical hash";
       assert ambiguous.statusCode().isPresent()
           && ambiguous.statusCode().getAsInt() == status : "ambiguous status must be retained";
@@ -207,7 +209,7 @@ public final class TransactionSubmissionCompatibilityTests {
         : "network failure must surface an ambiguous outcome";
     final AmbiguousTransactionSubmissionException ambiguous =
         (AmbiguousTransactionSubmissionException) failure.getCause();
-    assert org.hyperledger.iroha.android.tx.SignedTransactionHasher.hashHex(transaction)
+    assert org.hyperledger.iroha.sdk.tx.SignedTransactionHasher.hashHex(transaction)
         .equals(ambiguous.hashHex()) : "ambiguous outcome must carry canonical hash";
     assert !ambiguous.statusCode().isPresent() : "network failure has no HTTP status";
     assert executor.requests.equals(
@@ -293,7 +295,7 @@ public final class TransactionSubmissionCompatibilityTests {
       return new SignedTransaction(
           codec.encodeTransaction(payload),
           filledBytes(64, (byte) (seed + 1)),
-          filledBytes(32, (byte) (seed + 2)),
+          AuthorityWitness.single(SigningAlgorithm.ED25519, filledBytes(32, (byte) (seed + 2))),
           codec.schemaName());
     } catch (final Exception error) {
       throw new IllegalStateException("failed to encode compatibility test transaction", error);

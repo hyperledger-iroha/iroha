@@ -249,45 +249,32 @@ whitespace normalization fail closed.
 
 ## Multisig specs and TTL preview
 
+Java and Kotlin callers use the policy types in Kotlin core-jvm. Pass the members' public
+keys and unsigned 16-bit weights. The policy determines the account independently of the TTL.
+
 ```java
-import org.hyperledger.iroha.android.multisig.MultisigProposalTtlPreview;
-import org.hyperledger.iroha.android.multisig.MultisigSpec;
-import org.hyperledger.iroha.android.address.AccountAddress;
+import java.util.Arrays;
+import org.hyperledger.iroha.sdk.address.MultisigMemberPayload;
+import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload;
+import org.hyperledger.iroha.sdk.core.model.instructions.MultisigRegisterInstruction;
+import org.hyperledger.iroha.sdk.multisig.MultisigProposalTtlPreview;
+import org.hyperledger.iroha.sdk.multisig.MultisigSpec;
 
-byte[] aliceKey = new byte[32];
-byte[] bobKey = new byte[32];
-String alice = AccountAddress.fromAccount(aliceKey, "ed25519").toI105(753);
-String bob = AccountAddress.fromAccount(bobKey, "ed25519").toI105(753);
-MultisigSpec spec =
-    MultisigSpec.builder()
-        .setQuorum(3)
-        .setTransactionTtlMs(86_400_000L)
-        .addSignatory(alice, 2)
-        .addSignatory(bob, 1)
-        .build();
-
+// aliceKey and bobKey are canonical Ed25519 public-key bytes (curve 1).
+MultisigPolicyPayload policy = MultisigPolicyPayload.of(1, 3, Arrays.asList(
+    new MultisigMemberPayload(1, 2, aliceKey),
+    new MultisigMemberPayload(1, 1, bobKey)));
+MultisigSpec spec = new MultisigSpec(policy, 86_400_000L);
+MultisigRegisterInstruction registration =
+    new MultisigRegisterInstruction(spec.accountAddress.toI105(753), spec);
 MultisigProposalTtlPreview preview = spec.enforceProposalTtl(90_000L, System.currentTimeMillis());
-System.out.println("effective ttl: " + preview.effectiveTtlMs());
-System.out.println("expires at: " + preview.expiresAtMs());
+System.out.println(preview.effectiveTtlMs);
+System.out.println(preview.expiresAtMs);
 ```
 
-`enforceProposalTtl` rejects TTL overrides above the policy cap (`transaction_ttl_ms`) before
-submission so apps can surface the same error Torii would return. Use
-`previewProposalExpiry` when you only need a preview (cap + expiry) without throwing.
-When registering a multisig controller, supply an explicit canonical I105 account id for a random
-controller key (the controller must never be used for direct signing). Nodes now quarantine
-deterministically derived controller ids and will reject registration and subsequent
-propose/approve attempts that use them.
-
-```java
-import java.util.Base64;
-import org.hyperledger.iroha.android.model.InstructionBox;
-
-InstructionBox registerMultisig =
-    InstructionBox.fromWirePayload(
-        "<WIRE_NAME_REGISTER_MULTISIG>",
-        Base64.getDecoder().decode("<WIRE_PAYLOAD_BASE64>")); // Replace with wire payload bytes.
-```
+`enforceProposalTtl` rejects a TTL above `transaction_ttl_ms`. Use `previewProposalExpiry` to
+preview the capped expiry. Registration arguments describe a local template. Transaction
+submission still requires a wire-framed instruction.
 
 ## Subscriptions
 
@@ -707,7 +694,7 @@ paths to keep the Java pathways aligned.
 (`org.hyperledger.iroha.sdk.*`). The Java `NativeSignerBridge`,
 `SorafsReferenceValidators` and `AtomicPrivateSettlementNativeResponseVerifierV1`
 declare no native methods: they keep their Java argument checks and delegate to the
-Kotlin owners, so native availability and the ABI-33 / signer-contract-7
+Kotlin owners, so native availability and the ABI-34 / signer-contract-7
 requirements come from the Kotlin SDK. `NativeBridgeDelegationTests` rejects any
 new Java `native` declaration. Native-dependent harness mains (ML-DSA, SoraFS
 reference validators, native ZK signing) need a host build of the bridge; run them

@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { AccountAddress, AccountAddressErrorCode } from "../src/address.js";
+import { AccountAddress, AccountAddressErrorCode, validatePublicKeyForCurve } from "../src/address.js";
 import { AccountAddress as DistAccountAddress } from "../dist/address.js";
 import { AccountAddress as PublicAccountAddress } from "@iroha/iroha-js/address";
 import { getCurveEntryById } from "../src/curveRegistry.js";
@@ -16,7 +16,7 @@ const VALID_KEY_HEX = "68f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c9
 const HEADER = { version: 0, classId: 0, normVersion: 1, extFlag: false };
 import { BAD_KEYS } from "./fixtures/malformedAccountKeys.js";
 const nativeTest = makeNativeTest(test, {
-  require: ["accountAddressParseEncoded", "accountAddressRender"],
+  require: ["accountAddressParseEncoded", "accountAddressRender", "accountPublicKeyAdmit"],
 });
 
 function canonicalKey(curve, key) {
@@ -44,6 +44,24 @@ nativeTest("every account constructor and decoder rejects all twelve malformed k
         assert.throws(call, { code: AccountAddressErrorCode.INVALID_PUBLIC_KEY }, name);
       }
     }
+  }
+});
+
+nativeTest("key admission refuses all twelve malformed key vectors without building an account", () => {
+  // Rust `CurveId::admit_public_key` on the key alone (spec section 6.7).
+  nativeBinding.accountPublicKeyAdmit(1, Buffer.from(VALID_KEY_HEX, "hex"));
+  for (const [name, curve, hex] of BAD_KEYS) {
+    const publicKey = Buffer.from(hex, "hex");
+    assert.throws(() => nativeBinding.accountPublicKeyAdmit(curve, publicKey), /ERR_INVALID_PUBLIC_KEY: /u, name);
+    assert.throws(
+      () => validatePublicKeyForCurve(curve, publicKey, "public key"),
+      { code: AccountAddressErrorCode.INVALID_PUBLIC_KEY },
+      name,
+    );
+  }
+  // The host draft refuses these two with this code (series6-js-host.patch).
+  for (const curve of [255, 256]) {
+    assert.throws(() => nativeBinding.accountPublicKeyAdmit(curve, Buffer.from(VALID_KEY_HEX, "hex")), /ERR_UNKNOWN_CURVE: /u);
   }
 });
 

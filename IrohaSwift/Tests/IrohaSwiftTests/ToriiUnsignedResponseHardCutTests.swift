@@ -297,7 +297,7 @@ final class ToriiUnsignedResponseHardCutTests: XCTestCase {
     XCTAssertThrowsError(
       try JSONDecoder().decode(
         ToriiMultisigSpecResponse.self,
-        from: data(#"{"resolved_multisig_account_id":"\#(paddedAccountId)","spec":{"quorum":2}}"#)
+        from: data(#"{"resolved_multisig_account_id":"\#(paddedAccountId)","spec":{"policy":{"version":1,"threshold":2,"members":[{"public_key":"ed01203D4017C3E843895A92B70AA74D1B7EBC9C982CCF2EC4968CC0CD55F12AF4660C","weight":2}]},"transaction_ttl_ms":60000}}"#)
       )
     )
     XCTAssertThrowsError(

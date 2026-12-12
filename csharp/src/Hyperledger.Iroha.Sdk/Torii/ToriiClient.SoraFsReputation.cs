@@ -35,6 +35,7 @@ public sealed partial class ToriiClient
         "X-Iroha-Timestamp-Ms",
         "X-Iroha-Nonce",
         "X-Iroha-Witness",
+        CanonicalRequestHeaders.PublicKeyHeaderName,
     ];
 
     private readonly bool injectedSoraFsReputationTransportIsOneShot;

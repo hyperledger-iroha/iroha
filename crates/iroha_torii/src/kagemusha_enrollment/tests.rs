@@ -112,6 +112,13 @@ fn signed(
             .unwrap(),
     );
     headers.insert(
+        crate::app_auth::HEADER_PUBLIC_KEY,
+        crate::app_auth::canonical_public_key_header_value(key.public_key())
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    headers.insert(
         crate::app_auth::HEADER_TIMESTAMP_MS,
         now.to_string().parse().unwrap(),
     );

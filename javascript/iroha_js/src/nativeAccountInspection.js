@@ -1,7 +1,7 @@
 import { sha256 as hashBytes } from "@noble/hashes/sha2.js";
 import { networkIdBytes } from "./networkId.js";
-import { getCurveEntryByAlgorithm } from "./curveRegistry.js";
-import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
+import { accountControllerReadKind, normalizeAccountControllerRead } from "./accountControllerRead.js";
+import { getCurveEntryById } from "./curveRegistry.js";
 
 const RESPONSE_KEYS = ["schema", "requestId", "nonce", "actorAccountId", "actorPublicKeyHex", "intentSha256", "requestSha256", "inspection"];
 const INSPECTION_KEYS = ["schema", "networkId", "accountId", "publicKeyHex", "scope"];
@@ -83,8 +83,10 @@ function nativeInspectionRandomBytes(length) {
 
 const TORII_NATIVE_IDENTITIES = new WeakMap();
 const TORII_INSPECTION_RESPONSE_KEYS = [
-  "version", "network_id", "request_id", "nonce", "account_id", "canonical_hex", "controller",
+  "version", "network_id", "request_id", "nonce", "account_id", "account_id_hex", "kind",
+  "curve_id", "algorithm", "controller",
 ];
+const TORII_INSPECTION_KINDS = ["single_key", "multisig", "protocol"];
 
 /** @internal Exact transport origin binding; no account codec is implemented here. */
 export function nativeInspectionBaseUrl(value) {
@@ -125,34 +127,39 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
       || response.nonce !== nonce || response.account_id !== accountId) {
     throw new TypeError("Torii native account inspection differs from its exact request binding");
   }
-  // These are response-shape checks only. Rust owns the I105/controller codec.
-  const canonicalHex = response.canonical_hex;
+  // These are response-shape checks only. Rust owns the I105 codec; the ID
+  // carries no key, and the controller comes from the account's record
+  // (`specs/account_id_commitment.md` section 6.3).
+  const canonicalHex = response.account_id_hex;
   if (typeof canonicalHex !== "string" || canonicalHex.length > 2 + 2 * 16384
       || !/^0x(?:[0-9a-f]{2})+$/u.test(canonicalHex)) {
-    throw new TypeError("Torii native account canonical_hex must be bounded exact lowercase hex");
+    throw new TypeError("Torii native account account_id_hex must be bounded exact lowercase hex");
   }
-  let controller;
-  const controllerKind = Object.getOwnPropertyDescriptor(response.controller ?? {}, "kind")?.value;
-  if (controllerKind === "multisig") {
-    object(response.controller, ["kind"], "Torii native account controller");
-    controller = Object.freeze({ kind: "multisig" });
-  } else {
-    const value = object(response.controller, ["kind", "algorithm", "public_key_hex"], "Torii native account controller");
-    const entry = getCurveEntryByAlgorithm(value.algorithm);
-    if (value.kind !== "single" || !entry || typeof value.public_key_hex !== "string"
-        || (entry.algorithm === "sm2"
-          ? value.public_key_hex.length !== (67 + Number.parseInt(value.public_key_hex.slice(0, 4), 16)) * 2 || value.public_key_hex.length > 2 * (8191 + 67)
-          : value.public_key_hex.length !== entry.publicKeyLength * 2)
-        || !/^[0-9a-f]+$/u.test(value.public_key_hex)) {
-      throw new TypeError("Torii native account controller has an invalid algorithm or public key");
+  const kind = response.kind;
+  if (!TORII_INSPECTION_KINDS.includes(kind)) {
+    throw new TypeError("Torii native account kind must be single_key, multisig or protocol");
+  }
+  const curveId = response.curve_id;
+  const algorithm = response.algorithm;
+  if (kind === "single_key") {
+    // `algorithm` is null for a curve byte no algorithm has.
+    const entry = Number.isInteger(curveId) && curveId >= 0 && curveId <= 0xff
+      ? getCurveEntryById(curveId) : null;
+    if (!Number.isInteger(curveId) || curveId < 0 || curveId > 0xff
+        || (algorithm === null ? entry !== null : entry?.algorithm !== algorithm)) {
+      throw new TypeError("Torii native account curve_id and algorithm must name the account's curve");
     }
-    if (entry.algorithm === "ed25519") {
-      assertValidEd25519PublicKey(Uint8Array.from(value.public_key_hex.match(/../gu), byte => Number.parseInt(byte, 16)));
-    }
-    controller = Object.freeze({ kind: "single", algorithm: value.algorithm, publicKeyHex: value.public_key_hex });
+  } else if (curveId !== null || algorithm !== null) {
+    throw new TypeError("Torii native account curve_id and algorithm must be null unless single key");
+  }
+  const controller = normalizeAccountControllerRead(response.controller, "Torii native account controller");
+  if (controller.status === "recorded" && accountControllerReadKind(controller) !== kind) {
+    throw new TypeError("Torii native account controller record does not match the account kind");
   }
   const identity = Object.freeze({ accountId, networkId, baseUrl });
-  TORII_NATIVE_IDENTITIES.set(identity, Object.freeze({ accountId, networkId, baseUrl, canonicalHex, controller }));
+  TORII_NATIVE_IDENTITIES.set(identity, Object.freeze({
+    accountId, networkId, baseUrl, canonicalHex, kind, curveId, algorithm, controllerStatus: controller.status,
+  }));
   return identity;
 }
 
@@ -165,13 +172,4 @@ export function requireToriiNativeIdentity(identity, { accountId, networkId, bas
     throw new TypeError("native account identity must be inspected for this exact account, network and Torii URL");
   }
   return admitted;
-}
-
-/** @internal Extract only the native-inspected Connect Ed25519 controller. */
-export function toriiNativeIdentityEd25519Key(identity, binding) {
-  const { controller } = requireToriiNativeIdentity(identity, binding);
-  if (controller.kind !== "single" || controller.algorithm !== "ed25519") {
-    throw new TypeError("Connect approval account id must be a canonical single-key Ed25519 I105 address");
-  }
-  return Uint8Array.from(controller.publicKeyHex.match(/../gu), byte => Number.parseInt(byte, 16));
 }

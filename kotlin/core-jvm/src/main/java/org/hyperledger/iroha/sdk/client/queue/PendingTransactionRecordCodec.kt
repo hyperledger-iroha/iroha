@@ -7,9 +7,13 @@ import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
+import org.hyperledger.iroha.sdk.tx.norito.AuthorityWitnessCodec
 import org.hyperledger.iroha.sdk.tx.norito.NoritoException
 
-/** Canonical private record codec used only by online transaction retry queues. */
+/**
+ * Canonical private record codec used only by online transaction retry queues. The authority
+ * witness is kept as its bare compact Norito encoding (`specs/account_id_commitment.md` 5.2).
+ */
 internal object PendingTransactionRecordCodec {
     private const val SCHEMA = "iroha.android.client.PendingTransactionRecord.v1"
     private val stringAdapter: TypeAdapter<String> = NoritoAdapters.stringAdapter()
@@ -46,7 +50,7 @@ internal object PendingTransactionRecordCodec {
             optionalStringAdapter.encode(encoder, value.keyAlias())
             bytesAdapter.encode(encoder, value.encodedPayload())
             bytesAdapter.encode(encoder, value.signature())
-            bytesAdapter.encode(encoder, value.publicKey())
+            bytesAdapter.encode(encoder, AuthorityWitnessCodec.encode(value.authorityWitness()))
             optionalBytesAdapter.encode(encoder, value.exportedKeyBundle())
             optionalBytesAdapter.encode(encoder, value.blsPublicKey())
         }
@@ -57,7 +61,7 @@ internal object PendingTransactionRecordCodec {
                 .setKeyAlias(optionalStringAdapter.decode(decoder).orElse(null))
                 .setEncodedPayload(bytesAdapter.decode(decoder))
                 .setSignature(bytesAdapter.decode(decoder))
-                .setPublicKey(bytesAdapter.decode(decoder))
+                .setAuthorityWitness(AuthorityWitnessCodec.decode(bytesAdapter.decode(decoder)))
                 .setExportedKeyBundle(optionalBytesAdapter.decode(decoder).orElse(null))
                 .setBlsPublicKey(optionalBytesAdapter.decode(decoder).orElse(null))
                 .build()

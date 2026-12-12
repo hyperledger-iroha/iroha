@@ -74,7 +74,8 @@ final class HttpClientTransportApplicationPostAuthTests {
             }
           },
           1_700_000_000_123L,
-          "application-foreign-genesis");
+          "application-foreign-genesis",
+          java.util.Arrays.copyOfRange(keyPair.getPublic().getEncoded(), 12, 44));
     } catch (final Exception ex) {
       throw new IllegalStateException("failed to create application request signer", ex);
     }

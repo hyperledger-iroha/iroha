@@ -330,8 +330,8 @@ fn encode_bounded_canonical_base64_value(
     String::from_utf8(encoded).map_err(|_| eyre!("canonical base64 for {context} is not UTF-8"))
 }
 
-/// Encode a single-key signer for the canonical V1 `X-Iroha-Public-Key`
-/// header: strict padded base64 of the algorithm's canonical public-key bytes
+/// Encode the signing key for the canonical V1 `X-Iroha-Public-Key` header,
+/// which every request carrying `X-Iroha-Signature` sends: strict padded base64 of the algorithm's canonical public-key bytes
 /// without the algorithm tag (`specs/account_id_commitment.md` section 6.3).
 ///
 /// The value is at most 11,012 characters, the base64 length of
@@ -396,14 +396,18 @@ fn validate_canonical_request_witness_for_encoding(
             return Err(eyre!("invalid canonical request witness signature"));
         }
     }
+    // The policy needs no check here: no `MultisigPolicy` over
+    // `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` can be built or decoded.
     Ok(())
 }
 
 /// Construct the exact canonical V1 payload signed by every request-witness member.
 ///
-/// The signature vector is intentionally excluded: each detached signer binds the
-/// subject, freshness fields, and exact canonical request hash, then an assembler
-/// may add the independently produced signatures to the witness header.
+/// The signature vector and the trailing policy are excluded: each detached
+/// signer binds the subject, freshness fields, and exact canonical request hash,
+/// then an assembler adds the independently produced signatures and the subject
+/// account's policy to the witness header (`specs/account_id_commitment.md`
+/// section 6.3).
 ///
 /// # Errors
 /// Returns an error for an invalid witness envelope or a failed bounded encoding.
@@ -419,8 +423,9 @@ pub fn canonical_request_witness_message(witness: &CanonicalRequestWitnessV1) ->
 /// Encode one bounded canonical V1 multisignature witness header.
 ///
 /// # Errors
-/// Returns an error for invalid nonce, schema, signature-count, or signature
-/// payload bounds, an excessive encoded witness, or a failed exact allocation.
+/// Returns an error for invalid nonce, schema, signature-count, signature
+/// payload or policy bounds, an excessive encoded witness, or a failed exact
+/// allocation.
 pub fn canonical_request_witness_header_value(
     witness: &CanonicalRequestWitnessV1,
 ) -> Result<String> {

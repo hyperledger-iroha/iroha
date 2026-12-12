@@ -10,7 +10,7 @@ APIs using the JDK 21 toolchain. Run the Norito consumer suite with:
 ./gradlew :core-jvm:test --tests 'org.hyperledger.iroha.sdk.norito.*' --console=plain
 ```
 
-Account and public-key admission requires the ABI-33 `connect_norito_bridge`
+Account and public-key admission requires the ABI-34 `connect_norito_bridge`
 native library, including `nativeValidateAccountAddressCanonical`. Address
 construction and parsing use Rust to validate every key and complete multisig
 policy, then require identical canonical bytes. The V1 identity catalog includes
@@ -61,7 +61,7 @@ choice-free conviction update to Kotlin and Java callers. It emits the registere
 transaction encoding reject direction fields, noncanonical selectors, account
 addresses, quantities, durations, and malformed frames. The focused
 `UpdatePlainConviction*` Kotlin/Java-source tests compiled on 2026-09-24, but
-execution still requires a same-source ABI-33 native bridge for account
+execution still requires a same-source ABI-34 native bridge for account
 admission. This SDK slice does not establish Rust fixture parity or complete
 private standalone elections.
 
@@ -522,7 +522,10 @@ Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify calls requir
 Use `RequestSigner.ed25519(privateKey)` for a JCA Ed25519 signer. The SDK builds the exact
 canonical message, rejects empty, all-zero or oversized callback signatures, and propagates
 signing failures without retrying. Auth contexts do not expose private-key properties.
-The two-argument `ToriiCanonicalRequestAuth(accountId, signer)` generates a
+Every auth context also carries the signer's canonical public-key bytes without an algorithm
+tag, which each request sends in `X-Iroha-Public-Key` next to the signature
+(`specs/account_id_commitment.md` section 6.3); the key is never derived from the account.
+The three-argument `ToriiCanonicalRequestAuth(accountId, signer, publicKey)` generates a
 fresh timestamp and nonce for every request. An explicit `timestampMs`/`nonce`
 pair is single-use: a second signing attempt fails locally with
 `IllegalStateException` instead of sending a replay that Torii would reject.
@@ -1802,3 +1805,12 @@ signature to low-s fixed 64-byte `r || s` before witness construction. Java call
 use the same static Kotlin factory and defensive `getMessage()`/`getDigest()`
 accessors. Native unavailability is an explicit error. This API does not acquire
 authoritative State, prove credentials, pair hosts, submit, or establish readiness.
+
+## Multisig registration
+
+Build `MultisigSpec(policy, transactionTtlMs)` with a version 1 `MultisigPolicyPayload`.
+Each `MultisigMemberPayload(curveId, weight, publicKey)` takes a positive unsigned 16-bit
+weight and the canonical public-key bytes. The SDK orders the members by algorithm and
+key. Use `spec.accountAddress.toI105(chainDiscriminant)` as the account in
+`MultisigRegisterInstruction(accountId, spec)`. The local argument map indexes
+`spec.policy.members` in that order. The executor JSON is available through `spec.toJson()`.

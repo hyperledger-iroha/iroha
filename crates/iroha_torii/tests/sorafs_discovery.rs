@@ -3669,6 +3669,15 @@ fn sign_alias_read_request(
             .expect("signature header"),
     );
     headers.insert(
+        iroha_torii::HEADER_PUBLIC_KEY,
+        iroha_torii::canonical_public_key_header_value(&iroha_crypto::PublicKey::from(
+            authority.private_key.0.clone(),
+        ))
+        .expect("public key encoding")
+        .parse()
+        .expect("public key header"),
+    );
+    headers.insert(
         iroha_torii::HEADER_TIMESTAMP_MS,
         timestamp_ms.to_string().parse().expect("timestamp header"),
     );

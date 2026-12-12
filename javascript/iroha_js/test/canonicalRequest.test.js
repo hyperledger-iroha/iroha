@@ -556,6 +556,7 @@ test("canonical request signing: JSON helper signs the exact request body with c
       signerInput = input;
       return signEd25519(input.message, privateKey).toString("base64");
     },
+    publicKey,
   });
 
   assert.equal(request.method, "POST");
@@ -594,6 +595,7 @@ test("canonical request signing: callback signatures are bounded canonical bytes
     body: {},
     timestampMs: 1_717_171_717_007,
     nonce: "callback-signature-bounds",
+    publicKey: deterministicKeyPair(14).publicKey,
   };
   const exact = Buffer.alloc(CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1, 1);
   const accepted = await buildCanonicalJsonRequest({ ...common, sign: () => exact });
@@ -637,6 +639,7 @@ test("canonical request signing: JSON helper includes reverse-proxy base paths",
       signerInput = input;
       return signEd25519(input.message, privateKey);
     },
+    publicKey,
   });
 
   assert.ok(signerInput);
@@ -657,7 +660,7 @@ test("canonical request signing: JSON helper includes reverse-proxy base paths",
 });
 
 test("canonical request signing: explicit query overrides query strings in paths", async () => {
-  const { privateKey } = deterministicKeyPair(10);
+  const { privateKey, publicKey } = deterministicKeyPair(10);
   let signerInput = null;
 
   await buildCanonicalJsonRequest({
@@ -671,11 +674,50 @@ test("canonical request signing: explicit query overrides query strings in paths
       signerInput = input;
       return signEd25519(input.message, privateKey);
     },
+    publicKey,
   });
 
   assert.ok(signerInput);
   assert.equal(signerInput.path, "/torii/v1/aliases/resolve");
   assert.equal(signerInput.query, "alias_scope=paynet");
+});
+
+test("canonical request signing: a signing callback names its key before it is asked to sign", async () => {
+  // Torii never derives the key from the account (spec sections 6.3 and 6.7).
+  const { privateKey, publicKey } = deterministicKeyPair(15);
+  const common = {
+    accountId: "operator@paynet",
+    networkId: TEST_NETWORK_ID,
+    path: "/v1/test",
+    body: {},
+    timestampMs: 1_717_171_717_008,
+    nonce: "callback-public-key",
+  };
+  let signs = 0;
+  const sign = (input) => {
+    signs += 1;
+    return signEd25519(input.message, privateKey);
+  };
+  for (const [publicKeyValue, message] of [
+    [undefined, /publicKey is required with sign/u],
+    [null, /publicKey is required with sign/u],
+    [Buffer.alloc(0), /1\.\.\.8258 bytes/u],
+    [Buffer.alloc(8259, 1), /1\.\.\.8258 bytes/u],
+    ["ed0120" + "00".repeat(32), /must be bytes/u],
+  ]) {
+    await assert.rejects(buildCanonicalJsonRequest({ ...common, sign, publicKey: publicKeyValue }), message);
+  }
+  assert.equal(signs, 0);
+  await buildCanonicalJsonRequest({ ...common, sign, publicKey: Buffer.alloc(8258, 1) });
+  assert.equal(signs, 1);
+
+  // The private-key path derives the key; a key given with it must match.
+  await buildCanonicalJsonRequest({ ...common, privateKey });
+  await buildCanonicalJsonRequest({ ...common, privateKey, publicKey });
+  await assert.rejects(
+    buildCanonicalJsonRequest({ ...common, privateKey, publicKey: deterministicKeyPair(16).publicKey }),
+    /publicKey does not match privateKey/u,
+  );
 });
 
 test("canonical request signing: retained JSON originals keep their exact bytes", async () => {

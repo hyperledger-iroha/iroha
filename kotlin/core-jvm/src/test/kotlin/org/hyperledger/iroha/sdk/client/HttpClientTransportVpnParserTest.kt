@@ -360,7 +360,7 @@ class HttpClientTransportVpnParserTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_050L,
-            "vpn-status-nonce",
+            "vpn-status-nonce", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val config = ClientConfig.builder()
             .setBaseUri(URI.create(baseUri))

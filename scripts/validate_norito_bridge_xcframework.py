@@ -469,8 +469,8 @@ def _validate_root_identity(
         header.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    if header_abis != ["33"]:
-        raise ValidationError("authoritative NoritoBridge header ABI is not exact 33")
+    if header_abis != ["34"]:
+        raise ValidationError("authoritative NoritoBridge header ABI is not exact 34")
 
     bridge_source = root / "crates/connect_norito_bridge/src/lib.rs"
     _regular_file(bridge_source, "authoritative NoritoBridge source")
@@ -491,8 +491,8 @@ def _validate_root_identity(
         protocol.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    if protocol_abis != ["33"]:
-        raise ValidationError("authoritative privacy bridge ABI is not exact 33")
+    if protocol_abis != ["34"]:
+        raise ValidationError("authoritative privacy bridge ABI is not exact 34")
 
 
 def _load_manifest(manifest_path: Path, root: Path, lockfile: Path, *, local_integration: bool = False) -> dict[str, object]:
@@ -519,8 +519,8 @@ def _load_manifest(manifest_path: Path, root: Path, lockfile: Path, *, local_int
         or SEMVER.fullmatch(payload["version"]) is None
     ):
         raise ValidationError("artifact version is not canonical")
-    if payload["native_bridge_abi_version"] != 33:
-        raise ValidationError("artifact does not bind exact native bridge ABI 33")
+    if payload["native_bridge_abi_version"] != 34:
+        raise ValidationError("artifact does not bind exact native bridge ABI 34")
     if payload["privacy_production_enabled"] is not True:
         raise ValidationError("artifact must include mandatory privacy support")
     expected_features = ["privacy-production-enabled"]

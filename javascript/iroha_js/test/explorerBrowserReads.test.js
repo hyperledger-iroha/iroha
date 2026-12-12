@@ -20,7 +20,7 @@ test("browser QR binds the returned projection to the exact account and signs th
   const client = new ToriiBrowserClient("https://torii.example/proxy", {
     networkId: NetworkId.fromBytes(Buffer.alloc(32, 0xa5)), networkPrefix: 753,
     canonicalRequestAuth: {
-      accountId: "reader@public", sign: async (request) => {
+      accountId: "reader@public", publicKey: new Uint8Array(32).fill(0x32), sign: async (request) => {
         signed = request;
         return Buffer.alloc(64, 0x31);
       },

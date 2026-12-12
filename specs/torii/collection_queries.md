@@ -294,7 +294,7 @@ absent.
 | Collection | Fields (type) | Default order |
 | --- | --- | --- |
 | domains | `id` (string, *sort*), `owned_by` (string, *sort*), `logo` (string or null), `metadata.*` | `id` |
-| accounts | `id` (string, *sort*), `label` (string or null, *sort*), `uaid` (string or null, *sort*), `metadata.*`; on request [`alias_scopes`](#account-aliases) (list of strings), [`aliases`](#account-aliases) (JSON) | `id` |
+| accounts | `id` (string, *sort*), `label` (string or null, *sort*), `uaid` (string or null, *sort*), `controller` (JSON: `{"status":"recorded","record":…}`, `{"status":"absent"}` or `{"status":"too_large"}`, decided per row against the row bound; `specs/account_id_commitment.md` section 7.1), `metadata.*`; on request [`alias_scopes`](#account-aliases) (list of strings), [`aliases`](#account-aliases) (JSON) | `id` |
 | asset definitions | `id`, `name`, `alias`, `owned_by`, `owning_domain` (strings, *sort*), `mintable` (string), `alias_binding.alias`, `alias_binding.status` (strings), `alias_binding.lease_expiry_ms`, `alias_binding.grace_until_ms`, `alias_binding.bound_at_ms` (numbers, *sort*), `metadata.*` | `id` |
 | NFTs | `id`, `owned_by` (strings, *sort*), `metadata.*` (the NFT content) | `id` |
 | RWA lots | `id`, `owned_by`, `primary_reference`, `status` (strings, *sort*), `quantity` (decimal, *sort*), `is_frozen` (bool), `metadata.*` | `id` |
@@ -677,7 +677,7 @@ poison or recovery checks. This cache changes neither the wire DTO nor visibilit
 
 | Feed | Filterable/projectable DTO fields |
 | --- | --- |
-| accounts | `id`, `network_prefix`, `owned_domains`, `owned_assets`, `owned_nfts`, `metadata.*` |
+| accounts | `id`, `network_prefix`, `owned_domains`, `owned_assets`, `owned_nfts`, `controller` (JSON, the three-state object of the accounts collection), `metadata.*` |
 | domains | `id`, `logo`, `owned_by`, `accounts`, `assets`, `nfts`, `metadata.*` |
 | asset-definitions | `id`, `owning_domain`, `mintable`, `logo`, `owned_by`, `assets`, `total_quantity`, `locked_quantity`, `circulating_quantity`, `metadata.*` |
 | assets | `id`, `definition_id`, `account_id`, `value` |

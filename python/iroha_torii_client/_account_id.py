@@ -174,7 +174,7 @@ def _native_account_codec():
         from iroha_native import require_account_codec_v1
     except ImportError as error:
         raise RuntimeError(
-            "account identities require the installed ABI-33 iroha-native wheel"
+            "account identities require the installed ABI-34 iroha-native wheel"
         ) from error
     return require_account_codec_v1()
 
@@ -416,6 +416,46 @@ def read_account_controller(canonical: bytes) -> AccountController:
             "trailing",
         )
     return controller
+
+
+def single_key_account_curve(canonical: bytes) -> int:
+    """The curve of a single-key account, read from admitted canonical ID bytes.
+
+    Raises :class:`AccountIdLayoutError` for any other account.
+
+    TODO(account-id flip): the curve is the ID's clear curve byte (byte 1).
+    """
+
+    if not account_id_is_single_key(canonical):
+        raise AccountIdLayoutError("account id is not single-key")
+    controller = read_account_controller(canonical)
+    assert isinstance(controller, AccountKey)
+    return controller.curve
+
+
+def account_id_binds_single_key(canonical: bytes, curve: int, public_key: bytes) -> bool:
+    """Whether one key of ``curve`` controls the account.
+
+    This is Rust ``AccountId::new(key) == account``, the binding step W4 and every
+    carried-key check use (``specs/account_id_commitment.md`` sections 5.3 and 6.2).
+    Any input that is not a single-key account bound to exactly these key bytes is
+    ``False``; admitting the key is the caller's.
+
+    TODO(account-id flip): compare with the commitment
+    ``AccountIdBytes.single_key(algorithm, key)``.
+    """
+
+    try:
+        if not account_id_is_single_key(canonical):
+            return False
+        controller = read_account_controller(canonical)
+    except AccountIdLayoutError:
+        return False
+    return (
+        isinstance(controller, AccountKey)
+        and controller.curve == curve
+        and controller.public_key == bytes(public_key)
+    )
 
 
 # --- Norito ``AccountId`` (compact-length layout) ----------------------------------

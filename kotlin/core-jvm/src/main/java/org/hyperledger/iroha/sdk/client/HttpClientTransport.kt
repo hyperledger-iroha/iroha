@@ -21,8 +21,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Function
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
-import org.hyperledger.iroha.sdk.address.AccountAddress
-import org.hyperledger.iroha.sdk.address.algorithmForCurveId
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.crypto.Blake3
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
@@ -102,6 +101,7 @@ import org.hyperledger.iroha.sdk.client.collections.RepoAgreementRow
 import org.hyperledger.iroha.sdk.client.collections.RwaLotRow
 import org.hyperledger.iroha.sdk.client.collections.ToriiCollection
 import org.hyperledger.iroha.sdk.client.collections.TransactionRow
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 
 /**
  * HTTP client for one Iroha Torii endpoint.
@@ -880,8 +880,15 @@ class HttpClientTransport private constructor(
         require(config.defaultHeaders().keys.none { name -> forbiddenHeaders.any { it.equals(name, ignoreCase = true) } }) {
             "KAGEMUSHA enrollment authentication, encoding and cache headers are owned by the transport"
         }
-        val controller = requireNotNull(AccountAddress.parseEncoded(canonicalAuth.accountId, null).singleKeyPayload()) {
+        // The signer is the auth object's key under the account's clear algorithm, and it must
+        // build the account (`specs/account_id_commitment.md` sections 5.1 and 6.3).
+        val account = AccountIdCodec.parse(canonicalAuth.accountId, null)
+        val algorithm = SigningAlgorithm.fromAlgorithmName(requireNotNull(AccountIdCodec.singleKeyAlgorithm(account)) {
             "KAGEMUSHA enrollment requires the direct single account signer"
+        })
+        val publicKey = canonicalAuth.publicKey()
+        require(AuthorityWitness.single(algorithm, publicKey).binds(account)) {
+            "KAGEMUSHA enrollment public key does not control the expected canonical account"
         }
         val request = buildExactNoritoPostRequest(ToriiKagemushaWalletEnrollmentRequestV1.ROUTE,
             enrollment.canonicalWire(), ToriiKagemushaWalletEnrollmentResponseV1.MAXIMUM_BYTES.toLong(),
@@ -890,10 +897,9 @@ class HttpClientTransport private constructor(
             config.requireLocalSigningContext().networkId(), request.method, request.uri, request.body,
             request.headers.getValue(CanonicalRequestSigner.HEADER_TIMESTAMP_MS).single().toLong(),
             request.headers.getValue(CanonicalRequestSigner.HEADER_NONCE).single())
-        require(NativeSignerBridge.verifyDetached(
-            SigningAlgorithm.fromAlgorithmName(algorithmForCurveId(controller.curveId)), controller.publicKey,
+        require(NativeSignerBridge.verifyDetached(algorithm, publicKey,
             message, Base64.getDecoder().decode(request.headers.getValue(CanonicalRequestSigner.HEADER_SIGNATURE).single()))) {
-            "KAGEMUSHA enrollment signature does not match the direct account controller"
+            "KAGEMUSHA enrollment signature does not match the account's public key"
         }
         return request
     }

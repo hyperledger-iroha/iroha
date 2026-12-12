@@ -125,9 +125,10 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             )
             XCTAssertEqual(rebuiltPayload, fixture.densePayload, "\(name): rebuilt dense payload")
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedTransaction(
+                try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                     transactionPayload: rebuiltPayload,
                     signature: inspected.signature,
+                    authorityWitness: .single(algorithm: .ed25519, publicKey: inspected.signerPublicKey),
                     layout: .dense
                 ),
                 fixture.denseSigned,
@@ -190,18 +191,20 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                 "\(name): rebuilt compact payload"
             )
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedTransaction(
+                try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                     transactionPayload: fixture.compactPayload,
                     signature: compact.signature,
+                    authorityWitness: .single(algorithm: .ed25519, publicKey: compact.signerPublicKey),
                     layout: .compact
                 ),
                 fixture.compactSigned,
                 "\(name): rebuilt compact signed transaction"
             )
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+                try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
                     transactionPayload: fixture.compactPayload,
-                    signature: compact.signature
+                    signature: compact.signature,
+                    authorityWitness: .single(algorithm: .ed25519, publicKey: compact.signerPublicKey)
                 ).signedTransaction,
                 fixture.compactSigned,
                 "\(name): the versioned envelope still carries the compact layout"
@@ -245,9 +248,10 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
 
             // The SDK signs the hash of the dense payload bytes.
             let signature = try signingKey.sign(IrohaHash.hash(fixture.densePayload))
-            let signed = SingleInstructionSwiftNoritoEncoder.signedTransaction(
+            let signed = try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                 transactionPayload: fixture.densePayload,
                 signature: signature,
+                authorityWitness: SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey),
                 layout: .dense
             )
             let inspected = try ToriiCanonicalTransactionDraft.inspectSignedTransaction(
@@ -271,6 +275,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                     SingleInstructionSwiftNoritoEncoder.signedTransaction(
                         transactionPayload: fixture.densePayload,
                         signature: compactSignature,
+                        authorityWitness: SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey),
                         layout: .dense
                     ),
                     layout: .dense,
@@ -283,6 +288,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                     SingleInstructionSwiftNoritoEncoder.signedTransaction(
                         transactionPayload: fixture.compactPayload,
                         signature: signature,
+                        authorityWitness: SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey),
                         layout: .compact
                     ),
                     layout: .compact,
@@ -946,42 +952,23 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             )
         )
 
+        // The signer is the transaction's authority witness; its layout is never inferred.
         let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
-        func controller(_ layout: NoritoWireLayout) -> Data {
-            NoritoLayoutCodec.encodeEnum(
-                tag: 0,
-                fields: [NoritoLayoutCodec.encodeConstVec(Data([0]) + key, layout: layout)],
-                layout: layout
-            )
-        }
+        let witness = AuthorityWitness.single(algorithm: .ed25519, publicKey: key)
         XCTAssertEqual(
-            try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-                controller(.compact),
-                context: "authority"
-            ),
-            key
+            try AuthorityWitness.decode(witness.encode(layout: .compact), layout: .compact),
+            witness
         )
         XCTAssertEqual(
-            try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-                controller(.dense),
-                context: "authority",
-                layout: .dense
-            ),
-            key
+            try AuthorityWitness.decode(witness.encode(layout: .dense), layout: .dense),
+            witness
         )
-        XCTAssertEqual(controller(.dense), Data([0x00, 0x22, 0x21, 0x00]) + key)
+        XCTAssertNotEqual(witness.encode(layout: .dense), witness.encode(layout: .compact))
         XCTAssertThrowsError(
-            try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-                controller(.dense),
-                context: "authority"
-            )
+            try AuthorityWitness.decode(witness.encode(layout: .dense), layout: .compact)
         )
         XCTAssertThrowsError(
-            try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-                controller(.compact),
-                context: "authority",
-                layout: .dense
-            )
+            try AuthorityWitness.decode(witness.encode(layout: .compact), layout: .dense)
         )
     }
 

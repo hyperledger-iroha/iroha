@@ -5,9 +5,14 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import org.hyperledger.iroha.sdk.tx.MultisigSignature
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
+import org.hyperledger.iroha.sdk.tx.MultisigSignature
+import org.hyperledger.iroha.sdk.tx.MultisigSignatures
+import org.hyperledger.iroha.sdk.tx.SignedTransaction
 
 class NativeSignerBridgeSignatureAdmissionTest {
     @Test
@@ -41,7 +46,7 @@ class NativeSignerBridgeSignatureAdmissionTest {
     fun mldsaVerifyRejectsMalformedSignatureMaterial() {
         assertTrue(
             NativeSignerBridge.isNativeAvailable(),
-            "connect_norito_bridge ABI 33 is required",
+            "connect_norito_bridge ABI 34 is required",
         )
 
         val seed = ByteArray(32) { 0x44.toByte() }
@@ -86,10 +91,23 @@ class NativeSignerBridgeSignatureAdmissionTest {
         assertFalse(SignatureAdmission.isValidForCurveId(16, signature.copyOf(3_309)))
         assertFalse(SignatureAdmission.isValidForCurveId(16, ByteArray(4_627)))
         assertFalse(NativeSignerBridge.verifyDetached(algorithm, publicKey, IrohaHash.prehash(seed), signature))
-        val member = MultisigSignature.fromCurveId(16, publicKey, signature)
-        assertEquals(11, member.algorithmTag)
-        assertFailsWith<IllegalArgumentException> { MultisigSignature.fromCurveId(2, publicKey, signature) }
-        assertFailsWith<IllegalArgumentException> { MultisigSignature.fromCurveId(16, publicKey.copyOf(1_952), signature) }
+        // A bundle entry is checked against its witness member's algorithm (wire tag 11).
+        assertEquals(11, SigningAlgorithm.ML_DSA_87.bridgeCode)
+        multisigTransaction(SigningAlgorithm.ML_DSA_87, publicKey, signature)
+        assertFailsWith<IllegalArgumentException> { multisigTransaction(SigningAlgorithm.ML_DSA, publicKey, signature) }
+        assertFailsWith<AccountAddressException> { witness(SigningAlgorithm.ML_DSA_87, publicKey.copyOf(1_952)).account() }
     }
+
+    private fun witness(algorithm: SigningAlgorithm, key: ByteArray): AuthorityWitness =
+        AuthorityWitness.multisig(1, 1, listOf(AuthorityWitnessMember(algorithm, key, 1)))
+
+    private fun multisigTransaction(algorithm: SigningAlgorithm, key: ByteArray, signature: ByteArray): SignedTransaction =
+        SignedTransaction.builder()
+            .setEncodedPayload(byteArrayOf(0))
+            .setSignature(signature)
+            .setAuthorityWitness(witness(algorithm, key))
+            .setSchemaName("iroha.test.SignedTransaction")
+            .setMultisigSignatures(MultisigSignatures.of(MultisigSignature(0, signature)))
+            .build()
 
 }

@@ -9,11 +9,14 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.hyperledger.iroha.android.address.AccountAddress;
 import org.hyperledger.iroha.android.model.NetworkId;
+import org.hyperledger.iroha.android.testing.TestEd25519Keys;
 import org.hyperledger.iroha.android.testing.TestNetworkIds;
 
 public final class CanonicalRequestSignerTests {
 
   private static final NetworkId NETWORK_ID = TestNetworkIds.canonical();
+  /** The signer's canonical public-key bytes, sent next to every signature. */
+  private static final byte[] REQUEST_PUBLIC_KEY = TestEd25519Keys.publicKey(0x01);
 
   private CanonicalRequestSignerTests() {}
 
@@ -30,6 +33,7 @@ public final class CanonicalRequestSignerTests {
     canonicalAuthRejectsInvalidAliasSpellings();
     canonicalAuthRejectsInvalidCallbackSignatures();
     callbackHeadersReceiveCanonicalMessage();
+    canonicalAuthBoundsItsPublicKey();
     unsignedBodyAuthJsonRemovesOnlyTopLevelProofFields();
     callbackBodySignatureReceivesCanonicalMessage();
     canonicalAuthRejectsPaddedFreshnessAndAccountFields();
@@ -216,7 +220,10 @@ public final class CanonicalRequestSignerTests {
         "get",
         uri,
         new byte[0],
-        new ToriiCanonicalRequestAuth(validAlias, CanonicalRequestSignerTests::fakeSignature),
+        new ToriiCanonicalRequestAuth(
+            validAlias,
+            CanonicalRequestSignerTests::fakeSignature,
+            REQUEST_PUBLIC_KEY),
         timestampMs,
         "account-limit");
     final String excessiveAccount =
@@ -229,7 +236,9 @@ public final class CanonicalRequestSignerTests {
                 uri,
                 new byte[0],
                 new ToriiCanonicalRequestAuth(
-                    excessiveAccount, CanonicalRequestSignerTests::fakeSignature),
+                    excessiveAccount,
+                    CanonicalRequestSignerTests::fakeSignature,
+                    REQUEST_PUBLIC_KEY),
                 timestampMs,
                 "account-limit-plus-one"),
         "account literal byte limit");
@@ -263,7 +272,10 @@ public final class CanonicalRequestSignerTests {
             "get",
             uri,
             new byte[0],
-            new ToriiCanonicalRequestAuth(i105, CanonicalRequestSignerTests::fakeSignature),
+            new ToriiCanonicalRequestAuth(
+                i105,
+                CanonicalRequestSignerTests::fakeSignature,
+                REQUEST_PUBLIC_KEY),
             timestampMs,
             "i105-header-hex");
 
@@ -279,7 +291,10 @@ public final class CanonicalRequestSignerTests {
             "get",
             uri,
             new byte[0],
-            new ToriiCanonicalRequestAuth(alias, CanonicalRequestSignerTests::fakeSignature),
+            new ToriiCanonicalRequestAuth(
+                alias,
+                CanonicalRequestSignerTests::fakeSignature,
+                REQUEST_PUBLIC_KEY),
             timestampMs,
             "alias-header");
     assert alias.equals(aliasHeaders.get(CanonicalRequestSigner.HEADER_ACCOUNT))
@@ -291,7 +306,10 @@ public final class CanonicalRequestSignerTests {
             "post",
             uri,
             new LinkedHashMap<>(),
-            new ToriiCanonicalRequestAuth(i105, CanonicalRequestSignerTests::fakeSignature),
+            new ToriiCanonicalRequestAuth(
+                i105,
+                CanonicalRequestSignerTests::fakeSignature,
+                REQUEST_PUBLIC_KEY),
             timestampMs,
             "i105-body");
     assert i105.equals(signedBody.get(CanonicalRequestSigner.BODY_ACCOUNT_ID))
@@ -324,7 +342,10 @@ public final class CanonicalRequestSignerTests {
                   "get",
                   uri,
                   new byte[0],
-                  new ToriiCanonicalRequestAuth(alias, CanonicalRequestSignerTests::fakeSignature),
+                  new ToriiCanonicalRequestAuth(
+                      alias,
+                      CanonicalRequestSignerTests::fakeSignature,
+                      REQUEST_PUBLIC_KEY),
                   timestampMs,
                   "invalid-alias"),
           "invalid header alias: " + alias);
@@ -335,7 +356,10 @@ public final class CanonicalRequestSignerTests {
                   "post",
                   uri,
                   new LinkedHashMap<>(),
-                  new ToriiCanonicalRequestAuth(alias, CanonicalRequestSignerTests::fakeSignature),
+                  new ToriiCanonicalRequestAuth(
+                      alias,
+                      CanonicalRequestSignerTests::fakeSignature,
+                      REQUEST_PUBLIC_KEY),
                   timestampMs,
                   "invalid-body-alias"),
           "invalid body alias: " + alias);
@@ -375,7 +399,10 @@ public final class CanonicalRequestSignerTests {
               "get",
               uri,
               new byte[0],
-              new ToriiCanonicalRequestAuth(alias, CanonicalRequestSignerTests::fakeSignature),
+              new ToriiCanonicalRequestAuth(
+                  alias,
+                  CanonicalRequestSignerTests::fakeSignature,
+                  REQUEST_PUBLIC_KEY),
               timestampMs,
               "valid-alias");
       assert alias.equals(headers.get(CanonicalRequestSigner.HEADER_ACCOUNT))
@@ -395,7 +422,7 @@ public final class CanonicalRequestSignerTests {
         "get",
         uri,
         new byte[0],
-        new ToriiCanonicalRequestAuth(alias, ignored -> maximum.clone()),
+        new ToriiCanonicalRequestAuth(alias, ignored -> maximum.clone(), REQUEST_PUBLIC_KEY),
         timestampMs,
         "maximum-signature");
 
@@ -406,7 +433,7 @@ public final class CanonicalRequestSignerTests {
                 "get",
                 uri,
                 new byte[0],
-                new ToriiCanonicalRequestAuth(alias, ignored -> new byte[0]),
+                new ToriiCanonicalRequestAuth(alias, ignored -> new byte[0], REQUEST_PUBLIC_KEY),
                 timestampMs,
                 "empty-signature"),
         "empty callback signature");
@@ -417,7 +444,7 @@ public final class CanonicalRequestSignerTests {
                 "get",
                 uri,
                 new byte[0],
-                new ToriiCanonicalRequestAuth(alias, ignored -> new byte[64]),
+                new ToriiCanonicalRequestAuth(alias, ignored -> new byte[64], REQUEST_PUBLIC_KEY),
                 timestampMs,
                 "zero-signature"),
         "all-zero callback signature");
@@ -432,7 +459,8 @@ public final class CanonicalRequestSignerTests {
                     alias,
                     ignored ->
                         new byte[
-                            CanonicalRequestSigner.CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 + 1]),
+                            CanonicalRequestSigner.CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 + 1],
+                    REQUEST_PUBLIC_KEY),
                 timestampMs,
                 "oversized-signature"),
         "oversized callback signature");
@@ -456,7 +484,8 @@ public final class CanonicalRequestSignerTests {
               return fakeSignature(message);
             },
             timestampMs,
-            nonce);
+            nonce,
+            REQUEST_PUBLIC_KEY);
 
     final Map<String, String> headers =
         CanonicalRequestSigner.buildHeaders(
@@ -474,6 +503,38 @@ public final class CanonicalRequestSignerTests {
             .encodeToString(expectedSignature)
             .equals(headers.get(CanonicalRequestSigner.HEADER_SIGNATURE))
         : "callback signature header mismatch";
+    assert Base64.getEncoder()
+            .encodeToString(REQUEST_PUBLIC_KEY)
+            .equals(
+                headers.get(
+                    org.hyperledger.iroha.sdk.client.CanonicalRequestSigner.HEADER_PUBLIC_KEY))
+        : "the public-key header must be the strict padded base64 of the signer's key";
+    assert headers.size() == 5 : "a signed request carries exactly five canonical headers";
+  }
+
+  /**
+   * Torii requires the signer's key next to every signature ({@code
+   * specs/account_id_commitment.md} section 6.3): an empty key, or one longer than the canonical
+   * owner's bound, is refused when the request auth is built.
+   */
+  private static void canonicalAuthBoundsItsPublicKey() {
+    final int maximum =
+        org.hyperledger.iroha.sdk.client.CanonicalRequestSigner
+            .CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1;
+    new ToriiCanonicalRequestAuth(
+        "alice@universal", CanonicalRequestSignerTests::fakeSignature, new byte[maximum]);
+    assertIllegalArgument(
+        () ->
+            new ToriiCanonicalRequestAuth(
+                "alice@universal", CanonicalRequestSignerTests::fakeSignature, new byte[0]),
+        "empty public key");
+    assertIllegalArgument(
+        () ->
+            new ToriiCanonicalRequestAuth(
+                "alice@universal",
+                CanonicalRequestSignerTests::fakeSignature,
+                new byte[maximum + 1]),
+        "public key over the canonical bound");
   }
 
   private static void unsignedBodyAuthJsonRemovesOnlyTopLevelProofFields() {
@@ -509,7 +570,8 @@ public final class CanonicalRequestSignerTests {
               return fakeSignature(message);
             },
             timestampMs,
-            nonce);
+            nonce,
+            REQUEST_PUBLIC_KEY);
     final Map<String, Object> body = new LinkedHashMap<>();
     body.put("operation_id", "operation-2");
 
@@ -555,7 +617,9 @@ public final class CanonicalRequestSignerTests {
                 uri,
                 bodyBytes,
                 new ToriiCanonicalRequestAuth(
-                    "alice@universal ", CanonicalRequestSignerTests::fakeSignature),
+                    "alice@universal ",
+                    CanonicalRequestSignerTests::fakeSignature,
+                    REQUEST_PUBLIC_KEY),
                 timestampMs,
                 "nonce"),
         "padded header account");
@@ -567,7 +631,9 @@ public final class CanonicalRequestSignerTests {
                 uri,
                 bodyBytes,
                 new ToriiCanonicalRequestAuth(
-                    "alice@universal", CanonicalRequestSignerTests::fakeSignature),
+                    "alice@universal",
+                    CanonicalRequestSignerTests::fakeSignature,
+                    REQUEST_PUBLIC_KEY),
                 timestampMs,
                 "\nnonce"),
         "padded header nonce");
@@ -579,7 +645,9 @@ public final class CanonicalRequestSignerTests {
                 uri,
                 body,
                 new ToriiCanonicalRequestAuth(
-                    " alice@universal", CanonicalRequestSignerTests::fakeSignature),
+                    " alice@universal",
+                    CanonicalRequestSignerTests::fakeSignature,
+                    REQUEST_PUBLIC_KEY),
                 timestampMs,
                 "nonce"),
         "padded body account");
@@ -591,7 +659,9 @@ public final class CanonicalRequestSignerTests {
                 uri,
                 body,
                 new ToriiCanonicalRequestAuth(
-                    "alice@universal", CanonicalRequestSignerTests::fakeSignature),
+                    "alice@universal",
+                    CanonicalRequestSignerTests::fakeSignature,
+                    REQUEST_PUBLIC_KEY),
                 timestampMs,
                 "nonce "),
         "padded body nonce");

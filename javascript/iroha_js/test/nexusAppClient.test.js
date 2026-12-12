@@ -2733,13 +2733,11 @@ test("NexusAppClient requires a single controller and accepts a secp256k1 approv
     Buffer.from(multisig.canonicalBytes()),
     Buffer.from(multisigVector.encodings.canonical_hex.replace(/^0x/u, ""), "hex"),
   );
-  const secp256k1 = AccountAddress.fromAccount({
-    algorithm: "secp256k1",
-    publicKey: Buffer.from(
-      readFileSync(new URL("../../../fixtures/account/secp256k1_public_key.hex", import.meta.url), "utf8").trim(),
-      "hex",
-    ),
-  });
+  const secp256k1Key = Buffer.from(
+    readFileSync(new URL("../../../fixtures/account/secp256k1_public_key.hex", import.meta.url), "utf8").trim(),
+    "hex",
+  );
+  const secp256k1 = AccountAddress.fromAccount({ algorithm: "secp256k1", publicKey: secp256k1Key });
   for (const [kind, address] of [["multisig", multisig], ["secp256k1", secp256k1]]) {
     const accountId = address.toI105(fixtureChainDiscriminant);
     assert.deepEqual(
@@ -2747,24 +2745,30 @@ test("NexusAppClient requires a single controller and accepts a secp256k1 approv
       Buffer.from(address.canonicalBytes()),
       `${kind}: native-admitted canonical account`,
     );
+    // The approval names its signing key (specs/account_id_commitment.md
+    // section 6.4); the key is never read out of the account ID.
     let approvalCalls = 0;
+    let approval = { accountId };
     const client = new NexusAppClient({
       chainDiscriminant: fixtureChainDiscriminant,
       connectTransport: {
         awaitApproval() {
           approvalCalls += 1;
-          return { accountId };
+          return approval;
         },
       },
     });
+    await assert.rejects(() => client.awaitApproval({ sid: "controller-variants" }),
+      error => error instanceof NexusAppError && error.code === "missing_signing_public_key");
+    approval = { accountId, signingPublicKey: secp256k1Key };
     if (kind === "multisig") {
       await assert.rejects(() => client.awaitApproval({ sid: "controller-variants" }),
         error => error instanceof NexusAppError && error.code === "missing_signing_public_key");
     } else {
       const approved = await client.awaitApproval({ sid: "controller-variants" });
       assert.equal(approved.accountId, accountId);
-      assert.deepEqual(approved.signingPublicKey, Buffer.from(address.controllerInfo().publicKey));
+      assert.deepEqual(approved.signingPublicKey, secp256k1Key);
     }
-    assert.equal(approvalCalls, 1, kind);
+    assert.equal(approvalCalls, 2, kind);
   }
 });

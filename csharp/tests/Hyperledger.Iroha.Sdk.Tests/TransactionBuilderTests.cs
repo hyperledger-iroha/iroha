@@ -320,7 +320,7 @@ public sealed class TransactionBuilderTests
             .Range(0, Ed25519Signer.SignatureLength)
             .Select(index => (byte)(0x0a + index))
             .ToArray();
-        var constructorPayloadBytes = new byte[] { 0x07, 0x08, 0x09 };
+        var constructorPayloadBytes = BoundPayload(0x07, 0x08, 0x09);
         var constructorSignedTransactionBytes = BuildSignedTransactionBytes(
             constructorSignatureBytes,
             constructorPayloadBytes);
@@ -395,7 +395,7 @@ public sealed class TransactionBuilderTests
     [Fact]
     public void TransactionIdentityExcludesAuthorizationProofBytes()
     {
-        var payloadBytes = new byte[] { 0x07, 0x08, 0x09 };
+        var payloadBytes = BoundPayload(0x07, 0x08, 0x09);
         var firstSignature = Enumerable.Repeat((byte)0x11, Ed25519Signer.SignatureLength).ToArray();
         var secondSignature = Enumerable.Repeat((byte)0x22, Ed25519Signer.SignatureLength).ToArray();
         var firstSigned = BuildSignedTransactionBytes(firstSignature, payloadBytes);
@@ -421,7 +421,7 @@ public sealed class TransactionBuilderTests
     public void SignedTransactionEnvelopeRejectsMalformedConstructorBytes()
     {
         var signatureBytes = Enumerable.Repeat((byte)0x08, Ed25519Signer.SignatureLength).ToArray();
-        var payloadBytes = new byte[] { 0x07 };
+        var payloadBytes = BoundPayload(0x07);
         var signedTransactionBytes = BuildSignedTransactionBytes(signatureBytes, payloadBytes);
         var versionedNoritoBytes = VersionSignedTransactionBytes(signedTransactionBytes);
         var transactionHash = ComputeTransactionHash(payloadBytes);
@@ -471,6 +471,24 @@ public sealed class TransactionBuilderTests
                 _ = new SignedTransactionEnvelope(
                     VersionSignedTransactionBytes(withLegacyOuterAttachment),
                     withLegacyOuterAttachment,
+                    payloadBytes,
+                    ComputeTransactionHash(payloadBytes));
+            });
+        AssertArgumentException(
+            "signedTransactionBytes",
+            () =>
+            {
+                // A witness that does not build the payload's authority (section 5.2).
+                var foreign = new WireSingleKeyWitness(
+                    CurveId.Ed25519,
+                    Ed25519Signer.GetPublicKey(Enumerable.Repeat((byte)0x36, 32).ToArray()));
+                var unbound = BuildSignedTransactionBytes(
+                    signatureBytes,
+                    payloadBytes,
+                    witness: AuthorityWitnessCodec.Encode(NoritoWireLayout.Compact, foreign));
+                _ = new SignedTransactionEnvelope(
+                    VersionSignedTransactionBytes(unbound),
+                    unbound,
                     payloadBytes,
                     ComputeTransactionHash(payloadBytes));
             });
@@ -1153,12 +1171,16 @@ public sealed class TransactionBuilderTests
                     Convert.FromHexString(FixtureSeedHex)),
             },
             TransactionSubmissionTransportAssurance.OneShotWithoutRedirectsOrRetries);
+        // The wait runs on a virtual clock: its deadline and poll delays do not depend on
+        // wall-clock load, and exactly five poll intervals pass between the six polls.
+        var clock = new SteppedTimeProvider(autoAdvanceLimit: TimeSpan.FromMilliseconds(1));
         var status = await client.Ledger.SubmitAndWaitAsync(
             transaction,
             new PipelineSubmitOptions
             {
                 PollInterval = TimeSpan.FromMilliseconds(1),
                 Timeout = TimeSpan.FromSeconds(1),
+                TimeProvider = clock,
             }, cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(PipelineTransactionState.Applied, status.State);
@@ -1166,6 +1188,102 @@ public sealed class TransactionBuilderTests
         Assert.True(status.IsTerminal);
         Assert.True(status.IsSuccess);
         Assert.Equal(6, statusPollCount);
+        Assert.Equal(TimeSpan.FromMilliseconds(5), clock.Elapsed);
+    }
+
+    /// <summary>
+    /// A virtual clock for one-shot timers. A timer due within <c>autoAdvanceLimit</c> fires at
+    /// once and moves the clock to its due time; a longer timer fires only when the clock reaches
+    /// it. Wall-clock time never moves it.
+    /// </summary>
+    private sealed class SteppedTimeProvider(TimeSpan autoAdvanceLimit) : TimeProvider
+    {
+        private readonly object gate = new();
+        private readonly List<SteppedTimer> pending = [];
+        private long nowTicks;
+
+        public TimeSpan Elapsed
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return TimeSpan.FromTicks(nowTicks);
+                }
+            }
+        }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Elapsed.Ticks;
+
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch + Elapsed;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Assert.Equal(Timeout.InfiniteTimeSpan, period);
+            var timer = new SteppedTimer(this, callback, state);
+            Schedule(timer, dueTime);
+            return timer;
+        }
+
+        private void Schedule(SteppedTimer timer, TimeSpan dueTime)
+        {
+            List<SteppedTimer> due;
+            lock (gate)
+            {
+                pending.Remove(timer);
+                if (dueTime == Timeout.InfiniteTimeSpan)
+                {
+                    return;
+                }
+
+                timer.DueTicks = nowTicks + dueTime.Ticks;
+                pending.Add(timer);
+                if (dueTime <= autoAdvanceLimit)
+                {
+                    nowTicks = Math.Max(nowTicks, timer.DueTicks);
+                }
+
+                due = pending.Where(candidate => candidate.DueTicks <= nowTicks).ToList();
+                pending.RemoveAll(due.Contains);
+            }
+
+            foreach (var fired in due)
+            {
+                ThreadPool.QueueUserWorkItem(_ => fired.Fire());
+            }
+        }
+
+        private void Cancel(SteppedTimer timer)
+        {
+            lock (gate)
+            {
+                pending.Remove(timer);
+            }
+        }
+
+        private sealed class SteppedTimer(SteppedTimeProvider owner, TimerCallback callback, object? state) : ITimer
+        {
+            public long DueTicks { get; set; }
+
+            public void Fire() => callback(state);
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Assert.Equal(Timeout.InfiniteTimeSpan, period);
+                owner.Schedule(this, dueTime);
+                return true;
+            }
+
+            public void Dispose() => owner.Cancel(this);
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     [Fact]
@@ -1771,12 +1889,25 @@ public sealed class TransactionBuilderTests
         var multisigField = ReadField(
             envelope.SignedTransactionBytes[(offsetAfterSignature + offsetAfterPayload)..],
             out var offsetAfterMultisig);
+        var witnessField = ReadField(
+            envelope.SignedTransactionBytes[(offsetAfterSignature + offsetAfterPayload + offsetAfterMultisig)..],
+            out var offsetAfterWitness);
 
         Assert.Equal(envelope.PayloadBytes, payloadField);
         Assert.Equal(new byte[] { 0 }, multisigField);
         Assert.Equal(
             envelope.SignedTransactionBytes.Length,
-            offsetAfterSignature + offsetAfterPayload + offsetAfterMultisig);
+            offsetAfterSignature + offsetAfterPayload + offsetAfterMultisig + offsetAfterWitness);
+        // The fourth field is the signer's single-key witness, and it builds the authority.
+        var signerWitness = new WireSingleKeyWitness(CurveId.Ed25519, Ed25519Signer.GetPublicKey(privateKeySeed));
+        Assert.Equal(AuthorityWitnessCodec.Encode(NoritoWireLayout.Compact, signerWitness), witnessField);
+        Assert.True(AuthorityWitnessCodec.Binds(
+            signerWitness,
+            AccountIdCodec.Decode(
+                TransactionWireCodec.PayloadAuthorityField(envelope.PayloadBytes, "payloadBytes", NoritoWireLayout.Compact),
+                "authority",
+                "payloadBytes",
+                NoritoWireLayout.Compact)));
 
         var payloadOffset = 0;
         for (var fieldIndex = 0; fieldIndex < 8; fieldIndex++)
@@ -1812,10 +1943,28 @@ public sealed class TransactionBuilderTests
         return IrohaHash.Hash(entrypoint.ToArray());
     }
 
+    /// <summary>A single-key witness for the hand-built signed transactions below.</summary>
+    private static WireSingleKeyWitness TestWitness =>
+        new(CurveId.Ed25519, Ed25519Signer.GetPublicKey(Enumerable.Repeat((byte)0x35, 32).ToArray()));
+
+    /// <summary>
+    /// A payload whose authority (its second field) <see cref="TestWitness"/> builds, so a signed
+    /// transaction carrying that witness passes the section 5.2 binding; <paramref name="tail"/>
+    /// follows the authority unchanged.
+    /// </summary>
+    private static byte[] BoundPayload(params byte[] tail)
+    {
+        var writer = new CanonicalNoritoWriter();
+        writer.WriteField([]);
+        writer.WriteField(AccountIdCodec.Encode(NoritoWireLayout.Compact, AccountIdCodec.FromWitness(TestWitness)));
+        return [.. writer.ToArray(), .. tail];
+    }
+
     private static byte[] BuildSignedTransactionBytes(
         byte[] signatureBytes,
         byte[] payloadBytes,
-        byte[]? multisig = null)
+        byte[]? multisig = null,
+        byte[]? witness = null)
     {
         var transactionSignature = new CanonicalNoritoWriter();
         transactionSignature.WriteField(EncodeConstVec(signatureBytes));
@@ -1824,6 +1973,7 @@ public sealed class TransactionBuilderTests
         signedTransaction.WriteField(transactionSignature.ToArray());
         signedTransaction.WriteField(payloadBytes);
         signedTransaction.WriteField(multisig ?? [0]);
+        signedTransaction.WriteField(witness ?? AuthorityWitnessCodec.Encode(NoritoWireLayout.Compact, TestWitness));
         return signedTransaction.ToArray();
     }
 
@@ -1846,6 +1996,7 @@ public sealed class TransactionBuilderTests
         signedTransaction.WriteField(transactionSignature.ToArray());
         signedTransaction.WriteField(payloadBytes);
         signedTransaction.WriteField([0]);
+        signedTransaction.WriteField(AuthorityWitnessCodec.Encode(NoritoWireLayout.Compact, TestWitness));
         signedTransaction.WriteField([0]);
         return signedTransaction.ToArray();
     }

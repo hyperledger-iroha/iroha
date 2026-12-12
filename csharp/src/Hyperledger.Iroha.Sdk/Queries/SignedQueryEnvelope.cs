@@ -1,5 +1,6 @@
 using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Norito;
+using Hyperledger.Iroha.Transactions;
 
 namespace Hyperledger.Iroha.Queries;
 
@@ -89,6 +90,7 @@ public sealed class SignedQueryEnvelope
             nameof(signedQueryBytes));
         var signatureField = reader.ReadField("signature");
         var payloadField = reader.ReadField("payload");
+        var authorityKeyField = reader.ReadField("authority_key");
         reader.RequireEnd();
 
         var decodedSignature = DecodeConstVec(signatureField, nameof(signedQueryBytes));
@@ -101,6 +103,27 @@ public sealed class SignedQueryEnvelope
         {
             throw new ArgumentException("Payload bytes must match the signed query body.", nameof(payloadBytes));
         }
+
+        RequireAuthorityKey(authorityKeyField, payloadField, nameof(signedQueryBytes));
+    }
+
+    /// <summary>
+    /// The query's <c>authority_key</c> must be a single-key witness that builds the payload's
+    /// authority (<c>specs/account_id_commitment.md</c> section 5.5).
+    /// </summary>
+    private static void RequireAuthorityKey(
+        ReadOnlySpan<byte> authorityKeyField,
+        ReadOnlySpan<byte> payloadField,
+        string paramName)
+    {
+        var payload = new CanonicalNoritoReader(payloadField, "QueryRequestWithAuthority", paramName);
+        _ = payload.ReadField("network_id");
+        _ = AuthorityWitnessCodec.RequireSingleKeyBinding(
+            authorityKeyField,
+            payload.ReadField("authority"),
+            "SignedQuery.authority_key",
+            paramName,
+            NoritoWireLayout.Compact);
     }
 
     private static byte[] DecodeConstVec(ReadOnlySpan<byte> bytes, string paramName)

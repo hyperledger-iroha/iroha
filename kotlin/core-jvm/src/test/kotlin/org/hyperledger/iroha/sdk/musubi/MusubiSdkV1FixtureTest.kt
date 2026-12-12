@@ -29,6 +29,7 @@ import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
 /** Cross-SDK checks for the Rust-owned Musubi first-release JSON fixture. */
 class MusubiSdkV1FixtureTest {
@@ -1242,7 +1243,7 @@ class MusubiSdkV1FixtureTest {
     }
 
     private fun canonicalAuth(): ToriiCanonicalRequestAuth =
-        ToriiCanonicalRequestAuth(accountId, RequestSigner.ed25519(keyPair.private))
+        ToriiCanonicalRequestAuth(accountId, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
 
     private fun firstHeader(request: TransportRequest, name: String): String? = request.headers
         .entries

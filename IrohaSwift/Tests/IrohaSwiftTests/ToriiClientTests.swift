@@ -16161,7 +16161,19 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testGetMultisigSpecDecodesResolvedAccount() {
+    private func multisigSpecFixture() throws -> (String, Data) {
+        let key = try Keypair(privateKeyBytes: canonicalSigningSeed)
+        let publicKey = CanonicalNorito.publicKeyMultihash(algorithm: .ed25519, payload: key.publicKey)
+        let spec = try MultisigSpecBuilder().setThreshold(2).setTransactionTtl(milliseconds: 60_000)
+            .addMember(publicKey: publicKey, weight: 2).build()
+        let account = try spec.accountAddress().toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+        let json = String(decoding: try spec.encodeJSON(), as: UTF8.self)
+        let body = #"{"resolved_multisig_account_id":"\#(account)","spec":\#(json)}"#
+        return (account, Data(body.utf8))
+    }
+
+    func testGetMultisigSpecDecodesResolvedAccount() throws {
+        let (resolvedAccount, specBody) = try multisigSpecFixture()
         let expectation = expectation(description: "multisig spec")
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/multisig/spec")
@@ -16175,10 +16187,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            statusCode: 200,
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
-            let bodyData = """
-            {"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","spec":{"quorum":2,"transaction_ttl_ms":60000}}
-            """.data(using: .utf8)!
-            return (response, bodyData)
+            return (response, specBody)
         }
 
         let request = ToriiMultisigSpecRequest(
@@ -16187,8 +16196,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         makeClient().getMultisigSpec(request, canonicalAuth: canonicalReadAuth) { result in
             switch result {
             case .success(let response):
-                XCTAssertEqual(response.resolvedMultisigAccountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-                XCTAssertEqual(response.spec["quorum"], .number(2))
+                XCTAssertEqual(response.resolvedMultisigAccountId, resolvedAccount)
+                XCTAssertEqual(response.spec.policy.threshold, 2)
             case .failure(let error):
                 XCTFail("unexpected error: \(error)")
             }
@@ -16197,19 +16206,16 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testGetMultisigSpecBindsTheSelectedConcreteAccount() {
+    func testGetMultisigSpecBindsTheSelectedConcreteAccount() throws {
+        let (resolvedAccount, specBody) = try multisigSpecFixture()
         let expectation = expectation(description: "multisig spec concrete account binding")
         expectation.expectedFulfillmentCount = 2
-        let resolvedAccount = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let otherAccount = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+        let otherAccount = authority
         StubURLProtocol.handler = { request in
             let response = HTTPURLResponse(url: request.url!, statusCode: 200,
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {"resolved_multisig_account_id":"\(resolvedAccount)","spec":{"quorum":2,"transaction_ttl_ms":60000}}
-            """.data(using: .utf8)!
-            return (response, body)
+            return (response, specBody)
         }
         for selected in [resolvedAccount, otherAccount] {
             let request = ToriiMultisigSpecRequest(
@@ -16234,7 +16240,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testGetMultisigSpecAcceptsDomainScopedAlias() {
+    func testGetMultisigSpecAcceptsDomainScopedAlias() throws {
+        let (resolvedAccount, specBody) = try multisigSpecFixture()
         let expectation = expectation(description: "multisig spec with domain-scoped alias")
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/multisig/spec")
@@ -16248,10 +16255,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            statusCode: 200,
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
-            let bodyData = """
-            {"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","spec":{"quorum":2,"transaction_ttl_ms":60000}}
-            """.data(using: .utf8)!
-            return (response, bodyData)
+            return (response, specBody)
         }
 
         let request = ToriiMultisigSpecRequest(
@@ -16260,7 +16264,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         makeClient().getMultisigSpec(request, canonicalAuth: canonicalReadAuth) { result in
             switch result {
             case .success(let response):
-                XCTAssertEqual(response.resolvedMultisigAccountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+                XCTAssertEqual(response.resolvedMultisigAccountId, resolvedAccount)
             case .failure(let error):
                 XCTFail("unexpected error: \(error)")
             }

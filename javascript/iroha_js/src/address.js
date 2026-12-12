@@ -241,12 +241,11 @@ function assertNativeCanonicalAddress(canonical) {
   }
 }
 
+// Rust `CurveId::admit_public_key`, the check account construction performs on
+// its key, called on the key alone (specs/account_id_commitment.md section 6.7).
+// A refusal carries the account-address error code, as the parser's do.
 function assertNativePublicKey(curveId, keyBytes) {
-  const length = keyBytes.length;
-  const prefix = length > 0xff
-    ? [0x02, CONTROLLER_TAG_SINGLE_EXTENDED, curveId, length >> 8, length & 0xff]
-    : [0x02, CONTROLLER_TAG_SINGLE, curveId, length];
-  assertNativeCanonicalAddress(concatBytes([Uint8Array.from(prefix), keyBytes]));
+  callNativeAddress("accountPublicKeyAdmit", curveId, Uint8Array.from(keyBytes));
 }
 
 function normalizeControllerPublicKeyForCurve(curveId, keyBytes, context = "public key") {

@@ -901,6 +901,7 @@ test("buildRegisterAccountAndTransferTransaction expands registration and transf
     Register: {
       Account: {
         id: NEW_ACCOUNT_ID,
+        controller: null,
         label: null,
         uaid: null,
         opaque_ids: [],

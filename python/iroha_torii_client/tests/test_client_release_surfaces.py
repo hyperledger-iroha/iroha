@@ -37,6 +37,7 @@ def _canonical_auth() -> ToriiCanonicalRequestAuth:
         signer=lambda _message: b"\x44" * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="low-python-release-surface-test",
+        public_key=bytes(32),
     )
 
 

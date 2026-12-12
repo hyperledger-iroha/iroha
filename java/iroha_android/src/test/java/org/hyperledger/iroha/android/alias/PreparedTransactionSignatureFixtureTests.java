@@ -21,8 +21,8 @@ import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.JsonValue;
 import org.hyperledger.iroha.android.model.TransactionPayload;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.android.numeric.NumericV1;
 import org.junit.Test;
 
@@ -292,7 +292,8 @@ public final class PreparedTransactionSignatureFixtureTests {
         expectedFeePayment,
         policy,
         networkId);
-    final TransactionPayload payload = SignedTransactionEncoder.decodeCanonicalPayload(transaction);
+    final TransactionPayload payload =
+        NoritoJavaCodecAdapter.decodeCanonicalTransactionPayload(transaction.encodedPayload());
     assertEquals(4, payload.metadata().size());
     assertEquals(JsonValue.number(1L), payload.metadata().get("taira_faucet_claim_marker_version"));
     assertFaucetMetadataRejectsSubstitution(payload.metadata(), prepared);

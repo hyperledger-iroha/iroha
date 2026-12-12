@@ -1114,7 +1114,7 @@ class HttpClientTransportTest {
                 authority,
                 RequestSigner.ed25519(contractKey.private),
                 1_700_000_000_030L,
-                "contract-prepare-auth",
+                "contract-prepare-auth", TestEd25519Keys.rawPublicKey(contractKey.public),
             ),
         ).join()
 
@@ -2621,7 +2621,7 @@ class HttpClientTransportTest {
             body = vpnQuoteJson(quoteId, meteringKey).toByteArray(StandardCharsets.UTF_8),
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_000L, "vpn-nonce-1")
+        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_000L, "vpn-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public))
         val transport = HttpClientTransport(
             executor = executor,
             config = signedClientConfig("https://torii.example/api"),
@@ -2690,7 +2690,7 @@ class HttpClientTransportTest {
             contentType = "application/json",
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_020L, "fee-quote-1")
+        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_020L, "fee-quote-1", TestEd25519Keys.rawPublicKey(keyPair.public))
         val transport = HttpClientTransport(
             executor = executor,
             config = signedClientConfig("https://torii.example/api"),
@@ -2721,7 +2721,7 @@ class HttpClientTransportTest {
         assertFailsWith<IllegalArgumentException> {
             transport.quoteFees(
                 unsignedPayload,
-                ToriiCanonicalRequestAuth(testAccountId(0x19), RequestSigner.ed25519(keyPair.private)),
+                ToriiCanonicalRequestAuth(testAccountId(0x19), RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
             )
         }
         assertEquals(requestCount, executor.requestCount)
@@ -2756,14 +2756,14 @@ class HttpClientTransportTest {
         )
 
         assertFailsWith<IllegalArgumentException> {
-            refusingTransport.quoteFees(unsignedPayload, ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private)))
+            refusingTransport.quoteFees(unsignedPayload, ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)))
         }
         assertFailsWith<IllegalArgumentException> {
-            remoteTransport.quoteFees(unsignedPayload, ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private)))
+            remoteTransport.quoteFees(unsignedPayload, ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)))
         }
         allowingTransport.quoteFees(
             unsignedPayload,
-            ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_021L, "fee-quote-local"),
+            ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_021L, "fee-quote-local", TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
 
         assertEquals(0, refusingExecutor.requestCount)
@@ -2798,11 +2798,11 @@ class HttpClientTransportTest {
 
         transport.quoteFees(
             unsignedPayload,
-            ToriiCanonicalRequestAuth(canonicalAuthority, RequestSigner.ed25519(keyPair.private)),
+            ToriiCanonicalRequestAuth(canonicalAuthority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
         transport.quoteFees(
             unsignedPayload,
-            ToriiCanonicalRequestAuth("wallet@universal", RequestSigner.ed25519(keyPair.private)),
+            ToriiCanonicalRequestAuth("wallet@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
 
         assertEquals(2, executor.requestCount)
@@ -2817,7 +2817,7 @@ class HttpClientTransportTest {
             padded.fill(' '.code.toByte(), response.size, size)
         }
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         val unsignedPayload = linkedMapOf<String, Any?>(
             "domain" to linkedMapOf(
                 "kind" to "network",
@@ -2908,7 +2908,7 @@ class HttpClientTransportTest {
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val authority = testAccountId(0x1a)
-        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         fun validPayload(): MutableMap<String, Any?> = linkedMapOf(
             "domain" to linkedMapOf(
                 "kind" to "network",
@@ -2953,7 +2953,7 @@ class HttpClientTransportTest {
         val sponsor = testMultisigAccountId()
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val authority = testAccountId(0x1b)
-        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         val sponsorIntent = FeePaymentIntent.sponsor(
             FeeSponsorProgramId(sponsor, "wallet_fx"),
             3,
@@ -3150,7 +3150,7 @@ class HttpClientTransportTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_021L,
-            "fee-program-1",
+            "fee-program-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val transport = HttpClientTransport(
             executor = executor,
@@ -3198,7 +3198,7 @@ class HttpClientTransportTest {
             padded.fill(' '.code.toByte(), response.size, size)
         }
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         val programId = FeeSponsorProgramId(sponsor, "wallet_fx")
         val exactExecutor = StubResponseExecutor(
             200,
@@ -3332,7 +3332,7 @@ class HttpClientTransportTest {
         val error = assertFailsWith<CompletionException> {
             transport.getFeeSponsorProgram(
                 FeeSponsorProgramId(sponsor, "wallet_fx"),
-                ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private)),
+                ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
             ).join()
         }
         assertIs<IllegalArgumentException>(error.cause)
@@ -3347,7 +3347,7 @@ class HttpClientTransportTest {
         val sponsor = testMultisigAccountId()
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val programId = FeeSponsorProgramId(sponsor, "wallet_fx")
-        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
 
         listOf("active_revision", "staged_revision", "scheduled_activation").forEach { field ->
             val executor = StubResponseExecutor(
@@ -3397,7 +3397,7 @@ class HttpClientTransportTest {
         val error = assertFailsWith<java.util.concurrent.CompletionException> {
             transport.getFeeSponsorProgram(
                 FeeSponsorProgramId(sponsor, "wallet_fx"),
-                ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private)),
+                ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
             ).join()
         }
         assertIs<IllegalArgumentException>(error.cause)
@@ -3415,11 +3415,11 @@ class HttpClientTransportTest {
 
         transport.registerPushDevice(
             requestBody,
-            ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_010L, "push-nonce-1"),
+            ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_010L, "push-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
         transport.unregisterPushDevice(
             requestBody,
-            ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_011L, "push-nonce-2"),
+            ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_011L, "push-nonce-2", TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
 
         val register = executor.requests[0]
@@ -3457,7 +3457,7 @@ class HttpClientTransportTest {
             )
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        fun auth() = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_001L, "vpn-nonce-2")
+        fun auth() = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_001L, "vpn-nonce-2", TestEd25519Keys.rawPublicKey(keyPair.public))
         val transport = HttpClientTransport(
             executor = executor,
             config = signedClientConfig("https://torii.example"),
@@ -3964,7 +3964,7 @@ class HttpClientTransportTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "alias-resolve-nonce-1",
+            "alias-resolve-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val transport = HttpClientTransport(
             executor = executor,
@@ -4041,7 +4041,7 @@ class HttpClientTransportTest {
             authority,
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "alias-plan-nonce-1",
+            "alias-plan-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val transport = HttpClientTransport(
             executor = executor,
@@ -4113,7 +4113,7 @@ class HttpClientTransportTest {
             authority,
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "alias-lifecycle-nonce-1",
+            "alias-lifecycle-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val lifecycleTransport = HttpClientTransport(
             lifecycleExecutor,
@@ -4353,7 +4353,7 @@ class HttpClientTransportTest {
             account,
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "alias-list-nonce-1",
+            "alias-list-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val transport = HttpClientTransport(
             executor,
@@ -5253,11 +5253,10 @@ class HttpClientTransportTest {
             ),
         )
         val signature = ByteArray(64) { (seed + 1).toByte() }
-        val publicKey = TestEd25519Keys.publicKey(seed + 2)
         return SignedTransaction(
             encoded,
             signature,
-            publicKey,
+            TestEd25519Keys.witness(seed + 2),
             codec.schemaName(),
         )
     }

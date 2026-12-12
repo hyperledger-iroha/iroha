@@ -158,6 +158,7 @@ async fn run_connect_app() -> anyhow::Result<()> {
     let proto::FrameKind::Control(proto::ConnectControlV1::Approve {
         wallet_ct,
         account_id,
+        account_public_key,
         permissions,
         proof,
         sig_wallet,
@@ -165,17 +166,15 @@ async fn run_connect_app() -> anyhow::Result<()> {
     else {
         anyhow::bail!("expected the one-shot wallet Approve control");
     };
+    // Section 6.4: the literal parses and is single key; the verifier then
+    // binds the frame's key to it before it checks the signature.
     let account = AccountId::parse_encoded(&account_id)?;
-    // TODO(account-id cutover): take the key from the Approve frame's
-    // `account_public_key` and check `account.bind_signer_key(&key)` after the
-    // single-key class check (`specs/account_id_commitment.md` section 6.4);
-    // an ID no longer yields its key.
-    let signatory = account
-        .try_signatory()
-        .ok_or_else(|| anyhow::anyhow!("Connect demo requires a single-key account"))?;
+    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
+        anyhow::bail!("Connect demo requires a single-key account");
+    }
     let relay_auth = sdk::relay_auth_hash(&sid_arr, &token_relay);
     sdk::verify_wallet_approval_signature(
-        signatory,
+        &account_public_key,
         &constraints,
         &sid_arr,
         &app_pk_bytes,

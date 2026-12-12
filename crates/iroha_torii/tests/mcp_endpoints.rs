@@ -147,6 +147,7 @@ fn authenticated_mcp_target_arguments(
                 "X-Iroha-Signature",
                 "X-Iroha-Timestamp-Ms",
                 "X-Iroha-Nonce",
+                "X-Iroha-Public-Key",
             ],
         ),
         McpTargetAuthentication::Operator => (
@@ -209,7 +210,8 @@ fn mcp_target_authentication_was_rejected(structured: &norito::json::Map) -> boo
             || message.contains("X-Iroha-Signature")
             || message.contains("X-Iroha-Timestamp-Ms")
             || message.contains("X-Iroha-Nonce")
-            || message.contains("X-Iroha-Witness"));
+            || message.contains("X-Iroha-Witness")
+            || message.contains("X-Iroha-Public-Key"));
     operator_rejection || canonical_rejection
 }
 /// A broad dispatch-only assertion cannot count an authentication refusal as route execution.

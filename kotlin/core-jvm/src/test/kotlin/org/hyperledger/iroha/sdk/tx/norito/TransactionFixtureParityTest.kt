@@ -13,12 +13,15 @@ import org.hyperledger.iroha.sdk.core.model.WirePayload
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
@@ -238,7 +241,7 @@ class TransactionFixtureParityTest {
             val signed = SignedTransaction(
                 payloadBytes,
                 signedParts.signature,
-                byteArrayOf(),
+                signedParts.authorityWitness,
                 SIGNED_SCHEMA,
             )
             assertContentEquals(
@@ -588,13 +591,18 @@ class TransactionFixtureParityTest {
         val payloadBytes = adapter.encodeTransaction(payload)
         val memberPublicKey = TestEd25519Keys.publicKey(0x41)
         val memberSignature = ByteArray(64) { ((0x80 + it) and 0xFF).toByte() }
-        val multisigSignature = MultisigSignature.fromCurveId(0x01, memberPublicKey, memberSignature)
+        val witness = AuthorityWitness.multisig(
+            1,
+            1,
+            listOf(AuthorityWitnessMember(SigningAlgorithm.ED25519, memberPublicKey, 1)),
+        )
+        // The primary signature is the first bundle entry's (`specs/account_id_commitment.md` 5.4).
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
-            .setSignature(ByteArray(64) { (it + 1).toByte() })
-            .setPublicKey(ByteArray(0))
+            .setSignature(memberSignature)
+            .setAuthorityWitness(witness)
             .setSchemaName(SIGNED_SCHEMA)
-            .setMultisigSignatures(listOf(multisigSignature))
+            .setMultisigSignatures(listOf(MultisigSignature(0, memberSignature)))
             .build()
 
         val encoded = SignedTransactionEncoder.encode(signed)
@@ -604,14 +612,14 @@ class TransactionFixtureParityTest {
         assertContentEquals(signed.signature(), decoded.signature())
         val decodedMultisig = assertNotNull(decoded.multisigSignatures().orElse(null))
         val decodedSignature = decodedMultisig.signatures.single()
-        assertEquals(0x01, decodedSignature.curveId)
-        assertContentEquals(memberPublicKey, decodedSignature.publicKey())
+        assertEquals(0, decodedSignature.member)
         assertContentEquals(memberSignature, decodedSignature.signature())
+        assertEquals(witness, decoded.authorityWitness())
         assertContentEquals(encoded, SignedTransactionEncoder.encode(decoded))
     }
 
     @Test
-    fun `signed transaction multisig adapter enforces protocol ML-DSA-65 key shape`() {
+    fun `signed transaction multisig adapter enforces protocol ML-DSA-65 signature shape`() {
         val payload = AndroidFixtureSupport.loadPayloadFixtures()
             .single { it.name == "transfer_asset" }
             .materializePayload()
@@ -622,14 +630,17 @@ class TransactionFixtureParityTest {
         val memberSignature = ByteArray(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH) {
             ((it % 251) + 1).toByte()
         }
+        val witness = AuthorityWitness.multisig(
+            1,
+            1,
+            listOf(AuthorityWitnessMember(SigningAlgorithm.ML_DSA, memberPublicKey, 1)),
+        )
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
-            .setSignature(ByteArray(64) { (it + 1).toByte() })
-            .setPublicKey(ByteArray(0))
+            .setSignature(memberSignature)
+            .setAuthorityWitness(witness)
             .setSchemaName(SIGNED_SCHEMA)
-            .setMultisigSignatures(
-                listOf(MultisigSignature.fromCurveId(0x02, memberPublicKey, memberSignature)),
-            )
+            .setMultisigSignatures(listOf(MultisigSignature(0, memberSignature)))
             .build()
 
         val encoded = SignedTransactionEncoder.encode(signed)
@@ -637,19 +648,29 @@ class TransactionFixtureParityTest {
         val decodedSignature = assertNotNull(decoded.multisigSignatures().orElse(null))
             .signatures
             .single()
-        assertEquals(0x02, decodedSignature.curveId)
-        assertContentEquals(memberPublicKey, decodedSignature.publicKey())
+        assertEquals(0, decodedSignature.member)
+        assertEquals(witness, decoded.authorityWitness())
         assertContentEquals(encoded, SignedTransactionEncoder.encode(decoded))
 
-        val encodedKeyElements = encodeByteVectorElements(memberPublicKey)
-        val keyOffset = indexOfSubsequence(encoded, encodedKeyElements)
-        assertTrue(keyOffset >= 0, "encoded signed transaction must contain the ML-DSA-65 key")
-        val allZeroKeyWire = encoded.copyOf()
-        for (index in memberPublicKey.indices) {
-            allZeroKeyWire[keyOffset + index * 2 + 1] = 0
+        // The witness carries the member key unchecked (binding admits it); the bundle entry's
+        // signature is checked against the member's algorithm. Zero the primary signature and
+        // the entry's alike, so that only the signature shape is wrong.
+        val encodedSignatureElements = encodeByteVectorElements(memberSignature)
+        val allZeroSignatureWire = encoded.copyOf()
+        var zeroed = 0
+        var from = 0
+        while (true) {
+            val offset = indexOfSubsequence(allZeroSignatureWire, encodedSignatureElements, from)
+            if (offset < 0) break
+            for (index in memberSignature.indices) {
+                allZeroSignatureWire[offset + index * 2 + 1] = 0
+            }
+            zeroed += 1
+            from = offset + encodedSignatureElements.size
         }
+        assertEquals(2, zeroed, "the ML-DSA-65 signature is the primary and the bundle entry's")
         assertFailsWith<NoritoException> {
-            SignedTransactionEncoder.decode(allZeroKeyWire)
+            SignedTransactionEncoder.decode(allZeroSignatureWire)
         }
     }
 
@@ -888,11 +909,16 @@ class TransactionFixtureParityTest {
         val signatureField = readField(decoder, "$name.signed.signature")
         val payloadField = readField(decoder, "$name.signed.payload")
         val multisigField = readField(decoder, "$name.signed.multisig_signatures")
+        val witnessField = readField(decoder, "$name.signed.authority_witness")
         require(decoder.remaining() == 0) { "$name: signed transaction has trailing bytes" }
 
         val signature = decodeSignature(name, signatureField)
         decodeOptionField("$name.signed.multisig_signatures", multisigField)
-        return SignedParts(signature = signature, payloadBytes = payloadField)
+        return SignedParts(
+            signature = signature,
+            payloadBytes = payloadField,
+            authorityWitness = AuthorityWitnessCodec.decode(witnessField),
+        )
     }
 
     private fun decodeSignature(name: String, signatureField: ByteArray): ByteArray {
@@ -973,9 +999,9 @@ class TransactionFixtureParityTest {
         }
     }
 
-    private fun indexOfSubsequence(haystack: ByteArray, needle: ByteArray): Int {
+    private fun indexOfSubsequence(haystack: ByteArray, needle: ByteArray, from: Int = 0): Int {
         if (needle.isEmpty() || needle.size > haystack.size) return -1
-        for (start in 0..haystack.size - needle.size) {
+        for (start in from..haystack.size - needle.size) {
             var matches = true
             for (offset in needle.indices) {
                 if (haystack[start + offset] != needle[offset]) {
@@ -1004,6 +1030,7 @@ class TransactionFixtureParityTest {
     private data class SignedParts(
         val signature: ByteArray,
         val payloadBytes: ByteArray,
+        val authorityWitness: AuthorityWitness,
     )
 
     companion object {

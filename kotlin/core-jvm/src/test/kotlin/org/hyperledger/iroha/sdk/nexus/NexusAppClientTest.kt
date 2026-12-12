@@ -35,6 +35,7 @@ import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
@@ -91,7 +92,7 @@ class NexusAppClientTest {
         assertEquals("Applied", finalStatus?.get("kind"))
         assertEquals(receipt.transactionHashHex, torii.submittedHash)
         assertEquals(receipt.transactionHashHex, SignedTransactionHasher.hashHex(receipt.signedTransaction))
-        assertContentEquals(PUBLIC_KEY, receipt.signedTransaction.publicKey())
+        assertEquals(AuthorityWitness.single(SigningAlgorithm.ED25519, PUBLIC_KEY), receipt.signedTransaction.authorityWitness())
         assertContentEquals(connect.signature, receipt.signedTransaction.signature())
         val decodedPayload = NoritoJavaCodecAdapter(AccountAddress.DEFAULT_I105_DISCRIMINANT)
             .decodeTransaction(receipt.signedTransaction.encodedPayload())
@@ -199,7 +200,7 @@ class NexusAppClientTest {
         val signed = SignedTransaction.builder()
             .setEncodedPayload(draft.signable.payloadBytes)
             .setSignature(fixtureSignature)
-            .setPublicKey(signingPublicKey)
+            .setAuthorityWitness(AuthorityWitness.single(SigningAlgorithm.fromAlgorithmName(algorithm), signingPublicKey))
             .setSchemaName(NoritoJavaCodecAdapter(chainDiscriminant).schemaName())
             .build()
 
@@ -323,7 +324,7 @@ class NexusAppClientTest {
         assertEquals(receipt.transactionHashHex, torii.submittedHash)
         assertEquals(receipt.transactionHashHex, SignedTransactionHasher.hashHex(receipt.signedTransaction))
         assertContentEquals(walletSignature, receipt.signedTransaction.signature())
-        assertContentEquals(PUBLIC_KEY, receipt.signedTransaction.publicKey())
+        assertEquals(AuthorityWitness.single(SigningAlgorithm.ED25519, PUBLIC_KEY), receipt.signedTransaction.authorityWitness())
     }
 
     @Test
@@ -695,7 +696,7 @@ class NexusAppClientTest {
             SignedTransaction.builder()
                 .setEncodedPayload(draft.signable.payloadBytes)
                 .setSignature(walletSignature)
-                .setPublicKey(PUBLIC_KEY)
+                .setAuthorityWitness(AuthorityWitness.single(SigningAlgorithm.ED25519, PUBLIC_KEY))
                 .setSchemaName(NoritoJavaCodecAdapter(org.hyperledger.iroha.sdk.address.AccountAddress.DEFAULT_I105_DISCRIMINANT).schemaName())
                 .build(),
         )

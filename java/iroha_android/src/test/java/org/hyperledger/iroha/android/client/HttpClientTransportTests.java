@@ -58,7 +58,8 @@ import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.norito.MultisigDraftTestFixtures;
 import org.hyperledger.iroha.android.model.instructions.TransferWirePayloadEncoder;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.nexus.UaidBindingsQuery;
 import org.hyperledger.iroha.android.nexus.UaidBindingsResponse;
 import org.hyperledger.iroha.android.nexus.UaidManifestCountMode;
@@ -73,8 +74,9 @@ import org.hyperledger.iroha.android.nexus.UaidManifestsResponse.UaidManifestSta
 import org.hyperledger.iroha.android.nexus.UaidPortfolioQuery;
 import org.hyperledger.iroha.android.nexus.UaidPortfolioResponse;
 import org.hyperledger.iroha.android.testing.TestAssetDefinitionIds;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.hyperledger.iroha.android.sorafs.AnonymityPolicy;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchOptions;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchRequest;
@@ -6922,7 +6924,8 @@ public final class HttpClientTransportTests {
         accountId,
         message -> signEd25519(keyPair, message),
         timestampMs,
-        nonce);
+        nonce,
+        Arrays.copyOfRange(keyPair.getPublic().getEncoded(), 12, 44));
   }
 
   private static byte[] signEd25519(final KeyPair keyPair, final byte[] message) {
@@ -7661,7 +7664,11 @@ public final class HttpClientTransportTests {
       throw new IllegalStateException("Failed to encode transaction payload", ex);
     }
     return new SignedTransaction(
-        encodedPayload, signature, publicKey, codec.schemaName(), "alias-" + aliasCounter++);
+        encodedPayload,
+        signature,
+        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        codec.schemaName(),
+        "alias-" + aliasCounter++);
   }
 
   private static byte[] statusPayload(final String hash, final String kind) {

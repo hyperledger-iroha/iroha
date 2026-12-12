@@ -99,6 +99,56 @@ internal object AccountIdCodec {
         }
     }
 
+    /**
+     * The canonical algorithm name of a single-key [account]'s curve, or null for a multisig
+     * account or an unassigned curve. The ID names the algorithm in the clear; its key is never
+     * read here (`specs/account_id_commitment.md` sections 2.2 and 6.3).
+     *
+     * Until the flip the curve is the embedded controller's.
+     */
+    fun singleKeyAlgorithm(account: AccountAddress): String? {
+        val single = try {
+            account.singleKeyPayload()
+        } catch (e: AccountAddressException) {
+            throw IllegalArgumentException("Failed to read the curve of a canonical account id", e)
+        } ?: return null
+        return algorithmForCurveId(single.curveId)
+    }
+
+    /**
+     * The account one key controls: the account a single-key witness builds
+     * (`specs/account_id_commitment.md` section 5.1). [algorithm] is the canonical algorithm
+     * name and [publicKey] the canonical key payload.
+     *
+     * Until the flip the account embeds the key, so the native validator admits the key here.
+     */
+    @Throws(AccountAddressException::class)
+    fun singleKeyAccount(algorithm: String, publicKey: ByteArray): AccountAddress =
+        AccountAddress.fromAccount(publicKey, algorithm)
+
+    /**
+     * The account a multisig witness policy builds. Its members must already be in
+     * `MultisigPolicy`'s canonical order (spec section 3.2): a witness is hashed as encoded and
+     * never re-sorted, and its bundle entries name members by their index in that order.
+     */
+    @Throws(AccountAddressException::class)
+    fun multisigAccount(version: Int, threshold: Int, members: List<MultisigMemberPayload>): AccountAddress {
+        for (index in 1 until members.size) {
+            val ordered = try {
+                compareMultisigMemberKeys(members[index - 1], members[index]) < 0
+            } catch (error: IllegalArgumentException) {
+                throw AccountAddressException(AccountAddressErrorCode.UNKNOWN_CURVE, error.message ?: "unknown member curve")
+            }
+            if (!ordered) {
+                throw AccountAddressException(
+                    AccountAddressErrorCode.INVALID_MULTISIG_POLICY,
+                    "InvalidMultisigPolicy: members are not in canonical order",
+                )
+            }
+        }
+        return AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(version, threshold, members))
+    }
+
     /** Writes [controller] as an `AccountId` in [encoder]'s layout. */
     fun encode(encoder: NoritoEncoder, controller: AccountIdController) {
         if (controller.isSingle) {

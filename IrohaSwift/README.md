@@ -629,7 +629,7 @@ A separate `MOBILE_SDK_LOCAL_UNIT_ARTIFACT_DIR` input may select a producer-vali
 single-host macOS archive for debug unit tests. It requires genuine current-source
 static capture, strict archive auditing, complete-archive native consumer checks, and the
 explicit `local-unit` artifact schema. It retains every package test and exact
-ABI-33 admission. It cannot be selected together with the external/release input;
+ABI-34 admission. It cannot be selected together with the external/release input;
 iOS and Release compilation reject it. It is never accepted by the canonical
 three-slice validator, pin owner, archive owner, or release publication.
 
@@ -1290,7 +1290,7 @@ let finality = try await torii.waitForDetachedAssetTransferFinality(
 )
 ```
 
-Preparation fails closed unless ABI-33 native inspection proves the versioned
+Preparation fails closed unless ABI-34 native inspection proves the versioned
 scaffold has the exact authority, network identity, protocol receipt chain, definition, source scope, amount,
 destination, memo, typed fee payer, creation time, TTL, and no extra metadata.
 The prepare route obtains the canonical fee quote and replaces only the charge
@@ -1329,7 +1329,7 @@ guard assessment.intentHash == intentHash.map { String(format: "%02X", $0) }.joi
 let canonicalMarker = try assessment.marker()
 ```
 
-The three ABI-33 retail fee operations use native typed Norito and reject
+The three ABI-34 retail fee operations use native typed Norito and reject
 noncanonical markers. Local decoding does not verify that an assessment is
 current or authorized. Signed read and verified finality remain required before
 payment approval; admission checks the assessment against ledger state.
@@ -1832,7 +1832,7 @@ does not claim engineering release, platform or network qualification.
 envelopes, submit instructions, transaction intents, unsigned payloads, signed
 transactions, and transaction hashes for all twelve rows;
 `validateExact12FixtureBundleV1(_:)`
-accepts only the canonical bundle and enforces a 2 MiB input ceiling. ABI 33
+accepts only the canonical bundle and enforces a 2 MiB input ceiling. ABI 34
 availability requires both compiled-catalog symbols, both exact-12 fixture symbols,
 the capability-manifest and construction validators, the zeroizing-free symbol,
 and successful typed probes. Generic
@@ -2034,40 +2034,30 @@ exact proof-vector ceiling without allocating proof storage.
 
 ### Multisig spec builder
 
-The Swift SDK provides a multisignature builder so apps can assemble
-deterministic registration payloads before submitting `MultisigRegister`
-instructions. The helper mirrors `MultisigSpec` from the executor data model,
-validates quorum, TTL, and signatory bounds, and exports the JSON layout
-Torii expects. This example uses three Ed25519 keypairs and the network's
-configured I105 prefix.
+Use `setThreshold(_:)` and `addMember(publicKey:weight:)` in place of
+`setQuorum(_:)` and `addSignatory(accountId:weight:)`. Supply canonical public-key
+multihashes for the signers. Each weight and the threshold are positive `UInt16`
+values. The builder sorts members by algorithm name and key bytes, rejects
+duplicates and checks that the total weight reaches the threshold.
 
 ```swift
-let quorum: UInt16 = 3
-let specBuilder = MultisigSpecBuilder()
-    .setQuorum(quorum)
-    .setTransactionTtl(milliseconds: 86_400_000) // 1 day
-let policyBuilder = MultisigPolicyBuilder().setThreshold(quorum)
-let members: [(publicKey: Data, weight: UInt8)] = [
-    (signatoryA.publicKey, 2), (signatoryB.publicKey, 1), (signatoryC.publicKey, 1)
-]
-for member in members {
-    let account = try AccountAddress.fromAccount(publicKey: member.publicKey)
-    specBuilder.addSignatory(accountId: try account.toI105(networkPrefix: networkPrefix),
-                             weight: member.weight)
-    policyBuilder.addMember(algorithm: .ed25519, weight: UInt16(member.weight),
-                            publicKey: member.publicKey)
-}
-
-let specPayload = try specBuilder.build()
-let specJSON = try specBuilder.encodeJSON(prettyPrinted: true)
-let multisigAccount = try policyBuilder.buildAccountAddress().toI105(networkPrefix: networkPrefix)
+let specPayload = try MultisigSpecBuilder()
+    .setThreshold(3)
+    .setTransactionTtl(milliseconds: 86_400_000)
+    .addMember(publicKey: signerAMultihash, weight: 2)
+    .addMember(publicKey: signerBMultihash, weight: 1)
+    .build()
+let specJSON = try specPayload.encodeJSON(prettyPrinted: true)
+let multisigAccount = try specPayload.accountAddress().toI105(networkPrefix: networkPrefix)
 ```
 
-`MultisigSpecBuilder` enforces the 255-member limit, rejects zero-length TTLs, and ensures
-the quorum can actually be met (total signatory weight ≥ quorum). The resulting
-`MultisigSpecPayload` encodes signatories as `{ "<encoded_account_id>": weight }`.
-Feed the JSON blob directly into your transaction
-builder or store it alongside governance approvals for reproducibility. Use
+Registration and `ToriiMultisigSpecResponse.spec` share `MultisigSpecPayload`.
+Read `spec.policy.members` and `spec.policy.threshold`. The wire fields are
+`policy` (version 1, threshold and members with `public_key` and `weight`)
+and `transaction_ttl_ms`. The SDK rejects a zero TTL, a policy larger than
+262,144 encoded bytes or a mismatch with the supplied account.
+
+Use
 `specPayload.previewProposalExpiry(requestedTtlMs:now:)` to surface the effective TTL
 and approximate expiry for proposal/relayer flows; it clamps overrides to the policy cap
 and flags when a requested TTL was reduced for UX messaging. Call
@@ -2988,7 +2978,7 @@ one scalar field. They have no hash marker, alias tag or issuance timestamp.
 The roster root remains a separate marked Iroha hash.
 
 Account-controller policies retain the full u16 member count (1–65,535). The
-public address constructors and parsers require the ABI-33 Rust address codec
+public address constructors and parsers require the ABI-34 Rust address codec
 for complete key and policy admission. Canonical I105 parsers reject surrounding
 Unicode whitespace; unavailable native validation is an
 explicit error. The

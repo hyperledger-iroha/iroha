@@ -1,16 +1,16 @@
 "use strict";
 
-function compareUtf16(left, right) {
-  if (left === right) return 0;
-  const a = String(left);
-  const b = String(right);
-  const minimum = Math.min(a.length, b.length);
-  for (let index = 0; index < minimum; index += 1) {
-    const difference = a.charCodeAt(index) - b.charCodeAt(index);
-    if (difference !== 0) return difference;
-  }
-  return a.length - b.length;
-}
+import { Buffer } from "buffer";
+import { getCurveEntryByPublicKeyMulticodec } from "./curveRegistry.js";
+
+// The data model's `MultisigSpec` (`iroha_executor_data_model::isi::multisig`):
+// the account's `MultisigPolicy` and the proposal TTL cap. The policy is the
+// account's controller; its account ID is the policy's commitment
+// (`specs/account_id_commitment.md` section 7.3). Members are keys, never
+// account IDs: a member's account is the single-key ID of its key.
+
+const U16_MAX = 0xffff;
+const POLICY_VERSION = 1;
 
 function normalizePositiveInteger(value, context, { allowZero = false, max = Number.MAX_SAFE_INTEGER } = {}) {
   if (value === null || value === undefined) {
@@ -58,18 +58,84 @@ function safeExpiry(nowMs, ttlMs) {
   return sum;
 }
 
-function assertNonEmptyString(value, context) {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new TypeError(`${context} must be a non-empty string`);
+function readVarint(bytes, offset, context) {
+  let value = 0;
+  let shift = 0;
+  for (let index = offset; index < bytes.length && shift < 35; index += 1) {
+    value += (bytes[index] & 0x7f) * 2 ** shift;
+    if ((bytes[index] & 0x80) === 0) {
+      return { value, end: index + 1 };
+    }
+    shift += 7;
   }
-  return value.trim();
+  throw new TypeError(`${context} has a malformed multihash header`);
+}
+
+function writeVarint(value) {
+  const out = [];
+  let rest = value;
+  do {
+    const low = rest % 0x80;
+    rest = Math.floor(rest / 0x80);
+    out.push(rest > 0 ? low | 0x80 : low);
+  } while (rest > 0);
+  return Buffer.from(out).toString("hex");
+}
+
+/**
+ * Read a member key's `PublicKey` text (multihash: varint multicodec, varint
+ * length, key bytes). Returns the canonical spelling (lowercase header,
+ * uppercase key bytes), the algorithm, the curve identifier and the key bytes.
+ * The key bytes' structure is the node's check.
+ *
+ * @param {string} text
+ * @param {string} context
+ * @returns {{publicKey: string, algorithm: string, curve: number, payload: Buffer}}
+ */
+export function parseMultisigMemberPublicKey(text, context = "public key") {
+  if (typeof text !== "string" || text.length === 0 || text.length % 2 !== 0
+      || !/^[0-9A-Fa-f]+$/u.test(text)) {
+    throw new TypeError(`${context} must be a public key multihash string`);
+  }
+  const bytes = Buffer.from(text, "hex");
+  const code = readVarint(bytes, 0, context);
+  const length = readVarint(bytes, code.end, context);
+  const payload = bytes.subarray(length.end);
+  if (payload.length === 0 || payload.length !== length.value) {
+    throw new TypeError(`${context} declares ${length.value} key bytes but carries ${payload.length}`);
+  }
+  const entry = getCurveEntryByPublicKeyMulticodec(code.value);
+  if (entry === null) {
+    throw new TypeError(`${context} names an unknown key algorithm`);
+  }
+  const publicKey = `${writeVarint(code.value)}${writeVarint(length.value)}${payload.toString("hex").toUpperCase()}`;
+  if (publicKey.toLowerCase() !== text.toLowerCase()) {
+    throw new TypeError(`${context} has a non-minimal multihash header`);
+  }
+  return { publicKey, algorithm: entry.algorithm, curve: entry.id, payload };
+}
+
+// Rust `MultisigPolicy` member order: algorithm name, then key bytes.
+function compareMembers(left, right) {
+  if (left.algorithm !== right.algorithm) {
+    return left.algorithm < right.algorithm ? -1 : 1;
+  }
+  return Buffer.compare(left.payload, right.payload);
 }
 
 class MultisigSpec {
-  constructor(signatories, quorum, transactionTtlMs) {
-    this.signatories = signatories;
-    this.quorum = quorum;
+  /**
+   * @param {{version: 1, threshold: number, members: {public_key: string, weight: number}[]}} policy
+   * @param {number} transactionTtlMs
+   */
+  constructor(policy, transactionTtlMs) {
+    this.policy = Object.freeze({
+      version: POLICY_VERSION,
+      threshold: policy.threshold,
+      members: Object.freeze(policy.members.map((member) => Object.freeze({ ...member }))),
+    });
     this.transactionTtlMs = transactionTtlMs;
+    Object.freeze(this);
   }
 
   previewProposalExpiry({ requestedTtlMs = null, nowMs = Date.now() } = {}) {
@@ -102,14 +168,14 @@ class MultisigSpec {
     return preview;
   }
 
+  /** The data model's `MultisigSpec` JSON: members in the policy's canonical order. */
   toPayload() {
-    const sortedEntries = Array.from(this.signatories.entries()).sort(([left], [right]) =>
-      compareUtf16(left, right),
-    );
-    const sortedSignatories = Object.fromEntries(sortedEntries);
     return {
-      signatories: sortedSignatories,
-      quorum: this.quorum,
+      policy: {
+        version: POLICY_VERSION,
+        threshold: this.policy.threshold,
+        members: this.policy.members.map(({ public_key, weight }) => ({ public_key, weight })),
+      },
       transaction_ttl_ms: this.transactionTtlMs,
     };
   }
@@ -122,17 +188,14 @@ class MultisigSpec {
 
 export class MultisigSpecBuilder {
   constructor() {
-    this._signatories = new Map();
-    this._quorum = null;
+    this._members = new Map();
+    this._threshold = null;
     this._transactionTtlMs = null;
   }
 
-  setQuorum(quorum) {
-    const normalized = normalizePositiveInteger(quorum, "quorum");
-    if (normalized > 0xffff) {
-      throw new RangeError("quorum must fit in a 16-bit unsigned integer");
-    }
-    this._quorum = normalized;
+  /** The policy threshold: a u16 of at least 1, at most the members' total weight. */
+  setThreshold(threshold) {
+    this._threshold = normalizePositiveInteger(threshold, "threshold", { max: U16_MAX });
     return this;
   }
 
@@ -142,46 +205,56 @@ export class MultisigSpecBuilder {
     return this;
   }
 
-  addSignatory(accountId, weight) {
-    const normalizedAccount = assertNonEmptyString(accountId, "accountId");
-    const normalizedWeight = normalizePositiveInteger(weight, "weight", { max: 0xff });
-    this._signatories.set(normalizedAccount, normalizedWeight);
+  /**
+   * Add a member key (its `PublicKey` multihash text) with a u16 weight of at
+   * least 1. Adding the same key again replaces its weight.
+   */
+  addMember(publicKey, weight) {
+    const member = parseMultisigMemberPublicKey(publicKey, "publicKey");
+    const normalizedWeight = normalizePositiveInteger(weight, "weight", { max: U16_MAX });
+    this._members.set(member.publicKey, { ...member, weight: normalizedWeight });
     return this;
   }
 
-  removeSignatory(accountId) {
-    const normalizedAccount = assertNonEmptyString(accountId, "accountId");
-    this._signatories.delete(normalizedAccount);
+  removeMember(publicKey) {
+    this._members.delete(parseMultisigMemberPublicKey(publicKey, "publicKey").publicKey);
     return this;
+  }
+
+  /** Whether `publicKey` is already a member. */
+  hasMember(publicKey) {
+    return this._members.has(parseMultisigMemberPublicKey(publicKey, "publicKey").publicKey);
   }
 
   build() {
-    if (this._quorum === null) {
-      throw new Error("quorum must be set before building a multisig spec");
+    if (this._threshold === null) {
+      throw new Error("threshold must be set before building a multisig spec");
     }
     if (this._transactionTtlMs === null) {
       throw new Error("transactionTtlMs must be set before building a multisig spec");
     }
-    if (this._signatories.size === 0) {
-      throw new Error("multisig specs require at least one signatory");
+    if (this._members.size === 0) {
+      throw new Error("multisig specs require at least one member");
     }
-    if (this._signatories.size > 0xff) {
-      throw new Error("multisig specs support at most 255 signatories");
+    if (this._members.size > U16_MAX) {
+      throw new Error(`multisig specs support at most ${U16_MAX} members`);
     }
 
     let totalWeight = 0;
-    for (const weight of this._signatories.values()) {
+    for (const { weight } of this._members.values()) {
       totalWeight += weight;
     }
-    if (totalWeight < this._quorum) {
+    if (totalWeight < this._threshold) {
       throw new RangeError(
-        `quorum ${this._quorum} exceeds total signatory weight ${totalWeight}`,
+        `threshold ${this._threshold} exceeds total member weight ${totalWeight}`,
       );
     }
 
+    const members = [...this._members.values()]
+      .sort(compareMembers)
+      .map(({ publicKey, weight }) => ({ public_key: publicKey, weight }));
     return new MultisigSpec(
-      new Map(this._signatories.entries()),
-      this._quorum,
+      { version: POLICY_VERSION, threshold: this._threshold, members },
       this._transactionTtlMs,
     );
   }

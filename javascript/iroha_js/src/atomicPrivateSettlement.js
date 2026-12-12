@@ -1,6 +1,7 @@
 import { Buffer } from "buffer";
 
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
+import { parseCanonicalRequestPublicKeyHeaderValue } from "./canonicalPublicKeyHeader.js";
 import {
   createNativeRuntime,
   resolveNativeRuntimeBinding,
@@ -809,14 +810,26 @@ function exactAuthHeaders(value, expectedNames, context) {
     normalized[normalizedName] = headerValue;
   }
   exactFields(normalized, expectedNames, `${context} result`);
+  if (Object.prototype.hasOwnProperty.call(normalized, SPONSOR_PUBLIC_KEY_HEADER)) {
+    parseCanonicalRequestPublicKeyHeaderValue(
+      normalized[SPONSOR_PUBLIC_KEY_HEADER],
+      `${context} ${SPONSOR_PUBLIC_KEY_HEADER}`,
+    );
+  }
   return normalized;
 }
 
+// The sponsor's signing key, which Torii requires beside the canonical
+// signature and never derives from the account (specs/account_id_commitment.md
+// sections 6.3 and 6.7, item 1). A browser provider can send it only once the
+// Torii and edge CORS allow-lists name it.
+const SPONSOR_PUBLIC_KEY_HEADER = "x-iroha-public-key";
 const SPONSOR_HEADER_NAMES = Object.freeze([
   "x-iroha-account",
   "x-iroha-signature",
   "x-iroha-timestamp-ms",
   "x-iroha-nonce",
+  SPONSOR_PUBLIC_KEY_HEADER,
 ]);
 const ROLE_HEADER_NAMES = Object.freeze([
   "x-iroha-operator-public-key",

@@ -36,11 +36,9 @@ READS = ((CALL, "application.kaigi_calls_by_call_id_get"),
     (path, "contracts." + stable) for path, stable, _ in OFFLINE
 )
 SECURITY = [
-    {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [],
-     "IrohaCanonicalSignature": [], "IrohaCanonicalTimestampMs": []},
-    {"IrohaCanonicalWitness": []},
     {"IrohaCanonicalAccount": [], "IrohaCanonicalNonce": [], "IrohaCanonicalPublicKey": [],
      "IrohaCanonicalSignature": [], "IrohaCanonicalTimestampMs": []},
+    {"IrohaCanonicalWitness": []},
 ]
 
 

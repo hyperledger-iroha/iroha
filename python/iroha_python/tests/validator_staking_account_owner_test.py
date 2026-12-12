@@ -29,6 +29,7 @@ def staking(monkeypatch):
     from iroha_python import validator_staking as staking
 
     monkeypatch.setattr(address, "_admit_canonical_address", lambda canonical: None)
+    monkeypatch.setattr(address, "_admit_account_public_key", lambda curve, public_key: None)
     monkeypatch.setattr(
         staking.AccountAddress,
         "from_i105",

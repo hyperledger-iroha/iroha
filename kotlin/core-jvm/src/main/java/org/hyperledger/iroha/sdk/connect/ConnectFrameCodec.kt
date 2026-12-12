@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Optional
+import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
@@ -286,6 +287,12 @@ object ConnectFrameCodec {
         }
     }
 
+    /**
+     * Encodes an `Approve` control frame. [accountPublicKey] is the approving account's key as one
+     * canonical Norito `PublicKey` frame ([ConnectCrypto.accountPublicKeyFrame]); a key that does
+     * not build [accountId] is refused before any frame is produced, and the signature carries
+     * the key's algorithm (`specs/account_id_commitment.md` section 6.4).
+     */
     @JvmStatic
     @Throws(ConnectProtocolException::class)
     fun encodeApproveFrame(
@@ -293,6 +300,7 @@ object ConnectFrameCodec {
         sequence: Long,
         walletCiphertext: ByteArray,
         accountId: String,
+        accountPublicKey: ByteArray,
         walletSignature: ByteArray,
     ): ByteArray {
         if (accountId.isBlank()) {
@@ -301,20 +309,22 @@ object ConnectFrameCodec {
         if (walletCiphertext.size != ConnectCrypto.WALLET_CT_BYTES || walletCiphertext.all { it == 0.toByte() }) {
             throw ConnectProtocolException("Invalid ML-KEM-768 wallet ciphertext")
         }
+        val approvalKey = ConnectCrypto.boundApprovalKey(accountId, accountPublicKey)
         val accountField = encodeField(accountId, STRING, "account_id")
+        val keyField = encodeField(
+            compactPublicKeyPayload(approvalKey.key.curveId, approvalKey.key.keyBytes),
+            BYTE_VECTOR,
+            "account_public_key",
+        )
         val permissionsField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "permissions")
         val proofField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "proof")
-        val controller = org.hyperledger.iroha.sdk.address.AccountAddress.fromI105(accountId, null)
-            .singleKeyPayload() ?: throw ConnectProtocolException("Approval requires a single-key account")
-        val algorithm = org.hyperledger.iroha.sdk.address.algorithmForCurveId(controller.curveId)
-        val suite = org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.entries.firstOrNull { it.wireName == algorithm }
-            ?: throw ConnectProtocolException("Unknown approval account algorithm")
-        val signature = WalletSignature(suite.bridgeCode, walletSignature)
+        val signature = WalletSignature(approvalKey.algorithm.bridgeCode, walletSignature)
         val signatureField = encodeField(signature, WALLET_SIGNATURE_ADAPTER, "wallet_signature")
 
         val body = ByteArrayOutputStream()
         writeLengthPrefixed(body, walletCiphertext)
         writeLengthPrefixed(body, accountField)
+        writeLengthPrefixed(body, keyField)
         writeLengthPrefixed(body, permissionsField)
         writeLengthPrefixed(body, proofField)
         writeLengthPrefixed(body, signatureField)

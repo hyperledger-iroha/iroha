@@ -190,12 +190,70 @@ public enum ConnectCrypto {
         return Data(SHA256.hash(data: payload))
     }
 
-    /// Builds the canonical approval preimage bound to the exact deployment, request, and relay.
+    /// The Norito frame name of an approving account's key.
+    static let accountPublicKeyFrameName = "iroha_crypto::PublicKey"
+
+    /// The approving account's key in the form an approval carries and signs:
+    /// `norito::encode_canonical(&PublicKey)`, the compact-layout Norito header of
+    /// `iroha_crypto::PublicKey` followed by the key's `ConstVec<u8>` of the algorithm tag and
+    /// canonical key payload: the `u64` count, then every byte framed as `[len = 1][byte]`
+    /// (`specs/account_id_commitment.md` section 6.4). An SM2 payload carries its distinguishing
+    /// identifier (`SigningKey.canonicalPublicKeyPayload()`). The native owner admits the key.
+    public static func accountPublicKeyFrame(algorithm: SigningAlgorithm, publicKey: Data) throws -> Data {
+        do {
+            try AccountAddress.admitPublicKey(publicKey, algorithm: algorithm.wireName)
+        } catch AccountAddressError.nativeBridgeUnavailable {
+            throw ConnectCryptoError.bridgeUnavailable
+        } catch {
+            throw ConnectCryptoError.invalidApprovalInput("accountPublicKey")
+        }
+        return encodeAccountPublicKeyFrame(algorithm: algorithm, publicKey: publicKey)
+    }
+
+    private static func encodeAccountPublicKeyFrame(algorithm: SigningAlgorithm, publicKey: Data) -> Data {
+        let payload = NoritoLayoutCodec.encodeConstVec(Data([algorithm.noritoDiscriminant]) + publicKey,
+                                                       layout: .compact)
+        return noritoEncode(typeName: accountPublicKeyFrameName, payload: payload, layout: .compact)
+    }
+
+    /// Decode one exact canonical approval key frame, or `nil` for another frame name, layout,
+    /// checksum, padding, count, element framing, unknown algorithm, empty key or trailing byte.
+    /// Key admission is the binding check's job: a key that is not the account's never builds it.
+    static func decodeAccountPublicKeyFrame(_ frame: Data) -> (algorithm: SigningAlgorithm, publicKey: Data)? {
+        guard let decoded = noritoDecodeFrame(frame, layout: .compact),
+              decoded.header.schema == noritoSchemaHash(forTypeName: accountPublicKeyFrameName) else { return nil }
+        var reader = CanonicalNoritoReader(data: Data(decoded.payload))
+        guard let tagged = try? reader.readConstVec(layout: .compact),
+              (try? reader.requireFinished()) != nil,
+              tagged.count >= 2,
+              let algorithm = SigningAlgorithm(noritoDiscriminant: tagged[tagged.startIndex]) else {
+            return nil
+        }
+        let publicKey = Data(tagged.dropFirst())
+        guard encodeAccountPublicKeyFrame(algorithm: algorithm, publicKey: publicKey) == frame else { return nil }
+        return (algorithm, publicKey)
+    }
+
+    /// The section 6.4 binding: `accountPublicKey` is one canonical key frame and
+    /// `AccountId::new(key)` is `account`, a single-key account.
+    private static func boundApprovalKey(account: AccountAddress,
+                                         accountPublicKey: Data) -> (algorithm: SigningAlgorithm, publicKey: Data)? {
+        guard AccountIdCodec.singleKey(of: account) != nil,
+              let key = decodeAccountPublicKeyFrame(accountPublicKey),
+              AccountIdCodec.binds(.single(algorithm: key.algorithm, publicKey: key.publicKey), account: account)
+        else { return nil }
+        return key
+    }
+
+    /// Builds the canonical approval preimage bound to the exact deployment, request, relay
+    /// and approving key. `accountPublicKey` is one canonical key frame
+    /// (`accountPublicKeyFrame`) that builds `accountID`; it is checked before anything is built.
     public static func buildApprovalPreimage(networkID: NetworkId,
                                              sessionID: Data,
                                              appPublicKey: Data,
                                              walletCiphertext: Data,
                                              accountID: String,
+                                             accountPublicKey: Data,
                                              permissions: ConnectPermissions?,
                                              proof: ConnectSignInProof?,
                                              relayAuthHash: Data) throws -> Data {
@@ -213,12 +271,20 @@ public enum ConnectCrypto {
             throw ConnectCryptoError.invalidApprovalInput("relayAuthHash")
         }
         let canonicalAccount: String
+        let account: AccountAddress
         do {
             let parsed = try exactCanonicalToriiAccountAddress(accountID)
+            account = parsed.address
             canonicalAccount = try parsed.address.toI105(networkPrefix: parsed.chainDiscriminant)
         } catch {
             throw ConnectCryptoError.invalidApprovalInput("accountID")
         }
+        guard let approvalKey = boundApprovalKey(account: account, accountPublicKey: accountPublicKey) else {
+            throw ConnectCryptoError.invalidApprovalInput("accountPublicKey")
+        }
+        // The preimage signs the canonical frame of the decoded key, never the caller's bytes
+        // (`specs/account_id_commitment.md` section 6.4).
+        let keyFrame = encodeAccountPublicKeyFrame(algorithm: approvalKey.algorithm, publicKey: approvalKey.publicKey)
 
         let constraints = noritoStruct([networkID.bytes])
         var fields: [(String, Data)] = [
@@ -230,6 +296,7 @@ public enum ConnectCrypto {
             ("app_pk", appPublicKey),
             ("wallet_ct", walletCiphertext),
             ("account_id", Data(canonicalAccount.utf8)),
+            ("account_public_key", keyFrame),
         ]
         if let permissions {
             fields.append(("permissions", Blake2b.hash256(try encodePermissions(permissions))))
@@ -250,12 +317,15 @@ public enum ConnectCrypto {
         return output
     }
 
-    /// Verifies an approval against the exact single-key account and session inputs.
+    /// Verifies an approval: the account is single key, `accountPublicKey` is one canonical key
+    /// frame of the signature's algorithm that builds the account, and the signature verifies
+    /// over the preimage under that key (`specs/account_id_commitment.md` section 6.4).
     public static func verifyApprovalSignature(networkID: NetworkId,
                                                sessionID: Data,
                                                appPublicKey: Data,
                                                walletCiphertext: Data,
                                                accountID: String,
+                                               accountPublicKey: Data,
                                                permissions: ConnectPermissions?,
                                                proof: ConnectSignInProof?,
                                                relayAuthHash: Data,
@@ -266,8 +336,8 @@ public enum ConnectCrypto {
         } catch {
             throw ConnectCryptoError.invalidApprovalSignature
         }
-        guard let controller = AccountIdCodec.singleKey(of: account),
-              controller.algorithm.wireName == walletSignature.algorithm else {
+        guard let key = boundApprovalKey(account: account, accountPublicKey: accountPublicKey),
+              key.algorithm.wireName == walletSignature.algorithm else {
             throw ConnectCryptoError.invalidApprovalSignature
         }
         let preimage = try buildApprovalPreimage(
@@ -276,13 +346,14 @@ public enum ConnectCrypto {
             appPublicKey: appPublicKey,
             walletCiphertext: walletCiphertext,
             accountID: accountID,
+            accountPublicKey: accountPublicKey,
             permissions: permissions,
             proof: proof,
             relayAuthHash: relayAuthHash
         )
         guard let valid = NoritoNativeBridge.shared.verifyDetached(
-            algorithm: controller.algorithm,
-            publicKey: controller.publicKey,
+            algorithm: key.algorithm,
+            publicKey: key.publicKey,
             message: preimage,
             signature: walletSignature.signature
         ) else {

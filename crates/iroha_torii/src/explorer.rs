@@ -508,9 +508,16 @@ pub(crate) struct ExplorerAccountDto<'world> {
     pub owned_domains: u32,
     pub owned_assets: u32,
     pub owned_nfts: u32,
+    /// The account's controller record, or why the object does not carry it
+    /// (`specs/account_id_commitment.md` section 7.1).
+    pub controller: iroha_torii_shared::AccountControllerReadView<'world>,
 }
 impl<'world> ExplorerAccountDto<'world> {
-    pub(crate) fn from_entry(entry: &AccountEntry<'world>, counts: AccountCounters) -> Self {
+    pub(crate) fn from_entry(
+        entry: &AccountEntry<'world>,
+        counts: AccountCounters,
+        controller: iroha_torii_shared::AccountControllerReadView<'world>,
+    ) -> Self {
         Self {
             id: entry.id,
             network_prefix: iroha_data_model::account::address::chain_discriminant(),
@@ -518,6 +525,7 @@ impl<'world> ExplorerAccountDto<'world> {
             owned_domains: counts.domains,
             owned_assets: counts.assets,
             owned_nfts: counts.nfts,
+            controller,
         }
     }
 }
@@ -1672,7 +1680,14 @@ pub(crate) fn accounts_page_for_filters<'world>(
         },
         |entry| {
             let counts = account_counters_from_world(&visible, entry.id());
-            Ok(ExplorerAccountDto::from_entry(&entry, counts))
+            // Each row's controller is decided against the page's own byte
+            // bound (section 7.1); a page that cannot hold its rows keeps the
+            // page's refusal.
+            Ok(crate::account_inspection::account_object_within(
+                world.account_controller(entry.id),
+                byte_budget,
+                |controller| ExplorerAccountDto::from_entry(&entry, counts, controller),
+            ))
         },
     )?;
     let pagination = explorer_cursor_meta(
@@ -2880,6 +2895,7 @@ mod tests {
                 assets: 2,
                 nfts: 3,
             },
+            iroha_torii_shared::AccountControllerReadView::Absent,
         );
         let expected_id = account_id.to_string();
         assert_eq!(dto.id, &account_id);
@@ -2907,7 +2923,8 @@ mod tests {
             &dto,
             &(norito::json!({
                 "id": expected_id, "network_prefix": (dto.network_prefix),
-                "metadata": {}, "owned_domains":1, "owned_assets":2, "owned_nfts":3
+                "metadata": {}, "owned_domains":1, "owned_assets":2, "owned_nfts":3,
+                "controller": {"status": "absent"}
             })),
         );
     }
@@ -3036,6 +3053,7 @@ mod tests {
             ExplorerAccountDto::from_entry(
                 &(Ref::new(&ALICE_ID, &details)),
                 AccountCounters::default(),
+                iroha_torii_shared::AccountControllerReadView::Absent,
             )
         });
         assert_eq!(construction.total_allocated_bytes(), 0);

@@ -84,6 +84,7 @@ def _auth(
         signer=sign,
         timestamp_ms=4_102_444_801_000,
         nonce="python-parliament-api-test",
+        public_key=bytes(32),
     )
 
 

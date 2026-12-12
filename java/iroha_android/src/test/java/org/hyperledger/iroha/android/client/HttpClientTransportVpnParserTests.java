@@ -513,7 +513,8 @@ final class HttpClientTransportVpnParserTests {
         accountId,
         message -> signEd25519(keyPair, message),
         timestampMs,
-        nonce);
+        nonce,
+        java.util.Arrays.copyOfRange(keyPair.getPublic().getEncoded(), 12, 44));
   }
 
   private static byte[] signEd25519(final KeyPair keyPair, final byte[] message) {

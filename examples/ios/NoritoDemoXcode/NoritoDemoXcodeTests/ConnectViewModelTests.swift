@@ -233,11 +233,13 @@ final class ConnectViewModelTests: XCTestCase {
     let signingKey = try SigningKey.ed25519(privateKey: Data(repeating: 0x42, count: 32))
     let account = try AccountId.makeI105(publicKey: signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
     let relay = try ConnectCrypto.relayAuthHash(sessionID: sid, relayToken: vm.tokenRelay)
+    let accountKey = try ConnectCrypto.accountPublicKeyFrame(
+      algorithm: signingKey.algorithm, publicKey: signingKey.publicKey())
     let preimage = try ConnectCrypto.buildApprovalPreimage(networkID: network,
       sessionID: sid, appPublicKey: appPublicKey, walletCiphertext: wallet.walletCiphertext,
-      accountID: account, permissions: nil, proof: nil, relayAuthHash: relay)
+      accountID: account, accountPublicKey: accountKey, permissions: nil, proof: nil, relayAuthHash: relay)
     let approval = ConnectApprove(walletCiphertext: wallet.walletCiphertext,
-      accountID: account, walletSignature: ConnectWalletSignature(algorithm: "ed25519",
+      accountID: account, accountPublicKey: accountKey, walletSignature: ConnectWalletSignature(algorithm: "ed25519",
       signature: try signingKey.sign(preimage)))
     let frame = ConnectFrame(sessionID: sid, direction: .walletToApp, sequence: 1,
       kind: .control(.approve(approval)))

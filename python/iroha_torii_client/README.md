@@ -226,6 +226,7 @@ contract_auth = ToriiCanonicalRequestAuth(
     network_id=local_signing_context.network_id,
     account_id=authority,
     signer=sign_request_locally,  # Runtime-owned signer: bytes -> signature bytes.
+    public_key=signer_public_key,  # Required: the signer's canonical key bytes.
 )
 
 draft = client.prepare_contract_call(
@@ -402,6 +403,7 @@ auth = ToriiCanonicalRequestAuth(
     network_id=os.environ["IROHA_NETWORK_ID"],
     account_id=authority,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 program = client.get_fee_sponsor_program(
     f"{sponsor_account}/wallet_payments",
@@ -544,6 +546,6 @@ and derives the expected network from its local signing context.
 
 Account identity construction, canonical parsing, and controller checks require the
 separate `iroha-native` wheel (`pip install iroha-torii-client[native]`). These
-operations use its ABI-33 Rust owner for all eleven curves and full weighted
+operations use its ABI-34 Rust owner for all eleven curves and full weighted
 multisig policies. Missing native validation is an explicit error; anonymous HTTP
 transport can operate without loading the native package.

@@ -1482,6 +1482,8 @@ mod model {
         FindAssetDefinitionDirectHome(asset::prelude::FindAssetDefinitionDirectHome),
         /// Fetch the authoritative record of one native bond.
         FindBondById(bond::prelude::FindBondById),
+        /// Fetch an account's controller record (its key or multisig policy).
+        FindAccountController(account::prelude::FindAccountController),
     }
     /// An enum of all possible singular query outputs
     #[derive(
@@ -1711,6 +1713,8 @@ mod model {
         AssetDefinitionDirectHome(crate::asset::AssetDefinitionDirectHomeV1),
         /// Authoritative native bond record.
         BondRecord(crate::bond::BondRecord),
+        /// An account's controller record.
+        AccountController(crate::account::AccountController),
     }
     /// The results of a single iterable query request.
     #[derive(
@@ -4920,6 +4924,7 @@ impl_singular_queries! {
     FindParameters => crate::parameter::Parameters,
     FindExecutorDataModel => crate::executor::ExecutorDataModel,
     account::prelude::FindAccountById => crate::account::Account,
+    account::prelude::FindAccountController => crate::account::AccountController,
     account::prelude::FindAliasesByAccountId => Vec<account::AccountAliasBindingRecord>,
     account::prelude::FindAccountRecoveryPolicyByAlias => crate::account::AccountRecoveryPolicy,
     account::prelude::FindAccountRecoveryRequestByAlias => crate::account::AccountRecoveryRequest,

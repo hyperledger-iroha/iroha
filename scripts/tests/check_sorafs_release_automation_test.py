@@ -1216,7 +1216,7 @@ def test_csharp_ci_requires_native_sorafs_governance_validation() -> None:
     assert "WhenAvailable" not in validator_tests
     assert "Assert.True(" in validator_tests
     assert (
-        "ABI-33 connect_norito_bridge with Governance DAG symbols is required."
+        "ABI-34 connect_norito_bridge with Governance DAG symbols is required."
         in validator_tests
     )
 

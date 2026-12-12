@@ -34,7 +34,7 @@ class KagemushaLedgerOriginalTransportV1Test {
             update(message, 0, message.size)
             generateSignature()
         }
-    })
+    }, publicKey)
 
     private class Executor : HttpTransportExecutor {
         val requests = ArrayList<TransportRequest>()
@@ -130,7 +130,7 @@ class KagemushaLedgerOriginalTransportV1Test {
         val executor = Executor()
         assertFailsWith<IllegalStateException> {
             client(executor).getKagemushaWalletLedgerAttemptFinalityV1(selection(),
-                ToriiCanonicalRequestAuth("unadmitted", RequestSigner { error("must not sign") }), Runnable { error("retired") })
+                ToriiCanonicalRequestAuth("unadmitted", RequestSigner { error("must not sign") }, publicKey), Runnable { error("retired") })
         }
         assertTrue(executor.requests.isEmpty())
     }

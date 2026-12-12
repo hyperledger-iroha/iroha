@@ -15927,7 +15927,7 @@ public struct ToriiMultisigSpecRequest: Encodable, Sendable {
 
 public struct ToriiMultisigSpecResponse: Decodable, Sendable, Equatable {
     public let resolvedMultisigAccountId: String
-    public let spec: ToriiJSONValue
+    public let spec: MultisigSpecPayload
 
     private enum CodingKeys: String, CodingKey {
         case resolvedMultisigAccountId = "resolved_multisig_account_id"
@@ -15935,13 +15935,17 @@ public struct ToriiMultisigSpecResponse: Decodable, Sendable, Equatable {
     }
 
     public init(from decoder: Decoder) throws {
+        try requireExactJSONFields(from: decoder,
+                                   required: ["resolved_multisig_account_id", "spec"],
+                                   debugName: "MultisigSpecResponse")
         let container = try decoder.container(keyedBy: CodingKeys.self)
         resolvedMultisigAccountId = try decodeExactToriiAccountId(
             from: container,
             forKey: .resolvedMultisigAccountId,
             debugName: "resolved_multisig_account_id"
         )
-        spec = try container.decode(ToriiJSONValue.self, forKey: .spec)
+        spec = try container.decode(MultisigSpecPayload.self, forKey: .spec)
+        try spec.requireAccount(resolvedMultisigAccountId)
     }
 }
 
@@ -22206,6 +22210,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                       body: body,
                                       canonicalAuth: canonicalAuth)
         let data = try await data(for: request)
+        try rejectDuplicateJSONKeys(data, context: "multisig spec response", requireAllNumbersInteger: true)
         let response = try decodeJSON(ToriiMultisigSpecResponse.self, from: data)
         if let account = try requestBody.selector.normalizedPayload(field: "multisig spec selector").multisigAccountId,
            response.resolvedMultisigAccountId != account {

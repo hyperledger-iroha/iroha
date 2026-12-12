@@ -363,7 +363,12 @@ where
 #[allow(clippy::too_many_lines)]
 fn native_singular_query_access(query: &SingularQueryBox) -> NativeQueryAccess {
     match query {
+        // The controller record is read like the account itself: the same
+        // exact-account and DPN enrollment gate as `FindAccountById`.
         SingularQueryBox::FindAccountById(query) => {
+            NativeQueryAccess::EnrollmentAccount(query.account_id().clone())
+        }
+        SingularQueryBox::FindAccountController(query) => {
             NativeQueryAccess::EnrollmentAccount(query.account_id().clone())
         }
         SingularQueryBox::FindAliasesByAccountId(query) => {

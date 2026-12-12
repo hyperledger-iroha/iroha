@@ -24,17 +24,18 @@ import org.hyperledger.iroha.sdk.client.RamLfeJsonParser
 import org.hyperledger.iroha.sdk.client.RamLfeProgramPolicySummary
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
+import org.hyperledger.iroha.sdk.tx.MultisigSignatures
+import org.hyperledger.iroha.sdk.tx.SignedTransaction
 
 class Ed25519PublicKeyAdmissionTest {
     @Test
-    fun `multisig Ed25519 signatures require canonical nonzero shape`() {
+    fun `multisig Ed25519 bundle signatures require canonical nonzero shape`() {
         val publicKey = loadVectors().first { it.valid }.key
-        MultisigSignature.fromCurveId(
-            0x01,
-            publicKey,
-            ByteArray(SignatureAdmission.ED25519_SIGNATURE_LENGTH) { 1 },
-        )
+        multisigTransaction(publicKey, ByteArray(SignatureAdmission.ED25519_SIGNATURE_LENGTH) { 1 })
 
         for ((name, signature) in listOf(
             "short" to ByteArray(SignatureAdmission.ED25519_SIGNATURE_LENGTH - 1) { 1 },
@@ -42,7 +43,7 @@ class Ed25519PublicKeyAdmissionTest {
             "all-zero" to ByteArray(SignatureAdmission.ED25519_SIGNATURE_LENGTH),
         )) {
             assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromCurveId(0x01, publicKey, signature)
+                multisigTransaction(publicKey, signature)
             }
         }
     }
@@ -68,10 +69,9 @@ class Ed25519PublicKeyAdmissionTest {
                 assertNull(decodePublicKeyLiteral(" $rawLiteral"), vector.name)
                 assertNull(decodePublicKeyLiteral("$rawLiteral "), vector.name)
                 assertNull(decodePublicKeyLiteral("\u00A0$rawLiteral"), vector.name)
-                assertContentEquals(
-                    rawCompact,
-                    MultisigSignature.fromCurveId(0x01, vector.key, ByteArray(64) { 1 })
-                        .publicKeyNoritoPayload(),
+                assertTrue(
+                    AuthorityWitness.single(SigningAlgorithm.ED25519, vector.key)
+                        .binds(AccountAddress.fromAccount(vector.key, "ed25519")),
                     vector.name,
                 )
                 assertContentEquals(vector.key, assertNotNull(decodedLiteral, vector.name).keyBytes)
@@ -108,8 +108,8 @@ class Ed25519PublicKeyAdmissionTest {
                 assertInvalidPublicKey(vector.name) {
                     compactPublicKeyPayload(0x01, vector.key)
                 }
-                assertFailsWith<IllegalArgumentException>(vector.name) {
-                    MultisigSignature.fromCurveId(0x01, vector.key, ByteArray(64) { 1 })
+                assertInvalidPublicKey(vector.name) {
+                    AuthorityWitness.single(SigningAlgorithm.ED25519, vector.key).account()
                 }
                 assertNull(decodedLiteral, vector.name)
                 assertNull(decodedCompact, vector.name)
@@ -220,6 +220,18 @@ class Ed25519PublicKeyAdmissionTest {
             assertTrue(ramLfeError.message?.contains("output_opening_public_key") == true)
         }
     }
+
+    /** A one-member Ed25519 multisig transaction whose primary and only bundle entry is [signature]. */
+    private fun multisigTransaction(memberKey: ByteArray, signature: ByteArray): SignedTransaction =
+        SignedTransaction.builder()
+            .setEncodedPayload(byteArrayOf(0))
+            .setSignature(signature)
+            .setAuthorityWitness(
+                AuthorityWitness.multisig(1, 1, listOf(AuthorityWitnessMember(SigningAlgorithm.ED25519, memberKey, 1))),
+            )
+            .setSchemaName("iroha.test.SignedTransaction")
+            .setMultisigSignatures(MultisigSignatures.of(MultisigSignature(0, signature)))
+            .build()
 
     private fun assertInvalidPublicKey(name: String, action: () -> Unit) {
         assertAddressError(name, AccountAddressErrorCode.INVALID_PUBLIC_KEY, action)

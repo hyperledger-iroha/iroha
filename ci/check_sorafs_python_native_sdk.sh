@@ -41,7 +41,7 @@ TRACKED_NATIVE_EXTENSIONS="$(
     'python/iroha_native/src/iroha_native/*.dll'
 )"
 if [[ -n "${TRACKED_NATIVE_EXTENSIONS}" ]]; then
-  echo "error: Python native SDK artifacts must be rebuilt in the ABI-33 lane, not tracked:" >&2
+  echo "error: Python native SDK artifacts must be rebuilt in the ABI-34 lane, not tracked:" >&2
   printf '%s\n' "${TRACKED_NATIVE_EXTENSIONS}" >&2
   exit 1
 fi

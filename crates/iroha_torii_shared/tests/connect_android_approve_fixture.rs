@@ -27,6 +27,7 @@ fn decodes_android_approve_frame_fixture() {
         FrameKind::Control(ConnectControlV1::Approve {
             wallet_ct,
             account_id,
+            account_public_key,
             permissions,
             proof,
             sig_wallet,
@@ -36,6 +37,11 @@ fn decodes_android_approve_frame_fixture() {
             let parsed = AccountId::parse_encoded(&account_id)
                 .expect("fixture account id should be encoded account literal");
             assert_eq!(parsed.to_string(), account_id);
+            assert_eq!(
+                AccountId::new(account_public_key).to_string(),
+                account_id,
+                "the frame's account key binds its account id"
+            );
             assert!(
                 !account_id.contains('@'),
                 "fixture must not use historical account@domain literal"

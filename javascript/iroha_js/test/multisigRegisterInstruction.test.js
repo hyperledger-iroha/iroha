@@ -19,16 +19,17 @@ const ALICE_KEY = deterministicPublicKey(0x11);
 const BOB_KEY = deterministicPublicKey(0x22);
 const CONTROLLER_KEY = deterministicPublicKey(0x44);
 const ALICE_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALICE_KEY }).toI105();
-const BOB_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: BOB_KEY }).toI105();
 const CONTROLLER_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: CONTROLLER_KEY,
 }).toI105();
 
-test("multisig register builder accepts encoded-only controller/signatory ids", () => {
+const multihash = (key) => `ed0120${Buffer.from(key).toString("hex").toUpperCase()}`;
+
+test("multisig register builder sends the policy spec of the data model", () => {
   const spec = new MultisigSpecBuilder()
-    .setQuorum(2)
+    .setThreshold(2)
     .setTransactionTtlMs(60_000)
-    .addSignatory(ALICE_ID, 1)
-    .addSignatory(BOB_ID, 1)
+    .addMember(multihash(ALICE_KEY), 1)
+    .addMember(multihash(BOB_KEY), 1)
     .build();
 
   const payload = buildRegisterMultisigInstruction({
@@ -47,13 +48,29 @@ test("multisig register builder accepts encoded-only controller/signatory ids", 
       },
     },
   });
+  assert.deepEqual(Object.keys(spec.toPayload()), ["policy", "transaction_ttl_ms"]);
+  assert.deepEqual(Object.keys(spec.toPayload().policy), ["version", "threshold", "members"]);
+});
+
+test("multisig register builder refuses the retired signatories and quorum spec", () => {
+  assert.throws(
+    () =>
+      buildRegisterMultisigInstruction({
+        accountId: CONTROLLER_ID,
+        spec: { signatories: { [ALICE_ID]: 1 }, quorum: 1, transaction_ttl_ms: 60_000 },
+      }),
+    (error) =>
+      error instanceof ValidationError &&
+      error.code === ValidationErrorCode.INVALID_OBJECT &&
+      /retired signatories and quorum/.test(error.message),
+  );
 });
 
 test("multisig register builder rejects domain-qualified account literals", () => {
   const spec = new MultisigSpecBuilder()
-    .setQuorum(1)
+    .setThreshold(1)
     .setTransactionTtlMs(10_000)
-    .addSignatory(`${ALICE_ID}@banka.dataspace`, 1)
+    .addMember(multihash(ALICE_KEY), 1)
     .build();
 
   assert.throws(

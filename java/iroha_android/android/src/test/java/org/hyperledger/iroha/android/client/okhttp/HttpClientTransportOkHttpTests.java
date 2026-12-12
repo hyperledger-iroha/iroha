@@ -27,9 +27,11 @@ import org.hyperledger.iroha.android.client.WireFormatPreference;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.junit.Test;
 
 /** OkHttp-backed submission/parity tests for {@link org.hyperledger.iroha.android.client.HttpClientTransport}. */
@@ -86,7 +88,7 @@ public final class HttpClientTransportOkHttpTests {
           SignedTransaction.builder()
               .setEncodedPayload(encodedPayload)
               .setSignature(signature)
-              .setPublicKey(publicKey)
+              .setAuthorityWitness(AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey))
               .setSchemaName(codec.schemaName())
               .build();
 

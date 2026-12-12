@@ -1352,6 +1352,7 @@ impl Root {
         let (torii, live_query_store) =
             self.torii
                 .parse_with_file_source(files, &mut emitter, parsed_sorafs);
+        validate_connect_relay_frame_bound(&torii.connect, &network, &mut emitter);
         let soracloud_runtime = self.soracloud_runtime.parse(&mut emitter);
         let musubi_publication = self.musubi_publication.parse(&mut emitter);
         let telemetry = self.telemetry.map(actual::Telemetry::from);
@@ -16837,6 +16838,35 @@ fn is_http_token(value: &str) -> bool {
 }
 fn emit_torii_config_error(emitter: &mut Emitter<ParseError>, message: impl Into<String>) {
     emitter.emit(Report::new(ParseError::InvalidToriiConfig).attach(message.into()));
+}
+/// Refuse a relaying Connect configuration whose largest admitted frame could
+/// not reach peers: Torii relays a frame inside a sealed envelope and a P2P
+/// broadcast frame, which add at most
+/// [`defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES`] to its bare encoding,
+/// and the P2P layer refuses Connect frames above
+/// `network.max_frame_bytes_connect`. A node that does not relay is not bound.
+fn validate_connect_relay_frame_bound(
+    connect: &actual::Connect,
+    network: &actual::Network,
+    emitter: &mut Emitter<ParseError>,
+) {
+    let relays = connect.enabled
+        && connect.relay_enabled
+        && connect.relay_strategy == actual::ConnectRelayStrategy::Broadcast;
+    let relayed = connect
+        .frame_max_bytes
+        .checked_add(defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES);
+    if relays && relayed.is_none_or(|relayed| relayed > network.max_frame_bytes_connect) {
+        emit_torii_config_error(
+            emitter,
+            format!(
+                "torii.connect.frame_max_bytes ({}) plus the {} bytes a relayed Connect frame gains exceeds network.max_frame_bytes_connect ({}): a frame at the bound could not be relayed to peers; lower the frame bound, raise the P2P Connect cap, or set torii.connect.relay_strategy = \"local_only\"",
+                connect.frame_max_bytes,
+                defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES,
+                network.max_frame_bytes_connect,
+            ),
+        );
+    }
 }
 fn validate_torii_api_tokens(config: &Torii, emitter: &mut Emitter<ParseError>) {
     let tokens = config.api_tokens.as_deref().unwrap_or_default();

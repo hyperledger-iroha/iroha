@@ -1,8 +1,10 @@
 using System.Buffers.Binary;
 using System.Text;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Norito;
 using Hyperledger.Iroha.Queries;
+using Hyperledger.Iroha.Transactions;
 
 namespace Hyperledger.Iroha.Sdk.Tests;
 
@@ -89,7 +91,7 @@ public sealed class SignedQueryBuilderTests
         Assert.Equal(expectedSignatureBytes, envelope.SignatureBytes);
         AssertSignatureVerifies(envelope);
 
-        var constructorPayloadBytes = new byte[] { 0x07, 0x08, 0x09 };
+        var constructorPayloadBytes = envelope.PayloadBytes;
         var constructorSignatureBytes = Enumerable
             .Range(0, Ed25519Signer.SignatureLength)
             .Select(index => (byte)(0x0a + index))
@@ -128,9 +130,61 @@ public sealed class SignedQueryBuilderTests
     }
 
     [Fact]
+    public void ASignedQueryCarriesItsAuthorityKeyAfterThePayload()
+    {
+        var envelope = new SignedQueryBuilder(FixtureAccountId, FixtureNetworkId)
+            .FindParameters()
+            .BuildSigned(Convert.FromHexString(FixtureSeedHex));
+
+        // specs/account_id_commitment.md section 5.5: the third field is the single-key witness
+        // of the signing key, outside the signed payload.
+        var signedQuery = envelope.SignedQueryBytes.AsSpan();
+        _ = ReadField(signedQuery, out var signatureLength);
+        var payload = ReadField(signedQuery[signatureLength..], out var payloadLength);
+        var authorityKey = ReadField(signedQuery[(signatureLength + payloadLength)..], out var keyLength);
+        Assert.Equal(signedQuery.Length, signatureLength + payloadLength + keyLength);
+        Assert.Equal(envelope.PayloadBytes, payload.ToArray());
+        Assert.Equal(FixtureAuthorityKey(), authorityKey.ToArray());
+        Assert.Equal(50, authorityKey.Length);
+
+        var payloadBytes = envelope.PayloadBytes;
+        var signatureBytes = envelope.SignatureBytes;
+        var otherKey = AuthorityWitnessCodec.Encode(
+            NoritoWireLayout.Compact,
+            new WireSingleKeyWitness(CurveId.Ed25519, Ed25519Signer.GetPublicKey(Enumerable.Repeat((byte)0x42, 32).ToArray())));
+        var sameKeyOtherCurve = AuthorityWitnessCodec.Encode(
+            NoritoWireLayout.Compact,
+            new WireSingleKeyWitness(CurveId.Secp256k1, Ed25519Signer.GetPublicKey(Convert.FromHexString(FixtureSeedHex))));
+        var multisigKey = AuthorityWitnessCodec.Encode(
+            NoritoWireLayout.Compact,
+            new WireMultisigWitness(
+                1,
+                1,
+                [new WireMultisigWitnessMember(CurveId.Ed25519, Ed25519Signer.GetPublicKey(Convert.FromHexString(FixtureSeedHex)), 1)]));
+        foreach (var carried in new byte[]?[] { null, otherKey, sameKeyOtherCurve, multisigKey, [.. FixtureAuthorityKey(), 0] })
+        {
+            var writer = new CanonicalNoritoWriter();
+            writer.WriteField(EncodeConstVec(signatureBytes));
+            writer.WriteField(payloadBytes);
+            if (carried is not null)
+            {
+                writer.WriteField(carried);
+            }
+
+            var bytes = writer.ToArray();
+            AssertArgumentException(
+                "signedQueryBytes",
+                () => new SignedQueryEnvelope(VersionSignedQueryBytes(bytes), bytes, payloadBytes, signatureBytes));
+        }
+    }
+
+    [Fact]
     public void SignedQueryEnvelopeRejectsMalformedConstructorBytes()
     {
-        var payloadBytes = new byte[] { 0x07 };
+        var payloadBytes = new SignedQueryBuilder(FixtureAccountId, FixtureNetworkId)
+            .FindParameters()
+            .BuildSigned(Convert.FromHexString(FixtureSeedHex))
+            .PayloadBytes;
         var signatureBytes = Enumerable.Repeat((byte)0x08, Ed25519Signer.SignatureLength).ToArray();
         var signedQueryBytes = BuildSignedQueryBytes(signatureBytes, payloadBytes);
         var versionedNoritoBytes = VersionSignedQueryBytes(signedQueryBytes);
@@ -773,8 +827,15 @@ public sealed class SignedQueryBuilderTests
         var signedQuery = new CanonicalNoritoWriter();
         signedQuery.WriteField(EncodeConstVec(signatureBytes));
         signedQuery.WriteField(payloadBytes);
+        signedQuery.WriteField(FixtureAuthorityKey());
         return signedQuery.ToArray();
     }
+
+    // The fixture account's single-key witness, the query's authority_key.
+    private static byte[] FixtureAuthorityKey() =>
+        AuthorityWitnessCodec.Encode(
+            NoritoWireLayout.Compact,
+            new WireSingleKeyWitness(CurveId.Ed25519, Ed25519Signer.GetPublicKey(Convert.FromHexString(FixtureSeedHex))));
 
     private static byte[] EncodeConstVec(byte[] value)
     {

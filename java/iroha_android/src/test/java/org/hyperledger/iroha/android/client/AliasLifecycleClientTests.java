@@ -521,7 +521,8 @@ public final class AliasLifecycleClientTests {
           return signature;
         },
         1_700_000_000_000L,
-        "alias-safe-nonce");
+        "alias-safe-nonce",
+        org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
   }
 
   private static AccountOnboardingPlanReceiptV1 signedOnboardingReceipt(

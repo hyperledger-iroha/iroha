@@ -180,7 +180,7 @@ def verify_java_consumer(index: PackageIndex, opened: OpenedIndexFiles, *, trust
         raise IndexError("Java retained native manifest is a different original")
     native = parse_native_manifest(native_manifest)
     if native["sdk"] != "c-jni" or native["source_commit"] != index.source_commit or native["workspace_source_manifest_sha256"] != index.workspace_source_manifest_sha256 or native["artifact_sha256"] != identity(native_raw)["sha256"] or native["artifact_size"] != len(native_raw):
-        raise IndexError("Java native artifact is not the original candidate ABI-33 input")
+        raise IndexError("Java native artifact is not the original candidate ABI-34 input")
     dependency_raw = original(manifest["dependency_manifest"], "dependency manifest", 64 * 1024)
     if members.get("inputs/dependencies.json") != dependency_raw:
         raise IndexError("Java retained dependency manifest is a different original")

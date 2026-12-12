@@ -25,18 +25,21 @@ public enum InstructionTransactionV1 {
     /// The 32-byte Iroha prehash the account key signs.
     public static func signingMessage(payload: Data) -> Data { IrohaHash.hash(payload) }
 
-    /// Assemble the versioned signed wire. An Ed25519 public key, when supplied, must verify
-    /// the detached signature over this exact payload.
-    public static func envelope(payload: Data, signature: Data, ed25519PublicKey: Data? = nil) throws
+    /// Assemble the versioned signed wire. The Ed25519 public key must verify the detached
+    /// signature over this exact payload and build the payload's authority: the transaction
+    /// carries it as its authority witness (`specs/account_id_commitment.md` section 5.2).
+    public static func envelope(payload: Data, signature: Data, ed25519PublicKey: Data) throws
         -> SignedTransactionEnvelope {
         guard !payload.isEmpty, signature.count == 64 else { throw ExecutableBatchInputError.invalidInstructionFrame }
-        if let ed25519PublicKey {
-            guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
-                  key.isValidSignature(signature, for: signingMessage(payload: payload)) else {
-                throw SigningKeyError.publicKeyUnavailable
-            }
+        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
+              key.isValidSignature(signature, for: signingMessage(payload: payload)) else {
+            throw SigningKeyError.publicKeyUnavailable
         }
-        return SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signature: signature)
+        return try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: payload,
+            signature: signature,
+            authorityWitness: .single(algorithm: .ed25519, publicKey: ed25519PublicKey)
+        )
     }
 
     /// The Native ABI-bound decoder's JSON form of the envelope's unsigned payload, in the
@@ -70,7 +73,8 @@ public enum InstructionTransactionV1 {
         let key = try SigningKey.ed25519(privateKey: canonicalAuth.privateKey)
         func decodeUnsigned(_ payload: Data) throws -> [String: ToriiJSONValue]? {
             let signature = try key.sign(signingMessage(payload: payload))
-            return unsignedPayloadJSON(try envelope(payload: payload, signature: signature),
+            return unsignedPayloadJSON(
+                try envelope(payload: payload, signature: signature, ed25519PublicKey: try key.publicKey()),
                 chainDiscriminant: chainDiscriminant)
         }
         let draft = try build(draftFeePayment)

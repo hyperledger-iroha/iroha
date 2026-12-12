@@ -10,9 +10,15 @@ import org.hyperledger.iroha.sdk.core.model.instructions.RegisterZkAssetInstruct
 class NativeSignerBridge private constructor() {
     companion object {
         private const val LIBRARY_NAME = "connect_norito_bridge"
-        const val REQUIRED_BRIDGE_ABI_VERSION: Int = 33
+        const val REQUIRED_BRIDGE_ABI_VERSION: Int = 34
         const val REQUIRED_NATIVE_SIGNER_CONTRACT_REVISION: Int = 7
         private const val HASH_BYTES = 32
+
+        /** Rust's `MAX_PUBLIC_KEY_PAYLOAD_BYTES`: the largest key the admission export reads. */
+        internal const val MAX_ACCOUNT_PUBLIC_KEY_BYTES = 8_258
+
+        /** Largest canonical `MultisigPolicy` frame the read-permission exports accept. */
+        const val ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES: Int = 4_096
         private val nativeAvailable: Boolean = loadLibrary()
 
         @JvmStatic
@@ -60,7 +66,7 @@ class NativeSignerBridge private constructor() {
             scaffold: ByteArray, publicKey: ByteArray, signature: ByteArray,
         ): Array<ByteArray?>?
 
-        /** Admit a complete canonical account controller through the ABI-33 Rust owner. */
+        /** Admit a complete canonical account controller through the ABI-34 Rust owner. */
         @JvmStatic
         internal fun validateAccountAddressCanonical(canonical: ByteArray) {
             require(canonical.size in 1..64 * 1024 * 1024) { "canonical account address exceeds the JNI input bound" }
@@ -70,6 +76,24 @@ class NativeSignerBridge private constructor() {
                 "native account validation returned null"
             }
             check(admitted.contentEquals(owned)) { "native account validation changed canonical bytes" }
+        }
+
+        /**
+         * Admit one account controller key through the Rust owner (`CurveId::admit_public_key`)
+         * without building an account (`specs/account_id_commitment.md` section 6.7). Refusals
+         * surface as the address error the key would give inside an account.
+         */
+        @JvmStatic
+        internal fun admitAccountPublicKey(curveId: Int, publicKey: ByteArray) {
+            require(publicKey.size in 1..MAX_ACCOUNT_PUBLIC_KEY_BYTES) {
+                "account public key exceeds the JNI input bound"
+            }
+            check(nativeAvailable) { "$LIBRARY_NAME is not available in this runtime" }
+            val owned = publicKey.copyOf()
+            val admitted = checkNotNull(nativeAdmitAccountPublicKey(curveId, owned)) {
+                "native account public key admission returned null"
+            }
+            check(admitted.contentEquals(owned)) { "native account public key admission changed the key bytes" }
         }
 
         /** Native occurrence identity; the instruction commitment remains separate. */
@@ -141,11 +165,17 @@ class NativeSignerBridge private constructor() {
             return nativeVerifyDetached(algorithm.bridgeCode, publicKey, message, signature)
         }
 
-        /** Prehash of the sole native CanReadAccountData change signed by a 1-of-1 wallet. */
+        /**
+         * Prehash of the sole native CanReadAccountData change signed by a 1-of-1 wallet.
+         * [authorityPolicy] is the authority's `MultisigPolicy` as one canonical Norito frame
+         * (at most [ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES]); Rust binds it to [authority]
+         * before anything is hashed or signed (`specs/account_id_commitment.md` section 6.7).
+         */
         @JvmStatic
         fun accountReadPermissionMultisigPayloadHash(
             networkId: NetworkId,
             authority: String,
+            authorityPolicy: ByteArray,
             reportingAccount: String,
             change: Int,
             creationTimeMs: Long,
@@ -153,10 +183,12 @@ class NativeSignerBridge private constructor() {
         ): ByteArray {
             require(change == 1 || change == 2) { "change must be grant (1) or revoke (2)" }
             requireCreationTime(creationTimeMs)
+            requireAuthorityPolicy(authorityPolicy)
             require(feePaymentJson.isNotEmpty()) { "Explicit fee payment is required" }
             check(nativeAvailable) { "$LIBRARY_NAME is not available in this runtime" }
             val hash = checkNotNull(nativeAccountReadPermissionMultisigPayloadHash(
                 textBytes(networkId.literal, "networkId"), textBytes(authority, "authority"),
+                authorityPolicy.copyOf(),
                 textBytes(reportingAccount, "reportingAccount"), change, creationTimeMs,
                 feePaymentJson.copyOf(),
             )) { "native account permission prehash returned null" }
@@ -164,11 +196,15 @@ class NativeSignerBridge private constructor() {
             return hash
         }
 
-        /** Finalize the same one-instruction transaction from an external Ed25519 prehash signature. */
+        /**
+         * Finalize the same one-instruction transaction from an external Ed25519 prehash signature
+         * by member 0 of [authorityPolicy] (see [accountReadPermissionMultisigPayloadHash]).
+         */
         @JvmStatic
         fun finalizeAccountReadPermissionMultisig(
             networkId: NetworkId,
             authority: String,
+            authorityPolicy: ByteArray,
             reportingAccount: String,
             change: Int,
             creationTimeMs: Long,
@@ -177,11 +213,13 @@ class NativeSignerBridge private constructor() {
         ): NativeSignedTransaction {
             require(change == 1 || change == 2) { "change must be grant (1) or revoke (2)" }
             requireCreationTime(creationTimeMs)
+            requireAuthorityPolicy(authorityPolicy)
             require(signature.size == 64) { "signature must be 64-byte Ed25519" }
             require(feePaymentJson.isNotEmpty()) { "Explicit fee payment is required" }
             check(nativeAvailable) { "$LIBRARY_NAME is not available in this runtime" }
             return requireNativeSignedOutput(nativeFinalizeAccountReadPermissionMultisig(
                 textBytes(networkId.literal, "networkId"), textBytes(authority, "authority"),
+                authorityPolicy.copyOf(),
                 textBytes(reportingAccount, "reportingAccount"), change, creationTimeMs,
                 feePaymentJson.copyOf(),
                 signature.copyOf(),
@@ -272,6 +310,13 @@ class NativeSignerBridge private constructor() {
             require(creationTimeMs >= 0) { "creationTimeMs must be non-negative" }
         }
 
+        private fun requireAuthorityPolicy(authorityPolicy: ByteArray) {
+            require(authorityPolicy.size in 1..ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES) {
+                "authorityPolicy must be one canonical MultisigPolicy frame of at most " +
+                    "$ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES bytes"
+            }
+        }
+
         private fun ttlValue(ttlMs: Long?): Long {
             if (ttlMs == null) return 0L
             require(ttlMs > 0) { "ttlMs must be positive when provided" }
@@ -327,14 +372,17 @@ class NativeSignerBridge private constructor() {
         ): Boolean
 
         @JvmStatic
+        private external fun nativeAdmitAccountPublicKey(curveId: Int, publicKey: ByteArray): ByteArray?
+
+        @JvmStatic
         private external fun nativeAccountReadPermissionMultisigPayloadHash(
-            networkId: ByteArray, authority: ByteArray, reportingAccount: ByteArray,
+            networkId: ByteArray, authority: ByteArray, authorityPolicy: ByteArray, reportingAccount: ByteArray,
             change: Int, creationTimeMs: Long, feePaymentJson: ByteArray,
         ): ByteArray?
 
         @JvmStatic
         private external fun nativeFinalizeAccountReadPermissionMultisig(
-            networkId: ByteArray, authority: ByteArray, reportingAccount: ByteArray,
+            networkId: ByteArray, authority: ByteArray, authorityPolicy: ByteArray, reportingAccount: ByteArray,
             change: Int, creationTimeMs: Long, feePaymentJson: ByteArray, signature: ByteArray,
         ): Array<ByteArray?>?
 

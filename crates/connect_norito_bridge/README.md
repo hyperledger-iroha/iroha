@@ -1,6 +1,6 @@
 # Native SDK bridge
 
-`connect_norito_bridge` exposes the current ABI-33 C and JNI bridge to the SDKs.
+`connect_norito_bridge` exposes the current ABI-34 C and JNI bridge to the SDKs.
 The ordinary Rust target emits `cdylib`, `staticlib`, and `rlib` outputs; Rust
 consumers and tests retain the `rlib` interface.
 
@@ -54,9 +54,8 @@ Unicode input or provide a managed fallback.
 `connect_norito_name_validate_v1` admits exact canonical UTF-8 `Name` text through
 the pinned native NFC owner. It checks the 255-byte bound before reading input;
 reserved separators, controls, whitespace and noncanonical NFC spellings are
-rejected without normalization. This additive export retains ABI 33 because no
-existing calling convention or layout changes. C/JNI, C# and Apple artifact
-admission require the new symbol explicitly; ABI identity alone is insufficient.
+rejected without normalization. C/JNI, C# and Apple artifact admission require
+the symbol explicitly; ABI identity alone is insufficient.
 
 Norito layouts are explicit arguments (`norito.md`, "Dense layout"); nothing
 infers a layout from bytes, and the current layout keeps its bytes, versioned
@@ -73,11 +72,9 @@ replaces the retired current-only `connect_norito_decode_signed_transaction_json
 `connect_norito_sign_transaction_payload_v1` signs a bare or framed payload
 through the data model's `try_sign_with_layout` after binding the expected
 network; it returns no transaction identity, because a dense one exists only
-after a governed activation. The `encode_*_signed_transaction` family keeps its
-calling convention and signs the current layout through the same path. These
-additive exports and the retirement keep ABI 33 because no existing calling
-convention changes; C/JNI and C# artifact admission require the transcoder
-explicitly.
+after a governed activation. The `encode_*_signed_transaction` family signs the
+current layout through the same path. C/JNI and C# artifact admission require the
+transcoder explicitly.
 
 KAGEMUSHA canonical wallet objects are owned by
 `iroha_data_model::kagemusha::kagemusha_wallet_v1`. The bridge retains one native
@@ -246,7 +243,7 @@ Pending selection takes the existing payment priority, then Native rechecks cust
 resuming its frozen operation. Inspection errors remain errors; an absent selection retains
 the existing no-operation result. Core's deferred receipt queue retains exact originals
 before verification and separates receipt rejection from unfinished verification. Its
-bridge intake selects exact Send/receipt custody before verification. The bridge ABI requires a separate
+bridge intake selects exact Send/receipt custody before verification. ABI 34 requires a separate
 exchange identity on mutation/review routes: synchronous begin precedes worker or UI queueing,
 end fences new calls, and already accepted calls retain the exact owner through response delivery.
 The Native scheduler owns exchange occupancy and Archive admission. Queue selector56 observes a

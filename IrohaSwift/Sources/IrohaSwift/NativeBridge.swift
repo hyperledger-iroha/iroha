@@ -139,6 +139,7 @@ enum NoritoBridgeLoader {
         "connect_norito_canonical_json_blake3_v1",
         "connect_norito_encode_account_onboarding_plan_body_v1",
         "connect_norito_alias_instruction_round_trip_v1",
+        "connect_norito_account_public_key_admit_v1",
         "connect_norito_account_read_permission_multisig_payload_hash",
         "connect_norito_account_read_permission_multisig_finalize",
         "connect_norito_committed_transaction_query_payload_hash_v1",
@@ -181,7 +182,7 @@ enum NoritoBridgeLoader {
     }
 
     static func expectedBridgeAbiVersion(for identifier: String) -> UInt32 {
-        return 33
+        return 34
     }
 
     static func isSupportedBridgeAbiVersion(_ actual: UInt32?, for identifier: String = currentIdentifier()) -> Bool {
@@ -1099,10 +1100,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         UnsafeMutablePointer<UInt>?
     ) -> Int32
 
+    // sid, dir, seq, wallet_ct, account_id, account_public_key (one canonical PublicKey frame),
+    // permissions_json, proof_json, alg, signature, out.
     private typealias EncodeControlApproveWithAlgFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt8, UInt64,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
@@ -1403,6 +1407,12 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     ) -> Int32
 
     private typealias DecodeControlApproveAccountFn = @convention(c) (
+        UnsafePointer<UInt8>?, UInt,
+        UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+        UnsafeMutablePointer<UInt>?
+    ) -> Int32
+
+    private typealias DecodeControlApprovePublicKeyFn = @convention(c) (
         UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
         UnsafeMutablePointer<UInt>?
@@ -1724,6 +1734,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private var decodeControlOpenPermissionsFn: DecodeControlOpenPermissionsFn? = nil
     private var decodeControlApprovePubFn: DecodeControlApprovePubFn? = nil
     private var decodeControlApproveAccountFn: DecodeControlApproveAccountFn? = nil
+    private var decodeControlApprovePublicKeyFn: DecodeControlApprovePublicKeyFn? = nil
     private var decodeControlApprovePermissionsFn: DecodeControlApprovePermissionsFn? = nil
     private var decodeControlApproveProofFn: DecodeControlApproveProofFn? = nil
     private var decodeControlApproveSigFn: DecodeControlApproveSigFn? = nil
@@ -1848,6 +1859,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private let decodeControlOpenPermissionsFn: Any? = nil
     private let decodeControlApprovePubFn: Any? = nil
     private let decodeControlApproveAccountFn: Any? = nil
+    private let decodeControlApprovePublicKeyFn: Any? = nil
     private let decodeControlApprovePermissionsFn: Any? = nil
     private let decodeControlApproveProofFn: Any? = nil
     private let decodeControlApproveSigFn: Any? = nil
@@ -2016,7 +2028,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         }) else {
             self.loadedBridgeAbiVersion = nil
             NSLog(
-                "[NoritoNativeBridge] statically linked bridge is missing mandatory ABI-33 exports"
+                "[NoritoNativeBridge] statically linked bridge is missing mandatory ABI-34 exports"
             )
             return
         }
@@ -2613,6 +2625,13 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             } else {
                 self.decodeControlApproveAccountFn = nil
             }
+            if let decodeControlApprovePublicKeySymbol = dlsym(handle, "connect_norito_decode_control_approve_public_key") {
+                self.decodeControlApprovePublicKeyFn = unsafeBitCast(
+                    decodeControlApprovePublicKeySymbol, to: DecodeControlApprovePublicKeyFn.self
+                )
+            } else {
+                self.decodeControlApprovePublicKeyFn = nil
+            }
             if let decodeControlApprovePermsSymbol = dlsym(handle, "connect_norito_decode_control_approve_permissions_json") {
                 self.decodeControlApprovePermissionsFn = unsafeBitCast(decodeControlApprovePermsSymbol, to: DecodeControlApprovePermissionsFn.self)
             } else {
@@ -2971,6 +2990,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             self.decodeControlOpenPermissionsFn = nil
             self.decodeControlApprovePubFn = nil
             self.decodeControlApproveAccountFn = nil
+            self.decodeControlApprovePublicKeyFn = nil
             self.decodeControlApprovePermissionsFn = nil
             self.decodeControlApproveProofFn = nil
             self.decodeControlApproveSigFn = nil
@@ -3418,6 +3438,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             && decodeControlOpenPermissionsFn != nil
             && decodeControlApprovePubFn != nil
             && decodeControlApproveAccountFn != nil
+            && decodeControlApprovePublicKeyFn != nil
             && decodeControlApprovePermissionsFn != nil
             && decodeControlApproveProofFn != nil
             && decodeControlApproveSigFn != nil
@@ -3612,6 +3633,43 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         return nil
         #else
         return nil
+        #endif
+    }
+
+    /// Admit one account controller key without building an account
+    /// (`connect_norito_account_public_key_admit_v1`). `key` is the curve's canonical public-key
+    /// payload without an algorithm tag. Refusals throw the native account-address error.
+    func admitAccountPublicKey(curveId: UInt8, key: Data) throws {
+        #if canImport(Darwin)
+        typealias AccountPublicKeyAdmitFn = @convention(c) (
+            UInt8,
+            UnsafePointer<UInt8>?, UInt,
+            UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+            UnsafeMutablePointer<UInt>?
+        ) -> Int32
+        guard isAccountAddressCodecAvailable,
+              let admit = resolveNativeSymbol(
+                "connect_norito_account_public_key_admit_v1", as: AccountPublicKeyAdmitFn.self
+              ) else {
+            throw AccountAddressError.nativeBridgeUnavailable
+        }
+        // No curve has an empty key; Native reserves -1 for the null pointer an empty buffer gives.
+        guard !key.isEmpty else { throw AccountAddressError.invalidPublicKey }
+        var errorPtr: UnsafeMutablePointer<UInt8>? = nil
+        var errorLen: UInt = 0
+        let status = key.withUnsafeBytes { buffer in
+            admit(curveId, buffer.bindMemory(to: UInt8.self).baseAddress, UInt(key.count), &errorPtr, &errorLen)
+        }
+        if status == 0 {
+            if let errorPtr { freeFn?(errorPtr) }
+            return
+        }
+        if let error = consumeAccountAddressError(pointer: errorPtr, length: errorLen) {
+            throw error
+        }
+        throw AccountAddressError.invalidPublicKey
+        #else
+        throw AccountAddressError.nativeBridgeUnavailable
         #endif
     }
 
@@ -7741,6 +7799,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                     let proofPtr = proofRaw.map { UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self) }
                                     let algPtr = UnsafeRawPointer(algRaw).assumingMemoryBound(to: CChar.self)
                                     let status = approve.accountID.withCString { accountPtr in
+                                        approve.accountPublicKey.withUnsafeBytes { keyBuffer in
                                         encodeControlApproveWithAlgFn(
                                             sidBase,
                                             dirRaw,
@@ -7748,6 +7807,8 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             pkBase, UInt(approve.walletCiphertext.count),
                                             accountPtr,
                                             UInt(approve.accountID.utf8.count),
+                                            keyBuffer.bindMemory(to: UInt8.self).baseAddress,
+                                            UInt(approve.accountPublicKey.count),
                                             permsPtr,
                                             permsLen,
                                             proofPtr,
@@ -7759,6 +7820,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                                             &outPtr,
                                             &outLen
                                         )
+                                        }
                                     }
                                     if status == 0, let outPtr {
                                         result = Data(bytes: outPtr, count: Int(outLen))
@@ -8004,6 +8066,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
     private func decodeControlApproveFrame(data: Data, sessionID: Data, direction: ConnectDirection, sequence: UInt64) -> ConnectFrame? {
         guard let decodeControlApprovePubFn,
               let decodeControlApproveAccountFn,
+              let decodeControlApprovePublicKeyFn,
               let decodeControlApprovePermissionsFn,
               let decodeControlApproveProofFn,
               let decodeControlApproveSigFn,
@@ -8023,6 +8086,19 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             return decodeControlApproveAccountFn(base, UInt(data.count), &accountPtr, &accountLen)
         }
         guard accountStatus == 0, let accountID = takeString(pointer: accountPtr, length: accountLen) else { return nil }
+
+        var accountKeyPtr: UnsafeMutablePointer<UInt8>? = nil
+        var accountKeyLen: UInt = 0
+        let accountKeyStatus = data.withUnsafeBytes { buffer -> Int32 in
+            guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return decodeControlApprovePublicKeyFn(base, UInt(data.count), &accountKeyPtr, &accountKeyLen)
+        }
+        // The bridge returns the key as its canonical frame, re-encoded from the decoded key; the
+        // control field's zero-flag bytes or a bare tagged key are refused here
+        // (`specs/account_id_commitment.md` section 6.4).
+        guard accountKeyStatus == 0,
+              let accountPublicKey = takeData(pointer: accountKeyPtr, length: accountKeyLen),
+              ConnectCrypto.decodeAccountPublicKeyFrame(accountPublicKey) != nil else { return nil }
 
         var permissionsPtr: UnsafeMutablePointer<UInt8>? = nil
         var permissionsLen: UInt = 0
@@ -8081,6 +8157,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         let signature = ConnectWalletSignature(algorithm: algorithm, signature: Data(signatureBytes))
         let approve = ConnectApprove(walletCiphertext: Data(walletPkBytes),
                                      accountID: accountID,
+                                     accountPublicKey: accountPublicKey,
                                      permissions: permissions,
                                      proof: proof,
                                      walletSignature: signature,

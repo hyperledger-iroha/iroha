@@ -955,10 +955,13 @@ def test_projection_zeroes_every_protocol_specific_derived_statement_field(
 def test_signed_transaction_version_payload_multisig_and_pipeline_hash_are_bound() -> None:
     bundle = _bundle()
     row = bundle.rows[0]
-    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 3)
+    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
     for signed, match in (
         (b"\x00" + row.signed_transaction_versioned_norito[1:], "version 1"),
-        (b"\x01" + _encode_fields([b"", signed_fields[1], signed_fields[2]]), "signature"),
+        (
+            b"\x01" + _encode_fields([b"", signed_fields[1], signed_fields[2], signed_fields[3]]),
+            "signature",
+        ),
         (
             b"\x01"
             + _encode_fields(
@@ -966,11 +969,16 @@ def test_signed_transaction_version_payload_multisig_and_pipeline_hash_are_bound
                     signed_fields[0],
                     bundle.rows[1].unsigned_transaction_payload_norito,
                     signed_fields[2],
+                    signed_fields[3],
                 ]
             ),
             "unsigned payload",
         ),
-        (b"\x01" + _encode_fields([signed_fields[0], signed_fields[1], b"\x01\x00"]), "multisig"),
+        (
+            b"\x01"
+            + _encode_fields([signed_fields[0], signed_fields[1], b"\x01\x00", signed_fields[3]]),
+            "multisig",
+        ),
     ):
         _assert_row_rejected(
             bundle,
@@ -986,6 +994,45 @@ def test_signed_transaction_version_payload_multisig_and_pipeline_hash_are_bound
         replace(row, signed_transaction_hash=bytes(changed_hash)),
         "hash",
     )
+
+
+def test_signed_transactions_carry_a_single_key_witness_that_binds_their_authority() -> None:
+    # specs/account_id_commitment.md sections 5.1 and 5.3: the fourth field is the
+    # authority witness; it must be one structurally valid key whose account is the
+    # payload's authority.
+    from iroha_torii_client._authority_witness import (
+        AuthorityWitnessMember,
+        encode_authority_witness,
+        multisig_authority_witness,
+        single_authority_witness,
+    )
+
+    bundle = _bundle()
+    row = bundle.rows[0]
+    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
+    rfc8032_test1 = bytes.fromhex(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    )
+    other_key = encode_authority_witness(single_authority_witness("ed25519", rfc8032_test1))
+    multisig = encode_authority_witness(
+        multisig_authority_witness(1, 1, [AuthorityWitnessMember("ed25519", rfc8032_test1, 1)])
+    )
+    zero_key = (0).to_bytes(4, "little") + _compact(4) + bytes(4) + _compact(40) + (
+        32
+    ).to_bytes(8, "little") + bytes(32)
+    for signed, match in (
+        (b"\x01" + _encode_fields(signed_fields[:3]), "truncated"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], other_key]), "does not bind"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], multisig]), "single-key witness"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], zero_key]), "malformed"),
+        (b"\x01" + _encode_fields([*signed_fields, b""]), "trailing"),
+    ):
+        _assert_row_rejected(
+            bundle,
+            0,
+            replace(row, signed_transaction_versioned_norito=signed),
+            match,
+        )
 
 
 def test_resource_bounds_are_checked_before_deep_decode() -> None:
@@ -1020,7 +1067,7 @@ def test_trusted_archive_identity_closes_signature_and_opaque_proof_substitution
         require_trusted_privacy_exact12_fixture_bundle_v1(FIXTURE_BYTES, FIXTURE_BYTES[:-1])
 
     row = canonical.rows[0]
-    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 3)
+    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
     signature = bytearray(signed_fields[0])
     signature[-1] ^= 1
     signed_fields[0] = bytes(signature)
@@ -1045,7 +1092,7 @@ def test_trusted_archive_identity_closes_signature_and_opaque_proof_substitution
     unsigned = row.unsigned_transaction_payload_norito.replace(
         row.submit_proof_instruction_norito, instruction, 1
     )
-    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 3)
+    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
     signed_fields[1] = unsigned
     proof_row = replace(
         row,

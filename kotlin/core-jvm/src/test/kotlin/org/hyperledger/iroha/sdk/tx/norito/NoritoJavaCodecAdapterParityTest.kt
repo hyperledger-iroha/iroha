@@ -8,7 +8,6 @@ import org.hyperledger.iroha.sdk.address.PublicKeyPayload
 import org.hyperledger.iroha.sdk.address.algorithmForCurveId
 import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
 import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
-import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.client.TairaTestnetProfile
 import org.hyperledger.iroha.sdk.core.model.ContractInvocation
 import org.hyperledger.iroha.sdk.core.model.Executable
@@ -22,12 +21,15 @@ import org.hyperledger.iroha.sdk.core.model.TransactionPayload
 import org.hyperledger.iroha.sdk.core.model.WirePayload
 import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder
 import org.hyperledger.iroha.sdk.core.util.HashLiteral
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
 import org.hyperledger.iroha.sdk.tx.MultisigSignatures
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
@@ -153,7 +155,7 @@ class NoritoJavaCodecAdapterParityTest {
         val signed = SignedTransaction(
             adapter.encodeTransaction(payload),
             fill(0x44, 64),
-            TestEd25519Keys.publicKey(0x39),
+            TestEd25519Keys.witness(0x39),
             adapter.schemaName(),
         )
 
@@ -263,11 +265,26 @@ class NoritoJavaCodecAdapterParityTest {
             executable = Executable.ivm(byteArrayOf(0x0A, 0x0B)),
         )
         val encodedPayload = adapter.encodeTransaction(payload)
-        val sigA = MultisigSignature.fromCurveId(0x01, TestEd25519Keys.publicKey(0x11), fill(0x22, 64))
-        val sigBKeyLiteral = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x33))
-        val sigB = MultisigSignature.fromPublicKeyLiteral(sigBKeyLiteral, fill(0x44, 64))
-        val signed = SignedTransaction(encodedPayload, fill(0x44, 64), fill(0x55, 32), adapter.schemaName())
-            .toBuilder()
+        // The witness lists the policy members in canonical order; bundle entries name them by index.
+        val witness = AuthorityWitness.multisig(
+            1,
+            2,
+            listOf(
+                AuthorityWitnessMember(SigningAlgorithm.ED25519, memberKeyB, 2),
+                AuthorityWitnessMember(SigningAlgorithm.ED25519, memberKeyA, 1),
+            ),
+        )
+        val sigA = MultisigSignature(0, fill(0x44, 64))
+        val sigB = MultisigSignature(1, fill(0x22, 64))
+        // A multisig witness is built together with its bundle: neither exists without the other.
+        assertFailsWith<IllegalArgumentException> {
+            SignedTransaction(encodedPayload, fill(0x44, 64), witness, adapter.schemaName())
+        }
+        val signed = SignedTransaction.builder()
+            .setEncodedPayload(encodedPayload)
+            .setSignature(fill(0x44, 64))
+            .setAuthorityWitness(witness)
+            .setSchemaName(adapter.schemaName())
             .setMultisigSignatures(MultisigSignatures.of(listOf(sigA, sigB)))
             .build()
 
@@ -319,7 +336,10 @@ class NoritoJavaCodecAdapterParityTest {
         readField(signedDecoder, "signed.payload")
         val multisigField = readField(signedDecoder, "signed.multisig_signatures")
         val multisigPayload = assertNotNull(decodeOptionPayload(multisigField, "signed.multisig_signatures"))
+        val witnessField = readField(signedDecoder, "signed.authority_witness")
         assertEquals(0, signedDecoder.remaining())
+        assertContentEquals(AuthorityWitnessCodec.encode(witness), witnessField)
+        assertEquals(witness, AuthorityWitnessCodec.decode(witnessField))
 
         // Rust `MultisigSignatures { signatures }` frames its one named field.
         val bundleDecoder = canonicalDecoder(multisigPayload)
@@ -680,12 +700,10 @@ class NoritoJavaCodecAdapterParityTest {
         signature: MultisigSignature,
         field: String,
     ) {
-        // Rust `MultisigSignature { signer, signature }` frames each named field.
-        val publicKeyPayload = decodeFieldPayload(readField(decoder, "$field.signer"), BYTE_VECTOR_ADAPTER, "$field.signer")
+        // Rust `MultisigSignature { member: u16, signature }` frames each named field (section 5.4).
+        val member = decodeFieldPayload(readField(decoder, "$field.member"), NoritoAdapters.uint(16), "$field.member")
         val signaturePayload = decodeFieldPayload(readField(decoder, "$field.signature"), BYTE_VECTOR_ADAPTER, "$field.signature")
-        assertEquals(signature.publicKey().size + 1, publicKeyPayload.size, "$field public key payload length mismatch")
-        assertEquals(signature.algorithmTag, publicKeyPayload[0].toInt() and 0xFF, "$field algorithm tag mismatch")
-        assertContentEquals(signature.publicKey(), publicKeyPayload.copyOfRange(1, publicKeyPayload.size))
+        assertEquals(signature.member.toLong(), member, "$field member index mismatch")
         assertContentEquals(signature.signature(), signaturePayload, "$field signature payload mismatch")
         assertEquals(0, decoder.remaining(), "$field payload should not have trailing bytes")
     }
