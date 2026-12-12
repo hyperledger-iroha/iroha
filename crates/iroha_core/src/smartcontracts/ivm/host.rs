@@ -11417,10 +11417,13 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         // A contract-registered trigger is an opaque deferred executable: it may
                         // not carry the signed-only outbound SCCP record (specs/sccp.md §4.4).
                         // Applying the queue re-checks every effect, including multisig approvals.
+                        // A local refusal while scanning defers the call; nothing is queued.
                         if crate::deferred_authority::trigger_executable_derives_sccp_outbound_record(
                             trigger.action().executable(),
                             selection,
-                        ) {
+                        )
+                        .map_err(crate::execution_attempt::ExecutionDeferred::into_vm_error)?
+                        {
                             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
                         }
                     }
