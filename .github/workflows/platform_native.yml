@@ -12,6 +12,7 @@ on:
       - "integration_tests/**"
       - "crates/iroha_cli/**"
       - "crates/iroha_process_bridge/**"
+      - "crates/iroha_js_host/src/secure_private_fs.rs"
       - "crates/iroha_config_base/**"
       - "crates/iroha_operation_journal/**"
       - "crates/iroha_fhe/**"
@@ -31,8 +32,15 @@ on:
       - "scripts/tests/python_native_source_delivery_test.py"
       - "scripts/tests/python_native_delivery_gate_contract_test.py"
       - "scripts/tests/python_wheel_byte_owner_test.py"
+      - "scripts/check_native_sdk_artifact.py"
+      - "scripts/tests/check_native_sdk_artifact_test.py"
       - "scripts/tests/python_source_owner_admission_test.py"
       - "scripts/tests/sorafs_python_native_platform_test.py"
+      - "scripts/sorafs_javascript_*.py"
+      - "scripts/tests/sorafs_javascript_*.py"
+      - "javascript/iroha_js/package.json"
+      - "javascript/iroha_js/package-lock.json"
+      - "javascript/iroha_js/scripts/build-dist.mjs"
       - "scripts/tests/native_bash_fixture.py"
       - "scripts/release_entry_owner.py"
       - "scripts/release_bridge_admission.py"
@@ -55,6 +63,8 @@ on:
       - "scripts/workspace_source_keeper_windows.py"
       - "pytests/scripts/workspace_source_manifest_test.py"
       - "pytests/scripts/workspace_source_keeper_test.py"
+      - "scripts/windows_native_consumers.py"
+      - "pytests/scripts/test_windows_native_consumers.py"
       - "python/iroha_native/src/iroha_native/**"
       - "python/iroha_python/tests/conftest.py"
       - "python/iroha_python/requirements-ci.*"
@@ -64,6 +74,11 @@ on:
       - ".cargo/**"
       - ".github/workflows/platform_native.yml"
   workflow_dispatch:
+    inputs:
+      windows_consumer_runner:
+        description: Windows x64 MSVC runner with native symlink support for consumer tests
+        type: string
+        default: windows-latest
 
 permissions:
   contents: read
@@ -101,6 +116,14 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        # Require native checkout links. Limit this override to checkout so
+        # tests can explicitly exercise both values of core.symlinks.
+        env: &native-checkout
+          GIT_CONFIG_COUNT: "3"
+          GIT_CONFIG_KEY_1: core.symlinks
+          GIT_CONFIG_VALUE_1: "true"
+          GIT_CONFIG_KEY_2: core.longpaths
+          GIT_CONFIG_VALUE_2: "true"
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
@@ -115,7 +138,7 @@ jobs:
       - name: Require a native host and real link creation
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
-        run: |
+        run: &native-host-check |
           set -euo pipefail
           mkdir -p target/platform-native
           python - <<'PY' | tee target/platform-native/host.log
@@ -131,6 +154,10 @@ jobs:
           host = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
           if host != os.environ["EXPECTED_TARGET"]:
               raise SystemExit("native host differs from the selected target")
+          swift_link = Path("IrohaSwift/NoritoBridge.xcframework")
+          expected_link = os.path.join("..", "dist", "NoritoBridge.xcframework")
+          if not swift_link.is_symlink() or os.readlink(swift_link) != expected_link:
+              raise SystemExit("native source identity requires the exact tracked Swift output link")
           with tempfile.TemporaryDirectory() as temporary:
               root = Path(temporary)
               target = root / "file"
@@ -148,7 +175,7 @@ jobs:
       - name: Prepare the current-user known folder on hosted Windows
         if: runner.os == 'Windows' && runner.environment == 'github-hosted'
         shell: pwsh
-        run: |
+        run: &prepare-local-data |
           # The image may assign its profile leaf to SYSTEM or Administrators.
           # The filesystem tests require a real, current-user-owned local data directory.
           $folder = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
@@ -335,7 +362,20 @@ jobs:
             scripts/tests/sorafs_python_native_platform_test.py \
             pytests/scripts/workspace_source_manifest_test.py \
             pytests/scripts/workspace_source_keeper_test.py \
+            pytests/scripts/test_windows_native_consumers.py \
             2>&1 | tee target/platform-native/source-delivery-python.log
+      - name: Verify Windows SDK exports and JavaScript package inputs
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          python -m pytest -q \
+            scripts/tests/check_native_sdk_artifact_test.py \
+            scripts/tests/sorafs_javascript_archive_test.py \
+            scripts/tests/sorafs_javascript_archive_bounds_test.py \
+            scripts/tests/sorafs_javascript_dependencies_test.py \
+            scripts/tests/sorafs_javascript_package_source_test.py \
+            scripts/tests/sorafs_javascript_package_bounds_test.py \
+            2>&1 | tee target/platform-native/javascript-package-source.log
       - name: Exercise producer admission and synchronous original-session supervision
         if: runner.os != 'macOS'
         # The preceding Python delivery step installs the hashed pytest dependencies.
@@ -396,6 +436,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env: *native-checkout
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
@@ -472,6 +513,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env: *native-checkout
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
@@ -514,5 +556,81 @@ jobs:
         with:
           name: platform-consumers-x86_64-pc-windows-msvc-${{ github.run_id }}
           path: target/platform-consumers
+          if-no-files-found: error
+          retention-days: 14
+
+  # Keep the PR compilation job independent of these full, cold native runs.
+  # Each consumer group retains its logs even when another group fails.
+  windows-consumer-runtime:
+    if: github.event_name == 'workflow_dispatch'
+    name: Native Windows ${{ matrix.group }} consumers
+    runs-on: ${{ inputs.windows_consumer_runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [core, cli, network, services, sccp, sdk, sorafs]
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env: *native-checkout
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
+        with:
+          toolchain: 1.99.1
+          rustflags: ""
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - name: Require native Windows and real link creation
+        shell: bash
+        env:
+          EXPECTED_TARGET: x86_64-pc-windows-msvc
+        run: *native-host-check
+      - name: Prepare the hosted Windows port lease directory owner
+        if: matrix.group == 'network' && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: *prepare-local-data
+      - name: Execute native Windows tests and verify required passes
+        run: python scripts/windows_native_consumers.py --group ${{ matrix.group }} --log-dir target/platform-consumers
+      - name: Check real Kubo publication, restart and tamper handling
+        if: matrix.group == 'sorafs'
+        shell: bash
+        env:
+          CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+          KUBO_VERSION: v0.42.0
+          KUBO_WINDOWS_AMD64_SHA256: f24e4d24445c8abf7bd26bd034cb9f14dac77e30452731a617d2e8e2f2ceb150
+          SORAFS_RUN_KUBO_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          install_dir=$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/sorafs-kubo.XXXXXXXX")
+          archive="kubo_${KUBO_VERSION}_windows-amd64.zip"
+          (
+            cd "$install_dir"
+            curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
+              --output "$archive" "https://github.com/ipfs/kubo/releases/download/${KUBO_VERSION}/${archive}"
+            printf '%s  %s\n' "$KUBO_WINDOWS_AMD64_SHA256" "$archive" | sha256sum --check --strict
+            python -m zipfile -e "$archive" .
+            test "$(./kubo/ipfs.exe version --number | tr -d '\r')" = "${KUBO_VERSION#v}"
+          )
+          export SORAFS_KUBO_BIN="$(cygpath -w "$install_dir/kubo/ipfs.exe")"
+          log=target/platform-consumers/sorafs_node-kubo.log
+          cargo test --locked --color=never -p sorafs_node --lib -- --ignored --exact --test-threads=1 \
+            governance_service::tests::real_kubo_publication_ipns_restart_and_tamper_lane \
+            governance_service::tests::real_kubo_publication_signed_head_restart_and_tamper_lane \
+            2>&1 | tee "$log"
+          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$log"
+      - name: Retain native consumer runtime results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-consumers-${{ matrix.group }}-x86_64-pc-windows-msvc-${{ github.run_id }}
+          path: |
+            target/platform-native/host.log
+            target/platform-consumers
           if-no-files-found: error
           retention-days: 14

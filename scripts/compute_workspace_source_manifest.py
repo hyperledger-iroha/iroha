@@ -2087,6 +2087,20 @@ def _require_same_portable_source_parents(
             raise SourceSealError("workspace source parent changed while inspected")
 
 
+def _windows_git_symlink_target(member: bytes, target: bytes) -> bytes:
+    """Recover the Git blob spelling of the one known Swift output link."""
+
+    if member != b"IrohaSwift/NoritoBridge.xcframework":
+        return target
+    # Git for Windows writes native separators when it creates a real link.
+    # Accept only the exact checkout spelling, without resolving the target.
+    if target != rb"..\dist\NoritoBridge.xcframework":
+        raise DirtyReleaseSourceError(
+            f"portable clean source has tracked changes: {os.fsdecode(member)}"
+        )
+    return b"../dist/NoritoBridge.xcframework"
+
+
 def _portable_clean_index_manifest_snapshot(
     root: Path,
     entries: Iterable[tuple[bytes, str, str]],
@@ -2224,6 +2238,8 @@ def _portable_clean_index_manifest_snapshot(
                         f"workspace symlink changed while inspected: {relative}"
                     )
                 target_bytes = target if isinstance(target, bytes) else os.fsencode(target)
+                if windows_checkout:
+                    target_bytes = _windows_git_symlink_target(member, target_bytes)
             elif (
                 stat.S_ISREG(metadata.st_mode)
                 and not bool(getattr(metadata, "st_reparse_tag", 0))

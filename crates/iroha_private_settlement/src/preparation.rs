@@ -633,12 +633,15 @@ impl PreparationDriver {
                 .map_err(AtomicPrivateSettlementPreparationErrorV1::Wallet)?;
                 // Register is bounded by the governed limit; Finalize and Abort keep the
                 // fixed cleanup envelope within the caller's own, possibly larger, allowance.
-                Ok(PrivateSettlementRequest::with_register_limit(
-                    bundle.materials,
-                    request.0.endpoints.clone(),
-                    request.0.max_carrier_bytes,
-                    max_register_carrier_bytes,
-                )?)
+                Ok(
+                    PrivateSettlementRequest::with_register_limit_and_account_batch(
+                        bundle.materials,
+                        request.0.endpoints.clone(),
+                        request.0.max_carrier_bytes,
+                        max_register_carrier_bytes,
+                        request.0.account_batch.clone(),
+                    )?,
+                )
             })
             .await
     }

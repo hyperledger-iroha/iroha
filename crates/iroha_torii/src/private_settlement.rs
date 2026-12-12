@@ -543,16 +543,18 @@ mod runtime_startup_tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn strict_startup_retains_original_signers_and_exclusive_store_custody() {
         let state = state();
         let directory = tempfile::tempdir().expect("temporary Kura root");
+        // Match the spelling supplied to the native store, including the
+        // verbatim drive prefix returned by Windows canonicalization.
+        let kura_root = directory.path().canonicalize().expect("resolve Kura root");
         let (availability, phase) = signers();
         let open = || {
             PrivateSettlementToriiRuntimeV1::open(
                 &state,
-                directory.path(),
+                &kura_root,
                 false,
                 Some(availability.clone()),
                 Some(phase.clone()),
@@ -581,7 +583,6 @@ mod runtime_startup_tests {
         assert!(reopened.store().is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn strict_startup_rejects_invalid_durable_store_root() {
         let state = state();
@@ -3346,7 +3347,7 @@ pub async fn handler_bundle_submit(
             let reserved =
                 iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                     &transaction,
-                    &register.barrier,
+                    register,
                 )
                 .map_err(|_| invalid())?;
             if reserved > config.max_carrier_bytes {

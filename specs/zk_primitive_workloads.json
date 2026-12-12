@@ -5272,6 +5272,7 @@
    "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/custody.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/custody/tests.rs": ["iroha-hash"],
+   "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/tests/apz1_proof_pin.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/credential_sampling.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/falcon512/comm/chacha.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/falcon512/comm/shake.rs": ["keccak", "shake"],

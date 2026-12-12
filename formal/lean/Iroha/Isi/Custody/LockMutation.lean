@@ -2,7 +2,8 @@ import Iroha.Isi.Custody.LockPayment
 
 /-! Native draw, cancel and expiry, including the controller corridor. The complete balance
 effects here refer to the shared movement projection. Escrow record, reverse indexes, retained
-capture and timestamps are included. Consensus-visible release/cancel/expiry events are omitted. -/
+capture and timestamps are included. Consensus-visible release/cancel/expiry events are omitted.
+A lock pinned by a registered private-settlement bundle is refused, like an orderbook lock. -/
 namespace Iroha.Isi.Custody.Locks
 
 def ordinary : Corridor → Bool
@@ -67,6 +68,7 @@ def plan (s : State) (l : Ledger) (a : AccountId) (c : Corridor) (id : Escrow.Id
   guard (r.kind == .lock)
   guard ((s.orderMarker id).isNone)
   guard ((s.channelMarker id).isNone)
+  guard (!s.pinned id)
   guard (r.status == .locked)
   guard (mayMutate r c a m)
   let dst ← destination l s.escrow.context.now r m
@@ -76,7 +78,8 @@ def plan (s : State) (l : Ledger) (a : AccountId) (c : Corridor) (id : Escrow.Id
 theorem plan_ok {s l a c id m p} : plan s l a c id m = some p ↔
     ∃ route, controller c s l a id m = some route ∧ positiveInput m = true ∧
       s.escrow.tables.rows id = some p.previous ∧ p.previous.kind = .lock ∧
-      s.orderMarker id = none ∧ s.channelMarker id = none ∧ p.previous.status = .locked ∧
+      s.orderMarker id = none ∧ s.channelMarker id = none ∧ s.pinned id = false ∧
+      p.previous.status = .locked ∧
       mayMutate p.previous c a m = true ∧ ∃ dst,
       destination l s.escrow.context.now p.previous m = some dst ∧
       payout s l p.previous dst (debit p.previous m) route = some p.legs := by
@@ -120,10 +123,20 @@ theorem mutate_authority {a c id m} {w w' : World State}
       ∀ pins, c = .controlled pins → ∃ t f, existing w.fam id = some t ∧
       authenticate w.fam.contract w.ledger a t = some f ∧ f.subject = a ∧ f.address = t.controller := by
   obtain ⟨p,hp,_⟩ := mutate_ok.mp h
-  obtain ⟨route,hc,_,hr,_,_,_,hs,ha,_⟩ := plan_ok.mp hp
+  obtain ⟨route,hc,_,hr,_,_,_,_,hs,ha,_⟩ := plan_ok.mp hp
   refine ⟨_,hr,hs,ha,?_⟩
   rintro pins rfl
   exact controller_authority hc
+
+/-- A lock pinned by a registered private-settlement bundle cannot be drawn down, cancelled or
+expired in either corridor. -/
+theorem pinned_no_mutation {a c id m} {w w' : World State} (hp : w.fam.pinned id = true) :
+    (mutate a c id m).run w ≠ .ok ((),w') := by
+  intro h
+  obtain ⟨p,hpl,_⟩ := mutate_ok.mp h
+  obtain ⟨_,_,_,_,_,_,_,hn,_⟩ := plan_ok.mp hpl
+  rw [hp] at hn
+  cases hn
 
 /-- A terminal record cannot perform another draw, cancel, or expiry in either corridor. -/
 theorem terminal_no_mutation {r : Escrow.Row} {a c id m} {w w' : World State}

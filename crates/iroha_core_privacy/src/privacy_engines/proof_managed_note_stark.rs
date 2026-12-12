@@ -727,6 +727,24 @@ pub fn build_note_copy_aux_columns_v1(
     {
         return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
     }
+    let (rows, balanced) =
+        note_copy_aux_rows_v1(base_columns, fixed_columns, challenges, trace_size)?;
+    if !balanced {
+        return Err(ProofManagedNoteStarkErrorV1::Copy);
+    }
+    let columns =
+        ZeroizingBaseFieldMatrixV1::from(rows_to_columns_v1(&rows, NOTE_COPY_AUX_WIDTH_V1)?);
+    Ok(columns.into_inner())
+}
+/// Copy-chip auxiliary rows, and whether the running products end equal. They end equal
+/// exactly when every copy cycle carries one value, up to the challenges' soundness error.
+/// The caller has checked the column shapes.
+fn note_copy_aux_rows_v1(
+    base_columns: &[Vec<F>],
+    fixed_columns: &[Vec<F>],
+    challenges: NoteCopyChallengesV1,
+    trace_size: usize,
+) -> Result<(ZeroizingBaseFieldMatrixV1, bool), ProofManagedNoteStarkErrorV1> {
     // The copy chip reads only its eight base cells and identity/sigma labels. Keep the
     // full input shape checks above, but never transpose unrelated witness/profile columns.
     let mut rows =
@@ -771,12 +789,7 @@ pub fn build_note_copy_aux_columns_v1(
             row[lane_offset + COPY_DENOMINATOR_AFTER] = running_denominator[lane];
         }
     }
-    if running_numerator != running_denominator {
-        return Err(ProofManagedNoteStarkErrorV1::Copy);
-    }
-    let columns =
-        ZeroizingBaseFieldMatrixV1::from(rows_to_columns_v1(&rows, NOTE_COPY_AUX_WIDTH_V1)?);
-    Ok(columns.into_inner())
+    Ok((rows, running_numerator == running_denominator))
 }
 fn push_boolean_residue_v1(residues: &mut Vec<F>, value: F) {
     residues.push(value.mul(value.sub(F::ONE)));
@@ -1906,6 +1919,7 @@ impl<R: TryRng> TryRng for NoteQuotientMaskRngV1<'_, R> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
     adapter: &A,
     prepared: &PreparedNoteProfileV1,
@@ -1914,6 +1928,7 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
     profile_challenges: &A::ProfileChallenges,
     alphas: &[Vec<E>],
     rng: &mut impl TryRng,
+    mode: NoteProverModeV1,
 ) -> Result<Vec<Vec<Vec<E>>>, ProofManagedNoteStarkErrorV1> {
     let (base_lde, aux_lde, fixed_lde) = lde_columns;
     if alphas.len() != PROOF_MANAGED_NOTE_SECURITY_LANES_V1
@@ -2013,6 +2028,7 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
             }
         }
     }
+    mode.admit_quotient_v1(&mut lanes, evaluation_log2, prepared)?;
     let mut compositions = ZeroizingExtensionFieldCubeV1(Vec::new());
     compositions
         .try_reserve_exact(lanes.len())
@@ -2262,6 +2278,74 @@ fn absorb_grinding_nonce_v1(
         .absorb(NOTE_GRINDING_LABEL_V1, &[&nonce.to_be_bytes()])
         .map_err(map_transparent_error_v1)
 }
+/// Whether the prover may commit to columns that violate the AIR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteProverModeV1 {
+    /// Refuse any constraint or copy violation before the first commitment.
+    Honest,
+    /// Test-only dishonest prover: skip the native pre-check, build the copy products even
+    /// when they do not close, and drop the quotient coefficients above the admitted degree
+    /// instead of refusing them. The verifier alone must then refuse the proof.
+    #[cfg(test)]
+    Forged,
+}
+impl NoteProverModeV1 {
+    /// Fit each composition lane (values on the quotient subgroup) to the admitted degree.
+    /// An honest quotient already fits; the split that follows refuses any excess.
+    fn admit_quotient_v1(
+        self,
+        lanes: &mut [Vec<E>],
+        evaluation_log2: u8,
+        prepared: &PreparedNoteProfileV1,
+    ) -> Result<(), ProofManagedNoteStarkErrorV1> {
+        match self {
+            Self::Honest => {
+                let _ = (lanes, evaluation_log2, prepared);
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Forged => truncate_forged_quotient_v1(lanes, evaluation_log2, prepared),
+        }
+    }
+}
+/// Test-only: replace each lane by the lowest admitted coefficients of its interpolant.
+#[cfg(test)]
+fn truncate_forged_quotient_v1(
+    lanes: &mut [Vec<E>],
+    evaluation_log2: u8,
+    prepared: &PreparedNoteProfileV1,
+) -> Result<(), ProofManagedNoteStarkErrorV1> {
+    let parameters = prepared.protocol.parameters;
+    let admitted = if parameters.masked_note_quotient_v1() {
+        super::composition_masking::QuotientChunkGeometryV1::new_v1(&prepared.layout, parameters)
+            .map_err(map_aggregate_error_v1)?
+            .stride_v1()
+    } else {
+        prepared
+            .layout
+            .fri_degree_cap(parameters)
+            .map_err(map_aggregate_error_v1)?
+    }
+    .checked_mul(parameters.composition_degree_chunks)
+    .ok_or(ProofManagedNoteStarkErrorV1::Internal)?;
+    let size = checked_trace_size_v1(evaluation_log2)?;
+    let root = goldilocks_primitive_root_v1(evaluation_log2).map_err(map_transparent_error_v1)?;
+    let shift = F(GOLDILOCKS_GENERATOR_V1);
+    let inverse_shift = shift.inv().ok_or(ProofManagedNoteStarkErrorV1::Internal)?;
+    for lane in lanes {
+        super::transparent_stark::goldilocks_fp4_ifft_v1(lane, root)
+            .map_err(map_transparent_error_v1)?;
+        let mut power = F::ONE;
+        for coefficient in lane.iter_mut() {
+            *coefficient = coefficient.mul_base(power);
+            power = power.mul(inverse_shift);
+        }
+        lane.truncate(admitted.min(size));
+        *lane = goldilocks_fp4_evaluate_coset_v1(lane, size, root, shift)
+            .map_err(map_transparent_error_v1)?;
+    }
+    Ok(())
+}
 /// Opaque proof construction output that has not passed independent verification.
 ///
 /// Only the shared builder can create this value. Releasing its owned wire bytes
@@ -2290,6 +2374,20 @@ impl ProofManagedNoteCandidateV1 {
         Ok(self.encoded)
     }
 }
+/// Test-only dishonest prover: commit to `base_columns` as they are and return the wire
+/// without verifying it (see [`NoteProverModeV1::Forged`]).
+#[cfg(test)]
+pub(crate) fn prove_forged_proof_managed_note_stark_v1_with_rng<
+    A: ProofManagedNoteStarkAdapterV1,
+    R: TryRng,
+>(
+    adapter: &A,
+    base_columns: &[Vec<F>],
+    rng: &mut R,
+) -> Result<Vec<u8>, ProofManagedNoteStarkErrorV1> {
+    prove_note_stark_v1(adapter, base_columns, rng, NoteProverModeV1::Forged)
+        .map(|candidate| candidate.encoded)
+}
 /// Construct an opaque canonical proof candidate with injected masking entropy.
 ///
 /// The caller supplies exact native base columns; the adapter reconstructs all
@@ -2299,6 +2397,14 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
     adapter: &A,
     base_columns: &[Vec<F>],
     rng: &mut R,
+) -> Result<ProofManagedNoteCandidateV1, ProofManagedNoteStarkErrorV1> {
+    prove_note_stark_v1(adapter, base_columns, rng, NoteProverModeV1::Honest)
+}
+fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
+    adapter: &A,
+    base_columns: &[Vec<F>],
+    rng: &mut R,
+    mode: NoteProverModeV1,
 ) -> Result<ProofManagedNoteCandidateV1, ProofManagedNoteStarkErrorV1> {
     let phase_invocation = ProofPhaseInvocationV1::new_managed_note();
     let mut phases = ManagedNotePhaseCursorV1::new(phase_invocation.as_ref());
@@ -2340,12 +2446,27 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
         let copy_challenges = derive_note_copy_challenges_v1(&mut transcript)?;
         let profile_challenges =
             adapter.derive_profile_challenges_v1(&mut transcript, copy_challenges)?;
-        let copy_aux = ZeroizingBaseFieldMatrixV1::from(build_note_copy_aux_columns_v1(
-            base_columns,
-            &prepared.fixed_columns,
-            copy_challenges,
-            prepared.trace_size,
-        )?);
+        let copy_aux = match mode {
+            NoteProverModeV1::Honest => {
+                ZeroizingBaseFieldMatrixV1::from(build_note_copy_aux_columns_v1(
+                    base_columns,
+                    &prepared.fixed_columns,
+                    copy_challenges,
+                    prepared.trace_size,
+                )?)
+            }
+            // A forger commits to the products whether or not they close.
+            #[cfg(test)]
+            NoteProverModeV1::Forged => {
+                let (rows, _balanced) = note_copy_aux_rows_v1(
+                    base_columns,
+                    &prepared.fixed_columns,
+                    copy_challenges,
+                    prepared.trace_size,
+                )?;
+                ZeroizingBaseFieldMatrixV1::from(rows_to_columns_v1(&rows, NOTE_COPY_AUX_WIDTH_V1)?)
+            }
+        };
         let mut profile_aux =
             ZeroizingBaseFieldMatrixV1::from(adapter.build_profile_aux_columns_v1(
                 base_columns,
@@ -2363,14 +2484,16 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
         aux_columns.append(&mut profile_aux);
         canonical_columns_v1(&aux_columns, prepared.aux_width, prepared.trace_size)?;
         phases.advance(ProofPhaseV1::NativeConstraints);
-        validate_native_constraints_v1(
-            adapter,
-            &prepared,
-            base_columns,
-            &aux_columns,
-            copy_challenges,
-            &profile_challenges,
-        )?;
+        if mode == NoteProverModeV1::Honest {
+            validate_native_constraints_v1(
+                adapter,
+                &prepared,
+                base_columns,
+                &aux_columns,
+                copy_challenges,
+                &profile_challenges,
+            )?;
+        }
         phases.advance(ProofPhaseV1::AuxiliaryLde);
         let (aux_lde, aux_coefficients) =
             masked_lde_columns_v1(&aux_columns, prepared.trace_log2, lde_log2, rng)?;
@@ -2410,6 +2533,7 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
                 &profile_challenges,
                 &alphas,
                 rng,
+                mode,
             )?);
         drop(fixed_lde);
         let compositions = evaluate_composition_lanes_v1(&composition_coefficients, lde_log2)?;
@@ -4257,7 +4381,14 @@ mod tests {
         rng: &mut impl TryRng,
     ) -> Result<Vec<Vec<Vec<E>>>, ProofManagedNoteStarkErrorV1> {
         let coefficients = ZeroizingExtensionFieldCubeV1::from(composition_lane_coefficients_v1(
-            adapter, prepared, columns, copy, challenges, alphas, rng,
+            adapter,
+            prepared,
+            columns,
+            copy,
+            challenges,
+            alphas,
+            rng,
+            NoteProverModeV1::Honest,
         )?);
         Ok(
             evaluate_composition_lanes_v1(&coefficients, prepared.layout.common_lde_log2())?

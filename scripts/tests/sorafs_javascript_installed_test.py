@@ -76,7 +76,9 @@ def test_exact_global_projection_preserves_original_bytes_modes_and_dependency_o
     assert ordinary.content == dict(projection.sources)["src/crc64Xz.js"]
     assert ordinary.mode == 0o644
     for path, owner in (("@noble/hashes/index.js", "node_modules/@noble/hashes"),
-                        ("@noble/ciphers/index.js", "node_modules/@noble/ciphers")):
+                        ("@noble/ciphers/index.js", "node_modules/@noble/ciphers"),
+                        ("sm-crypto-v2/node_modules/@noble/hashes/index.js",
+                         "node_modules/sm-crypto-v2/node_modules/@noble/hashes")):
         assert rows[path].content == owner.encode()
         assert rows[path].owner == owner
         assert rows[path].archive_member == "index.js"
@@ -100,7 +102,8 @@ def test_projection_and_captured_content_verification_do_no_io(originals, monkey
 
 
 @pytest.mark.parametrize("name", ("@iroha/iroha-js/dist/native.js", "@iroha/iroha-js/dist/crc64Xz.js", "@noble/hashes/index.js",
-    "@noble/ciphers/index.js", "@iroha/iroha-js/native/iroha_js_host.checksums.json"))
+    "@noble/ciphers/index.js", "sm-crypto-v2/node_modules/@noble/hashes/index.js",
+    "@iroha/iroha-js/native/iroha_js_host.checksums.json"))
 @pytest.mark.parametrize("change", ("bytes", "mode", "missing"))
 def test_exact_installed_content_cannot_substitute_a_declared_member(projection, name, change):
     files=projection.files(); modes={row.path:row.mode for row in projection.members}
@@ -232,7 +235,7 @@ def test_real_read_error_closes_transient_and_held_descriptors(tree,projection,m
 
 
 @pytest.mark.parametrize('change',('missing','extra','wrong_name','wrong_version','requires_integer','format_float',
-    'source_uri','sdk_integrity','nested_swapped','root_row','unknown_field','foreign_sdk_dependency'))
+    'source_uri','sdk_integrity','nested_swapped','missing_sm_hashes','hoisted_sm_hashes','root_row','unknown_field','foreign_sdk_dependency'))
 def test_generated_hidden_lock_exact_graph_cannot_be_resealed(originals,change):
     value=json.loads(hidden_lock(originals));packages=value['packages'];sdk=packages['node_modules/@iroha/iroha-js']
     if change=='missing':packages.pop('node_modules/@noble/hashes')
@@ -244,6 +247,8 @@ def test_generated_hidden_lock_exact_graph_cannot_be_resealed(originals,change):
     if change=='source_uri':sdk['resolved']='file:/foreign/sdk.tgz'
     if change=='sdk_integrity':sdk['integrity']='sha512-'+base64.b64encode(bytes(64)).decode()
     if change=='nested_swapped':packages['node_modules/@scure/bip39/node_modules/@noble/hashes']=packages['node_modules/@noble/hashes']
+    if change=='missing_sm_hashes':packages.pop('node_modules/sm-crypto-v2/node_modules/@noble/hashes')
+    if change=='hoisted_sm_hashes':packages['node_modules/sm-crypto-v2/node_modules/@noble/hashes']=packages['node_modules/@noble/hashes']
     if change=='root_row':packages['']={'name':'extra'}
     if change=='unknown_field':sdk['hasInstallScript']=True
     if change=='foreign_sdk_dependency':sdk['dependencies']['foreign']='*'

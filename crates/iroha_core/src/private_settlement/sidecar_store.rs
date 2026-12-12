@@ -23,7 +23,9 @@ use fault_tests::PrivateDirectory;
 use inventory::SidecarInventorySlotV1;
 use inventory::{INVENTORY_DIRECTORY, INVENTORY_SIZE, InventoryIndex};
 #[cfg(test)]
-pub(crate) use priced::tests::{priced_shared_record_admitted_v1, priced_shared_record_len_v1};
+pub(crate) use priced::tests::{
+    priced_shared_record_admitted_v1, priced_shared_record_len_v1, priced_staged_record_len_v1,
+};
 use priced::{PRICED_DIRECTORY_V1, PricedCustodyIndexV1, load_priced_custody_v1};
 
 #[cfg(test)]
@@ -2161,6 +2163,12 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .publish()
     }
 
+    /// Count the sponsor's pending registration charges after a journal reopen.
+    #[cfg(test)]
+    pub(crate) fn unbound_leg_count_v1(&self, sponsor: &AccountId) -> usize {
+        self.accounting_v1().unbound(sponsor).records
+    }
+
     #[cfg(test)]
     fn accounting_v1(&self) -> SidecarAccountingV1 {
         self.state
@@ -2815,7 +2823,10 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ///
     /// The operation atomically installs pool-head, nullifier, and output
     /// reservations in the durable record index before a Prepare vote may be
-    /// issued. A raw lifecycle enum can never enter `Prepared`.
+    /// issued. A raw lifecycle enum can never enter `Prepared`. It returns
+    /// [`PrivateSettlementSidecarStoreErrorV1::Conflict`] while another
+    /// staged ordinary leg, or a staged priced leg whose Prepare body has not
+    /// expired at `authoritative_height`, holds one of those keys.
     pub(crate) fn stage_verified(
         &self,
         digest: Hash,
@@ -2872,6 +2883,16 @@ impl PrivateSettlementFileSidecarStoreV1 {
             } else {
                 Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
             };
+        }
+        // A priced leg that can still settle at this height holds its parent
+        // head, nullifiers and output commitments against an ordinary leg,
+        // as a staged ordinary leg holds them against a priced one. A store
+        // without staged priced legs answers at once.
+        if state
+            .priced
+            .holds_any_live_v1(&verified, authoritative_height)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
         }
         durable.lifecycle = PrivateSettlementSidecarLifecycleV1::Prepared;
         durable.lifecycle_height = authoritative_height;
@@ -3750,7 +3771,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// commit-certified records are never pruned. Terminal certified records
     /// and unpromoted provisional records are removed only once the
     /// `retention_until_height` of their signed availability body passes,
-    /// whatever their lifecycle or the manifest expiry.
+    /// whatever their lifecycle or the manifest expiry. Priced legs are
+    /// counted once each, including the staged record if present. Their
+    /// common evidence is removed after the last retention promise ends.
     ///
     /// # Errors
     ///
@@ -3822,7 +3845,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 .checked_add(1)
                 .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)?;
         }
-        Ok(removed)
+        removed
+            .checked_add(self.prune_priced_v1(&mut state, authoritative_height)?)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)
     }
 
     fn read_record_v1(
@@ -4090,11 +4115,12 @@ pub fn private_settlement_empty_store_admission_bytes_for_tests_v1(
 
 /// Decide whether one new record of `encoded_len` bytes may enter the store.
 ///
-/// This is the only capacity gate. It runs before a new record is written
-/// and never on promotion or a lifecycle transition, so material that a
-/// certificate depends on is never evicted or refused for capacity. It
-/// charges the sponsor's unbound quota first, then the global record count,
-/// then the global bytes together with one growth reserve per live record.
+/// This is the ordinary capacity gate; priced staging applies the same store
+/// total through [`ensure_store_capacity_v1`]. It runs before a new record is
+/// written and never on promotion or a lifecycle transition, so material that
+/// a certificate depends on is never evicted or refused for capacity. It
+/// charges the sponsor's unbound quota first, then the store's record count
+/// and bytes.
 fn admit_new_record_v1(
     state: &SidecarStoreStateV1,
     config: PrivateSettlementSidecarStoreConfigV1,
@@ -4108,9 +4134,22 @@ fn admit_new_record_v1(
         records: 1,
         bytes: encoded_len,
     };
+    let pending_total = check_sponsor_capacity_v1(state, config, sponsor, this)?;
+    // A new ordinary record is live until it is terminal, so it takes a
+    // growth reserve of its own.
+    ensure_store_capacity_v1(state, config, pending_total, this, 1)
+}
+
+/// Both priced and ordinary uploads spend the same unbound sponsor quota.
+fn check_sponsor_capacity_v1(
+    state: &SidecarStoreStateV1,
+    config: PrivateSettlementSidecarStoreConfigV1,
+    sponsor: &AccountId,
+    this: SidecarUsageV1,
+) -> Result<SidecarUsageV1, PrivateSettlementSidecarStoreErrorV1> {
     // Uploads admitted for proof verification but not yet written hold their
     // share of every bound, as if already stored.
-    let mut pending_sponsor = SidecarUsageV1::default();
+    let mut pending_sponsor = state.priced.pending_for(sponsor)?;
     let mut pending_total = SidecarUsageV1::default();
     for pending in state.pending.values() {
         let usage = SidecarUsageV1 {
@@ -4138,26 +4177,50 @@ fn admit_new_record_v1(
     if !within_quota {
         return Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded);
     }
+    Ok(pending_total)
+}
+
+/// The one store-wide capacity check of both custody paths: whether `added`
+/// fits beside everything the store holds or has promised.
+///
+/// The store holds its ordinary records (provisional and indexed), the
+/// uploads admitted for proof verification but not yet written
+/// (`pending_total`, as if already stored) and every priced record under
+/// `.priced`. Its bytes also carry one growth reserve for each live ordinary
+/// record, each pending upload and each of the `added_live` new ordinary
+/// records, so a certified lifecycle transition is never refused for
+/// capacity. Priced admissions include their staged-record reserve in
+/// `reserved_usage`. Callers run this under the store lock, before writing.
+fn ensure_store_capacity_v1(
+    state: &SidecarStoreStateV1,
+    config: PrivateSettlementSidecarStoreConfigV1,
+    pending_total: SidecarUsageV1,
+    added: SidecarUsageV1,
+    added_live: usize,
+) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+    let priced = state.priced.reserved_usage()?;
     state
         .index
         .len()
         .checked_add(state.provisional_index.len())
         .and_then(|count| count.checked_add(pending_total.records))
-        .and_then(|count| count.checked_add(1))
+        .and_then(|count| count.checked_add(priced.records))
+        .and_then(|count| count.checked_add(added.records))
         .filter(|count| *count <= config.max_records)
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
     let reserve = state
         .accounting
         .live_records
         .checked_add(pending_total.records)
-        .and_then(|live| live.checked_add(1))
+        .and_then(|live| live.checked_add(added_live))
         .and_then(|live| u64::try_from(live).ok())
         .and_then(|live| live.checked_mul(PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1))
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
     state
         .canonical_bytes
         .checked_add(pending_total.bytes)
-        .and_then(|bytes| bytes.checked_add(encoded_len))
+        .and_then(|bytes| bytes.checked_add(priced.bytes))
+        .and_then(|bytes| bytes.checked_add(added.bytes))
         .and_then(|bytes| bytes.checked_add(reserve))
         .filter(|bytes| *bytes <= config.max_total_bytes)
         .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)?;
@@ -4967,6 +5030,10 @@ pub(crate) mod tests {
     mod crash {
         use super::*;
         include!("sidecar_store/crash_tests.rs");
+    }
+    mod priced_shared {
+        use super::*;
+        include!("sidecar_store/priced_shared_tests.rs");
     }
     include!("sidecar_store/quota_tests.rs");
     use crate::privacy_engines::atomic_private_settlement::test_fixtures::*;

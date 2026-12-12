@@ -416,9 +416,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)",
+        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, availability certificate, availability signature preimage, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)",
         literals: &[
             r"iroha:nexus:priced-private-settlement:apx-proof:v1\0",
+            r"iroha:nexus:priced-private-settlement:availability-certificate:v1\0",
+            r"iroha:nexus:priced-private-settlement:availability-signature:v1\0",
             r"iroha:nexus:priced-private-settlement:bundle-id:v1\0",
             r"iroha:nexus:priced-private-settlement:carrier:v1\0",
             r"iroha:nexus:priced-private-settlement:manifest:v1\0",
@@ -1706,6 +1708,26 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:nexus:private-settlement:sidecar:v1\0",
             r"iroha:nexus:private-settlement:statement:v1\0",
             r"iroha:nexus:private-settlement:verified-leg:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Private-settlement account bridge identifier, commitment and evidence domains (specs/private_settlement.md): each hashes one record or message, namely a funding or redemption ticket's note binding, the signed batch authorization evidence of a funding lock, the native funding-lock identifier, the account plan digest, and the cohort group and per-route pool identifiers of a fixed account cohort. None is a digest over a table or cell, and none commits to State content",
+        literals: &[
+            r"iroha.private-settlement.account-batch.authorization.v1",
+            r"iroha.private-settlement.account-batch.plan.v1",
+            r"iroha.private-settlement.account-cohort.pool.v1",
+            r"iroha.private-settlement.account-cohort.v1",
+            r"iroha.private-settlement.account-lock.v1",
+            r"iroha.private-settlement.account-ticket.commit.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Private-settlement account bridge retirement values (specs/private_settlement.md): the shareable retirement nonce a wallet derives from its ticket opening, and the retired spending authority the verifier derives from that nonce. Both are derived identifiers outside the note spending-key domain; neither commits State content or grants signing authority",
+        literals: &[
+            r"iroha.private-settlement.account-ticket.retirement-nonce.v1",
+            r"iroha.private-settlement.account-ticket.retirement.v1",
         ],
     },
     OtherDomains {

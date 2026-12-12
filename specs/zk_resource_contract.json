@@ -27569,7 +27569,7 @@
         ]
       },
       {
-        "reason": "The private-settlement sidecar root can contain the hard record ceiling, one extra record during promotion, the staging, inventory and priced directories, and the inventory size frame. Staging holds the retained exclusive writer lock and at most one interrupted native temporary. The inventory admits at most the hard record ceiling in numbered slots. Its size and slot frames each have a 256-byte local read limit. Startup validates committed files one at a time and retains the original staging files during cleanup. The priced directory holds at most one shared evidence object and one staged priced leg per record the store can hold; a staged priced leg (one phase body, three digests, two nullifiers, three commitments) is read up to 64 KiB, and a shared evidence object is held to the admitted-record size. All are local custody limits of a committee member: a refusal never meets a transaction.",
+        "reason": "The private-settlement sidecar root can contain the hard record ceiling, one extra record during promotion, the staging, inventory and priced directories, and the inventory size frame. Staging holds the retained exclusive writer lock and at most one interrupted native temporary. The inventory admits at most the hard record ceiling in numbered slots. Its size and slot frames each have a 256-byte local read limit. Startup validates committed files one at a time and retains the original staging files during cleanup. The priced directory shares the hard record ceiling with ordinary custody. Each new payment reserves a local file and one staged file of up to 64 KiB. The local and shared files each fit the admitted-record envelope. Each leg pays its full sponsor quota for both files even when the shared file is deduplicated. All are local custody limits of a committee member: a refusal never meets a transaction.",
         "files": [
           {
             "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs",
@@ -27598,7 +27598,7 @@
               "PRICED_STAGED_PREPARE_MAX_BYTES_V1"
             ],
             "exprs": {
-              "PRICED_MAX_NAMES_V1": "2 * PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1",
+              "PRICED_MAX_NAMES_V1": "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1",
               "PRICED_STAGED_PREPARE_MAX_BYTES_V1": "64 * 1024"
             }
           }

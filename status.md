@@ -134,11 +134,12 @@ profile's complete-State root has component coverage only, and no network select
 Validate-to-Apply custody remain open. Component repairs do not establish one
 retained execution through finality and restart.
 
-The earlier Windows SoraFS Node library completes with 1,553 passes, two genuine
-error-1314 symlink failures and three intentional ignores. Source, parent and
-image checks remain intact; the full gate is rejected. Both real Kubo
-publication/restart/tamper controls pass on that current image with the same
-source and parent custody. The current Linux Node library and both real Kubo
+The Windows SoraFS Node library reports 1,576 passes, two error-1314
+symlink failures and three intentional ignores. The full gate remains
+rejected. Both real Kubo publication, restart and tamper tests pass separately
+on the same executable. The Node CLI passes 22 tests and the pin workflows
+pass 17. The SORA CARS release case still needs its distribution and native
+package. The current Linux Node library and both real Kubo
 controls pass, as do the complete orchestrator library/CLI suite and selected
 CLI, Core, Torii, daemon and telemetry filesystem consumers. Core's pipeline
 fixtures now capture runtime consent from a founded State; its repaired selected
@@ -152,12 +153,14 @@ recursive Cargo/Rustc controls use anonymous kernel-sealed executable originals
 and retained filesystem witnesses. These results do not qualify the combined
 Windows repairs, installed SDK packages or the release corridor.
 
-The separately recorded fresh CAR library passes all 383 controls, including all
-47 required sink, HTTP, planner and Taikai identity controls and all 20 local-NTFS
-directory-planner controls. These results do not qualify changed source.
-Windows moderation model/provenance and software signing-key controls still
-require native execution. Final-source selected Linux TestNetwork owners pass;
-shipping pack/deploy and release-corridor qualification remain open under the
+The [native Windows checks](docs/validation/windows_native.md) pass for the
+CAR library, manifest builder, fetch, orchestrator, CLI and its parity and
+integration targets. Deployment authenticates signed genesis on a larger
+Windows worker stack. Signed moderation records accommodate ML-DSA-87 within
+the existing byte budgets. The full telemetry library passes with exclusive
+private Windows developer output and partial-record recovery. Final-source
+selected Linux TestNetwork owners pass. Shipping pack,
+deployment and release qualification remain open under the
 [reliability goals](specs/sorafs/first_release_reliability_goals.md) and
 [closure ledger](specs/sorafs/v1_closure_ledger.md).
 
@@ -261,7 +264,8 @@ rotation apply no padding mask, and the public commitment of the class is open
 ([N15](roadmap.md#ledger-consensus-and-configuration)). This policy format has
 no qualified rollout onto a network holding earlier private-settlement material.
 The shipped file wallet cannot spend an output it received in an earlier
-settlement on the same pool ([N16](roadmap.md#ledger-consensus-and-configuration)).
+settlement on the same pool without externally supplied openings, credentials
+and witnesses ([N16](roadmap.md#ledger-consensus-and-configuration)).
 See the [protocol](specs/private_settlement.md).
 
 The flattened derived indexes store one row per key/member, with separate

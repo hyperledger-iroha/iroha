@@ -12,10 +12,18 @@ Payment versus payment between two currencies at a price, where neither currency
 issuer's private data space. The payer pays `x` of currency X inside data space A; the payee
 receives `y` of currency Y inside data space B; a liquidity provider (LP) holds notes in both and
 quotes from a discretized liquidity book. Observers and both committees learn that a swap against
-a named pool happened and which bins it crossed. They do not learn `x`, `y` or the reserves.
+a named pool happened and which bins it crossed. The public statement omits `x`, `y` and the reserves.
 
-The two legs are ordinary `AtomicPrivateSettlementV1` legs (same note relation, same proof). One
-additional proof, the **swap relation**, ties the two hidden amounts to the pool's committed state.
+The two currencies keep their own governed note pools. Global World state records the
+opaque note transitions and the book head in one overlay. This protocol does not commit
+changes to two independently signed data space roots. The book's scales are quote
+parameters selected by its owner. The public asset bindings alone do not authenticate
+them against a restricted currency definition.
+
+Both legs use the private-note relation. One additional proof, the **swap relation**, ties the
+two hidden amounts to the pool's committed state. Priced registration carries no public payout
+plan and pins no account funding locks. Each committee therefore rejects `account_funding` on
+either shared statement, and the public barrier rejects any delta with `account_batch_digest`.
 
 ## 2. Roles and flow
 
@@ -24,7 +32,8 @@ additional proof, the **swap relation**, ties the two hidden amounts to the pool
 | Payer (data space A) | Builds leg A: slot 0 pays `x` to the LP's X authority; commits the order | its own amounts, the order |
 | LP | Builds leg B: slot 0 pays `y` to the payee; builds the swap proof | `x`, `y`, both slot-0 openings, its reserves |
 | Payee (data space B) | Receives the slot-0 note of leg B | `y` |
-| Committees A and B | Verify their leg's proof and the swap proof at Prepare | public statement only |
+| Committees A and B | Verify both proofs for their leg, retain the objects and check approvals before Prepare | Both statements, the price proof and local payment proof, encrypted capsule, policy and approvals |
+| Local auditor | Opens one capsule, checks the payment and applies local policy | Local payment in clear and the public price terms |
 | Sponsor | Registers the bundle | public statement only |
 
 1. The payer fixes the order `(pool, direction, amount_in = x, min_out, payee authority, expiry)`
@@ -32,9 +41,11 @@ additional proof, the **swap relation**, ties the two hidden amounts to the pool
 2. The payer builds leg A and gives the LP the opening of leg A's slot-0 note and of the order.
 3. The LP evaluates `LadderV1` on its current pool state, builds leg B paying `y`, and proves the
    swap relation.
-4. Both committees verify their leg and the swap proof, and certify Prepare over the same swap
-   statement digest. Registration locks both note pools' heads and the swap pool's head.
-5. Completion applies both legs and the pool transition in one overlay, or nothing (§8).
+4. Each committee certifies availability of its payment and the shared evidence (§5). The
+   manifest commits to the two certificates. Each auditor opens its local capsule.
+5. After checking local approvals and custody, both committees certify Prepare over the same
+   swap statement digest. Registration locks both note pools' heads and the swap pool's head.
+6. Completion applies both legs and the pool transition in one overlay, or nothing (§8).
 
 ## 3. Pool
 
@@ -210,11 +221,77 @@ object both committees receive (both leg statements, the swap statement and the 
 address is the manifest's `shared_evidence_digest`), after the registration gates, both leg
 statements, the slot-zero pair of each economic role (output commitment 0 and the bytes of
 `audit_plaintext_commitment`) and `P` matched, and before the APZ1 proof of its own leg. The
-phase signer (`PrivateSettlementPhaseSignerV1::priced_prepare_vote`) stages the verified leg and
-the shared object in the restricted store before it signs; a verifier resource stop or local fault
-answers its class and signs and stages nothing, every other refusal is the uniform one. TODO: the
-APZ1 check of a leg bound to a priced intent is a parameter with no linked verifier (the public
-APZ1 entry derives its binding from an ordinary intent), and no Torii route calls the signer yet.
+phase signer (`PrivateSettlementPhaseSignerV1::priced_prepare_vote`) checks the restricted
+evidence below and stages the verified result before signing. A verifier resource stop or
+local fault retains its class and produces no stage or vote. Other refusals are uniform.
+The native `Apz1PricedLegProofSystemV1` receives the canonical genesis hash from the ledger.
+It invokes `verify_priced_private_settlement_intent_v1` on the typed priced intent. Both the
+internal action and the APZ1 transcript bind the priced intent digest. The ordinary verifier
+continues to derive its own identifier and digest from the ordinary intent.
+On a committed view at height `h`, Prepare checks both routes at anchor `h`, the anchor
+that registration in block `h + 1` will consume. Registration repeats its own checks.
+
+To produce the proofs, fix the payee authority and order commitment before deriving the
+priced bundle identifier. For each leg, derive the input nullifiers, authorize the payer
+and output view keys, then commit to the audit plaintext. This commitment omits the derived
+output memos and commitments. It supplies memo zero, so both APZ1 outputs are available
+before the LP produces the APX1 proof. The committee compares each slot to its signed role.
+
+### Availability, local audit and custody
+
+Before the final manifest exists, `priced_availability_share` takes the priced intent,
+the committee catalog, the shared evidence and one payment with its capsule and policy.
+It checks both routes, slot-zero roles, the local pool and unspent inputs, the book head
+and the governed proof, capsule, padding and auditor limits. It reserves storage before
+checking APX1 and the local APZ1. It reads committed State again at the same height,
+rechecks admission and persists both objects before signing.
+
+The signed `PricedAvailabilityBodyV1` contains the network, bundle, leg, route, authority
+digest and context height, the payment material digest and length, and the shared evidence
+digest and length. Payment material consists of the statement, proof, delta and encrypted
+capsule. Each length counts canonical material bytes without its storage wrapper.
+One inclusive deadline covers both objects. It equals the expiry height plus the governed
+`sidecar_retention_blocks`, with overflow rejected. Neither address depends on a certificate.
+
+The signature preimage is the ASCII domain
+`iroha:nexus:priced-private-settlement:availability-signature:v1` followed by a zero byte,
+the canonical body length as a little-endian u64 and the canonical Norito body. Exactly
+three distinct members of the four-validator roster sign that body. Verification checks
+the roster, proofs of possession, bitmap and aggregate BLS-normal signature. The
+manifest leg commits to the aggregate certificate using the same framing with domain
+`iroha:nexus:priced-private-settlement:availability-certificate:v1` and the certificate
+as the encoded value.
+
+The local auditor calls `approve_priced_leg_v1` with the committed governance projection
+and committee. It authenticates the routed capsule, opens it, validates the payment
+openings against the priced intent, reconstructs the governed asset binding and applies
+the local evaluator. Approval binds the auditor, policy, committee, statement, proof,
+delta, roots, capsule, context and expiry. Prepare requires a strictly ordered list of
+authorized approvals meeting the governed threshold. It recomputes both addresses,
+lengths and the deadline, checks the certificate and rereads the retained payment and
+shared object before verifying the proofs and staging the leg.
+
+The restricted store holds one `.apl1` per local payment, one `.apw1` per shared address
+and one `.apq1` per staged result. Admission charges the sponsor for both full records on
+each leg. Global capacity counts each stored file once and reserves a slot and 64 KiB
+for each outstanding stage. A failed verification releases the pending reservation.
+An exact retry checks the original files without another charge. Recovery checks each
+stage against its local and shared records, including the original custody commitment.
+When the Commit signer verifies the matching registered barrier it records the certified
+Prepare body digest and releases the sponsor charge. Physical storage stays charged.
+Pruning at an authoritative height strictly beyond the signed deadline removes the stage
+before the payment and releases any remaining sponsor charge. The store reclaims a shared object
+only after the last reference and any pending admissions are gone.
+
+The in-memory test uses the same four validator keys on both routes. To exercise the
+signer and the ledger together, run
+
+```sh
+RAYON_NUM_THREADS=4 cargo test --profile local-release --locked -p iroha_core --lib state::private_swap_execution::tests::priced_relayer_atomic_end_to_end -- --exact
+```
+
+TODO: connect authorized priced requests to Torii, add inventory and peer repair for
+missing records, and qualify retention and recovery on a deployed network.
 
 ## 6. Binding to the settlement
 
@@ -237,15 +314,25 @@ APZ1 entry derives its binding from an ordinary intent), and no Torii route call
 | Observer | Learns beyond the existing settlement |
 | --- | --- |
 | Public | pool, configuration, direction, that the two slot-0 outputs are the two sides of one swap, old and new active rank (so the price interval and the number of bins crossed), that the head changed |
-| Committees A, B | the same, plus the swap proof bytes |
+| Committees A, B | the same, plus the swap proof and the other leg's full statement, including its encrypted outputs, audit commitments, policy digest and audit key epoch |
 | Auditor of one leg | its leg in clear as today; with the public price interval it can bound the other amount |
 | LP | `x`, `y`, the order |
 
-Reserves and amounts are hidden from everyone but the LP. Crossing bins shows that the visited
-bins could not fill the order alone; it does not give the amount without the reserves. The claim
-is conditional on the proof system's zero-knowledge argument (§9).
+The payer and payee know their own transfers. Each local auditor can read its leg. The LP
+knows both openings and the book. Observers can combine the public path with prior information
+about liquidity. Each nonterminal bin was exhausted or empty. Hiding the remaining private
+values is conditional on the proof system's zero-knowledge argument (§9).
 
 ## 8. Completion without a sponsor option
+
+For `PrivateSettlementPhaseSignerV1::priced_commit_vote`, the caller names a bundle and
+leg. The signer reads the complete barrier from the committed registration, verifies both
+Prepare certificates, checks membership in the pinned committee and checks the exact
+resource and book locks. It rereads the staged result, local payment and shared evidence
+from disk and checks the original retention commitment.
+The staged body, note keys and shared address must agree with the certified leg. A wrong
+view height, missing local custody, recorded leg, terminal bundle or expired window
+prevents signing. Missing priced records still require a peer repair protocol.
 
 After registration no single party may hold a free option on a locked quote:
 
@@ -296,13 +383,22 @@ After registration no single party may hold a free option on a locked quote:
   proofs per direction and visit count, 2026-12-10 01:40–01:43 UTC, 16-core host under a
   one-minute load average of 185 to 219): prove, including the prover's mandatory verification
   of its own proof, 4.60 to 10.90 s wall and 6.96 to 8.00 s process CPU (median 7.25 s); verify
-  0.28 to 0.71 s wall and 0.26 to 0.32 s CPU. Prover CPU does not depend on the visit count
-  because the trace domain is fixed. Wall times on this loaded host are upper bounds: a release
-  build of the earlier APX1 tree on a quiet host measured 1.72 s prove and 0.097 s verify wall.
-  The earlier 206 s prove and 7.3 s verify figures came from the debug (opt-level 0) test build.
+  0.28 to 0.71 s wall and 0.26 to 0.32 s CPU. The trace domain stays fixed as the visit count
+  varies. These timings characterize the measured binary and load only.
+- A separate local-release run on the account bridge (four Rayon threads, same 24 cases,
+  2026-12-11 23:39–23:49 UTC, one-minute load samples 562 to 934) measured median process
+  CPU of 7.208 s including self-verification and 0.248 s for independent verification.
+  Proving took 16.418 to 46.957 s wall time. This interval excludes the two APZ1 legs, audit,
+  availability and certification.
+- Repeating the same 24 trials with the linked payment prover in the library (2026-12-12
+  00:26–00:29 UTC, load 415 to 474) gave the same row counts, sizes and trailing zero counts.
+  Median process CPU was 7.659 s to prove and 0.295 s to verify. Median proving wall time
+  was 7.326 s against 20.747 s for the bridge run. Both load and binary changed, so the
+  comparison does not establish a speedup.
 - Zero knowledge: the masking argument of `specs/private_settlement.md` covers ideal evaluation
-  answers. The shared driver commits unsalted Merkle leaves. A programmable-oracle simulation
-  of the serialized Fiat–Shamir transcript remains open for this profile and for the leg proof.
+  answers. The shared driver commits unsalted Merkle leaves. The leg profile has a proposed
+  single-proof programmable-oracle argument. Its independent validation, extension to APX1
+  and composition across the exchange remain open.
 
 ## 10. Not in this version
 

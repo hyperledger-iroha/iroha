@@ -9167,17 +9167,6 @@ mod tests {
                 ),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 10,
-                mode,
-                kind: SoranetPrivacyEventKindV1::HandshakeFailure(
-                    SoranetPrivacyEventHandshakeFailureV1 {
-                        reason: SoranetPrivacyHandshakeFailureV1::Pow,
-                        pow_reason: Some(SoranetPowFailureReasonV1::InvalidSolution),
-                        rtt_ms: Some(110),
-                    },
-                ),
-            },
-            SoranetPrivacyEventV1 {
                 timestamp_unix: bucket_start + 20,
                 mode,
                 kind: SoranetPrivacyEventKindV1::Throttle(SoranetPrivacyEventThrottleV1 {
@@ -9197,6 +9186,19 @@ mod tests {
                 kind: SoranetPrivacyEventKindV1::ActiveSample(SoranetPrivacyEventActiveSampleV1 {
                     active_circuits: 6,
                 }),
+            },
+            // Live admission finalizes ready buckets before each line. Reach the
+            // previous bucket's two-handshake threshold on the final line.
+            SoranetPrivacyEventV1 {
+                timestamp_unix: bucket_start + 50,
+                mode,
+                kind: SoranetPrivacyEventKindV1::HandshakeFailure(
+                    SoranetPrivacyEventHandshakeFailureV1 {
+                        reason: SoranetPrivacyHandshakeFailureV1::Pow,
+                        pow_reason: Some(SoranetPowFailureReasonV1::InvalidSolution),
+                        rtt_ms: Some(110),
+                    },
+                ),
             },
         ];
         let ndjson = events
@@ -9237,9 +9239,10 @@ mod tests {
         let config = PrivacyEventsConfig {
             bucket: PrivacyBucketConfig {
                 bucket_secs,
-                min_contributors: 1,
+                min_contributors: 2,
                 flush_delay_buckets: 1,
-                force_flush_buckets: 2,
+                // Keep the fixture admissible if setup crosses a minute boundary.
+                force_flush_buckets: 3,
                 max_completed_buckets: 8,
                 expected_shares: 1,
                 max_share_lag_buckets: 12,
@@ -9293,11 +9296,13 @@ mod tests {
             1,
             "collector enabled gauge should be 1 while running"
         );
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        {
-            let guard = runtime.lock().await;
-            assert_eq!(guard.mode(), ProxyMode::MetadataOnly);
-        }
+        tokio::time::timeout(config.request_timeout * 2, async {
+            while runtime.lock().await.mode() != ProxyMode::MetadataOnly {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("privacy poll and downgrade remediation should complete");
         collector.shutdown().await;
         server_handle
             .join()

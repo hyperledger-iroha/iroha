@@ -114,6 +114,21 @@ jobs:
         run: npm ci --ignore-scripts --prefix javascript/iroha_js
       - name: Enforce platform-selected provenance tests with zero skips
         run: npm run test:native-provenance --prefix javascript/iroha_js
+      - name: Verify Windows publication, packed exports and clean npm installation
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: javascript/iroha_js
+        run: |
+          set -euo pipefail
+          node scripts/build-dist.mjs
+          node --test --test-name-pattern='staged file sync|native publication replaces|Windows npm tasks|host npm|recordReleaseProvenance|same-source publication|every publication failpoint|failed first publication' \
+            test/buildDistConcurrency.test.js test/copyNative.test.js \
+            test/scripts/npm-command.test.js test/scripts/record-release-provenance.test.js
+          node --test --test-concurrency=1 test/packageSurface.test.js \
+            test/canonicalRequest.browser.package.test.js test/classedRace.browser.package.test.js \
+            test/gameProofWorker.browser.package.test.js test/ivmArtifact.package.test.js \
+            test/privacyX509.package.test.js test/transactionCodec.package.test.js test/packageTypes.test.js
+          node scripts/package-install-smoke.mjs
 
   representative-regression:
     # Criterion samples are host-local. Build and time the original baseline

@@ -85,7 +85,7 @@ fn commit_vote_requires_durable_prepare_exact_registered_rows_and_owner_count() 
         parent = Some(header.hash());
         state.append_committed_block_header_for_tests(header);
     }
-    let records = private_settlement_staged_lock_records_v1(&barrier, height).unwrap();
+    let records = private_settlement_staged_lock_records_v1(&barrier, height, &[]).unwrap();
     let count = records.len();
     let resource = records
         .keys()
@@ -279,7 +279,7 @@ fn registered_prepare_repair_restores_commit_custody_only_from_the_registered_ba
         "an unregistered bundle has no certificate to repair from"
     );
 
-    let records = private_settlement_staged_lock_records_v1(&barrier, height).unwrap();
+    let records = private_settlement_staged_lock_records_v1(&barrier, height, &[]).unwrap();
     let count = records.len();
     let mut world = state.world.block();
     for (key, row) in records {
@@ -342,7 +342,7 @@ fn registered_prepare_repair_restores_commit_custody_only_from_the_registered_ba
     let raced = member_store("raced", true);
     advance_to(height + 1);
     let mut world = state.world.block();
-    for (key, _) in private_settlement_staged_lock_records_v1(&barrier, height).unwrap() {
+    for (key, _) in private_settlement_staged_lock_records_v1(&barrier, height, &[]).unwrap() {
         world.private_settlement_staged_locks.remove(key);
     }
     world
@@ -363,7 +363,7 @@ fn registered_prepare_repair_restores_commit_custody_only_from_the_registered_ba
         "the released registration at the new height"
     );
     let mut world = state.world.block();
-    for (key, row) in private_settlement_staged_lock_records_v1(&barrier, height).unwrap() {
+    for (key, row) in private_settlement_staged_lock_records_v1(&barrier, height, &[]).unwrap() {
         world.private_settlement_staged_locks.insert(key, row);
     }
     world

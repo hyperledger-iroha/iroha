@@ -9310,6 +9310,20 @@ impl<'block> WorldTransaction<'block, '_> {
         record: &AssetEscrowRecord,
         capture: Option<crate::runtime::native_escrow_capture::PreparedCapture>,
     ) -> Result<Option<AssetEscrowRecord>, Error> {
+        // Every escrow row write passes here. A funding lock that a registered
+        // private-settlement bundle pins stays exactly as Register verified it until
+        // Finalize, Abort or expiry removes the pin; Finalize removes it before redeeming.
+        if self.asset_escrows.get(&record.id).is_some_and(|previous| {
+            previous.kind == iroha_data_model::escrow::AssetEscrowKind::Lock
+        }) && crate::private_settlement::global_state::private_settlement_lock_pinned_v1(
+            &self.private_settlement_staged_locks,
+            &record.id,
+        ) {
+            return Err(Error::InvariantViolation(
+                "a pinned private-settlement funding lock moves only by its bundle's Finalize"
+                    .into(),
+            ));
+        }
         let capture = crate::runtime::native_escrow_capture::prepare_write(self, record, capture)?;
         let scope = asset_escrow_scope::prepare_insert(self, record)?;
         let previous = self.asset_escrows.insert(record.id, record.clone());
@@ -29533,6 +29547,15 @@ impl State {
                 ))
             })?;
         }
+        crate::private_settlement::global_state::validate_private_settlement_pinned_escrows_v1(
+            &world.private_settlement_staged_locks.view(),
+            &world.asset_escrows.view(),
+        )
+        .map_err(|error| {
+            MergeLedgerCommitError::ExecutionStatePublication(format!(
+                "persisted private-settlement funding-lock pins are invalid during startup: {error}"
+            ))
+        })?;
         (
             world.private_settlement_lock_counts,
             world.private_settlement_lock_expiries,
@@ -44001,9 +44024,12 @@ impl StateTransaction<'_, '_> {
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     }
     /// Register one complete all-Prepare barrier as durable global control locks.
+    ///
+    /// `pinned_locks` are the verified account-bridge funding locks, in debit order.
     pub(crate) fn apply_private_settlement_prepare_locks_v1(
         &mut self,
         barrier: &iroha_data_model::nexus::PrivateSettlementPrepareBarrierV1,
+        pinned_locks: &[iroha_data_model::escrow::EscrowId],
     ) -> core::result::Result<
         PrivateSettlementGlobalStateOutcomeV1,
         PrivateSettlementGlobalStateErrorV1,
@@ -44061,6 +44087,7 @@ impl StateTransaction<'_, '_> {
             &self.world.private_settlement_receipts,
             &self.world.private_settlement_aborts,
             barrier,
+            pinned_locks,
             current_height,
         )?;
         let Some(plan) = plan else {
@@ -44218,6 +44245,17 @@ impl StateTransaction<'_, '_> {
                 .private_settlement_lock_expiries
                 .remove((barrier.manifest.expiry_height, id));
         }
+    }
+    /// The funding locks a registered bundle pinned, in debit order, read from this overlay.
+    #[must_use]
+    pub(crate) fn private_settlement_pinned_locks_v1(
+        &self,
+        bundle_id: &Hash,
+    ) -> Vec<iroha_data_model::escrow::EscrowId> {
+        crate::private_settlement::global_state::private_settlement_pinned_locks_v1(
+            &self.world.private_settlement_staged_locks,
+            bundle_id,
+        )
     }
     /// Read one public receipt by opaque bundle id from this transaction overlay.
     #[must_use]

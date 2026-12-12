@@ -26,7 +26,7 @@ theorem mutated_rows {w w' : World State} {a c id m}
       successor r w.fam.escrow.context.now m = some r' ∧
       rows w' = Escrow.put (rows w) r'.id (some r') := by
   obtain ⟨p,hp,_,_,r,hr,s,hs,rfl⟩ := mutate_ok.mp h
-  obtain ⟨_,_,_,hrow,_,_,_,hlocked,_⟩ := plan_ok.mp hp
+  obtain ⟨_,_,_,hrow,_,_,_,_,hlocked,_⟩ := plan_ok.mp hp
   exact ⟨_,r,hrow,hlocked,hr,write_rows hs⟩
 
 /-- A single committed instruction of either lock corridor. -/

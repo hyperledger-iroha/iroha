@@ -25,6 +25,7 @@ use iroha_data_model::nexus::{
 #[cfg(test)]
 use iroha_data_model::privacy::PrivacyNullifierV1;
 use iroha_data_model::{
+    escrow::EscrowId,
     nexus::{
         PrivateSettlementAbortReceiptV1, PrivateSettlementDeltaV1,
         PrivateSettlementPrepareBarrierV1, PrivateSettlementReceiptV1, PrivateSettlementRouteV1,
@@ -142,6 +143,14 @@ pub enum PrivateSettlementStagedLockKeyV1 {
     Output(PrivateSettlementOutputKeyV1),
     /// One globally one-time recipient/view-key reservation.
     Recipient(PrivacyRecipientIdV1),
+    /// One ordinary-account funding lock pinned by an account-bridge bundle.
+    ///
+    /// While the row exists no escrow path may move or close the lock; only the
+    /// owning bundle's Finalize redeems it, and Abort or the bundle's expiry
+    /// releases it together with the bundle's other rows. Its record is a
+    /// [`PrivateSettlementStagedLockRecordV1::Resource`] row of the owning bundle
+    /// whose `leg_ordinal` field holds the lock's debit index, never a leg ordinal.
+    AccountLock(EscrowId),
 }
 
 /// Canonical value stored under a private-settlement staged-lock key.
@@ -163,6 +172,9 @@ pub enum PrivateSettlementStagedLockRecordV1 {
         barrier: PrivateSettlementPrepareBarrierV1,
         /// Height at which the control-lock carrier committed globally.
         registered_at_height: u64,
+        /// Funding locks pinned at Register, in debit order. Empty unless the
+        /// barrier's deltas carry an ordinary-account plan digest; then one per leg.
+        pinned_locks: Vec<EscrowId>,
     },
     /// Compact owner reference for one resource row.
     Resource {
@@ -170,7 +182,9 @@ pub enum PrivateSettlementStagedLockRecordV1 {
         bundle_id: Hash,
         /// Exact complete-bundle Prepare digest.
         prepared_bundle_digest: Hash,
-        /// Canonical leg owning this resource.
+        /// Canonical leg owning this resource. For an `AccountLock` row it is the
+        /// lock's debit index instead: a leg ordinal would pair the lock's asset with
+        /// the leg's pool and disclose the confidential pool-to-asset mapping.
         leg_ordinal: u8,
     },
 }
@@ -529,9 +543,14 @@ fn staged_lock_resource_record_v1(
 }
 
 /// Derive the exact bundle and resource rows for one complete Prepare barrier.
+///
+/// `pinned_locks` are the funding locks of an account-bridge plan in debit order:
+/// exactly one per leg when the deltas carry a plan digest, none otherwise. The
+/// bundle row stores them, so every pin row derives from the stored record alone.
 pub fn private_settlement_staged_lock_records_v1(
     barrier: &PrivateSettlementPrepareBarrierV1,
     registered_at_height: u64,
+    pinned_locks: &[EscrowId],
 ) -> Result<
     BTreeMap<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
     PrivateSettlementGlobalStateErrorV1,
@@ -544,14 +563,39 @@ pub fn private_settlement_staged_lock_records_v1(
     {
         return Err(PrivateSettlementGlobalStateErrorV1::Height);
     }
+    let bridged = barrier
+        .deltas
+        .iter()
+        .any(|delta| delta.account_batch_digest.is_some());
+    if pinned_locks.len() != if bridged { barrier.deltas.len() } else { 0 } {
+        return Err(PrivateSettlementGlobalStateErrorV1::PrepareBarrier);
+    }
     let mut records = BTreeMap::new();
     records.insert(
         PrivateSettlementStagedLockKeyV1::Bundle(barrier.manifest.bundle_id),
         PrivateSettlementStagedLockRecordV1::Bundle {
             barrier: barrier.clone(),
             registered_at_height,
+            pinned_locks: pinned_locks.to_vec(),
         },
     );
+    for (index, id) in pinned_locks.iter().enumerate() {
+        // The pin row stores the lock's debit index (`pinned_locks` is in debit
+        // order) in the record's `leg_ordinal` field. It must never be the leg
+        // ordinal: that would pair the lock's asset with the leg's pool and disclose
+        // the confidential pool-to-asset mapping.
+        let debit_index =
+            u8::try_from(index).map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
+        if records
+            .insert(
+                PrivateSettlementStagedLockKeyV1::AccountLock(*id),
+                staged_lock_resource_record_v1(barrier, debit_index),
+            )
+            .is_some()
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
+        }
+    }
     for (index, delta) in barrier.deltas.iter().enumerate() {
         let leg_ordinal =
             u8::try_from(index).map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
@@ -675,21 +719,34 @@ pub(crate) fn rebuild_private_settlement_lock_indexes_v1(
     (counts, expiries)
 }
 
+/// Return every row of one registered bundle, derived from its stored bundle record.
+///
+/// The stored record alone determines the rows, the pinned funding locks included,
+/// so Finalize, Abort and the block-start expiry sweep remove exactly the same set.
+/// A row owned by the bundle that the record does not derive is a substitution.
 fn exact_staged_lock_keys_v1(
     staged_locks: &impl PrivateSettlementLockLookupV1,
     lock_counts: &impl StorageReadOnly<Hash, usize>,
     barrier: &PrivateSettlementPrepareBarrierV1,
 ) -> Result<Vec<PrivateSettlementStagedLockKeyV1>, PrivateSettlementGlobalStateErrorV1> {
     let bundle_key = PrivateSettlementStagedLockKeyV1::Bundle(barrier.manifest.bundle_id);
-    let (stored_barrier, registered_at_height) = match staged_locks.lock(&bundle_key) {
+    let (stored_barrier, registered_at_height, pinned_locks) = match staged_locks.lock(&bundle_key)
+    {
         Some(PrivateSettlementStagedLockRecordV1::Bundle {
             barrier: existing,
             registered_at_height,
-        }) if existing.quorum_equivalent_to(barrier) => (existing, *registered_at_height),
+            pinned_locks,
+        }) if existing.quorum_equivalent_to(barrier) => {
+            (existing, *registered_at_height, pinned_locks)
+        }
         Some(_) => return Err(PrivateSettlementGlobalStateErrorV1::Substitution),
         None => return Err(PrivateSettlementGlobalStateErrorV1::MissingPrepareLock),
     };
-    let expected = private_settlement_staged_lock_records_v1(stored_barrier, registered_at_height)?;
+    let expected = private_settlement_staged_lock_records_v1(
+        stored_barrier,
+        registered_at_height,
+        pinned_locks,
+    )?;
     // All expected rows must exist with their exact values. Equal owner cardinality
     // then rules out any extra row without traversing other registrations.
     if lock_counts.get(&barrier.manifest.bundle_id) != Some(&expected.len())
@@ -724,6 +781,9 @@ pub fn validate_private_settlement_prepare_lock_registration_v1(
 }
 
 /// Validate and plan one complete all-Prepare control-lock registration.
+///
+/// `pinned_locks` are the account-bridge funding locks Register verified, in debit
+/// order. A lock another bundle already pins conflicts like any other reserved row.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_private_settlement_prepare_locks_v1(
     governance: &impl StorageReadOnly<
@@ -746,6 +806,7 @@ pub fn plan_private_settlement_prepare_locks_v1(
     receipts: &impl StorageReadOnly<Hash, PrivateSettlementReceiptV1>,
     aborts: &impl StorageReadOnly<Hash, PrivateSettlementAbortReceiptV1>,
     barrier: &PrivateSettlementPrepareBarrierV1,
+    pinned_locks: &[EscrowId],
     current_height: u64,
 ) -> Result<Option<PrivateSettlementPrepareLockPlanV1>, PrivateSettlementGlobalStateErrorV1> {
     validate_private_settlement_prepare_barrier_v1(barrier)
@@ -761,15 +822,21 @@ pub fn plan_private_settlement_prepare_locks_v1(
         return Err(PrivateSettlementGlobalStateErrorV1::Terminal);
     }
     let bundle_key = PrivateSettlementStagedLockKeyV1::Bundle(bundle_id);
-    if staged_locks.lock(&bundle_key).is_some() {
+    if let Some(existing) = staged_locks.lock(&bundle_key) {
         exact_staged_lock_keys_v1(staged_locks, lock_counts, barrier)?;
-        return Ok(None);
+        return match existing {
+            PrivateSettlementStagedLockRecordV1::Bundle {
+                pinned_locks: stored,
+                ..
+            } if stored.as_slice() == pinned_locks => Ok(None),
+            _ => Err(PrivateSettlementGlobalStateErrorV1::Substitution),
+        };
     }
     if lock_counts.get(&bundle_id).is_some() {
         return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
     }
 
-    let records = private_settlement_staged_lock_records_v1(barrier, current_height)?;
+    let records = private_settlement_staged_lock_records_v1(barrier, current_height, pinned_locks)?;
     for delta in &barrier.deltas {
         let key = PrivateSettlementPoolKeyV1::new(delta.route, delta.pool_id)?;
         let governed_pool = governance
@@ -822,6 +889,41 @@ pub fn plan_private_settlement_prepare_locks_v1(
         return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
     }
     Ok(Some(PrivateSettlementPrepareLockPlanV1 { records }))
+}
+
+/// Check that every funding lock a registered bundle pins is a live native lock.
+///
+/// Register pins only a `Locked` escrow of kind `Lock`, and while its pin row exists
+/// every escrow row write refuses the lock (`insert_asset_escrow_with_capture`), so every
+/// reachable State satisfies this. Restored state that does not is refused: that
+/// bundle's Finalize could never pay. [`validate_private_settlement_persisted_state_v1`]
+/// cannot see the escrow table; startup and snapshot restore run this check beside it.
+///
+/// # Errors
+///
+/// [`PrivateSettlementGlobalStateErrorV1::MissingPrepareLock`] when a pinned id names no
+/// escrow, or an escrow that is not a `Locked` lock.
+pub fn validate_private_settlement_pinned_escrows_v1(
+    staged_locks: &impl StorageReadOnly<
+        PrivateSettlementStagedLockKeyV1,
+        PrivateSettlementStagedLockRecordV1,
+    >,
+    asset_escrows: &impl StorageReadOnly<EscrowId, iroha_data_model::escrow::AssetEscrowRecord>,
+) -> Result<(), PrivateSettlementGlobalStateErrorV1> {
+    use iroha_data_model::escrow::{AssetEscrowKind, AssetEscrowStatus};
+    for (key, _) in staged_locks.iter() {
+        let PrivateSettlementStagedLockKeyV1::AccountLock(id) = key else {
+            continue;
+        };
+        if !asset_escrows.get(id).is_some_and(|record| {
+            record.id == *id
+                && record.kind == AssetEscrowKind::Lock
+                && record.status == AssetEscrowStatus::Locked
+        }) {
+            return Err(PrivateSettlementGlobalStateErrorV1::MissingPrepareLock);
+        }
+    }
+    Ok(())
 }
 
 /// Validate and plan a complete certified receipt without mutating persistent state.
@@ -1008,6 +1110,39 @@ pub fn plan_private_settlement_abort_v1(
         return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
     }
     exact_staged_lock_keys_v1(staged_locks, lock_counts, barrier)
+}
+
+/// Whether a registered account-bridge bundle pins this funding lock.
+///
+/// A pinned lock is moved only by its bundle's Finalize; every other escrow path
+/// refuses it until Finalize, Abort or the bundle's expiry removes the pin.
+pub fn private_settlement_lock_pinned_v1(
+    staged_locks: &impl StorageReadOnly<
+        PrivateSettlementStagedLockKeyV1,
+        PrivateSettlementStagedLockRecordV1,
+    >,
+    id: &EscrowId,
+) -> bool {
+    staged_locks
+        .get(&PrivateSettlementStagedLockKeyV1::AccountLock(*id))
+        .is_some()
+}
+
+/// The funding locks a registered bundle pinned, in debit order; empty when the
+/// bundle is not registered or carries no account plan.
+pub fn private_settlement_pinned_locks_v1(
+    staged_locks: &impl StorageReadOnly<
+        PrivateSettlementStagedLockKeyV1,
+        PrivateSettlementStagedLockRecordV1,
+    >,
+    bundle_id: &Hash,
+) -> Vec<EscrowId> {
+    match staged_locks.get(&PrivateSettlementStagedLockKeyV1::Bundle(*bundle_id)) {
+        Some(PrivateSettlementStagedLockRecordV1::Bundle { pinned_locks, .. }) => {
+            pinned_locks.clone()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Return every exact row whose owner bundle expired before `current_height`.
@@ -1367,6 +1502,7 @@ pub fn validate_private_settlement_persisted_state_v1(
             PrivateSettlementStagedLockRecordV1::Bundle {
                 barrier,
                 registered_at_height,
+                pinned_locks,
             },
         ) = (key, record)
         else {
@@ -1378,8 +1514,11 @@ pub fn validate_private_settlement_persisted_state_v1(
         {
             return Err(PrivateSettlementGlobalStateErrorV1::Terminal);
         }
-        let bundle_records =
-            private_settlement_staged_lock_records_v1(barrier, *registered_at_height)?;
+        let bundle_records = private_settlement_staged_lock_records_v1(
+            barrier,
+            *registered_at_height,
+            pinned_locks,
+        )?;
         for delta in &barrier.deltas {
             let pool_key = PrivateSettlementPoolKeyV1::new(delta.route, delta.pool_id)?;
             let governed_pool = governance
@@ -1544,6 +1683,7 @@ impl PrivateSettlementGlobalStateV1 {
             &receipts.view(),
             &aborts.view(),
             barrier,
+            &[],
             current_height,
         )?;
         let Some(plan) = plan else {
@@ -1904,6 +2044,7 @@ pub mod tests {
         PrivateSettlementDeltaV1, PrivateSettlementLegReceiptV1,
         PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1,
         PrivateSettlementPoolGovernanceLifecycleV1,
+        account_bridge::PrivateSettlementAccountBatchV1,
     };
     use iroha_model_base::peer::PeerId;
 
@@ -2082,6 +2223,9 @@ pub mod tests {
         });
         check(&PrivateSettlementStagedLockKeyV1::Bundle(
             receipt.manifest.bundle_id,
+        ));
+        check(&PrivateSettlementStagedLockKeyV1::AccountLock(
+            EscrowId::new(Hash::new(b"pinned funding lock")),
         ));
     }
 
@@ -2341,9 +2485,99 @@ pub mod tests {
         PrivateSettlementReceiptV1,
         SidecarFixtureV1,
     ) {
+        let (state, receipt, sidecar, _) = fixture_with_plan(None);
+        (state, receipt, sidecar)
+    }
+
+    /// The two-leg certified fixture as an account-bridge cohort.
+    ///
+    /// `plan` receives the fixture network and returns the ordinary-account plan. Both
+    /// pools take the cohort ids derived from the plan's assets, and every delta carries the
+    /// plan's authorization digest, so the certificates authorize exactly that plan.
+    pub fn account_fixture(
+        plan: &dyn Fn(iroha_data_model::NetworkId) -> PrivateSettlementAccountBatchV1,
+    ) -> (
+        PrivateSettlementGlobalStateV1,
+        PrivateSettlementReceiptV1,
+        SidecarFixtureV1,
+        PrivateSettlementAccountBatchV1,
+    ) {
+        let (state, receipt, sidecar, plan) = fixture_with_plan(Some(plan));
+        (state, receipt, sidecar, plan.expect("account fixture plan"))
+    }
+
+    fn fixture_with_plan(
+        plan: Option<&dyn Fn(iroha_data_model::NetworkId) -> PrivateSettlementAccountBatchV1>,
+    ) -> (
+        PrivateSettlementGlobalStateV1,
+        PrivateSettlementReceiptV1,
+        SidecarFixtureV1,
+        Option<PrivateSettlementAccountBatchV1>,
+    ) {
+        fixture_with_plan_and_recipients(plan, None)
+    }
+
+    /// As [`fixture_with_plan`]; with `first_leg_recipients` every leg's note recipients,
+    /// the first leg's included, derive from that seed instead, so a second bundle in one
+    /// State reserves recipients of its own.
+    fn fixture_with_plan_and_recipients(
+        plan: Option<&dyn Fn(iroha_data_model::NetworkId) -> PrivateSettlementAccountBatchV1>,
+        first_leg_recipients: Option<u8>,
+    ) -> (
+        PrivateSettlementGlobalStateV1,
+        PrivateSettlementReceiptV1,
+        SidecarFixtureV1,
+        Option<PrivateSettlementAccountBatchV1>,
+    ) {
         let fixture = sidecar_fixture();
         let mut manifest = fixture.sidecar.manifest.clone();
-        let first_governance = fixture.pool_governance.clone();
+        let mut first_governance = fixture.pool_governance.clone();
+        let plan = plan.map(|plan| plan(manifest.network_id));
+        if let Some(plan) = &plan {
+            let routes = manifest
+                .legs
+                .iter()
+                .map(|leg| leg.route)
+                .collect::<Vec<_>>();
+            let assets = plan
+                .debits
+                .iter()
+                .map(|row| row.bucket.definition().clone())
+                .collect::<Vec<_>>();
+            let pools =
+                iroha_data_model::nexus::account_bridge::private_settlement_account_pools_v1(
+                    manifest.network_id,
+                    &routes,
+                    &assets,
+                )
+                .expect("account cohort pools");
+            for (leg, pool) in manifest.legs.iter_mut().zip(pools) {
+                leg.pool_id = pool;
+            }
+            first_governance = PrivateSettlementPoolGovernanceV1::from_restricted_mapping(
+                manifest.legs[0].route,
+                manifest.legs[0].pool_id,
+                first_governance.body.asset_definition_id.clone(),
+                first_governance.body.asset_binding_salt,
+                &fixture.sidecar.policy,
+                first_governance.body.lifecycle,
+            )
+            .expect("first cohort pool governance");
+            assert_eq!(
+                first_governance.body.audit_policy_digest, manifest.legs[0].audit_policy_digest,
+                "the cohort pool keeps the first leg's audit policy"
+            );
+            manifest.legs[0].asset_binding_commitment =
+                first_governance.body.asset_binding_commitment;
+        }
+        let account_batch_digest = plan.as_ref().map(|plan| {
+            Hash::new(
+                plan.authorization_for_pools(
+                    manifest.legs.iter().map(|leg| (leg.route, leg.pool_id)),
+                )
+                .expect("the plan authorizes the cohort pools"),
+            )
+        });
         let mut second_policy_body = fixture.sidecar.policy.body.clone();
         second_policy_body.dataspace_id = manifest.legs[1].route.dataspace_id;
         second_policy_body.policy_id = Hash::new(b"second-dataspace-audit-policy");
@@ -2394,14 +2628,16 @@ pub mod tests {
             delta.pool_id = manifest_leg.pool_id;
             delta.asset_binding_commitment = manifest_leg.asset_binding_commitment;
             delta.audit_policy_digest = manifest_leg.audit_policy_digest;
+            delta.account_batch_digest = account_batch_digest;
             delta.audit_key_epoch = if index == 0 {
                 fixture.sidecar.policy.body.key_epoch
             } else {
                 second_policy.body.key_epoch
             };
-            if index != 0 {
+            if index != 0 || first_leg_recipients.is_some() {
                 for (slot, output) in delta.encrypted_outputs.iter_mut().enumerate() {
-                    let seed = 0x70_u8
+                    let seed = first_leg_recipients
+                        .unwrap_or(0x70)
                         .checked_add(
                             u8::try_from(index * PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1 + slot)
                                 .expect("fixture output index fits u8"),
@@ -2498,7 +2734,7 @@ pub mod tests {
         state
             .bootstrap_pool(&second_governance, &initial_commitments, 5)
             .expect("second bootstrap");
-        (state, receipt, fixture)
+        (state, receipt, fixture, plan)
     }
 
     fn register_receipt_prepare(
@@ -2611,6 +2847,7 @@ pub mod tests {
         let first_resource_key = private_settlement_staged_lock_records_v1(
             &barrier,
             receipt.manifest.authority_context_height,
+            &[],
         )
         .expect("derive staged rows")
         .into_keys()
@@ -2638,6 +2875,7 @@ pub mod tests {
         state.staged_locks = private_settlement_staged_lock_records_v1(
             &barrier,
             receipt.manifest.authority_context_height,
+            &[],
         )
         .expect("restore exact staged rows");
         let staged_storage = mv::storage::Storage::from_iter(state.staged_locks.clone());
@@ -3450,6 +3688,14 @@ pub mod tests {
     pub fn world_from_private_settlement_state(
         state: PrivateSettlementGlobalStateV1,
     ) -> crate::state::World {
+        world_with_private_settlement_state(crate::state::World::default(), state)
+    }
+
+    /// Install the private-settlement tables of `state` into an existing World.
+    pub fn world_with_private_settlement_state(
+        mut world: crate::state::World,
+        state: PrivateSettlementGlobalStateV1,
+    ) -> crate::state::World {
         let PrivateSettlementGlobalStateV1 {
             governance,
             pools,
@@ -3461,7 +3707,6 @@ pub mod tests {
             receipts,
             aborts,
         } = state;
-        let mut world = crate::state::World::default();
         world.private_settlement_governance = mv::storage::Storage::from_iter(governance);
         world.private_settlement_pools = mv::storage::Storage::from_iter(pools);
         world.private_settlement_roots = mv::storage::Storage::from_iter(roots);
@@ -3654,8 +3899,7 @@ pub mod tests {
                 let mut world = world_from_private_settlement_state(private_state);
                 let required =
                     iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
-                        &signed,
-                        &register.barrier,
+                        &signed, &register,
                     )
                     .unwrap();
                 let mut policy =
@@ -3771,6 +4015,575 @@ pub mod tests {
                 "accepted carriers must produce the same private state; finalize={is_finalize}"
             );
         }
+    }
+
+    /// Lock pinning: Register pins the funding locks until Finalize, Abort or expiry.
+    pub(crate) mod account_pins;
+
+    /// Unix time after which a component funding lock may expire.
+    const ACCOUNT_BRIDGE_LOCK_EXPIRY_MS_V1: u64 = 10_000;
+
+    /// A component State with one certified account-bridge cohort and its funded payers.
+    ///
+    /// Two payers swap 700 units of `assets[0]` for 800 units of `assets[1]`. The certified
+    /// receipt authorizes exactly `plan`. Nothing is locked or registered yet.
+    struct AccountBridgeComponentV1 {
+        state: crate::state::State,
+        _kura: std::sync::Arc<crate::kura::Kura>,
+        receipt: PrivateSettlementReceiptV1,
+        plan: PrivateSettlementAccountBatchV1,
+        sponsor: KeyPair,
+        payers: [iroha_data_model::account::AccountId; 2],
+        assets: [iroha_data_model::asset::AssetDefinitionId; 2],
+    }
+
+    fn account_bridge_party_v1(seed: u8) -> iroha_data_model::account::AccountId {
+        iroha_data_model::account::AccountId::new(
+            KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        )
+    }
+
+    /// Build the component. `second_recipient` replaces the account credited with `assets[1]`.
+    fn account_bridge_component_v1(
+        second_recipient: Option<iroha_data_model::account::AccountId>,
+    ) -> AccountBridgeComponentV1 {
+        use crate::{query::store::LiveQueryStore, state::State};
+        use iroha_data_model::{
+            Registrable as _,
+            account::{Account, AccountId},
+            asset::{Asset, AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
+            domain::Domain,
+            nexus::{
+                DataSpaceCatalog, DataSpaceMetadata, LaneCatalog, LaneConfig,
+                account_bridge::PrivateSettlementAccountRowV1,
+            },
+        };
+        use iroha_model_base::chain::ChainId;
+        use iroha_primitives::numeric::{NumericSpec, Quantity};
+        use std::num::NonZeroU32;
+
+        let domain =
+            iroha_model_base::domain::DomainId::try_new("bank", "universal").expect("bank domain");
+        let assets = ["usd", "jpy"].map(|name| {
+            AssetDefinitionId::derive_from_components(
+                domain.clone(),
+                name.parse().expect("asset name"),
+            )
+        });
+        let payers = [account_bridge_party_v1(0x31), account_bridge_party_v1(0x32)];
+        let second_recipient = second_recipient.unwrap_or_else(|| payers[0].clone());
+        let row = |ticket: u8, asset: &AssetDefinitionId, owner: &AccountId, amount: u32| {
+            PrivateSettlementAccountRowV1 {
+                ticket: [ticket; 32],
+                bucket: AssetId::new(asset.clone(), owner.clone()),
+                atomic_scale: 0,
+                quantity: Quantity::from(amount),
+            }
+        };
+        let (private_state, receipt, sidecar, plan) =
+            account_fixture(&|network| PrivateSettlementAccountBatchV1 {
+                network_id: network,
+                debits: vec![
+                    row(0x11, &assets[0], &payers[0], 700),
+                    row(0x12, &assets[1], &payers[1], 800),
+                ],
+                credits: vec![
+                    row(0x21, &assets[1], &second_recipient, 800),
+                    row(0x22, &assets[0], &payers[1], 700),
+                ],
+            });
+        let receipt = recertify_receipt_with_validator_keys(receipt, &sidecar.validator_keys);
+        let sponsor = KeyPair::from_seed(vec![0x23; 32], iroha_crypto::Algorithm::Ed25519);
+        assert_eq!(
+            receipt.manifest.sponsor,
+            AccountId::new(sponsor.public_key().clone())
+        );
+
+        let definition = |asset: &AssetDefinitionId| {
+            AssetDefinition::new(
+                asset.clone(),
+                "bridge",
+                NumericSpec::integer(),
+                AssetBalancePolicy::Global,
+                None,
+            )
+            .build(&payers[0])
+        };
+        let world = world_with_private_settlement_state(
+            crate::state::World::with_assets(
+                [Domain::new(domain).build(&payers[0])],
+                payers
+                    .iter()
+                    .map(|payer| Account::new(payer.clone()).build(&payers[0])),
+                assets.iter().map(definition),
+                [
+                    Asset::new(
+                        AssetId::new(assets[0].clone(), payers[0].clone()),
+                        Quantity::from(1_000_u32),
+                    ),
+                    Asset::new(
+                        AssetId::new(assets[1].clone(), payers[1].clone()),
+                        Quantity::from(1_000_u32),
+                    ),
+                ],
+                [],
+            ),
+            private_state,
+        );
+        let mut parameters =
+            crate::state::parameter_cell_block_for_testing(&world).expect("parameter block");
+        for parameter in [
+            iroha_data_model::parameter::Parameter::Custom(
+                iroha_data_model::privacy::PrivateSettlementPolicyV1::protocol_default()
+                    .to_custom_parameter()
+                    .expect("settlement policy parameter"),
+            ),
+            // Custody accounts are admitted under the committed account crypto policy.
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                iroha_crypto::Algorithm::Ed25519,
+            ])
+            .expect("account crypto policy")
+            .into_parameter()
+            .expect("account crypto policy parameter"),
+        ] {
+            crate::state::set_parameter_cell_for_testing(
+                &mut parameters,
+                parameter,
+                world.sccp_committee_generations.allocation_budget(),
+            )
+            .expect("component parameter");
+        }
+        parameters.commit();
+
+        let legs = &receipt.manifest.legs;
+        let lane_catalog = LaneCatalog::new(
+            NonZeroU32::new(
+                legs.iter()
+                    .map(|leg| leg.route.lane_id.as_u32())
+                    .max()
+                    .expect("participants")
+                    + 1,
+            )
+            .expect("non-zero lane bound"),
+            std::iter::once(LaneConfig::default())
+                .chain(legs.iter().map(|leg| LaneConfig {
+                    id: leg.route.lane_id,
+                    dataspace_id: leg.route.dataspace_id,
+                    alias: format!("account-bridge-{}", leg.route.lane_id.as_u32()),
+                    ..LaneConfig::default()
+                }))
+                .collect(),
+        )
+        .expect("component lane catalog");
+        let dataspace_catalog = DataSpaceCatalog::new(
+            DataSpaceCatalog::default()
+                .entries()
+                .iter()
+                .cloned()
+                .chain(legs.iter().map(|leg| DataSpaceMetadata {
+                    id: leg.route.dataspace_id,
+                    alias: format!("account-bridge-{}", leg.route.dataspace_id.as_u64()),
+                    description: None,
+                    fault_tolerance: 1,
+                }))
+                .collect(),
+        )
+        .expect("component data spaces");
+        let (state, kura) = State::new_with_chain_and_network_id_and_pre_genesis_nexus_for_testing(
+            world,
+            iroha_config::parameters::actual::Nexus {
+                lane_catalog,
+                dataspace_catalog,
+                ..iroha_config::parameters::actual::Nexus::default()
+            },
+            LiveQueryStore::start_test(),
+            ChainId::from("account-bridge-component"),
+            receipt.manifest.network_id,
+        );
+        install_private_settlement_authority_fixture(
+            &state,
+            &receipt.manifest,
+            &receipt.authority_catalog,
+            &sidecar.validator_keys,
+        );
+        AccountBridgeComponentV1 {
+            state,
+            _kura: kura,
+            receipt,
+            plan,
+            sponsor,
+            payers,
+            assets,
+        }
+    }
+
+    impl AccountBridgeComponentV1 {
+        /// One block in which Register and Finalize are both admissible.
+        fn block(&self) -> crate::state::StateBlock<'_> {
+            self.state.block(iroha_data_model::block::BlockHeader::new(
+                std::num::NonZeroU64::new(self.receipt.finalized_height)
+                    .expect("finalization height"),
+                None,
+                None,
+                0,
+                0,
+            ))
+        }
+
+        fn lock_id(&self, row: usize) -> iroha_data_model::escrow::EscrowId {
+            iroha_data_model::nexus::account_bridge::private_settlement_account_funding_lock_id_v1(
+                self.plan.network_id,
+                &self.plan.debits[row].ticket,
+            )
+        }
+
+        /// Every payer opens the funding lock its debit row names, as the client builds it.
+        fn open_funding_locks(&self, block: &mut crate::state::StateBlock<'_>) {
+            use crate::smartcontracts::Execute as _;
+            let digest = self
+                .plan
+                .authorization_for_pools(
+                    self.receipt
+                        .manifest
+                        .legs
+                        .iter()
+                        .map(|leg| (leg.route, leg.pool_id)),
+                )
+                .expect("certified plan");
+            let evidence =
+                iroha_data_model::nexus::account_bridge::private_settlement_account_batch_authorization_v1(
+                    self.plan.network_id,
+                    &digest,
+                );
+            let mut transaction =
+                block.transaction_for_fastpq_testing(Hash::new(b"account-bridge-funding"));
+            for (index, debit) in self.plan.debits.iter().enumerate() {
+                let payer = debit.bucket.account();
+                iroha_data_model::isi::escrow::OpenAssetLock::with_options(
+                    self.lock_id(index),
+                    debit.bucket.definition().clone(),
+                    payer.clone(),
+                    debit.quantity.clone(),
+                    Some(payer.clone()),
+                    Some(ACCOUNT_BRIDGE_LOCK_EXPIRY_MS_V1),
+                    vec![evidence],
+                )
+                .execute(payer, &mut transaction)
+                .expect("payer opens its funding lock");
+            }
+            transaction.apply();
+        }
+
+        fn register(
+            &self,
+        ) -> iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1
+        {
+            iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1 {
+                account_batch: Some(self.plan.clone()),
+                barrier: prepare_barrier_from_receipt_v1(&self.receipt).expect("barrier"),
+            }
+        }
+
+        fn finalize(
+            &self,
+        ) -> iroha_data_model::isi::private_settlement::FinalizeAtomicPrivateSettlementV1 {
+            iroha_data_model::isi::private_settlement::FinalizeAtomicPrivateSettlementV1 {
+                account_batch: Some(self.plan.clone()),
+                commit_bundle: iroha_data_model::nexus::PrivateSettlementCommitBundleV1 {
+                    version: self.receipt.version,
+                    manifest: self.receipt.manifest.clone(),
+                    authority_catalog: self.receipt.authority_catalog.clone(),
+                    legs: self.receipt.legs.clone(),
+                },
+            }
+        }
+
+        /// Bind the sponsor's signed transaction carrying `signed` and execute `executed`.
+        fn execute_bound<C>(
+            &self,
+            transaction: &mut crate::state::StateTransaction<'_, '_>,
+            signed: impl Into<iroha_data_model::isi::InstructionBox>,
+            executed: C,
+            nonce: u32,
+        ) -> Result<(), iroha_data_model::isi::error::InstructionExecutionError>
+        where
+            C: crate::smartcontracts::Execute,
+        {
+            let mut builder = iroha_data_model::transaction::TransactionBuilder::new(
+                self.receipt.manifest.network_id,
+                self.receipt.manifest.sponsor.clone(),
+                self.receipt.manifest.public_fee_intent.clone(),
+            )
+            .with_instructions([signed.into()]);
+            builder.set_nonce(std::num::NonZeroU32::new(nonce).expect("nonce"));
+            let signed = builder.sign(self.sponsor.private_key());
+            transaction.bind_private_settlement_carrier_v1(
+                crate::private_settlement::carrier::signed_private_settlement_carrier_binding_v1(
+                    &signed,
+                )
+                .expect("the signed carrier binds"),
+            );
+            executed.execute(&self.receipt.manifest.sponsor, transaction)
+        }
+
+        fn balance(
+            transaction: &crate::state::StateTransaction<'_, '_>,
+            asset: &iroha_data_model::asset::AssetDefinitionId,
+            owner: &iroha_data_model::account::AccountId,
+        ) -> iroha_primitives::numeric::Quantity {
+            transaction
+                .world
+                .assets
+                .get(&iroha_data_model::asset::AssetId::new(
+                    asset.clone(),
+                    owner.clone(),
+                ))
+                .map_or_else(iroha_primitives::numeric::Quantity::zero, |value| {
+                    value.as_ref().clone()
+                })
+        }
+
+        /// The ordinary balances `[payer 0 in asset 0, payer 1 in asset 1, payer 0 in
+        /// asset 1, payer 1 in asset 0]`.
+        fn balances(
+            &self,
+            transaction: &crate::state::StateTransaction<'_, '_>,
+        ) -> [iroha_primitives::numeric::Quantity; 4] {
+            let [first, second] = &self.payers;
+            let [usd, jpy] = &self.assets;
+            [
+                Self::balance(transaction, usd, first),
+                Self::balance(transaction, jpy, second),
+                Self::balance(transaction, jpy, first),
+                Self::balance(transaction, usd, second),
+            ]
+        }
+    }
+
+    fn quantities(amounts: [u32; 4]) -> [iroha_primitives::numeric::Quantity; 4] {
+        amounts.map(iroha_primitives::numeric::Quantity::from)
+    }
+
+    #[test]
+    fn account_bridge_finalize_credits_the_plan_with_its_receipt() {
+        let component = account_bridge_component_v1(None);
+        let bundle_id = component.receipt.manifest.bundle_id;
+        let mut block = component.block();
+        component.open_funding_locks(&mut block);
+        {
+            let mut transaction =
+                block.transaction_for_fastpq_testing(Hash::new(b"account-bridge-tx-1"));
+            assert_eq!(
+                component.balances(&transaction),
+                quantities([300, 200, 0, 0])
+            );
+            let register = component.register();
+            component
+                .execute_bound(&mut transaction, register.clone(), register, 7)
+                .expect("the payers' plan registers");
+            transaction.apply();
+        }
+        let mut transaction =
+            block.transaction_for_fastpq_testing(Hash::new(b"account-bridge-tx-2"));
+        let finalize = component.finalize();
+        component
+            .execute_bound(&mut transaction, finalize.clone(), finalize, 8)
+            .expect("a certified receipt finalizes the plan");
+        assert!(
+            transaction
+                .private_settlement_receipt_v1(&bundle_id)
+                .is_some(),
+            "the receipt is applied"
+        );
+        assert_eq!(
+            component.balances(&transaction),
+            quantities([300, 200, 800, 700]),
+            "both recipients are credited in the receipt's transaction"
+        );
+        for row in 0..2 {
+            let lock = transaction
+                .world
+                .asset_escrows
+                .get(&component.lock_id(row))
+                .expect("funding lock");
+            assert_eq!(
+                lock.status,
+                iroha_data_model::escrow::AssetEscrowStatus::DrawnDown
+            );
+            assert!(lock.remaining_amount.is_zero());
+        }
+        transaction.apply();
+        let transaction = block.transaction();
+        assert!(
+            transaction
+                .private_settlement_receipt_v1(&bundle_id)
+                .is_some()
+        );
+        assert_eq!(
+            component.balances(&transaction),
+            quantities([300, 200, 800, 700])
+        );
+    }
+
+    #[test]
+    fn account_bridge_finalize_whose_redemption_fails_drops_the_receipt_too() {
+        use crate::smartcontracts::Execute as _;
+        let component = account_bridge_component_v1(None);
+        let bundle_id = component.receipt.manifest.bundle_id;
+        let mut block = component.block();
+        component.open_funding_locks(&mut block);
+        {
+            let mut transaction =
+                block.transaction_for_fastpq_testing(Hash::new(b"account-bridge-tx-3"));
+            let register = component.register();
+            component
+                .execute_bound(&mut transaction, register.clone(), register, 7)
+                .expect("the payers' plan registers");
+            transaction.apply();
+        }
+        // The payers cannot withdraw a pinned lock, but the issuer still controls the
+        // asset: here it changes the denomination after Register (APS-T21 names this
+        // remaining insider block), so redemption refuses the debit row.
+        {
+            let mut transaction =
+                block.transaction_for_fastpq_testing(Hash::new(b"account-bridge-tx-4"));
+            assert!(
+                iroha_data_model::isi::escrow::CancelAssetLock::new(
+                    component.lock_id(1),
+                    component.plan.debits[1].quantity.clone(),
+                )
+                .execute(&component.payers[1], &mut transaction)
+                .is_err(),
+                "the payer cannot cancel its pinned funding lock"
+            );
+            let mut definition = transaction
+                .world
+                .asset_definitions
+                .get(&component.assets[1])
+                .expect("asset definition")
+                .clone();
+            definition.spec = iroha_primitives::numeric::NumericSpec::fractional(2);
+            transaction
+                .world
+                .asset_definitions
+                .insert(component.assets[1].clone(), definition);
+            transaction.apply();
+        }
+        let before = {
+            let transaction = block.transaction();
+            (
+                private_settlement_transaction_bytes(&transaction),
+                component.balances(&transaction),
+            )
+        };
+        assert_eq!(before.1, quantities([300, 200, 0, 0]));
+        {
+            let mut transaction =
+                block.transaction_for_fastpq_testing(Hash::new(b"account-bridge-tx-5"));
+            let finalize = component.finalize();
+            assert!(
+                component
+                    .execute_bound(&mut transaction, finalize.clone(), finalize, 8)
+                    .is_err(),
+                "redemption refuses a debit whose denomination changed"
+            );
+            assert!(
+                transaction
+                    .private_settlement_receipt_v1(&bundle_id)
+                    .is_some(),
+                "the receipt was applied before redemption failed"
+            );
+            // The executor drops a transaction whose instruction failed.
+        }
+        let transaction = block.transaction();
+        assert!(
+            transaction
+                .private_settlement_receipt_v1(&bundle_id)
+                .is_none(),
+            "dropping the failed transaction removes the receipt"
+        );
+        assert_eq!(
+            (
+                private_settlement_transaction_bytes(&transaction),
+                component.balances(&transaction)
+            ),
+            before,
+            "neither the private effects nor any credit survive"
+        );
+    }
+
+    #[test]
+    fn account_bridge_register_refuses_a_plan_its_deltas_do_not_authorize() {
+        use crate::smartcontracts::Execute as _;
+        let component = account_bridge_component_v1(None);
+        let mut block = component.block();
+        component.open_funding_locks(&mut block);
+        let honest = component.register();
+        let mut swapped = component.plan.clone();
+        swapped.credits[0].bucket = iroha_data_model::asset::AssetId::new(
+            component.assets[1].clone(),
+            component.payers[1].clone(),
+        );
+        swapped.credits[1].bucket = iroha_data_model::asset::AssetId::new(
+            component.assets[0].clone(),
+            component.payers[0].clone(),
+        );
+        swapped
+            .authorization(2)
+            .expect("a balanced, well-formed plan");
+        for (case, account_batch) in [("no plan", None), ("another plan", Some(swapped))] {
+            let substituted =
+                iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1 {
+                    account_batch,
+                    barrier: honest.barrier.clone(),
+                };
+            assert!(substituted.account_authorization().is_err(), "{case}");
+            let mut transaction = block.transaction_for_fastpq_testing(Hash::new(case.as_bytes()));
+            let before = private_settlement_transaction_bytes(&transaction);
+            assert!(
+                component
+                    .execute_bound(&mut transaction, honest.clone(), substituted, 7)
+                    .is_err(),
+                "Register refuses {case}"
+            );
+            assert_eq!(
+                private_settlement_transaction_bytes(&transaction),
+                before,
+                "{case}"
+            );
+            // The refusal precedes the binding's consumption: the signed honest carrier
+            // still registers in the same transaction.
+            honest
+                .clone()
+                .execute(&component.receipt.manifest.sponsor, &mut transaction)
+                .expect("the bound honest plan registers after the refusal");
+        }
+    }
+
+    #[test]
+    fn account_bridge_register_refuses_a_plan_that_credits_a_missing_account() {
+        let absent = account_bridge_party_v1(0x33);
+        let component = account_bridge_component_v1(Some(absent.clone()));
+        assert_eq!(component.plan.credits[0].bucket.account(), &absent);
+        let mut block = component.block();
+        component.open_funding_locks(&mut block);
+        let register = component.register();
+        assert!(
+            register.account_authorization().is_ok(),
+            "the deltas authorize this plan; only the State refuses it"
+        );
+        let mut transaction =
+            block.transaction_for_fastpq_testing(Hash::new(b"account-bridge-tx-7"));
+        let before = private_settlement_transaction_bytes(&transaction);
+        assert!(
+            component
+                .execute_bound(&mut transaction, register.clone(), register, 7)
+                .is_err(),
+            "Finalize could never credit an account that does not exist"
+        );
+        assert_eq!(private_settlement_transaction_bytes(&transaction), before);
     }
 
     #[test]
@@ -3933,6 +4746,7 @@ pub mod tests {
             assert_eq!(
                 transaction.apply_private_settlement_prepare_locks_v1(
                     &prepare_barrier_from_receipt_v1(&receipt).unwrap(),
+                    &[],
                 ),
                 Err(PrivateSettlementGlobalStateErrorV1::Capability),
                 "closed current admission must refuse new Prepare registration without mutation"

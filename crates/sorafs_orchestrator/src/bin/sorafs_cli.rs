@@ -355,7 +355,24 @@ fn run() -> Result<(), String> {
                 _ => Err(usage()),
             }
         }
-        "deploy" => deploy(args.collect()),
+        "deploy" => {
+            let args = args.collect();
+            #[cfg(windows)]
+            {
+                // The default 1 MiB MSVC main stack overflows while authenticating
+                // signed genesis. Keep checkpoint verification and all subsequent
+                // deployment work on the same thread, including its network guard.
+                std::thread::Builder::new()
+                    .name("sorafs-deploy".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || deploy(args))
+                    .map_err(|error| format!("failed to start deployment: {error}"))?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }
+            #[cfg(not(windows))]
+            deploy(args)
+        }
         "da-recover" => recover_da::run(args.collect()),
         "fetch" => fetch_gateway(args.collect()),
         "pdp" => pdp::run(args.collect()),
@@ -5580,7 +5597,8 @@ fn write_moderation_runner_bundle(spec: ModerationRunnerBundleSpec) -> Result<()
     write_text(&env_path, env.as_bytes())?;
     let run_script = moderation_runner_bundle_run_script(manifest_copy_name, &spec.manifest_format);
     write_text(&run_path, run_script.as_bytes())?;
-    set_executable_if_supported(&run_path)?;
+    #[cfg(unix)]
+    set_executable(&run_path)?;
     let systemd = moderation_runner_bundle_systemd_unit(&spec, &bundle_dir, &run_path, &env_path);
     write_text(&systemd_path, systemd.as_bytes())?;
     let launchd = moderation_runner_bundle_launchd_plist(&spec, &bundle_dir, &run_path);
@@ -5878,7 +5896,8 @@ fn write_moderation_committee_bundle(spec: ModerationCommitteeBundleSpec) -> Res
     let run_script =
         moderation_committee_bundle_run_script(manifest_copy_name, &spec.manifest_format);
     write_text(&run_path, run_script.as_bytes())?;
-    set_executable_if_supported(&run_path)?;
+    #[cfg(unix)]
+    set_executable(&run_path)?;
     let systemd =
         moderation_committee_bundle_systemd_unit(&spec, &bundle_dir, &run_path, &env_path);
     write_text(&systemd_path, systemd.as_bytes())?;
@@ -6066,18 +6085,15 @@ fn xml_escape(value: &str) -> String {
     }
     out
 }
-fn set_executable_if_supported(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut permissions = fs::metadata(path)
-            .map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions)
-            .map_err(|err| format!("failed to chmod `{}`: {err}", path.display()))?;
-    }
-    Ok(())
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut permissions = fs::metadata(path)
+        .map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions)
+        .map_err(|err| format!("failed to chmod `{}`: {err}", path.display()))
 }
 #[derive(Clone, Debug)]
 struct ModerationCanaryDeploymentContext {
@@ -10213,6 +10229,18 @@ fn load_moderation_runner_for_current_executable(
     LoadedModerationRunnerV1::load_verified(manifest, artifact_root, observed_runner_hash)
         .map_err(|error| format!("failed to load verified moderation runner: {error}"))
 }
+fn moderation_decode_limits(byte_limit: usize) -> norito::DecodeLimits {
+    // Even a single ML-DSA-65 result carries more than 4096 elements
+    // across its key and signature. The largest supported signature must
+    // also fit as one byte sequence. Keep every input's allocation cap.
+    norito::DecodeLimits::new(
+        MODERATION_RUNNER_MAX_NOTES_BYTES.max(iroha_crypto::ML_DSA_87_SIGNATURE_BYTES),
+        byte_limit,
+        byte_limit,
+        byte_limit,
+        32,
+    )
+}
 fn load_moderation_repro_manifest(
     manifest_path: &Path,
     format: &str,
@@ -10235,7 +10263,7 @@ fn load_moderation_repro_manifest(
                 .map_err(|_| "moderation manifest limit does not fit usize".to_string())?;
             norito::decode_from_bytes_with_limits(
                 &bytes,
-                norito::DecodeLimits::new(1024, byte_limit, 4096, byte_limit, 32),
+                moderation_decode_limits(byte_limit),
             )
             .map_err(|err| {
                 format!(
@@ -10271,7 +10299,7 @@ fn load_moderation_trust_policy(
                 .map_err(|_| "moderation trust-policy limit does not fit usize".to_string())?;
             let policy: ModerationTrustPolicyV1 = norito::decode_from_bytes_with_limits(
                 &bytes,
-                norito::DecodeLimits::new(4096, byte_limit, 4096, byte_limit, 32),
+                moderation_decode_limits(byte_limit),
             )
             .map_err(|error| {
                 format!(
@@ -10399,11 +10427,11 @@ fn decode_moderation_signed_result(
     }
     let byte_limit = usize::try_from(MODERATION_SIGNED_RESULT_MAX_BYTES)
         .map_err(|_| "signed moderation result limit does not fit usize".to_string())?;
-    let result: ModerationSignedScreeningResultV1 = norito::decode_from_bytes_with_limits(
-        bytes,
-        norito::DecodeLimits::new(4096, byte_limit, 4096, byte_limit, 32),
-    )
-    .map_err(|error| format!("failed to decode signed moderation result {context}: {error}"))?;
+    let result: ModerationSignedScreeningResultV1 =
+        norito::decode_from_bytes_with_limits(bytes, moderation_decode_limits(byte_limit))
+            .map_err(|error| {
+                format!("failed to decode signed moderation result {context}: {error}")
+            })?;
     let canonical = to_bytes(&result)
         .map_err(|error| format!("failed to re-encode signed moderation result: {error}"))?;
     if canonical != bytes {
@@ -12045,6 +12073,36 @@ mod manifest_tests {
             body,
         }
     }
+    #[test]
+    fn moderation_signed_norito_inputs_fit_their_individual_and_cumulative_limits() {
+        let temp = TempDir::new().unwrap();
+        let path = canonical_temp_path(&temp).join("moderation.to");
+        let governance = iroha_crypto::KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87)
+            .expect("ML-DSA-87 signer");
+        let mut manifest = signed_moderation_repro_manifest_fixture();
+        manifest.signatures[0].public_key = governance.public_key().clone();
+        manifest.signatures[0].signature =
+            iroha_crypto::SignatureOf::try_new(governance.private_key(), &manifest.body).unwrap();
+        fs::write(&path, to_bytes(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            load_moderation_repro_manifest(&path, "norito", "test").unwrap(),
+            manifest
+        );
+        let runner = iroha_crypto::KeyPair::try_random().unwrap();
+        let policy =
+            signed_trust_policy_fixture(&manifest, &governance, &[&runner], 1, 1_800_000_120);
+        let bytes = to_bytes(&policy).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            load_moderation_trust_policy(&path, "norito", "test").unwrap(),
+            policy
+        );
+        let tight = moderation_decode_limits(1);
+        assert!(
+            norito::decode_from_bytes_with_limits::<ModerationTrustPolicyV1>(&bytes, tight)
+                .is_err()
+        );
+    }
     fn moderation_signed_runner_fixture_service()
     -> (ModerationRunnerService, TempDir, ModerationReproManifestV1) {
         let manifest = signed_moderation_repro_manifest_fixture();
@@ -12348,7 +12406,8 @@ mod manifest_tests {
         let runner_service = moderation_runner_fixture_service(manifest.clone());
         let now_unix = moderation_trusted_now_unix().expect("trusted time");
         let governance = iroha_crypto::KeyPair::try_random().expect("governance key");
-        let runner_a = iroha_crypto::KeyPair::try_random().expect("runner a");
+        let runner_a = iroha_crypto::KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87)
+            .expect("runner a");
         let runner_b = iroha_crypto::KeyPair::try_random().expect("runner b");
         let policy = signed_trust_policy_fixture(
             &manifest,
@@ -20561,8 +20620,7 @@ mod tests {
             .to_i105_for_discriminant(753)
             .expect("multisig literal");
         let error = parse_reputation_auth_account(&literal, "test reputation request")
-            .err()
-            .expect("a multisig account must fail");
+            .expect_err("a multisig account must fail");
         assert_eq!(
             error,
             "`--auth-account` must identify a single-key account for `test reputation request`"

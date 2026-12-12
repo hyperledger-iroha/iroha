@@ -537,7 +537,7 @@ fn expected_head_lock_v1(barrier: &PricedPrepareBarrierV1) -> SwapHeadLockV1 {
 /// derived row count equals the expected count (which rules out an extra
 /// row), no ordinary `Bundle` row exists for the identifier, and the swap
 /// pool's lock is this registration's.
-fn exact_priced_lock_keys_v1(
+pub(crate) fn exact_priced_lock_keys_v1(
     ledger: &impl PrivateSwapLedgerReadV1,
     barrier: &PricedPrepareBarrierV1,
 ) -> Result<Vec<PrivateSettlementStagedLockKeyV1>, PrivateSwapLedgerErrorV1> {

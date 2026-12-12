@@ -32,15 +32,12 @@
 //! nothing is staged or signed; every other refusal is the uniform redacted
 //! one.
 //!
-//! TODO: the linked APZ1 verifier of a priced leg. The public APZ1 entry
-//! derives the proof-binding digest from an ordinary intent, so it cannot
-//! verify a leg bound to a priced intent unchanged (`SWAP_LEDGER_DESIGN.md`,
-//! detail 1). Until a typed priced-intent entry exists, the leg proof system
-//! is a parameter ([`PricedLegProofSystemV1`]) with no linked production
-//! implementation.
-//! TODO: the local audit capsule, auditor approvals, availability certificate
-//! and both retention bindings of the local leg, and the leg material digest
-//! `legs[i].payload_digest` over statement, proof, delta and capsule.
+//! The linked [`Apz1PricedLegProofSystemV1`] verifies the local leg against
+//! the full priced intent, including the pool head and the order commitment.
+//! The trusted genesis hash comes from the node, outside the request.
+//!
+//! The signer checks the local audit capsule, approvals, composite availability
+//! certificate and both durable objects through [`super::availability`].
 
 use std::fmt;
 
@@ -48,11 +45,11 @@ use iroha_crypto::Hash;
 use iroha_data_model::nexus::{
     LedgerSwapStatementV1, PRICED_PRIVATE_SETTLEMENT_LEGS_V1,
     PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1, PRIVATE_SWAP_MAX_PROOF_BYTES_V1, PricedBundleIdV1,
-    PricedPhaseBodyV1, PricedPrivateSettlementV1, PrivateSettlementAuthorityCatalogV1,
-    PrivateSettlementDeltaV1, PrivateSettlementPhaseV1, PrivateSettlementProofStatementV1,
-    PrivateSettlementRouteV1, SwapSlotV1, priced_authority_for_leg_v1, priced_phase_body_v1,
-    private_settlement_proof_digest_v1, private_swap_proof_digest_v1,
-    validate_priced_authority_catalog_v1,
+    PricedPhaseBodyV1, PricedPrivateSettlementV1, PricedSettlementIntentV1,
+    PrivateSettlementAuthorityCatalogV1, PrivateSettlementDeltaV1, PrivateSettlementPhaseV1,
+    PrivateSettlementProofStatementV1, PrivateSettlementRouteV1, SwapSlotV1,
+    priced_authority_for_leg_v1, priced_phase_body_v1, private_settlement_proof_digest_v1,
+    private_swap_proof_digest_v1, validate_priced_authority_catalog_v1,
 };
 use iroha_data_model::privacy::{
     PrivacyCommitmentV1, PrivacyNullifierV1, PrivacyPoolIdV1, PrivacyRootV1,
@@ -69,7 +66,9 @@ use super::{
     protocol::{PrivateSwapProofErrorV1, PrivateSwapProofSystemV1, verify_private_swap_proof_v1},
 };
 use crate::{
-    privacy_engines::atomic_private_settlement::AtomicPrivateSettlementProofErrorV1,
+    privacy_engines::atomic_private_settlement::{
+        AtomicPrivateSettlementProofErrorV1, verify_priced_private_settlement_intent_v1,
+    },
     private_settlement::committee::PrivateSettlementCommitteeErrorV1,
 };
 
@@ -82,7 +81,7 @@ const PRICED_LOCAL_LEG_DOMAIN_V1: &[u8] =
 
 /// `H(domain, value)`: `domain || u64_le(len) || canonical(value)` under
 /// [`Hash::new_from_chunks`], the convention of the priced family.
-fn framed_hash_v1<T: norito::NoritoSerialize>(
+pub(super) fn framed_hash_v1<T: norito::NoritoSerialize>(
     domain: &[u8],
     value: &T,
 ) -> Result<Hash, norito::Error> {
@@ -200,6 +199,40 @@ pub trait PricedLegProofSystemV1 {
     ) -> Result<(), AtomicPrivateSettlementProofErrorV1>;
 }
 
+/// Native APZ1 verification for a member of a priced settlement committee.
+#[derive(Clone, Copy, Debug)]
+pub struct Apz1PricedLegProofSystemV1 {
+    /// Canonical genesis hash from the committed ledger.
+    pub canonical_genesis_hash: [u8; 32],
+}
+
+impl PricedLegProofSystemV1 for Apz1PricedLegProofSystemV1 {
+    fn verify_leg(
+        &self,
+        manifest: &PricedPrivateSettlementV1,
+        statement: &PrivateSettlementProofStatementV1,
+        proof: &[u8],
+        current_height: u64,
+    ) -> Result<(), AtomicPrivateSettlementProofErrorV1> {
+        // The committee has already checked both shared statements. Keep this
+        // adapter bound to the declared leg when used independently, too.
+        let digest = manifest
+            .leg_statement_digests
+            .get(usize::from(statement.leg_ordinal))
+            .ok_or(AtomicPrivateSettlementProofErrorV1::InvalidProof)?;
+        if statement.digest().as_ref().ok() != Some(digest) {
+            return Err(AtomicPrivateSettlementProofErrorV1::InvalidProof);
+        }
+        verify_priced_private_settlement_intent_v1(
+            &manifest.intent,
+            statement,
+            self.canonical_genesis_hash,
+            current_height,
+            proof,
+        )
+    }
+}
+
 /// The parent note-pool head, replay keys and successor of one verified leg.
 #[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::private_swap::committee::PricedVerifiedLegKeysV1")]
@@ -220,6 +253,21 @@ pub struct PricedVerifiedLegKeysV1 {
     pub successor_epoch: u64,
     /// Root of the independently derived successor head.
     pub successor_root: PrivacyRootV1,
+}
+
+impl From<&PrivateSettlementDeltaV1> for PricedVerifiedLegKeysV1 {
+    fn from(delta: &PrivateSettlementDeltaV1) -> Self {
+        Self {
+            route: delta.route,
+            pool_id: delta.pool_id,
+            parent_epoch: delta.old_epoch,
+            parent_root: delta.old_root,
+            nullifiers: delta.nullifiers.clone(),
+            output_commitments: delta.output_commitments.clone(),
+            successor_epoch: delta.new_epoch,
+            successor_root: delta.new_root,
+        }
+    }
 }
 
 /// One priced leg that passed every committee check.
@@ -323,6 +371,27 @@ impl PricedVerifiedLegV1 {
     }
 }
 
+#[cfg(test)]
+impl PricedVerifiedLegV1 {
+    /// A verified leg from its parts, without a committee check, for store
+    /// tests that need a priced leg over chosen keys and heights.
+    pub(crate) fn from_parts_for_store_tests_v1(
+        prepare_body: PricedPhaseBodyV1,
+        shared_evidence_digest: Hash,
+        local_leg_digest: Hash,
+        keys: PricedVerifiedLegKeysV1,
+        verified_at_height: u64,
+    ) -> Self {
+        Self {
+            prepare_body,
+            shared_evidence_digest,
+            local_leg_digest,
+            keys,
+            verified_at_height,
+        }
+    }
+}
+
 /// Why a committee refused a priced leg, before redaction.
 ///
 /// Crate tests read the exact reason; a member answers only
@@ -397,18 +466,33 @@ impl From<PrivateSwapLedgerErrorV1> for PricedCommitteeRefusalV1 {
 }
 
 /// Check one shared leg statement against the manifest leg at `index`.
-fn check_shared_statement_v1(
+pub(super) fn check_shared_statement_v1(
     manifest: &PricedPrivateSettlementV1,
     index: usize,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<(), PricedCommitteeRefusalV1> {
     let refused = PricedCommitteeRefusalV1::Statement;
-    let intent = &manifest.intent;
+    check_shared_terms_v1(&manifest.intent, index, statement)?;
+    let claimed = manifest.leg_statement_digests.get(index).ok_or(refused)?;
+    if statement.digest().map_err(|_| refused)? != *claimed {
+        return Err(refused);
+    }
+    Ok(())
+}
+
+/// Bind one payment statement before either availability certificate exists.
+pub(super) fn check_shared_terms_v1(
+    intent: &PricedSettlementIntentV1,
+    index: usize,
+    statement: &PrivateSettlementProofStatementV1,
+) -> Result<(), PricedCommitteeRefusalV1> {
+    let refused = PricedCommitteeRefusalV1::Statement;
     let material = &intent.material;
     let leg = material.legs.get(index).ok_or(refused)?;
-    let claimed = manifest.leg_statement_digests.get(index).ok_or(refused)?;
     statement.validate().map_err(|_| refused)?;
-    if statement.digest().map_err(|_| refused)? != *claimed
+    // Neither side of a priced trade may select the account bridge. Its
+    // principal retires to a public payout, while a swap delivers a note.
+    if statement.account_funding.is_some()
         || statement.network_id != material.network_id
         || statement.bundle_id != intent.bundle_id.0
         || usize::from(statement.leg_ordinal) != index
@@ -430,7 +514,7 @@ fn check_shared_statement_v1(
 
 /// The slot-zero pair a leg statement gives its economic role: the first
 /// output commitment and the bytes of the audit plaintext commitment.
-fn slot_zero_of_v1(statement: &PrivateSettlementProofStatementV1) -> Option<SwapSlotV1> {
+pub(super) fn slot_zero_of_v1(statement: &PrivateSettlementProofStatementV1) -> Option<SwapSlotV1> {
     Some(SwapSlotV1 {
         commitment: *statement.output_commitments.first()?,
         memo: *AsRef::<[u8; 32]>::as_ref(&statement.audit_plaintext_commitment),
@@ -497,11 +581,16 @@ where
     check_priced_head_gates_v1(ledger, manifest, pool)?;
     validate_priced_authority_catalog_v1(&request.authorities)
         .map_err(|_| PricedCommitteeRefusalV1::Ledger(PrivateSwapLedgerErrorV1::Authority))?;
+    // The route reader takes an execution height and checks its predecessor.
+    // The earliest registration consumes this committed view as its anchor.
+    let registration_height = height
+        .checked_add(1)
+        .ok_or(PrivateSwapLedgerErrorV1::Height)?;
     let routes = manifest.routes();
     for (index, leg) in manifest.legs.iter().enumerate() {
         let authority = priced_authority_for_leg_v1(&request.authorities, &routes, index)
             .map_err(|_| PricedCommitteeRefusalV1::Ledger(PrivateSwapLedgerErrorV1::Authority))?;
-        if !ledger.route_is_native(leg.route, height) {
+        if !ledger.route_is_native(leg.route, registration_height) {
             return Err(PrivateSwapLedgerErrorV1::NotePool.into());
         }
         if !ledger.committee_is_authoritative(&authority, material.authority_context_height) {
@@ -602,16 +691,7 @@ where
         prepare_body,
         shared_evidence_digest: manifest.shared_evidence_digest,
         local_leg_digest: local.digest().map_err(|_| PricedCommitteeRefusalV1::Body)?,
-        keys: PricedVerifiedLegKeysV1 {
-            route: delta.route,
-            pool_id: delta.pool_id,
-            parent_epoch: delta.old_epoch,
-            parent_root: delta.old_root,
-            nullifiers: delta.nullifiers.clone(),
-            output_commitments: delta.output_commitments.clone(),
-            successor_epoch: delta.new_epoch,
-            successor_root: delta.new_root,
-        },
+        keys: PricedVerifiedLegKeysV1::from(delta),
         verified_at_height: height,
     };
     if !verified.is_well_formed() {

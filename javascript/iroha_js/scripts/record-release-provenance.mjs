@@ -5,6 +5,7 @@
 import fs from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { spawn } from "node:child_process";
+import { npmCommand } from "./npm-command.mjs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
@@ -52,7 +53,7 @@ export async function recordReleaseProvenance(options = {}) {
   const sha512 = await hashFile(tarballPath, "sha512");
 
   const npmVersionProvider =
-    options.npmVersionProvider ?? (() => runCommand("npm", ["--version"], { cwd: JS_DIR }));
+    options.npmVersionProvider ?? (() => runCommand(...npmCommand(["--version"]), { cwd: JS_DIR }));
   const npmVersionResult = await npmVersionProvider();
   const npmVersion =
     typeof npmVersionResult === "string"
@@ -125,8 +126,7 @@ export async function recordReleaseProvenance(options = {}) {
 
 async function defaultPackRunner({ packDir }) {
   const { stdout } = await runCommand(
-    "npm",
-    ["pack", "--ignore-scripts", "--json", "--pack-destination", packDir],
+    ...npmCommand(["pack", "--ignore-scripts", "--json", "--pack-destination", packDir]),
     { cwd: JS_DIR },
   );
   const trimmed = stdout.trim();

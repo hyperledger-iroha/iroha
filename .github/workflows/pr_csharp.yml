@@ -643,6 +643,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify Windows native package staging and byte preservation
+        if: runner.os == 'Windows'
+        run: python -I scripts/tests/package_csharp_native_artifacts_test.py
+
       - name: Download five-RID C# SDK package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -657,3 +661,22 @@ jobs:
           CSHARP_SDK_PACKAGE_CONSUMER_PYTHON_BIN: python
           CSHARP_SDK_PACKAGE_CONSUMER_RUNTIME_IDENTIFIER: ${{ matrix.rid }}
         run: ci/check_csharp_sdk_package_consumer.sh
+
+      - name: Test the Windows solution with the verified win-x64 bridge
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: csharp
+        env:
+          IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"
+          IrohaNativePackageRoot: ${{ runner.temp }}/csharp-sdk-package/native-package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet restore Hyperledger.Iroha.Sdk.sln
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build Hyperledger.Iroha.Sdk.sln -c Release --no-restore -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I ../scripts/package_csharp_native_artifacts.py verify-stage --stage-root "$env:IrohaNativePackageRoot" --source-root "$env:GITHUB_WORKSPACE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $native = Join-Path $env:IrohaNativePackageRoot 'runtimes/win-x64/native'
+          $env:PATH = "$native;$env:PATH"
+          dotnet test --solution Hyperledger.Iroha.Sdk.sln -c Release --no-build
