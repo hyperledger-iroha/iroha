@@ -2,7 +2,7 @@
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountClass, AccountId},
     block::BlockHeader,
     da::prelude::*,
     sorafs::pin_registry::{ManifestDigest, StorageClass},
@@ -136,7 +136,11 @@ fn registry_alias_requires_one_public_plaintext_value() {
 
 #[test]
 fn pin_scope_witnesses_roundtrip_without_changing_primary_digest() {
+    let key_pair = KeyPair::try_from_seed(vec![0x43; 32], Algorithm::Ed25519)
+        .expect("valid deterministic scope witness key");
     let mut request = sample_ingest_request();
+    // The pin-scope witness must bind the owner (section 5.1).
+    request.owner = AccountId::new(key_pair.public_key().clone());
     let primary_digest = request.signing_digest();
     let scope = DaPinScopeV1::new(
         &request.authorization(),
@@ -146,20 +150,107 @@ fn pin_scope_witnesses_roundtrip_without_changing_primary_digest() {
     );
     let commitment = sample_digest(0x44);
     let proposal = DaPinScopeProposalV1::new(scope.clone(), commitment);
-    let key_pair = KeyPair::try_from_seed(vec![0x43; 32], Algorithm::Ed25519)
-        .expect("valid deterministic scope witness key");
     request
         .try_add_pin_scope_signature(&proposal, &key_pair)
         .expect("add pin-scope witness");
     assert_eq!(request.signing_digest(), primary_digest);
     let authorization = request.pin_scope_authorization(scope);
-    assert!(authorization.has_valid_canonical_signatures(&commitment));
-    assert!(!authorization.has_valid_canonical_signatures(&sample_digest(0x45)));
+    assert!(
+        authorization
+            .verify_canonical_signatures(&commitment)
+            .is_ok()
+    );
+    assert!(
+        authorization
+            .verify_canonical_signatures(&sample_digest(0x45))
+            .is_err()
+    );
 
     let bytes = norito::to_bytes(&request).expect("encode request with pin-scope witness");
     let decoded: DaIngestRequest =
         norito::decode_from_bytes(&bytes).expect("decode request with pin-scope witness");
     assert_eq!(decoded, request);
+}
+
+/// Every request-side signing constructor refuses, before it signs, a key that
+/// cannot witness the owner (`specs/account_id_commitment.md` sections 5.1 and
+/// 6.2): a stranger for a single-key owner, any key for a protocol owner.
+#[test]
+fn request_signing_constructors_refuse_a_key_that_cannot_witness_the_owner() {
+    const UNBOUND: &str = "DA authorization signer key does not bind the single-key owner";
+    const PROTOCOL: &str = "a protocol account owner cannot sign a DA authorization";
+    let own = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("owner key");
+    let stranger = KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519).expect("stranger");
+    let refusal = |error: iroha_crypto::Error| match error {
+        iroha_crypto::Error::Other(message) => message,
+        other => panic!("expected a refusal before signing, got {other:?}"),
+    };
+    let intent_owned_by = |owner: AccountId| {
+        let mut request = sample_ingest_request();
+        request.owner = owner;
+        request.signatures.clear();
+        request
+    };
+
+    // The intent's constructor.
+    let single = AccountId::new(own.public_key().clone());
+    let mut unsigned = intent_owned_by(single);
+    let intent_digest = unsigned.signing_digest();
+    assert_eq!(
+        refusal(unsigned.try_add_signature(&stranger).unwrap_err()),
+        UNBOUND
+    );
+    assert!(
+        unsigned.signatures.is_empty(),
+        "a refused witness adds nothing"
+    );
+    assert_eq!(unsigned.signing_digest(), intent_digest);
+    unsigned
+        .try_add_signature(&own)
+        .expect("the binding key signs");
+    unsigned
+        .verify_signatures()
+        .expect("the binding witness verifies");
+
+    // The pin-scope witness of the same request.
+    let scope = DaPinScopeV1::new(
+        &unsigned.authorization(),
+        sample_ticket(0x63),
+        ManifestDigest::new(*sample_digest(0x64).as_bytes()),
+        None,
+    );
+    let proposal = DaPinScopeProposalV1::new(scope, sample_digest(0x65));
+    assert_eq!(
+        refusal(
+            unsigned
+                .try_add_pin_scope_signature(&proposal, &stranger)
+                .unwrap_err()
+        ),
+        UNBOUND
+    );
+    assert!(unsigned.pin_scope_signatures.is_empty());
+    unsigned
+        .try_add_pin_scope_signature(&proposal, &own)
+        .expect("the binding key witnesses the scope");
+
+    // A protocol owner never signs.
+    let protocol = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"da ingest request"],
+    );
+    // TODO(account-id cutover): until `class` reads the header byte, a protocol
+    // ID is the single-key ID of a non-signing key, which no key binds.
+    let expected = if protocol.class() == AccountClass::Protocol {
+        PROTOCOL
+    } else {
+        UNBOUND
+    };
+    let mut protocol_request = intent_owned_by(protocol);
+    assert_eq!(
+        refusal(protocol_request.try_add_signature(&own).unwrap_err()),
+        expected
+    );
+    assert!(protocol_request.signatures.is_empty());
 }
 fn sample_ingest_receipt() -> DaIngestReceipt {
     DaIngestReceipt {
@@ -303,6 +394,14 @@ fn da_ingest_signature_binds_complete_request_intent() {
             .verify_signatures()
             .expect("shared SDK producer witness");
     }
+    // A key that does not bind the single-key owner is refused before signing.
+    let stranger = KeyPair::try_from_seed(vec![0x20; 32], Algorithm::Ed25519)
+        .expect("derive alternate DA submitter");
+    assert!(matches!(
+        intent.clone().try_sign(&stranger),
+        Err(iroha_crypto::Error::Other(message))
+            if message == "DA authorization signer key does not bind the single-key owner"
+    ));
     let expected_digest = intent.signing_digest();
     let request = intent
         .try_sign(&key_pair)
@@ -1065,16 +1164,18 @@ fn signed_pin_intent_fixture_authenticates_both_domains_and_round_trips() {
     const PAIRED_COMMITMENT_DIGEST: BlobDigest = BlobDigest::new([0x44; 32]);
     let source = include_str!("../../../fixtures/da/ingest/pin_intent_v1.json");
     let intent: DaPinIntent = norito::json::from_str(source).unwrap();
-    assert!(intent.authorization.has_valid_canonical_signatures());
+    assert!(intent.authorization.verify_canonical_signatures().is_ok());
     assert!(
         intent
             .pin_scope_authorization
-            .has_valid_canonical_signatures(&PAIRED_COMMITMENT_DIGEST)
+            .verify_canonical_signatures(&PAIRED_COMMITMENT_DIGEST)
+            .is_ok()
     );
     assert!(
-        !intent
+        intent
             .pin_scope_authorization
-            .has_valid_canonical_signatures(&BlobDigest::new([0x45; 32]))
+            .verify_canonical_signatures(&BlobDigest::new([0x45; 32]))
+            .is_err()
     );
     assert!(
         intent

@@ -1568,11 +1568,15 @@ fn taikai_envelope_fixture() -> taikai_ingest::EnvelopeArtifacts {
     let (_, envelope) = taikai_ssm_validation_fixture();
     envelope
 }
+/// ALICE's sample request with one witness by the fixture key `0x42`, which does not bind
+/// ALICE's ID. Tests rely on that pair: the principal tests refuse `0x42` as outside ALICE's
+/// controller. The data model's signing constructors refuse a key that does not bind a
+/// single-key owner (review DA4), so the witness is pushed by hand (`resign_sample_request`);
+/// the signature bytes are those `try_sign` produced.
 pub(super) fn sample_request() -> DaIngestRequest {
     // Golden fixture tests must not depend on OS randomness.
-    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
     let payload = b"example".to_vec();
-    DaIngestRequestIntentV1 {
+    let mut request = DaIngestRequest {
         network_id: crate::signed_query_test_network_id(),
         owner: ALICE_ID.clone(),
         client_blob_id: BlobDigest::from_hash(blake3::hash(b"blob-id")),
@@ -1608,9 +1612,19 @@ pub(super) fn sample_request() -> DaIngestRequest {
                 MetadataVisibility::Public,
             )],
         },
-    }
-    .try_sign(&keypair)
-    .expect("sign canonical DA request fixture")
+        signatures: Vec::new(),
+        pin_scope_signatures: Vec::new(),
+    };
+    resign_sample_request(&mut request);
+    request
+}
+
+/// A positive owner-binding control with the same payload as the unbound sample.
+fn bound_sample_request() -> DaIngestRequest {
+    let mut request = sample_request();
+    request.owner = AccountId::new(request.signatures[0].signer.clone());
+    resign_sample_request(&mut request);
+    request
 }
 
 fn resign_sample_request(request: &mut DaIngestRequest) {
@@ -1625,6 +1639,55 @@ fn resign_sample_request(request: &mut DaIngestRequest) {
     });
 }
 
+/// One pin-scope witness by `key` over `scope` and `commitment_digest`, built by hand. The
+/// fixtures sign ALICE's scopes with keys that do not bind her ID, which
+/// `DaPinScopeAuthorizationV1::try_sign` refuses (review DA4); the code under test verifies
+/// the signature, not the binding.
+fn hand_signed_pin_scope(
+    scope: DaPinScopeV1,
+    commitment_digest: &BlobDigest,
+    key: &KeyPair,
+) -> DaPinScopeAuthorizationV1 {
+    let signature = checked_signature(key.private_key(), &scope.signing_digest(commitment_digest));
+    DaPinScopeAuthorizationV1 {
+        scope,
+        signatures: vec![iroha_data_model::da::ingest::DaPinScopeSignatureV1 {
+            signer: key.public_key().clone(),
+            signature,
+        }],
+    }
+}
+
+/// Add a pin-scope witness by `key` to `request` by hand, as
+/// `DaIngestRequest::try_add_pin_scope_signature` does but without its owner-binding refusal
+/// (review DA4), for fixtures whose keys do not bind the request's owner.
+fn push_pin_scope_witness(
+    request: &mut DaIngestRequest,
+    proposal: &DaPinScopeProposalV1,
+    key: &KeyPair,
+) {
+    assert!(
+        proposal.matches_authorization(&request.authorization()),
+        "pin-scope fixture must match the request authorization"
+    );
+    assert!(
+        request
+            .pin_scope_signatures
+            .iter()
+            .all(|witness| &witness.signer != key.public_key()),
+        "pin-scope fixture signer must be new"
+    );
+    request
+        .pin_scope_signatures
+        .push(iroha_data_model::da::ingest::DaPinScopeSignatureV1 {
+            signer: key.public_key().clone(),
+            signature: checked_signature(key.private_key(), &proposal.signing_digest()),
+        });
+    request
+        .pin_scope_signatures
+        .sort_by(|left, right| left.signer.cmp(&right.signer));
+}
+
 fn signed_pin_intent(
     request: &DaIngestRequest,
     storage_ticket: StorageTicketId,
@@ -1634,14 +1697,29 @@ fn signed_pin_intent(
     let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
     let authorization = request.authorization();
     let scope = DaPinScopeV1::new(&authorization, storage_ticket, manifest_hash, alias);
-    let scope_authorization =
-        DaPinScopeAuthorizationV1::try_sign(scope, &FIXTURE_COMMITMENT_DIGEST, &keypair)
-            .expect("sign canonical DA pin-scope fixture");
+    let scope_authorization = hand_signed_pin_scope(scope, &FIXTURE_COMMITMENT_DIGEST, &keypair);
     DaPinIntent::new(authorization, scope_authorization)
 }
 
 /// Paired commitment digest that `signed_pin_intent` fixtures sign.
 const FIXTURE_COMMITMENT_DIGEST: BlobDigest = BlobDigest::new([0; 32]);
+
+/// A fixture pin intent with both witness sets verified against `commitment_digest`, as
+/// selection and persistence take it.
+fn verified_pin_intent(
+    intent: &DaPinIntent,
+    commitment_digest: &BlobDigest,
+) -> persistence::VerifiedPinIntent {
+    persistence::VerifiedPinIntent::verify(
+        intent.clone(),
+        commitment_digest,
+        intent.lane_id,
+        intent.epoch,
+        intent.sequence,
+        &intent.storage_ticket,
+    )
+    .expect("fixture pin intent verifies")
+}
 
 fn signed_pin_intent_for_manifest(
     request: &DaIngestRequest,
@@ -1651,8 +1729,7 @@ fn signed_pin_intent_for_manifest(
     let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
     let scope = build_da_pin_scope(request, manifest.storage_ticket, manifest.manifest_hash)
         .expect("build canonical DA pin scope");
-    let scope_authorization = DaPinScopeAuthorizationV1::try_sign(scope, &digest, &keypair)
-        .expect("sign canonical DA pin scope");
+    let scope_authorization = hand_signed_pin_scope(scope, &digest, &keypair);
     build_da_pin_intent(request, scope_authorization)
 }
 
@@ -2072,6 +2149,17 @@ fn signed_receipt_assignment_freezes_randomized_mldsa_signature() {
     .expect("recover first signed receipt");
     assert_eq!(frozen, first);
     assert_eq!(retried, first);
+    assert_eq!(
+        persistence::issued_da_commitment(spool.path(), &request, operator.public_key()).unwrap(),
+        Some(first.commitment_record(request.sequence, computed.proof_scheme)),
+        "scope checks use the original randomized signature",
+    );
+    let mut foreign = request;
+    foreign.sequence += 1;
+    assert_eq!(
+        persistence::issued_da_commitment(spool.path(), &foreign, operator.public_key()).unwrap(),
+        None,
+    );
 }
 
 #[test]
@@ -2095,23 +2183,19 @@ fn pin_intent_retry_adopts_randomized_mldsa_witness_bytes() {
         None,
     );
     let proposal = DaPinScopeProposalV1::new(scope.clone(), FIXTURE_COMMITMENT_DIGEST);
-    request
-        .try_add_pin_scope_signature(&proposal, &pin_signer)
-        .expect("sign initial pin scope");
+    push_pin_scope_witness(&mut request, &proposal, &pin_signer);
     let first = build_da_pin_intent(&request, request.pin_scope_authorization(scope.clone()));
     let mut retry = request.clone();
     let retry_digest = retry.signing_digest();
     retry.signatures[0].signature = checked_signature(primary.private_key(), &retry_digest);
     retry.pin_scope_signatures.clear();
-    retry
-        .try_add_pin_scope_signature(&proposal, &pin_signer)
-        .expect("re-sign retry pin scope");
+    push_pin_scope_witness(&mut retry, &proposal, &pin_signer);
     let second = build_da_pin_intent(&retry, retry.pin_scope_authorization(scope.clone()));
     assert_ne!(to_bytes(&first).unwrap(), to_bytes(&second).unwrap());
     let fingerprint = ReplayFingerprint::from(*storage_ticket.as_bytes());
     persistence::persist_da_pin_intent(
         spool.path(),
-        &first,
+        &verified_pin_intent(&first, &FIXTURE_COMMITMENT_DIGEST),
         &FIXTURE_COMMITMENT_DIGEST,
         request.lane_id,
         request.epoch,
@@ -2122,7 +2206,7 @@ fn pin_intent_retry_adopts_randomized_mldsa_witness_bytes() {
     .expect("persist first pin intent");
     persistence::persist_da_pin_intent(
         spool.path(),
-        &second,
+        &verified_pin_intent(&second, &FIXTURE_COMMITMENT_DIGEST),
         &FIXTURE_COMMITMENT_DIGEST,
         retry.lane_id,
         retry.epoch,
@@ -2159,16 +2243,14 @@ fn pin_intent_retry_adopts_randomized_mldsa_witness_bytes() {
     let different_pin_signer = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
     let mut conflicting_retry = request.clone();
     conflicting_retry.pin_scope_signatures.clear();
-    conflicting_retry
-        .try_add_pin_scope_signature(&proposal, &different_pin_signer)
-        .expect("sign conflicting retry pin scope");
+    push_pin_scope_witness(&mut conflicting_retry, &proposal, &different_pin_signer);
     let conflicting = build_da_pin_intent(
         &conflicting_retry,
         conflicting_retry.pin_scope_authorization(scope),
     );
     let error = persistence::select_da_pin_intent_for_persistence(
         spool.path(),
-        &conflicting,
+        &verified_pin_intent(&conflicting, &FIXTURE_COMMITMENT_DIGEST),
         &FIXTURE_COMMITMENT_DIGEST,
         request.lane_id,
         request.epoch,
@@ -2178,6 +2260,319 @@ fn pin_intent_retry_adopts_randomized_mldsa_witness_bytes() {
     )
     .expect_err("a different pin-scope signer set must conflict with the frozen intent");
     assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+}
+/// A completed Core refusal of an offered candidate is never retried: the stored pin intent is
+/// released and the producer gets 422. A retryable failure keeps the stored intent and answers
+/// 503, and a slot that holds other bytes is never released (review finding 4).
+#[tokio::test]
+async fn a_completed_queue_refusal_releases_the_stored_pin_intent_and_a_retryable_one_keeps_it() {
+    let spool = tempdir().expect("temp dir");
+    let request = sample_request();
+    let storage_ticket = StorageTicketId::new([0xE1; 32]);
+    let intent = signed_pin_intent(
+        &request,
+        storage_ticket,
+        ManifestDigest::new([0xE2; 32]),
+        None,
+    );
+    let fingerprint = ReplayFingerprint::from(*storage_ticket.as_bytes());
+    let persist = || {
+        persistence::persist_da_pin_intent(
+            spool.path(),
+            &verified_pin_intent(&intent, &FIXTURE_COMMITMENT_DIGEST),
+            &FIXTURE_COMMITMENT_DIGEST,
+            request.lane_id,
+            request.epoch,
+            request.sequence,
+            &storage_ticket,
+            &fingerprint,
+        )
+        .expect("persist pin intent")
+        .expect("pin intent path")
+    };
+    let stored = || {
+        persistence::load_da_pin_intent(
+            spool.path(),
+            request.lane_id,
+            request.epoch,
+            request.sequence,
+            &storage_ticket,
+            &fingerprint,
+            &FIXTURE_COMMITMENT_DIGEST,
+        )
+    };
+    let path = persist();
+    // A record of another lane does not pair with the intent: Core's completed refusal.
+    let unpaired = DaCommitmentRecord::new(
+        LaneId::new(9),
+        intent.epoch,
+        intent.sequence,
+        BlobDigest::new([0xE3; 32]),
+        intent.manifest_hash,
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([0xE4; 32]),
+        None,
+        iroha_data_model::da::commitment::RetentionClass::default(),
+        storage_ticket,
+        checked_signature(checked_fixture_ed25519_keypair(0xE5).private_key(), b"ack"),
+    );
+    let app = crate::mk_app_state_for_tests();
+    let refusal = app
+        .state
+        .enqueue_da_proposal_candidate(&unpaired, &intent)
+        .expect_err("an unpaired candidate is refused");
+    assert!(iroha_core::da::is_refused_da_candidate(&refusal));
+    let retryable = std::io::Error::new(ErrorKind::WouldBlock, "DA proposal queue is full");
+    assert!(!iroha_core::da::is_refused_da_candidate(&retryable));
+    let (status, _) = da_candidate_offer_failure(spool.path(), &intent, &retryable);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        stored().expect("a retryable failure keeps the intent"),
+        intent
+    );
+    let mut other = intent.clone();
+    other.alias = Some("other/bytes".to_owned());
+    assert!(
+        !persistence::release_da_pin_intent(spool.path(), &other).expect("compare stored bytes"),
+        "a slot holding other bytes is kept"
+    );
+    assert!(path.exists());
+    let (status, message) = da_candidate_offer_failure(spool.path(), &intent, &refusal);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{message}");
+    assert_eq!(
+        stored().expect_err("the refused intent is released").kind(),
+        ErrorKind::NotFound
+    );
+    assert!(
+        !persistence::release_da_pin_intent(spool.path(), &intent).expect("nothing to release"),
+        "a released slot is not released twice"
+    );
+}
+
+/// A stored pin intent of `request` in `spool`, its path, and a record Core refuses with it
+/// (another lane, so the pair does not match).
+fn stored_pin_intent_and_unpaired_record(
+    spool: &Path,
+    request: &DaIngestRequest,
+    tag: u8,
+) -> (DaPinIntent, PathBuf, DaCommitmentRecord) {
+    let storage_ticket = StorageTicketId::new([tag; 32]);
+    let intent = signed_pin_intent(
+        request,
+        storage_ticket,
+        ManifestDigest::new([tag.wrapping_add(1); 32]),
+        None,
+    );
+    let path = persistence::persist_da_pin_intent(
+        spool,
+        &verified_pin_intent(&intent, &FIXTURE_COMMITMENT_DIGEST),
+        &FIXTURE_COMMITMENT_DIGEST,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &storage_ticket,
+        &ReplayFingerprint::from(*storage_ticket.as_bytes()),
+    )
+    .expect("persist pin intent")
+    .expect("pin intent path");
+    let unpaired = DaCommitmentRecord::new(
+        LaneId::new(9),
+        intent.epoch,
+        intent.sequence,
+        BlobDigest::new([tag.wrapping_add(2); 32]),
+        intent.manifest_hash,
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([tag.wrapping_add(3); 32]),
+        None,
+        iroha_data_model::da::commitment::RetentionClass::default(),
+        storage_ticket,
+        checked_signature(checked_fixture_ed25519_keypair(0xE5).private_key(), b"ack"),
+    );
+    (intent, path, unpaired)
+}
+/// A refused candidate whose stored pin intent cannot be released is not reported released: it
+/// answers 503 and keeps the intent, and a retry, refused again, releases it (second review of
+/// B3, synchronized release).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_release_that_fails_is_not_reported_released_and_a_retry_releases_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let spool = tempdir().expect("temp dir");
+    let request = sample_request();
+    let (intent, path, unpaired) =
+        stored_pin_intent_and_unpaired_record(spool.path(), &request, 0xE6);
+    let app = crate::mk_app_state_for_tests();
+    let refusal = || {
+        app.state
+            .enqueue_da_proposal_candidate(&unpaired, &intent)
+            .expect_err("an unpaired candidate is refused")
+    };
+    fs::set_permissions(spool.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(spool.path().join("probe"), b"").is_ok() {
+        // A privileged user unlinks regardless of permissions; nothing to observe here.
+        fs::set_permissions(spool.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let (status, message) = da_candidate_offer_failure(spool.path(), &intent, &refusal());
+    fs::set_permissions(spool.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{message}");
+    assert!(path.exists(), "the intent is still stored");
+    let (status, message) = da_candidate_offer_failure(spool.path(), &intent, &refusal());
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{message}");
+    assert!(!path.exists(), "the retry releases the intent");
+}
+/// Fresh-ingest selection releases a stored intent of another signed identity whose witness
+/// sets fail its owner's rule, such as one stored before Torii applied that rule, so the
+/// candidate replaces it; a stored intent the rule accepts still conflicts (second review of
+/// B3, stored owner binding).
+#[test]
+fn selection_releases_a_stored_pin_its_owner_rule_refuses() {
+    let spool = tempdir().expect("temp dir");
+    let request = bound_sample_request();
+    let storage_ticket = StorageTicketId::new([0xEC; 32]);
+    let manifest_hash = ManifestDigest::new([0xED; 32]);
+    let fingerprint = ReplayFingerprint::from(*storage_ticket.as_bytes());
+    let candidate = signed_pin_intent(&request, storage_ticket, manifest_hash, None);
+    let mut refused_by_owner = candidate.clone();
+    refused_by_owner.pin_scope_authorization = hand_signed_pin_scope(
+        candidate.pin_scope_authorization.scope.clone(),
+        &FIXTURE_COMMITMENT_DIGEST,
+        &checked_fixture_ed25519_keypair(0xEE),
+    );
+    let owner_rule = |intent: &DaPinIntent| pin_intent_fails_owner_rule(intent, |_| true, |_| None);
+    assert!(owner_rule(&refused_by_owner) && !owner_rule(&candidate));
+    persistence::persist_da_pin_intent(
+        spool.path(),
+        &verified_pin_intent(&refused_by_owner, &FIXTURE_COMMITMENT_DIGEST),
+        &FIXTURE_COMMITMENT_DIGEST,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &storage_ticket,
+        &fingerprint,
+    )
+    .expect("persist the stored intent")
+    .expect("stored intent path");
+    let select = |owner_rule_refuses: &dyn Fn(&DaPinIntent) -> bool| {
+        select_releasing_owner_refused_pin_intent(
+            spool.path(),
+            &verified_pin_intent(&candidate, &FIXTURE_COMMITMENT_DIGEST),
+            &FIXTURE_COMMITMENT_DIGEST,
+            LaneEpoch::new(request.lane_id, request.epoch),
+            request.sequence,
+            &storage_ticket,
+            &fingerprint,
+            owner_rule_refuses,
+        )
+    };
+    assert_eq!(
+        select(&|_| false)
+            .expect_err("a stored intent the owner's rule accepts conflicts")
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        select(&owner_rule)
+            .expect("the refused stored intent is released")
+            .intent(),
+        &candidate
+    );
+    assert_eq!(
+        persistence::load_da_pin_intent(
+            spool.path(),
+            request.lane_id,
+            request.epoch,
+            request.sequence,
+            &storage_ticket,
+            &fingerprint,
+            &FIXTURE_COMMITMENT_DIGEST,
+        )
+        .expect_err("the refused intent is released and nothing is stored yet")
+        .kind(),
+        ErrorKind::NotFound
+    );
+}
+/// A release compares and unlinks under its slot's lock, which every writer of the slot takes,
+/// so it never unlinks bytes a writer installed after its comparison (second review of B3,
+/// synchronized release).
+#[test]
+fn a_release_compares_and_unlinks_under_its_slot_lock() {
+    let spool = tempdir().expect("temp dir");
+    let request = sample_request();
+    let (intent, path, _) = stored_pin_intent_and_unpaired_record(spool.path(), &request, 0xEA);
+    let slot = persistence::lock_da_pin_intent_slot(&path);
+    let released = std::thread::scope(|scope| {
+        let releaser = scope.spawn(|| persistence::release_da_pin_intent(spool.path(), &intent));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !releaser.is_finished(),
+            "the release waits for the slot's lock"
+        );
+        assert!(path.exists());
+        drop(slot);
+        releaser.join().expect("release thread")
+    });
+    assert!(released.expect("release the stored intent"));
+    assert!(!path.exists());
+}
+#[test]
+fn a_missing_witness_implementation_defers_instead_of_refusing() {
+    // Every Torii build has every crypto backend, so no request reaches these projections
+    // from real bytes; they are checked on the errors the verifiers return.
+    let missing = iroha_crypto::UnsupportedImplementation {
+        algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+        operation: iroha_crypto::CryptoOperation::VerifySignature,
+    };
+    let refused = (StatusCode::UNAUTHORIZED, "refused");
+    assert_eq!(
+        da_witness_failure(
+            &iroha_crypto::Error::UnsupportedImplementation(missing),
+            refused,
+            "unavailable",
+        ),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    for error in [
+        iroha_crypto::Error::BadSignature,
+        iroha_crypto::Error::Parse(iroha_crypto::error::ParseError::Invalid(
+            "non-canonical witness".to_owned(),
+        )),
+    ] {
+        assert_eq!(da_witness_failure(&error, refused, "unavailable"), refused);
+    }
+
+    let unavailable = std::io::Error::new(ErrorKind::Unsupported, missing);
+    assert_eq!(
+        pin_intent_failure_status(&unavailable, StatusCode::CONFLICT),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let conflict = std::io::Error::new(ErrorKind::AlreadyExists, "different signed identity");
+    assert_eq!(
+        pin_intent_failure_status(&conflict, StatusCode::CONFLICT),
+        StatusCode::CONFLICT
+    );
+    let platform = std::io::Error::new(ErrorKind::Unsupported, "no O_NOFOLLOW here");
+    assert_eq!(
+        pin_intent_failure_status(&platform, StatusCode::INTERNAL_SERVER_ERROR),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    assert!(matches!(
+        selected_duplicate_pin_intent_failure(std::io::Error::new(
+            ErrorKind::Unsupported,
+            missing
+        )),
+        DuplicateDaArtifactsError::Client(StatusCode::SERVICE_UNAVAILABLE, message)
+            if message.contains(&missing.to_string())
+    ));
+    assert!(matches!(
+        selected_duplicate_pin_intent_failure(conflict),
+        DuplicateDaArtifactsError::Conflict(_)
+    ));
+    assert!(matches!(
+        selected_duplicate_pin_intent_failure(platform),
+        DuplicateDaArtifactsError::Internal(_)
+    ));
 }
 #[test]
 fn compute_da_manifest_artifacts_authenticates_before_lane_lookup() {
@@ -2215,7 +2610,7 @@ fn compute_da_manifest_artifacts_authenticates_before_lane_lookup() {
     assert_eq!(unknown_lane_error.0, StatusCode::UNAUTHORIZED);
     assert_eq!(
         unknown_lane_error.1,
-        "DA ingest request signature is invalid"
+        "DA ingest request signatures are invalid"
     );
     let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
     invalid_signature_unknown_lane.signatures[0].signature = checked_signature(

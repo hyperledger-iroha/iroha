@@ -35,21 +35,155 @@ struct Candidate {
     intent: DaPinIntent,
 }
 
-/// The producer's pin-scope witnesses sign the digest of this exact record, including the
-/// receipt signature; the stored scope does not carry that digest.
-fn matches(record: &DaCommitmentRecord, intent: &DaPinIntent) -> bool {
+/// Whether `intent` names `record`: the same lane, epoch, sequence, manifest and storage ticket.
+///
+/// The producer's pin-scope witnesses, which sign the digest of the exact record, are verified
+/// apart from this: by [`matches`] for a durable candidate, and with the owner bound first by
+/// [`crate::da::validate_pin_intent_authorizations`] for an offered candidate and in block
+/// validation.
+fn paired(record: &DaCommitmentRecord, intent: &DaPinIntent) -> bool {
     (record.lane_id, record.epoch, record.sequence)
         == (intent.lane_id, intent.epoch, intent.sequence)
         && record.manifest_hash == intent.manifest_hash
         && record.storage_ticket == intent.storage_ticket
-        && intent
-            .pin_scope_authorization
-            .has_valid_canonical_signatures(&record.pin_scope_digest())
 }
 
-/// Both sections have canonical order by unique lane, epoch and sequence. Every author and
-/// verifier checks the producer's pin-scope witnesses against the digest of the paired
-/// original record, including the receipt signature.
+/// Whether `intent` names `record` and the producer's pin-scope witnesses sign the digest of
+/// this exact record, including the receipt signature; the stored scope does not carry that
+/// digest.
+///
+/// `Err` is a witness this build has no implementation to verify, with no witness refused:
+/// no verdict on the pair. An unpaired intent is `Ok(false)` without any signature work.
+fn matches(
+    record: &DaCommitmentRecord,
+    intent: &DaPinIntent,
+) -> Result<bool, iroha_crypto::UnsupportedImplementation> {
+    if !paired(record, intent) {
+        return Ok(false);
+    }
+    let scope = &intent.pin_scope_authorization;
+    match super::verify_witness_set(scope.signatures.len(), || {
+        scope.verify_canonical_signatures(&record.pin_scope_digest())
+    }) {
+        Ok(()) => Ok(true),
+        Err(iroha_crypto::Error::UnsupportedImplementation(original)) => Err(original),
+        Err(_) => Ok(false),
+    }
+}
+
+/// A durable or offered candidate whose witness this build cannot verify. It is not invalid:
+/// a node with the implementation accepts it.
+fn unavailable(original: iroha_crypto::UnsupportedImplementation) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("this node cannot verify the DA candidate's pin-scope witness: {original}"),
+    )
+}
+
+/// An offered candidate's pin check. A local deferral, such as a witness this build cannot
+/// verify, is no verdict on the candidate, so it is not reported as invalid data. A verdict on
+/// the candidate's own bytes is a completed refusal ([`is_refused_da_candidate`]); any other
+/// refusal, which a later State can lift, stays plain invalid data.
+fn pin_check_error(error: crate::block::BlockValidationError) -> io::Error {
+    match error {
+        crate::block::BlockValidationError::ExecutionDeferred(reason) => io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("this node cannot check the DA candidate now: {reason}"),
+        ),
+        crate::block::BlockValidationError::DaPinIntentBundle(verdict)
+            if refuses_the_candidate(&verdict) =>
+        {
+            refused(verdict)
+        }
+        error => invalid(error),
+    }
+}
+
+/// Whether a pin check verdict holds for the offered candidate on every later State of this
+/// chain: it judges the candidate's own bytes, its network, its owner's controller or a
+/// committed identity it reuses. Admission policy, lane, owner registration and quota refusals
+/// can lift as governance, the lane catalog, the World or the quota window move, and a missing
+/// implementation is no verdict.
+fn refuses_the_candidate(verdict: &DaPinIntentValidationError) -> bool {
+    use DaPinIntentValidationError as E;
+    match verdict {
+        E::CommitmentScopeMismatch
+        | E::UnsupportedVersion { .. }
+        | E::BundleTooLarge { .. }
+        | E::NonCanonicalOrder { .. }
+        | E::AuthorizationMismatch { .. }
+        | E::PinScopeMismatch { .. }
+        | E::WrongNetwork { .. }
+        | E::ZeroPayloadBytes { .. }
+        | E::ZeroManifestHash { .. }
+        | E::ZeroStorageTicket { .. }
+        | E::InvalidAuthorizationSignatures { .. }
+        | E::InvalidPinScopeSignatures { .. }
+        | E::UnauthorizedOwner { .. }
+        | E::UnauthorizedPinScopeOwner { .. }
+        | E::AliasTooLong { .. }
+        | E::DuplicateIntent { .. }
+        | E::DuplicateStorageTicket { .. }
+        | E::DuplicateManifest { .. }
+        | E::AliasSuperseded { .. } => true,
+        E::UnknownLane { .. }
+        | E::UnknownOwner { .. }
+        | E::CryptoImplementationUnavailable(_)
+        | E::MissingAdmissionPolicy
+        | E::InvalidAdmissionPolicy { .. }
+        | E::InactiveAdmissionLane { .. }
+        | E::AdmissionDenied { .. }
+        | E::QuotaExceeded { .. }
+        | E::QuotaOverflow { .. }
+        | E::QuotaStateCorrupt { .. } => false,
+    }
+}
+
+/// The marker a completed refusal of an offered candidate carries inside its `InvalidData`
+/// error, so a submitter can tell it from a corrupt journal or ledger read of the same kind.
+#[derive(Debug)]
+struct CandidateRefused(String);
+
+impl std::fmt::Display for CandidateRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CandidateRefused {}
+
+fn refused(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        CandidateRefused(error.to_string()),
+    )
+}
+
+/// Whether an error of [`State::enqueue_da_proposal_candidate`] is a completed refusal of the
+/// offered candidate: its record does not pair with its pin, another record settled its slot,
+/// storage ticket or manifest (an exact committed retry succeeds instead), its journal entry
+/// alone exceeds the queue's byte limit, or its pin check judges its own bytes, network, owner
+/// controller or a committed identity it reuses. No retry of the same candidate is admitted,
+/// so a submitter releases it instead of offering it again. Every other error (a witness this
+/// build cannot verify, a gapped sequence, a queue whose other entries fill its count or byte
+/// limit, a lane or policy refusal a later State can lift, or storage) leaves the candidate
+/// retryable.
+pub fn is_refused_da_candidate(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidData
+        && error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<CandidateRefused>())
+}
+
+/// Both sections have canonical order by unique lane, epoch and sequence, and each pin names
+/// the record at its position.
+///
+/// This check reads no signature. Block validation verifies each producer's pin-scope
+/// witnesses once, after binding them to the owner, in
+/// [`crate::da::validate_pin_intent_authorizations`], against the record of the same lane,
+/// epoch and sequence. The commitment section's keys are unique
+/// (`validate_commitment_bundle_against_nexus_at_height`, also run by block validation), so
+/// that record is the one paired here.
 pub(crate) fn validate_pairs(
     records: Option<&DaCommitmentBundle>,
     pins: Option<&DaPinIntentBundle>,
@@ -57,10 +191,10 @@ pub(crate) fn validate_pairs(
     let records = records.map_or(&[][..], DaCommitmentBundle::commitments);
     let pins = pins.map_or(&[][..], DaPinIntentBundle::intents);
     if records.len() != pins.len()
-        || !records
+        || records
             .iter()
             .zip(pins)
-            .all(|(record, pin)| matches(record, pin))
+            .any(|(record, pin)| !paired(record, pin))
     {
         return Err(DaPinIntentValidationError::CommitmentScopeMismatch);
     }
@@ -68,6 +202,22 @@ pub(crate) fn validate_pairs(
 }
 
 impl Candidate {
+    /// Measure the exact singleton journal before considering temporary admission limits.
+    fn into_journal_entry(self, submitted_here: bool) -> io::Result<QueueEntry> {
+        let mut alone = vec![QueueEntry {
+            candidate: self,
+            submitted_here,
+        }];
+        if norito::canonical_frame_len(&alone).map_err(invalid)? > MAX_BYTES {
+            return Err(refused(
+                "DA candidate alone exceeds the proposal queue's byte limit",
+            ));
+        }
+        alone
+            .pop()
+            .ok_or_else(|| invalid("empty singleton journal"))
+    }
+
     fn collides(&self, other: &Self) -> bool {
         DaCommitmentKey::from_record(&self.record) == DaCommitmentKey::from_record(&other.record)
             || self.record.manifest_hash == other.record.manifest_hash
@@ -117,15 +267,24 @@ impl Loaded {
                     norito::DecodeLimits::new(MAX_BYTES, MAX_BYTES, MAX_BYTES, MAX_BYTES * 8, 64);
                 let items: Vec<QueueEntry> =
                     norito::decode_canonical_with_limits(&bytes, limits).map_err(invalid)?;
+                let mut missing = None;
                 if items.len() > MAX_PENDING
                     || items.iter().enumerate().any(|(index, item)| {
-                        !matches(&item.candidate.record, &item.candidate.intent)
+                        let paired = matches(&item.candidate.record, &item.candidate.intent)
+                            .unwrap_or_else(|original| {
+                                missing.get_or_insert(original);
+                                true
+                            });
+                        !paired
                             || items[..index]
                                 .iter()
                                 .any(|prior| prior.candidate.collides(&item.candidate))
                     })
                 {
                     return Err(invalid("invalid durable DA proposal candidate inventory"));
+                }
+                if let Some(original) = missing {
+                    return Err(unavailable(original));
                 }
                 // Resolve a previous process's uncertain post-rename durability barrier.
                 root.sync()?;
@@ -155,7 +314,11 @@ impl Loaded {
         )
     }
 
-    fn insert(&mut self, candidate: Candidate, submitted_here: bool) -> io::Result<()> {
+    fn insert(&mut self, entry: QueueEntry) -> io::Result<()> {
+        let QueueEntry {
+            candidate,
+            submitted_here,
+        } = entry;
         if let Some(index) = self
             .entries
             .iter()
@@ -344,8 +507,10 @@ impl State {
         intent: &DaPinIntent,
         submitted_here: bool,
     ) -> io::Result<()> {
-        if !matches(record, intent) {
-            return Err(invalid("DA record does not match signed pin scope"));
+        // The pin-scope witnesses are verified once, with the owner bound first, by the
+        // offered candidate's pin check before it is queued.
+        if !paired(record, intent) {
+            return Err(refused("DA record does not match signed pin scope"));
         }
         let candidate = Candidate {
             record: record.clone(),
@@ -398,7 +563,9 @@ impl State {
             .transpose()
             .map_err(invalid)?
             .flatten();
-        let retired = |entry: &Candidate| {
+        // Settled: a committed record or pin holds the candidate's tuple, ticket or manifest,
+        // or a cursor has passed its sequence. No later State reopens that slot.
+        let settled = |entry: &Candidate| {
             let r = &entry.record;
             entry.consumed(view.world(), &store)
                 || receipts
@@ -407,18 +574,23 @@ impl State {
                 || shards
                     .get(view.nexus.lane_config.shard_id(r.lane_id), r.lane_id)
                     .is_some_and(|c| (r.epoch, r.sequence) <= (c.epoch, c.sequence))
-                || !policy.as_ref().is_some_and(|policy| {
-                    view.lane_incarnation_at_height(r.lane_id, height)
-                        .is_some_and(|incarnation| {
-                            policy.authorizes(
-                                &entry.intent.authorization.owner,
-                                r.lane_id,
-                                incarnation,
-                                r.epoch,
-                            )
-                        })
-                })
         };
+        // Producer authority follows governance and the lane catalog, so it can change.
+        let authorized = |entry: &Candidate| {
+            let r = &entry.record;
+            policy.as_ref().is_some_and(|policy| {
+                view.lane_incarnation_at_height(r.lane_id, height)
+                    .is_some_and(|incarnation| {
+                        policy.authorizes(
+                            &entry.intent.authorization.owner,
+                            r.lane_id,
+                            incarnation,
+                            r.epoch,
+                        )
+                    })
+            })
+        };
+        let retired = |entry: &Candidate| settled(entry) || !authorized(entry);
         let obsolete = loaded
             .entries
             .iter()
@@ -435,9 +607,18 @@ impl State {
                     .is_some_and(|entry| &entry.intent == intent) {
                 return Ok(None);
             }
-            if retired(&candidate) {
+            // Another record settled this slot: a completed refusal, never retried.
+            if settled(&candidate) {
+                return Err(refused(
+                    "DA candidate's slot, storage ticket or manifest is settled by another record"));
+            }
+            let entry = candidate.into_journal_entry(submitted_here)?;
+            let candidate = &entry.candidate;
+            let record = &candidate.record;
+            let intent = &candidate.intent;
+            if !authorized(candidate) {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists,
-                    "DA candidate is settled, behind a cursor, or outside current producer authority"));
+                    "DA candidate is outside current producer authority"));
             }
             // Once an epoch has a cursor, queue only an uninterrupted prefix. A sender
             // can retry a gap after its predecessors arrive, without reserving journal space.
@@ -455,8 +636,9 @@ impl State {
             let quotas = crate::runtime::committed_policy::effective_nexus_quotas(
                 view.world.runtime_selection.get(), view.world.parameters.get());
             ValidBlock::validate_da_proposal_pins(&DaPinIntentBundle::new(vec![intent.clone()]),
-                Some(&DaCommitmentBundle::new(vec![record.clone()])), height, &view, &quotas).map_err(invalid)?;
-            Ok(Some((candidate, submitted_here)))
+                Some(&DaCommitmentBundle::new(vec![record.clone()])), height, &view, &quotas)
+                .map_err(pin_check_error)?;
+            Ok(Some(entry))
         }).transpose();
         // Disk durability never holds ledger readers, including the exact-retry cleanup.
         drop(shards);
@@ -465,8 +647,8 @@ impl State {
         drop(view);
         loaded.prune(&obsolete)?;
         loaded.checked_tip = tip;
-        if let Some((candidate, submitted_here)) = admission?.flatten() {
-            loaded.insert(candidate, submitted_here)?;
+        if let Some(entry) = admission?.flatten() {
+            loaded.insert(entry)?;
         }
         Ok(Arc::clone(&loaded.entries))
     }
@@ -625,6 +807,7 @@ mod tests {
     use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
     use iroha_data_model::{
         NetworkId,
+        account::AccountId,
         block::BlockHeader,
         da::types::{BlobDigest, StorageTicketId},
         sorafs::pin_registry::ManifestDigest,
@@ -648,6 +831,152 @@ mod tests {
         let record = crate::da::test_pin_commitment(&auth, ticket, manifest);
         let intent = crate::da::signed_test_pin_intent(auth, &key, ticket, manifest, None);
         Candidate { record, intent }
+    }
+
+    /// A durable pair whose witness this build cannot verify is unavailable, never unpaired,
+    /// and an unpaired one is refused without signature work. Every build with `iroha_core`
+    /// has every verifier, so the probe stands in for one that lacks it.
+    #[test]
+    fn a_durable_pair_this_build_cannot_verify_is_unavailable_and_an_unpaired_one_is_not() {
+        use crate::da::witness_probe::Watch;
+        use iroha_crypto::{CryptoOperation, UnsupportedImplementation};
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Secp256k1,
+            operation: CryptoOperation::VerifySignature,
+        };
+        let Candidate { record, intent } = candidate(1);
+        let Candidate {
+            record: foreign, ..
+        } = candidate(2);
+        let mut forged = intent.clone();
+        forged.pin_scope_authorization.signatures[0].signature =
+            intent.authorization.signatures[0].signature.clone();
+        {
+            let watch = Watch::new(None);
+            assert_eq!(matches(&record, &intent), Ok(true));
+            assert_eq!(watch.verified(), 1, "one pin-scope witness, verified once");
+            assert_eq!(matches(&record, &forged), Ok(false));
+            assert_eq!(watch.verified(), 2);
+            assert_eq!(matches(&foreign, &intent), Ok(false));
+            assert_eq!(
+                watch.verified(),
+                2,
+                "an unpaired intent needs no signature work"
+            );
+        }
+        {
+            let watch = Watch::new(Some(missing));
+            assert_eq!(matches(&record, &intent), Err(missing));
+            assert_eq!(matches(&record, &forged), Err(missing));
+            assert_eq!(matches(&foreign, &intent), Ok(false));
+            assert_eq!(watch.verified(), 2);
+        }
+        assert_eq!(unavailable(missing).kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            pin_check_error(crate::block::BlockValidationError::from(
+                DaPinIntentValidationError::CryptoImplementationUnavailable(missing)
+            ))
+            .kind(),
+            io::ErrorKind::Unsupported
+        );
+        let mismatch = pin_check_error(crate::block::BlockValidationError::from(
+            DaPinIntentValidationError::CommitmentScopeMismatch,
+        ));
+        assert_eq!(mismatch.kind(), io::ErrorKind::InvalidData);
+        assert!(is_refused_da_candidate(&mismatch));
+        // Block validation verifies the witnesses once, in
+        // `validate_pin_intent_authorizations`; the pairing check reads none of them.
+        let watch = Watch::new(None);
+        assert_eq!(
+            validate_pairs(
+                Some(&DaCommitmentBundle::new(vec![record.clone()])),
+                Some(&DaPinIntentBundle::new(vec![forged])),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_pairs(
+                Some(&DaCommitmentBundle::new(vec![foreign])),
+                Some(&DaPinIntentBundle::new(vec![intent.clone()])),
+            ),
+            Err(DaPinIntentValidationError::CommitmentScopeMismatch)
+        );
+        assert_eq!(
+            validate_pairs(None, Some(&DaPinIntentBundle::new(vec![intent.clone()]))),
+            Err(DaPinIntentValidationError::CommitmentScopeMismatch)
+        );
+        assert_eq!(
+            validate_pairs(
+                Some(&DaCommitmentBundle::new(vec![record])),
+                Some(&DaPinIntentBundle::new(vec![intent])),
+            ),
+            Ok(())
+        );
+        assert_eq!(watch.verified(), 0);
+    }
+
+    /// A verdict on the offered candidate's own bytes is a completed refusal; a refusal a later
+    /// State can lift, a missing implementation, a corrupt journal and other invalid data are
+    /// not, so a submitter keeps those candidates retryable.
+    #[test]
+    fn only_a_verdict_on_the_candidate_itself_is_a_completed_refusal() {
+        let owner = AccountId::new(
+            iroha_crypto::KeyPair::try_from_seed(vec![0x71; 32], iroha_crypto::Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone(),
+        );
+        let completed = [
+            DaPinIntentValidationError::CommitmentScopeMismatch,
+            DaPinIntentValidationError::UnauthorizedOwner {
+                owner: owner.clone(),
+            },
+            DaPinIntentValidationError::DuplicateManifest {
+                lane: LaneId::SINGLE,
+                epoch: 1,
+                sequence: 2,
+            },
+            DaPinIntentValidationError::ZeroStorageTicket {
+                lane: LaneId::SINGLE,
+                epoch: 1,
+                sequence: 2,
+            },
+        ];
+        for verdict in completed {
+            let error = pin_check_error(verdict.clone().into());
+            assert!(is_refused_da_candidate(&error), "{verdict:?}");
+            assert_eq!(error.to_string(), verdict.to_string());
+        }
+        let retryable = [
+            DaPinIntentValidationError::UnknownOwner {
+                lane: LaneId::SINGLE,
+                epoch: 1,
+                sequence: 2,
+                owner,
+            },
+            DaPinIntentValidationError::MissingAdmissionPolicy,
+            DaPinIntentValidationError::CryptoImplementationUnavailable(
+                iroha_crypto::UnsupportedImplementation {
+                    algorithm: iroha_crypto::Algorithm::Ed25519,
+                    operation: iroha_crypto::CryptoOperation::VerifySignature,
+                },
+            ),
+        ];
+        for verdict in retryable {
+            assert!(
+                !is_refused_da_candidate(&pin_check_error(verdict.clone().into())),
+                "{verdict:?}"
+            );
+        }
+        assert!(is_refused_da_candidate(&refused("unpaired")));
+        for error in [
+            invalid("corrupt journal"),
+            io::Error::new(io::ErrorKind::InvalidData, "other invalid data"),
+            io::Error::new(io::ErrorKind::WouldBlock, "full"),
+            io::Error::new(io::ErrorKind::AlreadyExists, "outside producer authority"),
+        ] {
+            assert!(!is_refused_da_candidate(&error), "{error}");
+        }
     }
 
     #[test]
@@ -679,17 +1008,24 @@ mod tests {
         let first = candidate(1);
         let second = candidate(2);
         let mut persisted = open();
-        persisted.insert(first.clone(), false).unwrap();
+        persisted
+            .insert(first.clone().into_journal_entry(false).unwrap())
+            .unwrap();
         drop(persisted);
         let mut reopened = open();
         assert_eq!(reopened.entries.len(), 1);
         assert_eq!(reopened.entries[0].candidate, first);
         assert!(!reopened.entries[0].submitted_here);
-        reopened.insert(first.clone(), true).unwrap();
+        reopened
+            .insert(first.clone().into_journal_entry(true).unwrap())
+            .unwrap();
         let mut conflict = first.clone();
         conflict.record.chunk_root = BlobDigest::new([99; 32]);
         assert_eq!(
-            reopened.insert(conflict, true).unwrap_err().kind(),
+            reopened
+                .insert(conflict.into_journal_entry(true).unwrap())
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(open().entries[0].candidate, first);
@@ -700,7 +1036,9 @@ mod tests {
             )]))
             .unwrap();
         assert!(open().entries.is_empty());
-        reopened.insert(second.clone(), true).unwrap();
+        reopened
+            .insert(second.clone().into_journal_entry(true).unwrap())
+            .unwrap();
         assert_eq!(open().entries.len(), 1);
         assert_eq!(open().entries[0].candidate, second);
         reopened
@@ -713,5 +1051,30 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    /// A candidate whose journal entry alone exceeds the byte limit never fits, so it is a
+    /// completed refusal even on an empty queue; one that fits alone but not beside the pending
+    /// entries waits for capacity (second review of B3, queue classification).
+    #[test]
+    fn an_offer_too_large_for_the_journal_alone_is_refused_and_one_crowded_out_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let mut queue = Loaded::open(OwnerDirectory::open(&path).unwrap()).unwrap();
+        let sized = |index: u8, alias_bytes: usize| {
+            let mut entry = candidate(index);
+            entry.intent.alias = Some("a".repeat(alias_bytes));
+            entry.into_journal_entry(true)
+        };
+        let error = sized(1, MAX_BYTES).unwrap_err();
+        assert!(is_refused_da_candidate(&error), "{error}");
+        assert!(queue.entries.is_empty());
+        queue.insert(sized(2, MAX_BYTES / 2 + 1).unwrap()).unwrap();
+        let error = queue
+            .insert(sized(3, MAX_BYTES / 2 + 1).unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!is_refused_da_candidate(&error), "{error}");
+        assert_eq!(queue.entries.len(), 1);
     }
 }

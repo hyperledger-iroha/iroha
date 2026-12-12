@@ -40942,7 +40942,16 @@ impl<'state> StateBlock<'state> {
         let authenticated =
             crate::block::authenticate_genesis_block_intents(source, configured_account)
                 .map_err(|error| error.to_string())?;
-        let original = authenticated.transaction_for(source, index)?;
+        let original =
+            authenticated
+                .transaction_for(source, index)
+                .map_err(|error| match error {
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => reason,
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(local) => format!(
+                        "original genesis transaction check deferred: {}",
+                        local.reason()
+                    ),
+                })?;
         if self.network_id != NetworkId::from_genesis_hash(source.hash()) {
             return Err("original genesis component belongs to another State network".into());
         }

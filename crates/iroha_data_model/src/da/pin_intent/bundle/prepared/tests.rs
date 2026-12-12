@@ -246,8 +246,16 @@ fn prepared_scope_witness_remains_bound_to_the_external_commitment() {
             .finish(&input)
             .unwrap_or_else(|_| panic!("complete signed pin"));
         let authorization = &decoded.intents()[0].pin_scope_authorization;
-        assert!(authorization.has_valid_canonical_signatures(&BlobDigest::default()));
-        assert!(!authorization.has_valid_canonical_signatures(&BlobDigest::new([1; 32])));
+        assert!(
+            authorization
+                .verify_canonical_signatures(&BlobDigest::default())
+                .is_ok()
+        );
+        assert!(
+            authorization
+                .verify_canonical_signatures(&BlobDigest::new([1; 32]))
+                .is_err()
+        );
         assert_eq!(bytes(&decoded), bytes(&original));
     }
 }

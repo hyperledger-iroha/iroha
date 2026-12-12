@@ -135,9 +135,7 @@ impl DaPublisher {
                 "DA ingest request network or owner does not match the configured canonical HTTP signer"
             ));
         }
-        request
-            .verify_signatures()
-            .map_err(|err| eyre!("DA ingest request signatures are invalid: {err}"))?;
+        da_ingest_request_witness_verdict(request.verify_signatures())?;
         let first = self.publish_once(&request)?;
         let (receipt, scope) = validate_da_ingest_response(&request, &first)?;
         let (response, submitted_request) = match first.status.as_str() {
@@ -550,6 +548,18 @@ pub(super) fn load_metadata_from_path(path: &Path) -> Result<ExtraMetadata> {
         .ok_or_else(|| eyre!("metadata JSON `{}` must be an object", path.display()))?;
     metadata_map_to_extra(map)
 }
+/// The publisher's verdict on a DA ingest request's own witnesses before it sends them. A
+/// build that lacks a witness's verifier has not refused the witness, so it says that this
+/// build cannot verify the signatures instead of calling them invalid.
+fn da_ingest_request_witness_verdict(verdict: Result<(), iroha_crypto::Error>) -> Result<()> {
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(iroha_crypto::Error::UnsupportedImplementation(missing)) => Err(eyre!(
+            "this build cannot verify the DA ingest request signatures: {missing}"
+        )),
+        Err(err) => Err(eyre!("DA ingest request signatures are invalid: {err}")),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,5 +928,30 @@ mod tests {
             .expect("oversized response must fail before body allocation");
         server.join().expect("oversized-response server");
         assert!(error.to_string().contains("262144-byte limit"));
+    }
+
+    #[test]
+    fn a_missing_witness_verifier_is_not_called_an_invalid_signature() {
+        let missing = iroha_crypto::UnsupportedImplementation {
+            algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        };
+        let unavailable = da_ingest_request_witness_verdict(Err(
+            iroha_crypto::Error::UnsupportedImplementation(missing),
+        ))
+        .expect_err("a missing verifier stops the publication");
+        assert_eq!(
+            unavailable.to_string(),
+            format!("this build cannot verify the DA ingest request signatures: {missing}")
+        );
+        let refused = da_ingest_request_witness_verdict(Err(iroha_crypto::Error::BadSignature))
+            .expect_err("a refused witness stops the publication");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("DA ingest request signatures are invalid: "),
+            "{refused}"
+        );
+        da_ingest_request_witness_verdict(Ok(())).expect("verified witnesses publish");
     }
 }

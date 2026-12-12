@@ -811,6 +811,25 @@ fn original_finality_errors_keep_completed_invalid_and_resource_categories() {
             "an unfinished local allocation is not an invalid proof"
         );
     }
+    // Every irohad build has every crypto backend, so no test reaches this from real bytes;
+    // the projection is checked on the reader's typed error.
+    for operation in [
+        iroha_crypto::CryptoOperation::ParsePublicKey,
+        iroha_crypto::CryptoOperation::VerifySignature,
+    ] {
+        let unavailable =
+            FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(
+                iroha_crypto::UnsupportedImplementation {
+                    algorithm: iroha_crypto::Algorithm::Gost3410_2012_256ParamSetA,
+                    operation,
+                },
+            ));
+        assert_eq!(
+            approval_evidence_failure(unavailable.into()).code,
+            WorkflowErrorCode::LocalResourceUnavailable,
+            "a missing local implementation is not an invalid genesis"
+        );
+    }
     let json_limit = FinalityReadError::Genesis(GenesisReadError::Json(
         norito::json::Error::DecodeResourceLimit,
     ));

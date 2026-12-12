@@ -735,6 +735,9 @@ pub fn json_decode_attempt_error<E>(
 }
 
 /// Preserve the original signed-genesis decoder before projecting completed authentication errors.
+///
+/// A key or signature this build has no implementation for is not a verdict on the genesis:
+/// a node with the implementation authenticates the same bytes, so it defers.
 pub(crate) fn genesis_read_attempt_error<E>(
     error: iroha_data_model::sumeragi_finality::GenesisReadError,
     rejected: impl FnOnce(iroha_data_model::sumeragi_finality::GenesisReadError) -> E,
@@ -744,7 +747,12 @@ pub(crate) fn genesis_read_attempt_error<E>(
         GenesisReadError::Json(error) => {
             json_decode_attempt_error(error, |error| rejected(GenesisReadError::Json(error)))
         }
-        error => ExecutionAttemptError::Rejected(rejected(error)),
+        GenesisReadError::CryptoImplementationUnavailable(original) => {
+            ExecutionAttemptError::Deferred(
+                ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+            )
+        }
+        error @ GenesisReadError::Invalid(_) => ExecutionAttemptError::Rejected(rejected(error)),
     }
 }
 
@@ -912,6 +920,35 @@ mod tests {
     use ivm::error::VMError;
     use ivm_abi::error::{VmDeferral, VmTrap};
     include!("execution_attempt/json_scoped_tests.rs");
+
+    #[test]
+    fn a_genesis_key_this_build_cannot_check_defers_and_a_refused_one_stays_invalid() {
+        use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+        use iroha_data_model::sumeragi_finality::GenesisReadError;
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Secp256k1,
+            operation: CryptoOperation::VerifySignature,
+        };
+        let deferred = super::genesis_read_attempt_error(
+            GenesisReadError::CryptoImplementationUnavailable(missing),
+            |_| -> String { panic!("a missing implementation never reaches the rejection mapper") },
+        );
+        let super::ExecutionAttemptError::Deferred(original) = deferred else {
+            panic!("a missing implementation is not a verdict on the genesis");
+        };
+        assert_eq!(
+            original.reason(),
+            super::ExecutionDeferral::CryptoImplementationUnavailable(missing)
+        );
+        let rejected = super::genesis_read_attempt_error(
+            GenesisReadError::Invalid("signature refused".into()),
+            |error| error.to_string(),
+        );
+        assert!(matches!(
+            rejected,
+            super::ExecutionAttemptError::Rejected(message) if message == "signature refused"
+        ));
+    }
 
     #[test]
     fn vm_failure_classification_preserves_custody_for_each_rejection_type() {

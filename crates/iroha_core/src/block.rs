@@ -1770,7 +1770,7 @@ pub enum BlockValidationError {
     /// Error during block signatures check
     SignatureVerification(#[from] SignatureVerificationError),
     /// Invalid genesis block: {0}
-    InvalidGenesis(#[from] InvalidGenesisError),
+    InvalidGenesis(#[source] InvalidGenesisError),
     /// Signed genesis policy mismatch: execution {expected_execution} != {actual_execution}, Nexus {expected_nexus} != {actual_nexus}; this node's consensus-bound sections (`nexus`, `gov`, `oracle`, `content`, `settlement`) differ from the configuration the genesis was signed with, so copy them from the network's reference node configuration (`iroha3d --check-config` lists the differing Nexus fields when the network's `nexus-amx-context.v1.bin` sits beside the signed genesis file)
     #[expect(
         clippy::doc_markdown,
@@ -1854,7 +1854,7 @@ pub enum BlockValidationError {
     /// DA commitment bundle failed validation: {0}
     DaCommitmentBundle(#[from] DaCommitmentValidationError),
     /// DA pin-intent bundle failed validation: {0}
-    DaPinIntentBundle(#[from] DaPinIntentValidationError),
+    DaPinIntentBundle(#[source] DaPinIntentValidationError),
     /// DA index hydration failed before block validation: {0}
     DaIndexHydration(String),
     /// DA receipt cursor gate failed: {0}
@@ -1865,6 +1865,31 @@ pub enum BlockValidationError {
     AxtEnvelopeValidationFailed(AxtEnvelopeValidationDetails),
     /// `NPoS` consensus effects are invalid: {0}
     NposEffectsInvalid(String),
+}
+impl From<InvalidGenesisError> for BlockValidationError {
+    /// A genesis signature or key this node could not check defers the block; every other
+    /// failure refuses it.
+    fn from(error: InvalidGenesisError) -> Self {
+        match error {
+            InvalidGenesisError::SignatureUnchecked(deferral) => {
+                Self::ExecutionDeferred(deferral.into())
+            }
+            completed => Self::InvalidGenesis(completed),
+        }
+    }
+}
+impl From<DaPinIntentValidationError> for BlockValidationError {
+    /// A DA witness this build cannot verify defers the block; every other failure refuses it.
+    fn from(error: DaPinIntentValidationError) -> Self {
+        match error {
+            DaPinIntentValidationError::CryptoImplementationUnavailable(original) => {
+                Self::ExecutionDeferred(
+                    ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+                )
+            }
+            completed => Self::DaPinIntentBundle(completed),
+        }
+    }
 }
 impl From<AcceptTransactionFail> for BlockValidationError {
     fn from(error: AcceptTransactionFail) -> Self {
@@ -2206,6 +2231,8 @@ pub enum InvalidGenesisError {
     InvalidSignature,
     /// Every genesis transaction must carry a valid authorization proof for the genesis account
     InvalidTransactionSignature,
+    /// This node could not check a genesis signature or key ({0}): a local refusal, never a verdict on the genesis
+    SignatureUnchecked(ivm::error::ExecutionDeferral),
     /// Genesis authority must use a single-key account controller
     GenesisAuthorityNotSingleKey,
     /// Genesis transaction must be authorized by genesis account
@@ -2318,7 +2345,11 @@ impl AuthenticatedGenesisOutputSource {
         &self,
         block: &SignedBlock,
         index: usize,
-    ) -> Result<AuthenticatedGenesisTransaction, String> {
+    ) -> Result<
+        AuthenticatedGenesisTransaction,
+        crate::execution_attempt::ExecutionAttemptError<String>,
+    > {
+        use crate::execution_attempt::ExecutionAttemptError;
         self.account_for(block)?;
         let input = block
             .network_entrypoint_at(index)
@@ -2329,8 +2360,14 @@ impl AuthenticatedGenesisOutputSource {
         if transaction.authority() != &self.account {
             return Err("authenticated genesis transaction has another authority".into());
         }
+        // A signature this node cannot check is no change to the authenticated genesis.
         transaction.verify_signature().map_err(|error| {
-            format!("authenticated genesis transaction signature changed: {error}")
+            match crate::tx::signature_deferral(&error) {
+                Some(deferral) => ExecutionAttemptError::Deferred(deferral.into()),
+                None => ExecutionAttemptError::Rejected(format!(
+                    "authenticated genesis transaction signature changed: {error}"
+                )),
+            }
         })?;
         Ok(AuthenticatedGenesisTransaction {
             header: self.header,
@@ -2418,10 +2455,10 @@ pub(crate) fn authenticate_genesis_block_intents(
             signature
                 .signature()
                 .verify_hash(&genesis_key, block.hash())
-                .map_err(|_| InvalidGenesisError::InvalidSignature)?;
+                .map_err(genesis_block_signature_error)?;
             true
         }
-        Some(Err(_)) => return Err(InvalidGenesisError::InvalidSignature),
+        Some(Err(error)) => return Err(genesis_key_error(error)),
         None => false,
     };
     if block.header().height().get() != 1 || block.header().prev_block_hash().is_some() {
@@ -2487,7 +2524,7 @@ pub(crate) fn authenticate_genesis_block_intents(
         }
         transaction
             .verify_signature()
-            .map_err(|_| InvalidGenesisError::InvalidTransactionSignature)?;
+            .map_err(|error| genesis_transaction_signature_error(&error))?;
         let iroha_data_model::transaction::Executable::Instructions(_isi) =
             transaction.instructions()
         else {
@@ -2503,6 +2540,40 @@ pub(crate) fn authenticate_genesis_block_intents(
         header: block.header(),
         account: genesis_account.clone(),
     })
+}
+/// The genesis block signature's refusal. A signature this build has no implementation to
+/// verify is no verdict on the genesis, so it defers.
+fn genesis_block_signature_error(error: iroha_crypto::Error) -> InvalidGenesisError {
+    match error {
+        iroha_crypto::Error::UnsupportedImplementation(original) => {
+            InvalidGenesisError::SignatureUnchecked(
+                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original),
+            )
+        }
+        _ => InvalidGenesisError::InvalidSignature,
+    }
+}
+/// The genesis key's refusal. A key this build has no implementation to decode defers.
+fn genesis_key_error(error: iroha_data_model::account::WitnessKeyError) -> InvalidGenesisError {
+    match error {
+        iroha_data_model::account::WitnessKeyError::UnsupportedImplementation(original) => {
+            InvalidGenesisError::SignatureUnchecked(
+                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original),
+            )
+        }
+        _ => InvalidGenesisError::InvalidSignature,
+    }
+}
+/// A genesis transaction signature's refusal. A local refusal (a missing implementation, or a
+/// signed message this node could not encode) defers; a message with no canonical encoding and
+/// every completed refusal are an invalid signature.
+fn genesis_transaction_signature_error(
+    error: &iroha_data_model::transaction::signed::TransactionSignatureError,
+) -> InvalidGenesisError {
+    crate::tx::signature_deferral(error).map_or(
+        InvalidGenesisError::InvalidTransactionSignature,
+        InvalidGenesisError::SignatureUnchecked,
+    )
 }
 fn check_genesis_execution_results(block: &SignedBlock) -> Result<(), InvalidGenesisError> {
     use iroha_data_model::block::execution_output::ExecutionOutputV1;
@@ -4640,11 +4711,14 @@ pub(crate) mod valid {
                     ));
                 }
                 if let Err(err) = check_genesis_block(block, genesis_account) {
-                    iroha_logger::error!(
-                        error = %err,
-                        "Invalid genesis block rejected during validation"
-                    );
-                    return Err(BlockValidationError::InvalidGenesis(err));
+                    let err = BlockValidationError::from(err);
+                    if !matches!(err, BlockValidationError::ExecutionDeferred(_)) {
+                        iroha_logger::error!(
+                            error = %err,
+                            "Invalid genesis block rejected during validation"
+                        );
+                    }
+                    return Err(err);
                 }
             }
             Ok(())
@@ -5497,7 +5571,25 @@ pub(crate) mod valid {
             }
             Self::validate_sumeragi_consensus_effects(block)?;
             Self::validate_da_sidecar_hashes(block)?;
-            Self::validate_da_pin_intent_bundle(block, state, soft_fork)?;
+            // A pin witness this node cannot verify is held until every check below has run,
+            // so any refusal they reach (the commitment section, the pairing, the execution
+            // context, the active DA proof policy, the confidential-feature digest, the block
+            // time and the block signatures) outranks it, as on a node with the implementation.
+            // A local resource deferral keeps its place.
+            let pins_deferred = match Self::validate_da_pin_intent_bundle(block, state, soft_fork) {
+                Err(BlockValidationError::ExecutionDeferred(reason))
+                    if matches!(
+                        reason.reason(),
+                        ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(_)
+                    ) =>
+                {
+                    Some(reason)
+                }
+                verdict => {
+                    verdict?;
+                    None
+                }
+            };
             if let Some(records) = block.da_commitments() {
                 crate::da::validate_commitment_bundle_against_nexus_at_height(
                     records,
@@ -5582,6 +5674,9 @@ pub(crate) mod valid {
                     Self::verify_unique_signers(block)?;
                     Self::enforce_consensus_key_lifecycle(block, topology, state)?;
                 }
+            }
+            if let Some(reason) = pins_deferred {
+                return Err(BlockValidationError::ExecutionDeferred(reason));
             }
             let pipeline_cfg = state.pipeline().clone();
             let aggregate_lane = nexus.routing_policy.default_lane;
@@ -5683,19 +5778,31 @@ pub(crate) mod valid {
             quotas: &iroha_data_model::nexus_quota_policy::NexusQuotaPolicyV1,
         ) -> Result<(), BlockValidationError> {
             let world = state.world();
+            // Section 9.4's order: tuple, scope, network, payload, then the owner.
             crate::da::validate_pin_intent_bundle_against_nexus_at_height(
                 bundle,
                 state.nexus(),
                 height,
+                *state.network_id(),
                 |account| world.accounts().get(account).is_some(),
             )?;
-            crate::da::validate_pin_intent_authorizations(
+            // A witness this node cannot verify is no verdict: the checks below still run, so a
+            // refusal outranks it, as on a node with the implementation.
+            let unverifiable = match crate::da::validate_pin_intent_authorizations(
                 bundle,
                 commitments,
                 *state.network_id(),
                 |account| world.accounts().get(account).is_some(),
                 |account| world.account_controller(account).cloned(),
-            )?;
+            ) {
+                Err(DaPinIntentValidationError::CryptoImplementationUnavailable(original)) => {
+                    Some(original)
+                }
+                verdict => {
+                    verdict?;
+                    None
+                }
+            };
             let admission_policy = world
                 .parameters()
                 .custom()
@@ -5775,7 +5882,9 @@ pub(crate) mod valid {
                     ));
                 }
             }
-            Ok(())
+            unverifiable.map_or(Ok(()), |original| {
+                Err(DaPinIntentValidationError::CryptoImplementationUnavailable(original).into())
+            })
         }
 
         /// Native control belongs to the authenticated header; the payload has no second

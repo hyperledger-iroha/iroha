@@ -191,6 +191,12 @@ fn approval_evidence_failure(error: eyre::Report) -> StepFailure {
             FinalityReadError::ScratchLimit(_) | FinalityReadError::Allocator(_) => {
                 WorkflowErrorCode::LocalResourceUnavailable
             }
+            // This build lacks the key parser or verifier the genesis signer needs. That is
+            // not a verdict on the genesis: a fully built node authenticates the same bytes, so
+            // the relay keeps custody and reports a local refusal, never an invalid proof.
+            FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(_)) => {
+                WorkflowErrorCode::LocalResourceUnavailable
+            }
             FinalityReadError::Genesis(GenesisReadError::Json(source)) => {
                 // This JSON bound does not retain a classified
                 // original decoder attempt. Do not guess capacity from its label.

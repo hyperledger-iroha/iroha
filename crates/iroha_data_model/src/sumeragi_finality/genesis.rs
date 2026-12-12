@@ -15,7 +15,7 @@ use crate::{
     sumeragi::epoch::{
         ValidatorCommitteeMemberV1, ValidatorEpochAuthorizationV1, ValidatorEpochContextV1,
     },
-    transaction::{Executable, TransactionDomain},
+    transaction::{Executable, TransactionDomain, signed::TransactionSignatureError},
 };
 use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_model_base::peer::PeerId;
@@ -32,6 +32,35 @@ pub enum GenesisReadError {
     /// The original signed parameter decoder did not complete successfully.
     #[error("signed genesis JSON: {0}")]
     Json(#[from] norito::json::Error),
+    /// This build lacks the implementation that the signer's key or an original
+    /// signature needs. Not a verdict on the genesis: a node with the
+    /// implementation authenticates the same bytes, so a caller defers
+    /// (`ExecutionDeferral::CryptoImplementationUnavailable`) and never reports
+    /// the genesis invalid or foreign.
+    #[error("{0}")]
+    CryptoImplementationUnavailable(iroha_crypto::UnsupportedImplementation),
+}
+
+impl GenesisReadError {
+    /// Keep a missing local implementation apart from a refused signature or key.
+    fn from_crypto(error: iroha_crypto::Error) -> Self {
+        match error {
+            iroha_crypto::Error::UnsupportedImplementation(original) => {
+                Self::CryptoImplementationUnavailable(original)
+            }
+            refused => Self::Invalid(refused.to_string()),
+        }
+    }
+
+    /// As [`Self::from_crypto`], for a transaction signature.
+    fn from_transaction_signature(error: TransactionSignatureError) -> Self {
+        match error {
+            TransactionSignatureError::UnsupportedImplementation(original) => {
+                Self::CryptoImplementationUnavailable(original)
+            }
+            refused => Self::Invalid(refused.to_string()),
+        }
+    }
 }
 
 impl From<String> for GenesisReadError {
@@ -130,7 +159,14 @@ fn authenticate_with_policy<P: PolicySource>(
         .map_err(|_| "genesis requires one exact signing authority")?
         .view()
         .single_public_key()
-        .map_err(|_| "genesis requires one exact signing authority")?;
+        .map_err(|error| -> P::Error {
+            match error {
+                crate::account::WitnessKeyError::UnsupportedImplementation(original) => {
+                    GenesisReadError::CryptoImplementationUnavailable(original).into()
+                }
+                _ => "genesis requires one exact signing authority".into(),
+            }
+        })?;
     let mut signatures = genesis.signatures();
     let signature = signatures
         .next()
@@ -141,7 +177,7 @@ fn authenticate_with_policy<P: PolicySource>(
     signature
         .signature()
         .verify_hash(signer, genesis.hash())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| P::Error::from(GenesisReadError::from_crypto(error)))?;
     let mut npos_seen = false;
     for (transaction_index, transaction) in genesis.external_transactions().enumerate() {
         if transaction.authority().bind_signer_key(signer).is_err()
@@ -151,7 +187,7 @@ fn authenticate_with_policy<P: PolicySource>(
         }
         transaction
             .verify_signature()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| P::Error::from(GenesisReadError::from_transaction_signature(error)))?;
         let Executable::Instructions(instructions) = transaction.instructions() else {
             return Err("genesis epoch authority requires explicit signed instructions".into());
         };
@@ -480,8 +516,15 @@ pub fn authenticate_signed_genesis_v1(
     signature
         .signature()
         .verify_hash(&pins.genesis_public_key, pins.genesis_hash)
-        .map_err(|_| {
-            super::malformed("signed genesis signature differs from selected authority")
+        .map_err(|error| match error {
+            iroha_crypto::Error::UnsupportedImplementation(original) => {
+                super::FinalityReadError::Genesis(
+                    GenesisReadError::CryptoImplementationUnavailable(original),
+                )
+            }
+            _ => {
+                super::malformed("signed genesis signature differs from selected authority").into()
+            }
         })?;
     drop(signatures);
     if block.external_entrypoint_count() == 0
@@ -507,7 +550,14 @@ pub fn authenticate_signed_genesis_v1(
         }
         transaction
             .verify_signature()
-            .map_err(|_| super::malformed("signed genesis transaction signature is invalid"))?;
+            .map_err(|error| match error {
+                TransactionSignatureError::UnsupportedImplementation(original) => {
+                    super::FinalityReadError::Genesis(
+                        GenesisReadError::CryptoImplementationUnavailable(original),
+                    )
+                }
+                _ => super::malformed("signed genesis transaction signature is invalid").into(),
+            })?;
     }
     // Native epoch validation verifies canonical BLS keys, all proofs of possession,
     // signed current metadata and the complete signed genesis authority generation.
@@ -528,6 +578,9 @@ pub fn authenticate_signed_genesis_v1(
             GenesisReadError::Invalid(_) => super::FinalityReadError::Invalid(super::malformed(
                 "signed genesis native epoch is invalid",
             )),
+            unavailable @ GenesisReadError::CryptoImplementationUnavailable(_) => {
+                super::FinalityReadError::Genesis(unavailable)
+            }
         })?;
     if (&epoch.mode, &epoch.network_id, epoch.committee.len())
         != (&pins.mode, &pins.network_id, pins.roster.len())
@@ -574,4 +627,42 @@ pub fn authenticate_signed_genesis_v1(
         epoch,
         validators,
     })
+}
+
+#[cfg(test)]
+mod crypto_cause_tests {
+    use super::{GenesisReadError, TransactionSignatureError};
+    use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+
+    // Every build that contains `iroha_core` has every crypto backend, so no test
+    // build reaches these projections from real bytes; they are checked on the
+    // errors the verifiers return.
+    #[test]
+    fn a_missing_implementation_stays_apart_from_a_refused_signature() {
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+            operation: CryptoOperation::VerifySignature,
+        };
+        assert!(matches!(
+            GenesisReadError::from_crypto(iroha_crypto::Error::UnsupportedImplementation(missing)),
+            GenesisReadError::CryptoImplementationUnavailable(original) if original == missing
+        ));
+        let refused = iroha_crypto::Error::BadSignature.to_string();
+        assert!(matches!(
+            GenesisReadError::from_crypto(iroha_crypto::Error::BadSignature),
+            GenesisReadError::Invalid(message) if message == refused
+        ));
+        assert!(matches!(
+            GenesisReadError::from_transaction_signature(
+                TransactionSignatureError::UnsupportedImplementation(missing)
+            ),
+            GenesisReadError::CryptoImplementationUnavailable(original) if original == missing
+        ));
+        let refused = TransactionSignatureError::from(iroha_crypto::Error::BadSignature);
+        let text = refused.to_string();
+        assert!(matches!(
+            GenesisReadError::from_transaction_signature(refused),
+            GenesisReadError::Invalid(message) if message == text
+        ));
+    }
 }

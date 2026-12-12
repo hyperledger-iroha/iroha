@@ -5,7 +5,7 @@ use crate::parameter::CustomParameter;
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     NetworkId,
-    account::AccountId,
+    account::{AccountClass, AccountId},
     da::types::{
         BlobClass, BlobCodec, BlobDigest, Compression, DaRentQuote, ErasureProfile, ExtraMetadata,
         FecScheme, MetadataEncryption, MetadataVisibility, RetentionPolicy, StorageTicketId,
@@ -596,22 +596,82 @@ impl DaIngestAuthorizationV1 {
         hasher.update(self.request_content_hash.as_ref());
         *hasher.finalize().as_bytes()
     }
-    /// Return whether witnesses are non-empty, strictly signer ordered, and individually valid.
-    #[must_use]
-    pub fn has_valid_canonical_signatures(&self) -> bool {
-        if self.signatures.is_empty()
-            || self
-                .signatures
-                .windows(2)
-                .any(|pair| pair[0].signer >= pair[1].signer)
-        {
-            return false;
-        }
-        let digest = self.signing_digest();
-        self.signatures
-            .iter()
-            .all(|witness| witness.signature.verify(&witness.signer, &digest).is_ok())
+    /// Verify that the witnesses are non-empty, strictly signer ordered, and
+    /// individually valid over [`Self::signing_digest`].
+    ///
+    /// # Errors
+    ///
+    /// [`iroha_crypto::Error::BadSignature`] for a completed refusal: an empty
+    /// or unordered set, or a witness refused for any reason but a missing
+    /// local implementation. [`iroha_crypto::Error::UnsupportedImplementation`]
+    /// when this build cannot verify a witness and no witness is refused; it is
+    /// not a verdict on the witnesses, and the caller defers.
+    pub fn verify_canonical_signatures(&self) -> Result<(), iroha_crypto::Error> {
+        canonical_witness_verdict(
+            self.signatures.iter().map(|witness| &witness.signer),
+            || {
+                let digest = self.signing_digest();
+                self.signatures.iter().map(move |witness| {
+                    #[cfg(any(test, feature = "test-fixtures"))]
+                    DA_VERIFICATIONS.with(|n| n.set(n.get() + 1));
+                    witness.signature.verify(&witness.signer, &digest)
+                })
+            },
+        )
     }
+}
+#[cfg(any(test, feature = "test-fixtures"))]
+std::thread_local! {
+    static DA_VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of individual DA signature checks on this thread, including failed checks.
+#[cfg(any(test, feature = "test-fixtures"))]
+#[must_use]
+pub fn da_witness_verification_count() -> usize {
+    DA_VERIFICATIONS.with(std::cell::Cell::get)
+}
+
+/// The verdict on a canonical witness set, from its signers in their stored
+/// order and, once they are non-empty and strictly ordered, each witness's
+/// verification result in the same order.
+///
+/// A completed refusal is final and stops the scan: an empty or unordered set,
+/// or a witness whose verification fails for any reason other than a missing
+/// local implementation, gives [`iroha_crypto::Error::BadSignature`]. A missing
+/// implementation is not a verdict on the witness, so the scan goes on: a later
+/// completed refusal still refuses the set, as on a node that has the
+/// implementation, and otherwise the first missing implementation is returned
+/// as [`iroha_crypto::Error::UnsupportedImplementation`] for the caller to defer.
+fn canonical_witness_verdict<'a, I>(
+    mut signers: impl Iterator<Item = &'a PublicKey>,
+    verdicts: impl FnOnce() -> I,
+) -> Result<(), iroha_crypto::Error>
+where
+    I: Iterator<Item = Result<(), iroha_crypto::Error>>,
+{
+    let Some(mut previous) = signers.next() else {
+        return Err(iroha_crypto::Error::BadSignature);
+    };
+    for signer in signers {
+        if previous >= signer {
+            return Err(iroha_crypto::Error::BadSignature);
+        }
+        previous = signer;
+    }
+    let mut unavailable = None;
+    for verdict in verdicts() {
+        match verdict {
+            Ok(()) => {}
+            Err(iroha_crypto::Error::UnsupportedImplementation(original)) => {
+                unavailable.get_or_insert(original);
+            }
+            Err(_) => return Err(iroha_crypto::Error::BadSignature),
+        }
+    }
+    unavailable.map_or(Ok(()), |original| {
+        Err(iroha_crypto::Error::UnsupportedImplementation(original))
+    })
 }
 /// Exact post-ingest scope that a producer must approve before pin publication.
 ///
@@ -861,17 +921,43 @@ pub struct DaPinScopeAuthorizationV1 {
     /// Canonically signer-key-ordered account-controller witnesses.
     pub signatures: Vec<DaPinScopeSignatureV1>,
 }
+/// Refuse a signer that cannot witness `owner`, before any signature is
+/// produced (`specs/account_id_commitment.md` sections 5.1 and 6.2): a
+/// single-key owner is witnessed only by its own key, and a protocol owner
+/// never signs. A multisig owner's ID does not carry its policy, so a member
+/// key cannot be told from a stranger's here; Torii and Core check membership
+/// against the owner's record (section 7.1).
+fn refuse_unbound_da_signer(
+    owner: &AccountId,
+    signer: &PublicKey,
+) -> Result<(), iroha_crypto::Error> {
+    match owner.class() {
+        AccountClass::SingleKey => owner.bind_signer_key(signer).map(drop).map_err(|_| {
+            iroha_crypto::Error::Other(
+                "DA authorization signer key does not bind the single-key owner".to_owned(),
+            )
+        }),
+        AccountClass::Multisig => Ok(()),
+        AccountClass::Protocol => Err(iroha_crypto::Error::Other(
+            "a protocol account owner cannot sign a DA authorization".to_owned(),
+        )),
+    }
+}
+
 impl DaPinScopeAuthorizationV1 {
     /// Sign one exact scope and its paired commitment digest with an account-controller key.
     ///
     /// # Errors
     ///
-    /// Returns an error when the signing backend rejects the key.
+    /// Returns an error, before signing, when the key cannot witness the
+    /// scope's owner (a single-key owner's own key only; never for a protocol
+    /// owner), and when the signing backend rejects the key.
     pub fn try_sign(
         scope: DaPinScopeV1,
         commitment_digest: &BlobDigest,
         key_pair: &KeyPair,
     ) -> Result<Self, iroha_crypto::Error> {
+        refuse_unbound_da_signer(&scope.owner, key_pair.public_key())?;
         let signature = Signature::try_new(
             key_pair.private_key(),
             &scope.signing_digest(commitment_digest),
@@ -889,13 +975,15 @@ impl DaPinScopeAuthorizationV1 {
     ///
     /// # Errors
     ///
-    /// Returns an error when signing fails or the signer is already present.
+    /// Returns an error, before signing, when the key cannot witness the
+    /// scope's owner or the signer is already present, and when signing fails.
     pub fn try_add_signature(
         &mut self,
         commitment_digest: &BlobDigest,
         key_pair: &KeyPair,
     ) -> Result<(), iroha_crypto::Error> {
         let signer = key_pair.public_key();
+        refuse_unbound_da_signer(&self.scope.owner, signer)?;
         if self
             .signatures
             .iter()
@@ -918,22 +1006,32 @@ impl DaPinScopeAuthorizationV1 {
         Ok(())
     }
 
-    /// Return whether witnesses are non-empty, strictly ordered, and individually valid
-    /// over this scope and the digest of its paired commitment.
-    #[must_use]
-    pub fn has_valid_canonical_signatures(&self, commitment_digest: &BlobDigest) -> bool {
-        if self.signatures.is_empty()
-            || self
-                .signatures
-                .windows(2)
-                .any(|pair| pair[0].signer >= pair[1].signer)
-        {
-            return false;
-        }
-        let digest = self.scope.signing_digest(commitment_digest);
-        self.signatures
-            .iter()
-            .all(|witness| witness.signature.verify(&witness.signer, &digest).is_ok())
+    /// Verify that the witnesses are non-empty, strictly ordered, and
+    /// individually valid over this scope and the digest of its paired
+    /// commitment.
+    ///
+    /// # Errors
+    ///
+    /// [`iroha_crypto::Error::BadSignature`] for a completed refusal: an empty
+    /// or unordered set, or a witness refused for any reason but a missing
+    /// local implementation. [`iroha_crypto::Error::UnsupportedImplementation`]
+    /// when this build cannot verify a witness and no witness is refused; it is
+    /// not a verdict on the witnesses, and the caller defers.
+    pub fn verify_canonical_signatures(
+        &self,
+        commitment_digest: &BlobDigest,
+    ) -> Result<(), iroha_crypto::Error> {
+        canonical_witness_verdict(
+            self.signatures.iter().map(|witness| &witness.signer),
+            || {
+                let digest = self.scope.signing_digest(commitment_digest);
+                self.signatures.iter().map(move |witness| {
+                    #[cfg(any(test, feature = "test-fixtures"))]
+                    DA_VERIFICATIONS.with(|n| n.set(n.get() + 1));
+                    witness.signature.verify(&witness.signer, &digest)
+                })
+            },
+        )
     }
 }
 /// Summary of the 2D erasure layout captured in DA manifests/receipts.
@@ -1239,9 +1337,12 @@ impl DaIngestRequestIntentV1 {
     ///
     /// # Errors
     ///
-    /// Returns an error when the configured signing backend rejects the key or
-    /// cannot create a signature.
+    /// Returns an error, before signing, when the key cannot witness the owner
+    /// (a single-key owner's own key only; never for a protocol owner), and
+    /// when the configured signing backend rejects the key or cannot create a
+    /// signature.
     pub fn try_sign(self, key_pair: &KeyPair) -> Result<DaIngestRequest, iroha_crypto::Error> {
+        refuse_unbound_da_signer(&self.owner, key_pair.public_key())?;
         let signature = Signature::try_new(key_pair.private_key(), &self.signing_digest())?;
         Ok(DaIngestRequest {
             network_id: self.network_id,
@@ -1294,9 +1395,11 @@ impl DaIngestRequest {
     ///
     /// # Errors
     ///
-    /// Returns an error when signing fails or the signer is already present.
+    /// Returns an error, before signing, when the key cannot witness the owner
+    /// or the signer is already present, and when signing fails.
     pub fn try_add_signature(&mut self, key_pair: &KeyPair) -> Result<(), iroha_crypto::Error> {
         let signer = key_pair.public_key();
+        refuse_unbound_da_signer(&self.owner, signer)?;
         if self
             .signatures
             .iter()
@@ -1321,8 +1424,9 @@ impl DaIngestRequest {
     ///
     /// # Errors
     ///
-    /// Returns an error when the scope belongs to another request, signing
-    /// fails, or the signer is already present.
+    /// Returns an error when the scope belongs to another request, and,
+    /// before signing, when the key cannot witness the owner or the signer is
+    /// already present; then when signing fails.
     pub fn try_add_pin_scope_signature(
         &mut self,
         scope: &DaPinScopeProposalV1,
@@ -1334,6 +1438,7 @@ impl DaIngestRequest {
             ));
         }
         let signer = key_pair.public_key();
+        refuse_unbound_da_signer(&self.owner, signer)?;
         if self
             .pin_scope_signatures
             .iter()
@@ -1366,13 +1471,11 @@ impl DaIngestRequest {
     /// # Errors
     ///
     /// Returns [`iroha_crypto::Error::BadSignature`] for an empty, duplicate,
-    /// non-canonical, or invalid witness set.
+    /// non-canonical, or invalid witness set, and
+    /// [`iroha_crypto::Error::UnsupportedImplementation`] when this build cannot
+    /// verify a witness and no other witness is refused.
     pub fn verify_signatures(&self) -> Result<(), iroha_crypto::Error> {
-        if self.authorization().has_valid_canonical_signatures() {
-            Ok(())
-        } else {
-            Err(iroha_crypto::Error::BadSignature)
-        }
+        self.authorization().verify_canonical_signatures()
     }
 }
 /// Ingest receipt returned once Torii accepts the blob.
@@ -1695,10 +1798,13 @@ mod pin_scope_tests {
 
             let mut signed = DaPinScopeAuthorizationV1::try_sign(scope, &COMMITMENT, &key_pair)
                 .expect("sign exact pin scope");
-            assert!(signed.has_valid_canonical_signatures(&COMMITMENT));
+            assert_eq!(signed.verify_canonical_signatures(&COMMITMENT), Ok(()));
             signed.scope.request_authorization_digest.0[31] ^= 1;
             assert!(!signed.scope.matches_authorization(&authorization));
-            assert!(!signed.has_valid_canonical_signatures(&COMMITMENT));
+            assert_eq!(
+                signed.verify_canonical_signatures(&COMMITMENT),
+                Err(iroha_crypto::Error::BadSignature)
+            );
         }
         assert_eq!(covered_low_bits, [true, true]);
     }
@@ -1715,19 +1821,28 @@ mod pin_scope_tests {
         assert!(scope.matches_authorization(&authorization));
         let signed = DaPinScopeAuthorizationV1::try_sign(scope, &COMMITMENT, &key_pair)
             .expect("sign deterministic pin scope");
-        assert!(signed.has_valid_canonical_signatures(&COMMITMENT));
+        assert_eq!(signed.verify_canonical_signatures(&COMMITMENT), Ok(()));
 
         let mut mutated_ticket = signed.clone();
         mutated_ticket.scope.storage_ticket = StorageTicketId::new([0xB1; 32]);
-        assert!(!mutated_ticket.has_valid_canonical_signatures(&COMMITMENT));
+        assert_eq!(
+            mutated_ticket.verify_canonical_signatures(&COMMITMENT),
+            Err(iroha_crypto::Error::BadSignature)
+        );
 
         let mut mutated_manifest = signed.clone();
         mutated_manifest.scope.manifest_hash = ManifestDigest::new([0xB2; 32]);
-        assert!(!mutated_manifest.has_valid_canonical_signatures(&COMMITMENT));
+        assert_eq!(
+            mutated_manifest.verify_canonical_signatures(&COMMITMENT),
+            Err(iroha_crypto::Error::BadSignature)
+        );
 
         let mut mutated_alias = signed;
         mutated_alias.scope.alias = Some("other.example".to_owned());
-        assert!(!mutated_alias.has_valid_canonical_signatures(&COMMITMENT));
+        assert_eq!(
+            mutated_alias.verify_canonical_signatures(&COMMITMENT),
+            Err(iroha_crypto::Error::BadSignature)
+        );
     }
 
     #[test]
@@ -1743,8 +1858,11 @@ mod pin_scope_tests {
             .expect("sign deterministic pin scope");
         let mut other = COMMITMENT;
         other.0[31] ^= 1;
-        assert!(signed.has_valid_canonical_signatures(&COMMITMENT));
-        assert!(!signed.has_valid_canonical_signatures(&other));
+        assert_eq!(signed.verify_canonical_signatures(&COMMITMENT), Ok(()));
+        assert_eq!(
+            signed.verify_canonical_signatures(&other),
+            Err(iroha_crypto::Error::BadSignature)
+        );
         assert_ne!(
             scope.signing_digest(&COMMITMENT),
             scope.signing_digest(&other)
@@ -1793,24 +1911,159 @@ mod pin_scope_tests {
     }
 
     #[test]
-    fn pin_scope_authorization_adds_canonical_witnesses() {
-        let (key_pair, authorization) = signed_authorization();
-        let second = KeyPair::try_from_seed(vec![0x95; 32], Algorithm::Ed25519)
-            .expect("valid second pin-scope key");
-        let scope = DaPinScopeV1::new(
+    fn a_missing_implementation_defers_unless_another_witness_is_refused() {
+        use iroha_crypto::{CryptoOperation, Error, UnsupportedImplementation};
+        let mut signers = [0x31_u8, 0x32, 0x33]
+            .map(|seed| {
+                KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+                    .expect("valid deterministic witness key")
+                    .public_key()
+                    .clone()
+            })
+            .to_vec();
+        signers.sort();
+        // Every build that contains `iroha_core` has every backend, so no test
+        // build can produce this from a real witness: the verdict is checked on
+        // the verification results themselves.
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Sm2,
+            operation: CryptoOperation::VerifySignature,
+        };
+        let unavailable = || Err(Error::UnsupportedImplementation(missing));
+        let verdict = |results: [Result<(), Error>; 3]| {
+            canonical_witness_verdict(signers.iter(), || results.into_iter())
+        };
+        assert_eq!(verdict([Ok(()), Ok(()), Ok(())]), Ok(()));
+        // A node without the implementation cannot judge that witness: it defers.
+        assert_eq!(
+            verdict([Ok(()), unavailable(), Ok(())]),
+            Err(Error::UnsupportedImplementation(missing))
+        );
+        // A refusal of another witness is the verdict of every node, before or
+        // after the gap, whatever the reason for the refusal.
+        assert_eq!(
+            verdict([unavailable(), Err(Error::BadSignature), Ok(())]),
+            Err(Error::BadSignature)
+        );
+        assert_eq!(
+            verdict([
+                Err(Error::Other("refused".to_owned())),
+                unavailable(),
+                Ok(())
+            ]),
+            Err(Error::BadSignature)
+        );
+        // The structure is checked first and needs no verification.
+        let never = || -> std::iter::Empty<Result<(), Error>> {
+            unreachable!("an empty or unordered set is refused before verification")
+        };
+        assert_eq!(
+            canonical_witness_verdict(std::iter::empty(), never),
+            Err(Error::BadSignature)
+        );
+        assert_eq!(
+            canonical_witness_verdict(signers.iter().rev(), never),
+            Err(Error::BadSignature)
+        );
+        assert_eq!(
+            canonical_witness_verdict([&signers[0], &signers[0]].into_iter(), never),
+            Err(Error::BadSignature)
+        );
+    }
+
+    fn key(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("valid deterministic pin-scope key")
+    }
+
+    /// A pin scope of [`signed_authorization`]'s request, re-owned by `owner`.
+    fn scope_owned_by(owner: AccountId) -> DaPinScopeV1 {
+        let (_, mut authorization) = signed_authorization();
+        authorization.owner = owner;
+        DaPinScopeV1::new(
             &authorization,
             StorageTicketId::new([0xA3; 32]),
             ManifestDigest::new([0xA4; 32]),
             None,
+        )
+    }
+
+    #[test]
+    fn pin_scope_authorization_adds_canonical_witnesses() {
+        let (first, second) = (key(0x91), key(0x95));
+        // Two witnesses need a multisig owner: one key witnesses a single-key owner.
+        let members = [&first, &second]
+            .map(|key| {
+                crate::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .expect("valid member")
+            })
+            .to_vec();
+        let owner = AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(2, members).expect("valid 2-of-2 policy"),
         );
-        let mut signed = DaPinScopeAuthorizationV1::try_sign(scope, &COMMITMENT, &key_pair)
-            .expect("sign deterministic pin scope");
+        let mut signed =
+            DaPinScopeAuthorizationV1::try_sign(scope_owned_by(owner), &COMMITMENT, &first)
+                .expect("sign deterministic pin scope");
         signed
             .try_add_signature(&COMMITMENT, &second)
             .expect("add second deterministic pin-scope witness");
-        assert!(signed.has_valid_canonical_signatures(&COMMITMENT));
+        assert_eq!(signed.verify_canonical_signatures(&COMMITMENT), Ok(()));
         assert!(signed.signatures[0].signer < signed.signatures[1].signer);
         assert!(signed.try_add_signature(&COMMITMENT, &second).is_err());
+    }
+
+    #[test]
+    fn pin_scope_signing_refuses_a_key_that_cannot_witness_the_owner() {
+        let (own, stranger) = (key(0x91), key(0x96));
+        let refused = |result: Result<DaPinScopeAuthorizationV1, iroha_crypto::Error>| match result
+        {
+            Err(iroha_crypto::Error::Other(message)) => message,
+            other => panic!("expected a refusal before signing, got {other:?}"),
+        };
+
+        // A single-key owner is witnessed by its own key only.
+        let single = AccountId::new(own.public_key().clone());
+        assert_eq!(
+            refused(DaPinScopeAuthorizationV1::try_sign(
+                scope_owned_by(single.clone()),
+                &COMMITMENT,
+                &stranger
+            )),
+            "DA authorization signer key does not bind the single-key owner"
+        );
+        let mut signed =
+            DaPinScopeAuthorizationV1::try_sign(scope_owned_by(single), &COMMITMENT, &own)
+                .expect("the binding key signs");
+        assert_eq!(signed.verify_canonical_signatures(&COMMITMENT), Ok(()));
+        let before = signed.clone();
+        assert!(matches!(
+            signed.try_add_signature(&COMMITMENT, &stranger),
+            Err(iroha_crypto::Error::Other(message))
+                if message == "DA authorization signer key does not bind the single-key owner"
+        ));
+        assert_eq!(signed, before, "a refused witness adds nothing");
+
+        // A protocol owner never signs, whatever the key.
+        let protocol = AccountId::protocol(
+            crate::account::protocol_domains::ESCROW_CUSTODY,
+            &[b"da pin scope"],
+        );
+        // TODO(account-id cutover): until `class` reads the header byte, a
+        // protocol ID is the single-key ID of a non-signing key, which no key
+        // binds; from the cutover it is refused as a protocol owner.
+        let expected = if protocol.class() == AccountClass::Protocol {
+            "a protocol account owner cannot sign a DA authorization"
+        } else {
+            "DA authorization signer key does not bind the single-key owner"
+        };
+        assert_eq!(
+            refused(DaPinScopeAuthorizationV1::try_sign(
+                scope_owned_by(protocol),
+                &COMMITMENT,
+                &own
+            )),
+            expected
+        );
     }
 }
 

@@ -1022,7 +1022,7 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
     let durable_pin_intent = signed_pin_intent_for_manifest(&request, &manifest, commitment_digest);
     persistence::persist_da_pin_intent(
         spool_dir,
-        &durable_pin_intent,
+        &verified_pin_intent(&durable_pin_intent, &commitment_digest),
         &commitment_digest,
         request.lane_id,
         request.epoch,
@@ -1187,18 +1187,19 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         lane_epoch,
         manifest.fingerprint,
         artifacts,
+        &verify_da_ingest_witnesses(&request).expect("fixture request witnesses verify"),
+        |_| false,
     )
     .expect("unsigned scope remains pending");
     assert!(!finalized);
     assert!(pending.pin_intent.is_none());
     assert!(!taikai_ready_path(temp_dir.path(), &request, &manifest).exists());
 
-    request
-        .try_add_pin_scope_signature(
-            &DaPinScopeProposalV1::new(scope.clone(), commitment_digest),
-            &checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519),
-        )
-        .expect("authorize exact durable pin scope");
+    push_pin_scope_witness(
+        &mut request,
+        &DaPinScopeProposalV1::new(scope.clone(), commitment_digest),
+        &checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519),
+    );
     let directory =
         persistence::ticket_artifact_dir(temp_dir.path(), &manifest.storage_ticket).join("source");
     let file = directory.join("chunk_00000.bin");
@@ -1210,7 +1211,9 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
             &request,
             lane_epoch,
             manifest.fingerprint,
-            pending
+            pending,
+            &verify_da_ingest_witnesses(&request).expect("fixture request witnesses verify"),
+            |_| false,
         )
         .is_err()
     );
@@ -1237,11 +1240,34 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         lane_epoch,
         manifest.fingerprint,
         pending,
+        &verify_da_ingest_witnesses(&request).expect("fixture request witnesses verify"),
+        |_| false,
     )
     .expect("exact producer scope finalizes");
     assert!(finalized);
-    assert!(finalized_artifacts.pin_intent.is_some());
-    assert!(taikai_ready_path(temp_dir.path(), &request, &manifest).exists());
+    let intent = finalized_artifacts
+        .pin_intent
+        .expect("the finalized intent is returned");
+    // Readiness waits for Core to accept the candidate: a finalized pin whose offer fails is
+    // never published to the anchor worker, and an accepted one is (second review of B3,
+    // Taikai readiness).
+    let ready = taikai_ready_path(temp_dir.path(), &request, &manifest);
+    assert!(!ready.exists(), "finalization alone publishes no readiness");
+    let (status, _) = offer_da_candidate(temp_dir.path(), &request, &intent, || {
+        Err(std::io::Error::new(
+            ErrorKind::WouldBlock,
+            "DA proposal queue is full",
+        ))
+    })
+    .expect_err("a retryable offer failure is reported");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !ready.exists(),
+        "a candidate Core did not accept is not ready"
+    );
+    offer_da_candidate(temp_dir.path(), &request, &intent, || Ok(()))
+        .expect("an accepted candidate publishes its readiness");
+    assert!(ready.exists());
     persistence::load_da_pin_intent(
         temp_dir.path(),
         request.lane_id,
@@ -1252,6 +1278,297 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         &commitment_digest,
     )
     .expect("producer-authorized pin intent must be durable");
+}
+
+/// Finalization verifies the submitted pin scope once and never verifies the request's
+/// authenticated witnesses again: selection and persistence take the assembled intent as
+/// verified, and persistence returns the stored intent instead of reading it back (review
+/// finding 8). The witnesses handed to the verifier are counted at the verifier itself
+/// in the data model through authentication and finalization. The stored
+/// intent is built from the verified witnesses themselves, so the request's authorization
+/// signature, corrupted after its authentication proof was taken, never reaches it (second
+/// review of B3, witness binding and counting).
+#[test]
+fn finalization_never_verifies_the_authenticated_witnesses_again() {
+    let temp_dir = tempdir().expect("temp dir");
+    let context = zero_sequence_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let mut request = context.request;
+    let manifest = context.artifacts;
+    let operator = checked_fixture_ed25519_keypair(0x6A);
+    let receipt = build_receipt(
+        &operator,
+        &request,
+        manifest.manifest.issued_at_unix.max(1),
+        manifest.blob_hash,
+        manifest.chunk_root,
+        manifest.manifest_hash,
+        manifest.storage_ticket,
+        Vec::new(),
+        manifest.manifest.rent_quote.clone(),
+        stripe_layout_from_manifest(&manifest.manifest),
+        manifest.manifest.retention_policy.clone(),
+    )
+    .expect("build pending receipt fixture");
+    let commitment_digest = receipt
+        .commitment_record(request.sequence, DaProofScheme::SorafsPorBlake3)
+        .pin_scope_digest();
+    let scope = build_da_pin_scope(&request, manifest.storage_ticket, manifest.manifest_hash)
+        .expect("build exact pin scope");
+    let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
+    let canonical = normalize_payload(&request).unwrap();
+    let store = build_chunk_store(&request, canonical.as_slice());
+    crate::da::source::retain(
+        temp_dir.path(),
+        &request,
+        &store,
+        canonical.as_slice(),
+        &manifest.manifest,
+        manifest.manifest_hash.as_bytes(),
+        (
+            receipt.queued_at_unix,
+            0,
+            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
+        ),
+    )
+    .unwrap();
+    let artifacts = DuplicateDaArtifacts {
+        source: crate::da::source::verify_completion(
+            temp_dir.path(),
+            &manifest.manifest,
+            manifest.manifest_hash.as_bytes(),
+            receipt.queued_at_unix,
+        )
+        .unwrap(),
+        commitment: receipt.commitment_record(request.sequence, DaProofScheme::SorafsPorBlake3),
+        receipt_path: temp_dir.path().join("receipt.norito"),
+        receipt: receipt.clone(),
+        pdp_commitment_bytes: Vec::new(),
+        pin_scope: scope.clone(),
+        pin_intent: None,
+    };
+    let verified = iroha_data_model::da::ingest::da_witness_verification_count;
+    let before = verified();
+    let witnesses =
+        verify_da_ingest_witnesses(&request).expect("the request authenticates before finalizing");
+    assert_eq!(
+        verified() - before,
+        1,
+        "one authorization witness is verified"
+    );
+    let authenticated_signatures = request.signatures.clone();
+    push_pin_scope_witness(
+        &mut request,
+        &DaPinScopeProposalV1::new(scope, commitment_digest),
+        &checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519),
+    );
+    request.signatures[0].signature = checked_signature(
+        checked_fixture_ed25519_keypair(0x6B).private_key(),
+        b"another message",
+    );
+    let (finalized_artifacts, finalized) = finalize_duplicate_da_pin_intent(
+        temp_dir.path(),
+        &request,
+        lane_epoch,
+        manifest.fingerprint,
+        artifacts,
+        &witnesses,
+        |_| false,
+    )
+    .expect("finalization verifies only the submitted pin scope");
+    assert!(finalized);
+    assert_eq!(
+        verified() - before,
+        2,
+        "finalization verifies the one submitted pin-scope witness and nothing else"
+    );
+    let stored = finalized_artifacts
+        .pin_intent
+        .expect("the stored intent is returned by persistence");
+    assert_eq!(
+        stored.authorization.signatures, authenticated_signatures,
+        "the stored intent carries the verified witnesses, not bytes changed after authentication"
+    );
+    let read_back = persistence::load_da_pin_intent(
+        temp_dir.path(),
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+        &commitment_digest,
+    )
+    .expect("the stored witnesses verify when read back");
+    assert_eq!(read_back, stored);
+    assert_eq!(
+        verified() - before,
+        4,
+        "reading the stored intent back verifies both of its sets"
+    );
+    let proof = verified_pin_intent(&stored, &commitment_digest);
+    let other_digest = BlobDigest::new([0x8A; 32]);
+    assert_ne!(commitment_digest, other_digest);
+    let empty = tempdir().unwrap();
+    let err = persistence::select_da_pin_intent_for_persistence(
+        empty.path(),
+        &proof,
+        &other_digest,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+    )
+    .expect_err("a different record cannot reuse this proof");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}
+
+/// A stored pin intent whose witness sets fail its owner's rule, such as one stored before
+/// Torii applied that rule at ingest, is released before a retry is compared with it, so the
+/// corrected retry finalizes instead of conflicting with the frozen signer set. A stored intent
+/// the rule accepts is kept and still conflicts (second review of B3, stored owner binding).
+#[test]
+fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalizes() {
+    let temp_dir = tempdir().expect("temp dir");
+    let context = zero_sequence_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let mut request = context.request;
+    let manifest = context.artifacts;
+    let a = checked_fixture_ed25519_keypair(0x6E);
+    let b = checked_fixture_ed25519_keypair(0x6F);
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        2,
+        [&a, &b]
+            .into_iter()
+            .map(|key| {
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1).unwrap()
+            })
+            .collect(),
+    )
+    .unwrap();
+    request.owner = AccountId::new_multisig(policy.clone());
+    request.signatures.clear();
+    request.try_add_signature(&a).expect("first member");
+    let operator = checked_fixture_ed25519_keypair(0x6C);
+    let receipt = build_receipt(
+        &operator,
+        &request,
+        manifest.manifest.issued_at_unix.max(1),
+        manifest.blob_hash,
+        manifest.chunk_root,
+        manifest.manifest_hash,
+        manifest.storage_ticket,
+        Vec::new(),
+        manifest.manifest.rent_quote.clone(),
+        stripe_layout_from_manifest(&manifest.manifest),
+        manifest.manifest.retention_policy.clone(),
+    )
+    .expect("build pending receipt fixture");
+    let commitment_digest = receipt
+        .commitment_record(request.sequence, DaProofScheme::SorafsPorBlake3)
+        .pin_scope_digest();
+    let scope = build_da_pin_scope(&request, manifest.storage_ticket, manifest.manifest_hash)
+        .expect("build exact pin scope");
+    let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
+    let canonical = normalize_payload(&request).unwrap();
+    let store = build_chunk_store(&request, canonical.as_slice());
+    crate::da::source::retain(
+        temp_dir.path(),
+        &request,
+        &store,
+        canonical.as_slice(),
+        &manifest.manifest,
+        manifest.manifest_hash.as_bytes(),
+        (
+            receipt.queued_at_unix,
+            0,
+            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
+        ),
+    )
+    .unwrap();
+    let proposal = DaPinScopeProposalV1::new(scope.clone(), commitment_digest);
+    // Both members approved the scope but only A signed the original authorization.
+    push_pin_scope_witness(&mut request, &proposal, &a);
+    push_pin_scope_witness(&mut request, &proposal, &b);
+    let refused_by_owner =
+        build_da_pin_intent(&request, request.pin_scope_authorization(scope.clone()));
+    let owner_rule = |intent: &DaPinIntent| {
+        pin_intent_fails_owner_rule(
+            intent,
+            |_| true,
+            |_| {
+                Some(iroha_data_model::account::AccountController::Multisig(
+                    policy.clone(),
+                ))
+            },
+        )
+    };
+    assert!(owner_rule(&refused_by_owner));
+    persistence::persist_da_pin_intent(
+        temp_dir.path(),
+        &verified_pin_intent(&refused_by_owner, &commitment_digest),
+        &commitment_digest,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+    )
+    .expect("persist the stored intent")
+    .expect("stored intent path");
+    request.try_add_signature(&b).expect("second member");
+    let corrected = build_da_pin_intent(&request, request.pin_scope_authorization(scope.clone()));
+    assert!(!owner_rule(&corrected));
+    let artifacts = || DuplicateDaArtifacts {
+        source: crate::da::source::verify_completion(
+            temp_dir.path(),
+            &manifest.manifest,
+            manifest.manifest_hash.as_bytes(),
+            receipt.queued_at_unix,
+        )
+        .unwrap(),
+        commitment: receipt.commitment_record(request.sequence, DaProofScheme::SorafsPorBlake3),
+        receipt_path: temp_dir.path().join("receipt.norito"),
+        receipt: receipt.clone(),
+        pdp_commitment_bytes: Vec::new(),
+        pin_scope: scope.clone(),
+        pin_intent: Some(refused_by_owner.clone()),
+    };
+    let witnesses = verify_da_ingest_witnesses(&request).expect("the retry authenticates");
+    let kept = finalize_duplicate_da_pin_intent(
+        temp_dir.path(),
+        &request,
+        lane_epoch,
+        manifest.fingerprint,
+        artifacts(),
+        &witnesses,
+        |_| false,
+    )
+    .expect_err("a stored intent the owner's rule accepts is kept and conflicts");
+    assert!(matches!(kept, DuplicateDaArtifactsError::Conflict(_)));
+    let (finalized_artifacts, finalized) = finalize_duplicate_da_pin_intent(
+        temp_dir.path(),
+        &request,
+        lane_epoch,
+        manifest.fingerprint,
+        artifacts(),
+        &witnesses,
+        owner_rule,
+    )
+    .expect("the refused stored intent is released and the corrected retry finalizes");
+    assert!(finalized);
+    assert_eq!(finalized_artifacts.pin_intent, Some(corrected.clone()));
+    assert_eq!(
+        persistence::load_da_pin_intent(
+            temp_dir.path(),
+            request.lane_id,
+            request.epoch,
+            request.sequence,
+            &manifest.storage_ticket,
+            &manifest.fingerprint,
+            &commitment_digest,
+        )
+        .expect("the corrected intent is stored"),
+        corrected
+    );
 }
 
 #[test]
@@ -1265,12 +1582,11 @@ fn submitted_pin_scope_witness_cannot_authorize_a_different_durable_scope() {
     let signer = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
     // A witness over the exact scope but another commitment digest is refused too.
     let mut other_commitment = request.clone();
-    other_commitment
-        .try_add_pin_scope_signature(
-            &DaPinScopeProposalV1::new(exact_scope.clone(), BlobDigest::new([0x33; 32])),
-            &signer,
-        )
-        .expect("sign scope over another commitment");
+    push_pin_scope_witness(
+        &mut other_commitment,
+        &DaPinScopeProposalV1::new(exact_scope.clone(), BlobDigest::new([0x33; 32])),
+        &signer,
+    );
     let error = submitted_pin_scope_authorization(
         &other_commitment,
         exact_scope.clone(),
@@ -1294,12 +1610,11 @@ fn submitted_pin_scope_witness_cannot_authorize_a_different_durable_scope() {
         },
     ] {
         let mut forged_request = request.clone();
-        forged_request
-            .try_add_pin_scope_signature(
-                &DaPinScopeProposalV1::new(forged_scope, commitment_digest),
-                &signer,
-            )
-            .expect("sign forged pin scope fixture");
+        push_pin_scope_witness(
+            &mut forged_request,
+            &DaPinScopeProposalV1::new(forged_scope, commitment_digest),
+            &signer,
+        );
         let error = submitted_pin_scope_authorization(
             &forged_request,
             exact_scope.clone(),
@@ -1397,7 +1712,7 @@ fn persist_completed_duplicate_fixture(
     let pin_intent = signed_pin_intent_for_manifest(request, manifest, commitment_digest);
     persistence::persist_da_pin_intent(
         spool_dir,
-        &pin_intent,
+        &verified_pin_intent(&pin_intent, &commitment_digest),
         &commitment_digest,
         request.lane_id,
         request.epoch,
@@ -1442,6 +1757,8 @@ fn load_duplicate_da_artifacts_and_publish_taikai_ready(
         lane_epoch,
         manifest.fingerprint,
         artifacts,
+        &verify_da_ingest_witnesses(request).expect("fixture request witnesses verify"),
+        |_| false,
     )
     .map(|(artifacts, _)| artifacts)
 }

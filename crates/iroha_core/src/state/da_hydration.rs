@@ -592,6 +592,27 @@ impl State {
                 }
                 .into());
             }
+            // The pin filter applies a committed intent without verifying its witnesses again
+            // (`specs/account_id_commitment.md` section 9.4), which holds only for certified
+            // bytes. The certified header commits to both DA bundles, so a local body whose
+            // bundles differ from it is refused before they are projected, as the portable
+            // replay refuses it.
+            if block.header().da_commitments_hash()
+                != block.as_ref().da_commitments().and_then(
+                    iroha_data_model::da::commitment::DaCommitmentBundle::merkle_commitment,
+                )
+                || block.header().da_pin_intents_hash()
+                    != block.as_ref().da_pin_intents().and_then(
+                        iroha_data_model::da::pin_intent::DaPinIntentBundle::merkle_commitment,
+                    )
+            {
+                return Err(DaIndexHydrationFailure::Storage {
+                    height: height_u64,
+                    reason: "the DA bundles of the Kura body differ from its committed header"
+                        .to_owned(),
+                }
+                .into());
+            }
             saw_da_commitments |= self.hydrate_da_projection(
                 &mut hydrated,
                 &nexus,

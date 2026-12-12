@@ -16791,6 +16791,141 @@ state_test! { sync validate_da_shard_cursors_rejects_da_receipt_sequence_gap
     ));
 }
 
+/// The Kura and checkpoint replay of DA indexes applies a committed pin intent without
+/// verifying its witnesses again: block validation completed that verdict, which no State
+/// changes, so a node lacking the verifier keeps the same index as every other node
+/// (`specs/account_id_commitment.md` section 9.4). The probe stands in for that node. Both
+/// witness signatures are corrupted, so any verification here, through the probe or around it,
+/// would drop the intent. Replay authenticates the bundles against the certified header first
+/// (`hydrate_da_indexes_refuses_a_kura_body_whose_da_bundles_differ_from_its_header`).
+#[test]
+fn kura_replay_applies_a_committed_pin_without_verifying_its_witnesses_again() {
+    let state = blank_test_state();
+    let nexus = state.nexus_snapshot();
+    let mut intent = test_da_pin_intent(
+        *state.network_id_ref(),
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0xE7; 32]),
+        ManifestDigest::new([0xE8; 32]),
+    );
+    let forged =
+        iroha_crypto::Signature::try_new(ALICE_KEYPAIR.private_key(), b"another message").unwrap();
+    intent.authorization.signatures[0].signature = forged.clone();
+    intent.pin_scope_authorization.signatures[0].signature = forged;
+    for missing in [
+        None,
+        Some(iroha_crypto::UnsupportedImplementation {
+            algorithm: iroha_crypto::Algorithm::Ed25519,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        }),
+    ] {
+        let watch = crate::da::witness_probe::Watch::new(missing);
+        let mut store = DaPinStore::default();
+        let cursors = DaShardCursorIndex::new(&nexus.lane_config);
+        let inserted = State::ingest_committed_pin_intents_from_kura_into(
+            &nexus,
+            &mut store,
+            &cursors,
+            2,
+            vec![intent.clone()],
+        );
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].intent, intent);
+        assert_eq!(store.len(), 1);
+        assert_eq!(watch.verified(), 0);
+    }
+}
+
+/// Replay of DA indexes from Kura projects only the DA bundles the certified header commits
+/// to: a local body that keeps the header but carries another commitment record, or a pin
+/// intent with a substituted witness, is refused before its bundles are projected, as the
+/// portable replay refuses it. The pin filter applies committed intents without verifying their
+/// witnesses again, which holds only for certified bytes (`specs/account_id_commitment.md`
+/// section 9.4).
+#[test]
+fn hydrate_da_indexes_refuses_a_kura_body_whose_da_bundles_differ_from_its_header() {
+    let keypair = crate::state::checked_keypair();
+    let record = DaCommitmentRecord::new(
+        LaneId::new(9),
+        0,
+        0,
+        BlobDigest::new([0x11; 32]),
+        iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x12; 32]),
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([0x13; 32]),
+        None,
+        RetentionClass::default(),
+        StorageTicketId::new([0x15; 32]),
+        checked_da_ack_signature(0x16),
+    );
+    let mut substituted_record = record.clone();
+    substituted_record.chunk_root = BlobDigest::new([0x17; 32]);
+    let pin = |state: &State| {
+        test_da_pin_intent(
+            *state.network_id_ref(),
+            LaneId::SINGLE,
+            1,
+            1,
+            StorageTicketId::new([0x18; 32]),
+            ManifestDigest::new([0x19; 32]),
+        )
+    };
+    for substitute_pin in [false, true] {
+        let (state, kura) = blank_test_state_with_kura();
+        let committed_pin = pin(&state);
+        let block = BlockBuilder::new(vec![dummy_accepted_transaction()])
+            .chain(0, None)
+            .with_da_commitments(Some(DaCommitmentBundle::new(vec![record.clone()])))
+            .with_da_pin_intents(Some(
+                iroha_data_model::da::pin_intent::DaPinIntentBundle::new(vec![
+                    committed_pin.clone(),
+                ]),
+            ))
+            .sign(keypair.private_key())
+            .unpack(|_| {});
+        let mut signed_block: SignedBlock = block.into();
+        let certified = signed_block.hash();
+        let (commitments, pins) = if substitute_pin {
+            let mut forged = committed_pin;
+            forged.authorization.signatures[0].signature =
+                iroha_crypto::Signature::try_new(ALICE_KEYPAIR.private_key(), b"another message")
+                    .unwrap();
+            (record.clone(), forged)
+        } else {
+            (substituted_record.clone(), committed_pin)
+        };
+        signed_block.replace_da_sidecars_for_testing(
+            Some(DaCommitmentBundle::new(vec![commitments])),
+            Some(iroha_data_model::da::pin_intent::DaPinIntentBundle::new(
+                vec![pins],
+            )),
+        );
+        assert_eq!(
+            signed_block.hash(),
+            certified,
+            "the certified header is kept"
+        );
+        kura.store_block(crate::block::reserve_block_for_tests().initialize(signed_block.clone()))
+            .expect("store block");
+        {
+            let mut hashes = state.block_hashes.block();
+            hashes.push(signed_block.hash());
+            hashes.commit_for_tests();
+        }
+        let error = state
+            .ensure_da_indexes_hydrated()
+            .expect_err("a body whose DA bundles differ from its header is not projected");
+        assert!(
+            error
+                .to_string()
+                .contains("the DA bundles of the Kura body differ from its committed header"),
+            "{substitute_pin}: {error}"
+        );
+    }
+}
+
 state_test! { sync hydrate_da_indexes_retains_unknown_lane_bundle_without_active_indexes
     let (state, kura) = blank_test_state_with_kura();
     let keypair = crate::state::checked_keypair();

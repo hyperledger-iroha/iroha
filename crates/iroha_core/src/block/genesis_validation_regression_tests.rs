@@ -366,3 +366,149 @@ fn genesis_signature_is_verified_under_the_first_witness_that_binds_the_genesis_
         InvalidGenesisError::BadTransactionsAmount
     );
 }
+
+/// A genesis signature or key this node could not check is no verdict on the genesis: it
+/// defers the block (unit B9, inside B3). A message with no canonical encoding and every
+/// completed refusal stay invalid. Every build with `iroha_core` has every verifier and key
+/// parser, so the maps are checked on the errors the verifiers return.
+#[test]
+fn a_genesis_signature_this_node_cannot_check_defers_and_a_refused_one_stays_invalid() {
+    use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+    use iroha_data_model::{
+        account::WitnessKeyError,
+        transaction::signed::{EncodeRefusal, TransactionSignatureError},
+    };
+    use ivm::error::ExecutionDeferral;
+    let missing = UnsupportedImplementation {
+        algorithm: Algorithm::Secp256k1,
+        operation: CryptoOperation::VerifySignature,
+    };
+    let unavailable = ExecutionDeferral::CryptoImplementationUnavailable(missing);
+    let unchecked = InvalidGenesisError::SignatureUnchecked;
+    assert_eq!(
+        genesis_transaction_signature_error(&TransactionSignatureError::UnsupportedImplementation(
+            missing
+        )),
+        unchecked(unavailable)
+    );
+    assert_eq!(
+        genesis_transaction_signature_error(&TransactionSignatureError::MessageUnencoded(
+            EncodeRefusal::EncodeWork
+        )),
+        unchecked(ExecutionDeferral::ActiveMemoryCapacity)
+    );
+    assert_eq!(
+        genesis_transaction_signature_error(&TransactionSignatureError::MessageUnencoded(
+            EncodeRefusal::Allocation
+        )),
+        unchecked(ExecutionDeferral::AllocationUnavailable)
+    );
+    assert_eq!(
+        genesis_transaction_signature_error(&TransactionSignatureError::MessageUnencoded(
+            EncodeRefusal::NoCanonicalEncoding
+        )),
+        InvalidGenesisError::InvalidTransactionSignature
+    );
+    assert_eq!(
+        genesis_block_signature_error(iroha_crypto::Error::UnsupportedImplementation(missing)),
+        unchecked(unavailable)
+    );
+    assert_eq!(
+        genesis_block_signature_error(iroha_crypto::Error::BadSignature),
+        InvalidGenesisError::InvalidSignature
+    );
+    assert_eq!(
+        genesis_key_error(WitnessKeyError::UnsupportedImplementation(missing)),
+        unchecked(unavailable)
+    );
+    assert_eq!(
+        genesis_key_error(WitnessKeyError::NotSingleKey),
+        InvalidGenesisError::InvalidSignature
+    );
+    let BlockValidationError::ExecutionDeferred(local) =
+        BlockValidationError::from(unchecked(unavailable))
+    else {
+        panic!("a local refusal is no verdict on the genesis");
+    };
+    assert_eq!(local.reason(), unavailable);
+    assert!(matches!(
+        BlockValidationError::from(InvalidGenesisError::InvalidTransactionSignature),
+        BlockValidationError::InvalidGenesis(InvalidGenesisError::InvalidTransactionSignature)
+    ));
+}
+
+/// The real refused input of the genesis sites (the block.rs part of unit B9, carried by B3):
+/// a valid genesis transaction whose signed message this node cannot encode within its
+/// encode-work allowance. The verifier's own refusal keeps its local cause through the genesis
+/// maps, so this node defers the genesis block, and the authenticated output source defers the
+/// input, instead of calling a valid genesis invalid. Outside the scope the same genesis
+/// authenticates.
+#[test]
+fn a_valid_genesis_whose_signed_message_this_node_cannot_encode_defers() {
+    use iroha_data_model::{
+        prelude::*,
+        transaction::signed::{EncodeRefusal, TransactionSignatureError},
+    };
+    use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
+    use ivm::error::ExecutionDeferral;
+    let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
+    let genesis_key = SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key();
+    let transaction = TransactionBuilder::new_genesis(
+        genesis_account.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
+    .sign(genesis_key);
+    let valid = SignedBlock::genesis(vec![transaction.clone()], genesis_key, None, None);
+    authenticate_genesis_block_intents(&valid, &genesis_account)
+        .expect("outside a scope the genesis authenticates");
+    let under_an_allowance = |operations: usize| {
+        let allowance = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: operations,
+            max_depth: usize::MAX,
+        };
+        let mut outcome = None;
+        let _ = norito::core::with_bounded_encode_work(allowance, || {
+            outcome = Some(transaction.verify_signature());
+            Ok(())
+        });
+        outcome.expect("the check ran inside the scope")
+    };
+    let mut refused_allowances = 0;
+    for operations in 0.. {
+        let Err(refused) = under_an_allowance(operations) else {
+            break;
+        };
+        assert_eq!(
+            refused,
+            TransactionSignatureError::MessageUnencoded(EncodeRefusal::EncodeWork),
+            "an allowance of {operations} operations is this node's refusal"
+        );
+        let unchecked = genesis_transaction_signature_error(&refused);
+        assert_eq!(
+            unchecked,
+            InvalidGenesisError::SignatureUnchecked(ExecutionDeferral::ActiveMemoryCapacity)
+        );
+        let BlockValidationError::ExecutionDeferred(local) = BlockValidationError::from(unchecked)
+        else {
+            panic!("a local encode refusal is no verdict on the genesis");
+        };
+        assert_eq!(local.reason(), ExecutionDeferral::ActiveMemoryCapacity);
+        assert_eq!(
+            crate::tx::signature_deferral(&refused),
+            Some(ExecutionDeferral::ActiveMemoryCapacity),
+            "the authenticated output source defers the same input"
+        );
+        refused_allowances += 1;
+        assert!(
+            operations < 1 << 20,
+            "a finite allowance verifies the signature"
+        );
+    }
+    assert!(
+        refused_allowances > 0,
+        "an empty allowance cannot encode the signed message"
+    );
+}

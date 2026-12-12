@@ -95,7 +95,11 @@ fn finality_read_code(error: &FinalityReadError) -> WorkflowErrorCode {
             WorkflowErrorCode::ProofInvalid
         }
         FinalityReadError::DecodeResource(error) => decode_code(error),
-        FinalityReadError::ScratchLimit(_) | FinalityReadError::Allocator(_) => {
+        // A genesis witness this build cannot parse or verify is not proof
+        // rejection: a node with that implementation reads the same bytes.
+        FinalityReadError::ScratchLimit(_)
+        | FinalityReadError::Allocator(_)
+        | FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(_)) => {
             WorkflowErrorCode::LocalResourceUnavailable
         }
         FinalityReadError::Genesis(GenesisReadError::Json(error)) => {
@@ -582,6 +586,29 @@ mod tests {
             assert_eq!(
                 error.workflow_code(),
                 WorkflowErrorCode::LocalResourceUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_genesis_crypto_implementation_stays_local_through_direct_and_provider_errors() {
+        for provider in [false, true] {
+            let original =
+                FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(
+                    iroha_crypto::UnsupportedImplementation {
+                        algorithm: iroha_crypto::Algorithm::MlDsa,
+                        operation: iroha_crypto::CryptoOperation::VerifySignature,
+                    },
+                ));
+            let error = if provider {
+                OneCallPrivateSettlementError::Provider(eyre::Report::new(original))
+            } else {
+                OneCallPrivateSettlementError::FinalityRead(original)
+            };
+            assert_eq!(
+                error.workflow_code(),
+                WorkflowErrorCode::LocalResourceUnavailable,
+                "a build without the verifier defers; it does not reject the proof"
             );
         }
     }

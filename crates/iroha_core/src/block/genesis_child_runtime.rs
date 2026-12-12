@@ -79,19 +79,23 @@ fn child_admin_error(error: ChildAdminErrorV1) -> BlockValidationError {
 fn signed_scope(block: &SignedBlock) -> Result<SumeragiRootScope, BlockValidationError> {
     // Keep the typed signed-body reader's original JSON refusal inside its classifier.
     // The convenience iroha_genesis wrapper erases this distinction into eyre text.
+    // A missing crypto implementation is no decode error and no verdict: it leaves the
+    // classifier as its own value and defers. This reader checks no signature today.
+    use iroha_data_model::sumeragi_finality::GenesisReadError;
     let metadata = norito::core::classify_decode_attempt(|| {
-        iroha_data_model::sumeragi_finality::signed_genesis_consensus_metadata(block).map_err(
-            |error| match error {
-                iroha_data_model::sumeragi_finality::GenesisReadError::Json(original) => {
-                    original.into_core_error()
-                }
-                iroha_data_model::sumeragi_finality::GenesisReadError::Invalid(reason) => {
-                    norito::Error::Message(reason)
-                }
-            },
-        )
+        match iroha_data_model::sumeragi_finality::signed_genesis_consensus_metadata(block) {
+            Ok(metadata) => Ok(Ok(metadata)),
+            Err(GenesisReadError::CryptoImplementationUnavailable(original)) => Ok(Err(original)),
+            Err(GenesisReadError::Json(original)) => Err(original.into_core_error()),
+            Err(GenesisReadError::Invalid(reason)) => Err(norito::Error::Message(reason)),
+        }
     })
-    .map_err(decoding)?;
+    .map_err(decoding)?
+    .map_err(|original| {
+        BlockValidationError::ExecutionDeferred(
+            ivm::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+        )
+    })?;
     Ok(metadata.sumeragi_context.root_scope)
 }
 
