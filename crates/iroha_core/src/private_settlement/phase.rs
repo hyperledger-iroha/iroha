@@ -27,21 +27,21 @@ use super::{
 };
 use crate::{
     private_swap::{
+        availability::{
+            PricedAvailabilityRequestV1, PricedAvailabilityShareV1, PricedPrepareEvidenceV1,
+        },
         committee::{
-            Apz1PricedLegProofSystemV1, PricedCommitteeRefusalV1, PricedLegProofSystemV1,
-            PricedPrepareRequestV1, PricedVerifiedLegKeysV1, verify_priced_prepare_leg_v1,
+            Apz1PricedLegProofSystemV1, PricedCommitteeRefusalV1, PricedPrepareRequestV1,
+            PricedVerifiedLegKeysV1, verify_priced_prepare_leg_v1,
         },
-        planner::{
-            PricedAdmissionV1, PricedExecutionContextV1, PrivateSwapLedgerReadV1,
-            exact_priced_lock_keys_v1,
-        },
+        planner::{PrivateSwapLedgerReadV1, exact_priced_lock_keys_v1},
         protocol::{
-            Apx1PrivateSwapProofSystemV1, PrivateSwapProofSystemV1, sign_priced_phase_vote_v1,
+            Apx1PrivateSwapProofSystemV1, sign_priced_phase_vote_v1,
             verify_priced_prepare_barrier_v1,
         },
     },
     state::{
-        StateView,
+        State, StateView,
         private_swap_execution::{PricedCommitteeViewV1, ViewPrivateSwapLedgerV1},
     },
 };
@@ -169,86 +169,111 @@ impl PrivateSettlementPhaseSignerV1 {
             .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
     }
 
-    /// Verify one priced leg against a committed view, stage it durably with
-    /// the shared evidence, then sign its priced Prepare body.
-    ///
-    /// The view must be at `authoritative_height`. Verify the shared APX1
-    /// swap and the member's own APZ1 payment with the linked systems.
-    /// The committed view supplies the trusted genesis hash.
+    /// Verify the two proofs, reread the live heads and policy, persist both
+    /// objects and only then promise their joint availability. The request
+    /// contains no final certificate digests.
     ///
     /// # Errors
     ///
-    /// Returns [`PrivateSettlementCommitteeErrorV1::Rejected`] for any refusal,
-    /// or the class of a proof verifier that stopped before it judged a proof.
-    /// No vote is signed on any error, and nothing is staged unless every
-    /// check passed.
+    /// Refuses stale, unauthorized, malformed or unavailable material. A
+    /// verifier stop retains its resource or fault classification.
+    pub fn priced_availability_share(
+        &self,
+        state: &State,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        upload: &PricedAvailabilityRequestV1<'_>,
+        authoritative_height: u64,
+    ) -> Result<PricedAvailabilityShareV1, PrivateSettlementCommitteeErrorV1> {
+        let refused = PrivateSettlementCommitteeErrorV1::Rejected;
+        let (body, admission) = {
+            let snapshot = state.view();
+            if u64::try_from(snapshot.height()).ok() != Some(authoritative_height) {
+                return Err(refused);
+            }
+            let view =
+                PricedCommitteeViewV1::read(&snapshot, authoritative_height).ok_or(refused)?;
+            let (body, _) = upload.checked_body(&view, &self.peer_id)?;
+            upload.check_head(&view)?;
+            let admission = store
+                .admit_priced_material_v1(upload, body)
+                .map_err(|_| refused)?;
+            upload.verify_proofs(&view)?;
+            (body, admission)
+        };
+        let snapshot = state.view();
+        if u64::try_from(snapshot.height()).ok() != Some(authoritative_height) {
+            return Err(refused);
+        }
+        let view = PricedCommitteeViewV1::read(&snapshot, authoritative_height).ok_or(refused)?;
+        if upload.checked_body(&view, &self.peer_id)?.0 != body {
+            return Err(refused);
+        }
+        upload.check_head(&view)?;
+        admission.persist().map_err(|_| refused)?;
+        body.sign_after_custody(&self.key_pair)
+    }
+
+    /// Verify the final priced availability certificate and local approvals
+    /// against a committed view. Require durable custody and both proofs,
+    /// then stage the exact note transition before signing Prepare.
+    ///
+    /// # Errors
+    ///
+    /// Refuses any missing or mismatched evidence. A verifier stop retains
+    /// its resource or fault classification. No error produces a vote.
     pub fn priced_prepare_vote(
         &self,
         state: &StateView<'_>,
         store: &PrivateSettlementFileSidecarStoreV1,
         request: &PricedPrepareRequestV1,
+        evidence: &PricedPrepareEvidenceV1,
         authoritative_height: u64,
     ) -> Result<PricedPhaseVoteV1, PrivateSettlementCommitteeErrorV1> {
-        let state_height = u64::try_from(state.height())
-            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
-        if state_height != authoritative_height {
-            return Err(PrivateSettlementCommitteeErrorV1::Rejected);
+        let refused = PrivateSettlementCommitteeErrorV1::Rejected;
+        if u64::try_from(state.height()).ok() != Some(authoritative_height) {
+            return Err(refused);
         }
-        let view = PricedCommitteeViewV1::read(state, authoritative_height)
-            .ok_or(PrivateSettlementCommitteeErrorV1::Rejected)?;
-        self.priced_prepare_vote_with(
+        let view = PricedCommitteeViewV1::read(state, authoritative_height).ok_or(refused)?;
+        let expected = evidence.verify_for(&view, &self.peer_id, request)?;
+        let bundle = expected.local.bundle_id;
+        let ordinal = expected.local.leg_ordinal;
+        let (held, digest) = store
+            .priced_material_v1(bundle, ordinal)
+            .map_err(|_| refused)?;
+        if held != expected
+            || digest != request.local.digest().map_err(|_| refused)?
+            || store
+                .priced_shared_evidence_v1(expected.shared_evidence_digest)
+                .map_err(|_| refused)?
+                .as_ref()
+                != Some(&request.shared)
+        {
+            return Err(refused);
+        }
+        let verified = verify_priced_prepare_leg_v1(
             &view.ledger,
             &view.context,
             &view.admission(),
-            store,
-            request,
             &Apx1PrivateSwapProofSystemV1,
             &Apz1PricedLegProofSystemV1 {
                 canonical_genesis_hash: *state.network_id.as_bytes(),
             },
-        )
-    }
-
-    /// [`Self::priced_prepare_vote`] over an explicit committed reader,
-    /// context, admission and swap-proof system.
-    ///
-    /// The body signed is the one [`verify_priced_prepare_leg_v1`] derived, and
-    /// it is signed only after `store` reported both priced objects durable.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::priced_prepare_vote`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn priced_prepare_vote_with<R, P, L>(
-        &self,
-        ledger: &R,
-        context: &PricedExecutionContextV1,
-        admission: &PricedAdmissionV1<'_>,
-        store: &PrivateSettlementFileSidecarStoreV1,
-        request: &PricedPrepareRequestV1,
-        swap_proofs: &P,
-        leg_proofs: &L,
-    ) -> Result<PricedPhaseVoteV1, PrivateSettlementCommitteeErrorV1>
-    where
-        R: PrivateSwapLedgerReadV1,
-        P: PrivateSwapProofSystemV1,
-        L: PricedLegProofSystemV1,
-    {
-        let verified = verify_priced_prepare_leg_v1(
-            ledger,
-            context,
-            admission,
-            swap_proofs,
-            leg_proofs,
             &self.peer_id,
             request,
         )
         .map_err(PricedCommitteeRefusalV1::redact)?;
         store
             .stage_priced_prepare_v1(&request.shared, &verified)
-            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
-        sign_priced_phase_vote_v1(*verified.prepare_body(), &self.key_pair)
-            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
+            .map_err(|_| refused)?;
+        // This also covers retries after a previous vote and a stale index.
+        let staged = store
+            .staged_priced_prepare_v1(bundle, ordinal)
+            .map_err(|_| refused)?
+            .ok_or(refused)?;
+        if !staged.same_result_as(&verified) {
+            return Err(refused);
+        }
+        sign_priced_phase_vote_v1(*verified.prepare_body(), &self.key_pair).map_err(|_| refused)
     }
 
     /// Sign the outstanding Commit for a locally prepared leg of a live registration.
@@ -301,19 +326,34 @@ impl PrivateSettlementPhaseSignerV1 {
             .map_err(|_| refused)?
             .ok_or(refused)?;
         let address = barrier.manifest.shared_evidence_digest;
+        let (held, digest) = store
+            .priced_material_v1(bundle_id.0, leg_ordinal)
+            .map_err(|_| refused)?;
+        let shared = store
+            .priced_shared_evidence_v1(address)
+            .map_err(|_| refused)?
+            .ok_or(refused)?;
         if staged.verified_at_height() > registration.registered_at.height
             || staged.prepare_body() != &barrier.prepares[slot].body
             || staged.keys() != &PricedVerifiedLegKeysV1::from(&barrier.deltas[slot])
             || staged.shared_evidence_digest() != address
-            || store
-                .priced_shared_evidence_v1(address)
-                .map_err(|_| refused)?
-                .is_none()
+            || staged.local_leg_digest() != digest
+            || held.shared_evidence_digest != address
+            || usize::try_from(held.shared_bytes).ok()
+                != Some(norito::canonical_frame_len(&shared).map_err(|_| refused)?)
+            || held.local.payload_digest != barrier.manifest.legs[slot].payload_digest
+            || held.local.authority_digest != staged.prepare_body().authority_digest
+            // The signed custody horizon extends beyond the settlement window.
+            // A later admission policy cannot change an outstanding obligation.
+            || held.local.retention_until_height <= intent.material.expiry_height
         {
             return Err(refused);
         }
         let body = barrier
             .expected_phase_body(slot, PrivateSettlementPhaseV1::Commit)
+            .map_err(|_| refused)?;
+        store
+            .record_priced_registration_v1(&staged, &barrier.prepares[slot])
             .map_err(|_| refused)?;
         sign_priced_phase_vote_v1(body, &self.key_pair).map_err(|_| refused)
     }

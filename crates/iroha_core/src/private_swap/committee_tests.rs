@@ -38,7 +38,7 @@ use crate::{
         private_swap::ProofManagedNoteStarkErrorV1,
     },
     private_settlement::{
-        PrivateSettlementCommitteeErrorV1, PrivateSettlementPhaseSignerV1,
+        PrivateSettlementCommitteeErrorV1,
         sidecar_store::{
             PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
             PrivateSettlementFileSidecarStoreV1, PrivateSettlementSidecarStoreConfigV1,
@@ -207,14 +207,6 @@ impl PricedEvidenceV1 {
         };
         evidence.rebind(fixture);
         evidence
-    }
-
-    /// [`Self::build`] with the genuine APX1 wire.
-    pub(crate) fn genuine(fixture: &PricedCoreFixtureV1, ledger: &TestLedgerV1) -> Self {
-        let config = fixture.market.config;
-        Self::build(fixture, ledger, |swap, statement| {
-            swap.prove(statement, &config)
-        })
     }
 
     /// Recompute every digest the deltas and the manifest bind from the
@@ -556,9 +548,9 @@ fn priced_prepare_rejects_account_funding_on_either_shared_leg() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_staging() {
-    let fixture = priced_fixture_with_market(false, shape_apx1_market_v1);
+    let (fixture, evidence, audits) =
+        three_proof_tests::exchange_with_proofs(three_proof_tests::ExchangeProofsV1::SwapOnly);
     let ledger = &fixture.ledger;
-    let evidence = PricedEvidenceV1::genuine(&fixture, ledger);
     assert_eq!(evidence.apx.len(), APX1_WIRE_BYTES);
     let bundle = evidence.manifest.intent.bundle_id;
 
@@ -709,22 +701,25 @@ fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_st
     );
     assert_eq!(probe.calls(), 1);
 
-    // The signer: a refusal and a verifier stop sign and stage nothing.
+    // Isolate verifier stops and staging with probe payments. The State
+    // relayer test exercises the signer with real audit and availability evidence.
     let temp = tempfile::tempdir().expect("tempdir");
     let store = open_store(temp.path());
-    let signer = PrivateSettlementPhaseSignerV1::new(fixture.keys[0].clone()).expect("signer");
     let vote = |store: &PrivateSettlementFileSidecarStoreV1,
                 case: &PricedEvidenceV1,
                 leg_proofs: &ProbeLegProofsV1| {
-        signer.priced_prepare_vote_with(
-            ledger,
-            &fixture.context((20, 0)),
-            &fixture.admission(),
-            store,
-            &case.request(0),
-            &Apx1PrivateSwapProofSystemV1,
-            leg_proofs,
-        )
+        let request = case.request(0);
+        let verified = verify_as(&fixture, ledger, leg_proofs, 0, &request)
+            .map_err(PricedCommitteeRefusalV1::redact)?;
+        let (upload, body) = three_proof_tests::fixture_upload(&request, &audits[0]);
+        store
+            .retain_priced_material_v1(&upload, body)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        store
+            .stage_priced_prepare_v1(&request.shared, &verified)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        super::protocol::sign_priced_phase_vote_v1(*verified.prepare_body(), &fixture.keys[0])
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
     };
     for (name, case, leg_proofs, answer) in [
         (
@@ -762,9 +757,15 @@ fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_st
         assert_nothing_staged(&store, case);
     }
     assert_nothing_staged(&store, &evidence);
+    assert_eq!(
+        store.stage_priced_prepare_v1(&evidence.shared(), &verified[0]),
+        Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+    );
+    three_proof_tests::assert_custody_files(temp.path(), &[]);
 
     // The honest leg is staged with the shared object, then signed.
     let first = vote(&store, &evidence, &ProbeLegProofsV1::default()).expect("Prepare vote");
+    three_proof_tests::assert_custody_files(temp.path(), &["apl1", "apq1", "apw1"]);
     assert_eq!(first.body, *verified[0].prepare_body());
     assert_eq!(first.signer, member(&fixture, 0));
     let staged = store
@@ -784,6 +785,17 @@ fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_st
         Ok(first.clone())
     );
     drop(store);
+    for extension in ["apl1", "apw1"] {
+        three_proof_tests::with_missing_record(temp.path(), extension, || {
+            assert!(matches!(
+                PrivateSettlementFileSidecarStoreV1::open(
+                    temp.path().join("sidecar"),
+                    PrivateSettlementSidecarStoreConfigV1::default(),
+                ),
+                Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+            ));
+        });
+    }
     let store = open_store(temp.path());
     assert_eq!(
         store

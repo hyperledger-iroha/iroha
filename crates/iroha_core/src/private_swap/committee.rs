@@ -36,9 +36,8 @@
 //! the full priced intent, including the pool head and the order commitment.
 //! The trusted genesis hash comes from the node, outside the request.
 //!
-//! TODO: the local audit capsule, auditor approvals, availability certificate
-//! and both retention bindings of the local leg, and the leg material digest
-//! `legs[i].payload_digest` over statement, proof, delta and capsule.
+//! The signer checks the local audit capsule, approvals, composite availability
+//! certificate and both durable objects through [`super::availability`].
 
 use std::fmt;
 
@@ -46,11 +45,11 @@ use iroha_crypto::Hash;
 use iroha_data_model::nexus::{
     LedgerSwapStatementV1, PRICED_PRIVATE_SETTLEMENT_LEGS_V1,
     PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1, PRIVATE_SWAP_MAX_PROOF_BYTES_V1, PricedBundleIdV1,
-    PricedPhaseBodyV1, PricedPrivateSettlementV1, PrivateSettlementAuthorityCatalogV1,
-    PrivateSettlementDeltaV1, PrivateSettlementPhaseV1, PrivateSettlementProofStatementV1,
-    PrivateSettlementRouteV1, SwapSlotV1, priced_authority_for_leg_v1, priced_phase_body_v1,
-    private_settlement_proof_digest_v1, private_swap_proof_digest_v1,
-    validate_priced_authority_catalog_v1,
+    PricedPhaseBodyV1, PricedPrivateSettlementV1, PricedSettlementIntentV1,
+    PrivateSettlementAuthorityCatalogV1, PrivateSettlementDeltaV1, PrivateSettlementPhaseV1,
+    PrivateSettlementProofStatementV1, PrivateSettlementRouteV1, SwapSlotV1,
+    priced_authority_for_leg_v1, priced_phase_body_v1, private_settlement_proof_digest_v1,
+    private_swap_proof_digest_v1, validate_priced_authority_catalog_v1,
 };
 use iroha_data_model::privacy::{
     PrivacyCommitmentV1, PrivacyNullifierV1, PrivacyPoolIdV1, PrivacyRootV1,
@@ -82,7 +81,7 @@ const PRICED_LOCAL_LEG_DOMAIN_V1: &[u8] =
 
 /// `H(domain, value)`: `domain || u64_le(len) || canonical(value)` under
 /// [`Hash::new_from_chunks`], the convention of the priced family.
-fn framed_hash_v1<T: norito::NoritoSerialize>(
+pub(super) fn framed_hash_v1<T: norito::NoritoSerialize>(
     domain: &[u8],
     value: &T,
 ) -> Result<Hash, norito::Error> {
@@ -467,21 +466,33 @@ impl From<PrivateSwapLedgerErrorV1> for PricedCommitteeRefusalV1 {
 }
 
 /// Check one shared leg statement against the manifest leg at `index`.
-fn check_shared_statement_v1(
+pub(super) fn check_shared_statement_v1(
     manifest: &PricedPrivateSettlementV1,
     index: usize,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<(), PricedCommitteeRefusalV1> {
     let refused = PricedCommitteeRefusalV1::Statement;
-    let intent = &manifest.intent;
+    check_shared_terms_v1(&manifest.intent, index, statement)?;
+    let claimed = manifest.leg_statement_digests.get(index).ok_or(refused)?;
+    if statement.digest().map_err(|_| refused)? != *claimed {
+        return Err(refused);
+    }
+    Ok(())
+}
+
+/// Bind one payment statement before either availability certificate exists.
+pub(super) fn check_shared_terms_v1(
+    intent: &PricedSettlementIntentV1,
+    index: usize,
+    statement: &PrivateSettlementProofStatementV1,
+) -> Result<(), PricedCommitteeRefusalV1> {
+    let refused = PricedCommitteeRefusalV1::Statement;
     let material = &intent.material;
     let leg = material.legs.get(index).ok_or(refused)?;
-    let claimed = manifest.leg_statement_digests.get(index).ok_or(refused)?;
     statement.validate().map_err(|_| refused)?;
     // Neither side of a priced trade may select the account bridge. Its
     // principal retires to a public payout, while a swap delivers a note.
     if statement.account_funding.is_some()
-        || statement.digest().map_err(|_| refused)? != *claimed
         || statement.network_id != material.network_id
         || statement.bundle_id != intent.bundle_id.0
         || usize::from(statement.leg_ordinal) != index
@@ -503,7 +514,7 @@ fn check_shared_statement_v1(
 
 /// The slot-zero pair a leg statement gives its economic role: the first
 /// output commitment and the bytes of the audit plaintext commitment.
-fn slot_zero_of_v1(statement: &PrivateSettlementProofStatementV1) -> Option<SwapSlotV1> {
+pub(super) fn slot_zero_of_v1(statement: &PrivateSettlementProofStatementV1) -> Option<SwapSlotV1> {
     Some(SwapSlotV1 {
         commitment: *statement.output_commitments.first()?,
         memo: *AsRef::<[u8; 32]>::as_ref(&statement.audit_plaintext_commitment),

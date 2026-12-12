@@ -2163,6 +2163,12 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .publish()
     }
 
+    /// Count the sponsor's pending registration charges after a journal reopen.
+    #[cfg(test)]
+    pub(crate) fn unbound_leg_count_v1(&self, sponsor: &AccountId) -> usize {
+        self.accounting_v1().unbound(sponsor).records
+    }
+
     #[cfg(test)]
     fn accounting_v1(&self) -> SidecarAccountingV1 {
         self.state
@@ -3765,7 +3771,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
     /// commit-certified records are never pruned. Terminal certified records
     /// and unpromoted provisional records are removed only once the
     /// `retention_until_height` of their signed availability body passes,
-    /// whatever their lifecycle or the manifest expiry.
+    /// whatever their lifecycle or the manifest expiry. Priced legs are
+    /// counted once each, including the staged record if present. Their
+    /// common evidence is removed after the last retention promise ends.
     ///
     /// # Errors
     ///
@@ -3837,7 +3845,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
                 .checked_add(1)
                 .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)?;
         }
-        Ok(removed)
+        removed
+            .checked_add(self.prune_priced_v1(&mut state, authoritative_height)?)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Backend)
     }
 
     fn read_record_v1(
@@ -4124,9 +4134,22 @@ fn admit_new_record_v1(
         records: 1,
         bytes: encoded_len,
     };
+    let pending_total = check_sponsor_capacity_v1(state, config, sponsor, this)?;
+    // A new ordinary record is live until it is terminal, so it takes a
+    // growth reserve of its own.
+    ensure_store_capacity_v1(state, config, pending_total, this, 1)
+}
+
+/// Both priced and ordinary uploads spend the same unbound sponsor quota.
+fn check_sponsor_capacity_v1(
+    state: &SidecarStoreStateV1,
+    config: PrivateSettlementSidecarStoreConfigV1,
+    sponsor: &AccountId,
+    this: SidecarUsageV1,
+) -> Result<SidecarUsageV1, PrivateSettlementSidecarStoreErrorV1> {
     // Uploads admitted for proof verification but not yet written hold their
     // share of every bound, as if already stored.
-    let mut pending_sponsor = SidecarUsageV1::default();
+    let mut pending_sponsor = state.priced.pending_for(sponsor)?;
     let mut pending_total = SidecarUsageV1::default();
     for pending in state.pending.values() {
         let usage = SidecarUsageV1 {
@@ -4154,26 +4177,7 @@ fn admit_new_record_v1(
     if !within_quota {
         return Err(PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded);
     }
-    // A new ordinary record is live until it is terminal, so it takes a
-    // growth reserve of its own.
-    ensure_store_capacity_v1(state, config, pending_total, this, 1)
-}
-
-/// Records and bytes of every upload admitted for proof verification but not
-/// yet written.
-fn pending_usage_v1(
-    state: &SidecarStoreStateV1,
-) -> Result<SidecarUsageV1, PrivateSettlementSidecarStoreErrorV1> {
-    state
-        .pending
-        .values()
-        .try_fold(SidecarUsageV1::default(), |total, pending| {
-            total.plus(SidecarUsageV1 {
-                records: 1,
-                bytes: pending.canonical_bytes,
-            })
-        })
-        .ok_or(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
+    Ok(pending_total)
 }
 
 /// The one store-wide capacity check of both custody paths: whether `added`
@@ -4185,8 +4189,8 @@ fn pending_usage_v1(
 /// `.priced`. Its bytes also carry one growth reserve for each live ordinary
 /// record, each pending upload and each of the `added_live` new ordinary
 /// records, so a certified lifecycle transition is never refused for
-/// capacity. A priced record is written once and never grows, so it takes no
-/// reserve. Callers run it under the store lock, before writing.
+/// capacity. Priced admissions include their staged-record reserve in
+/// `reserved_usage`. Callers run this under the store lock, before writing.
 fn ensure_store_capacity_v1(
     state: &SidecarStoreStateV1,
     config: PrivateSettlementSidecarStoreConfigV1,
@@ -4194,7 +4198,7 @@ fn ensure_store_capacity_v1(
     added: SidecarUsageV1,
     added_live: usize,
 ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
-    let priced = state.priced.usage();
+    let priced = state.priced.reserved_usage()?;
     state
         .index
         .len()

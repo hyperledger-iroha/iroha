@@ -11111,6 +11111,9 @@ pub struct ContractStateEntry {
     pub value_len: Option<u64>,
     #[norito(skip_serializing_if = "Option::is_none")]
     pub value_json: Option<IrohaJson>,
+    /// Typed key for a decoded durable map prefix row. The path retains its exact record selector.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub key_json: Option<IrohaJson>,
 }
 (Debug, crate::json_macros::JsonSerialize)
 pub struct ContractStateResponse {
@@ -12287,7 +12290,7 @@ fn decode_contract_state_map_value_json(
 fn validate_contract_state_stored_map_key_suffix(
     key_ty: &ivm::EmbeddedStateType,
     suffix: &str,
-) -> core::result::Result<(), String> {
+) -> core::result::Result<IrohaJson, String> {
     if suffix.is_empty() || suffix.contains('/') {
         return Err("durable map entry has an empty or nested key suffix".to_owned());
     }
@@ -12309,21 +12312,21 @@ fn validate_contract_state_stored_map_key_suffix(
     ivm_abi::state_value::state_map_key_schema_v1(key_ty)
         .map_err(|error| format!("invalid durable map key schema: {error}"))?;
     decode_contract_state_scalar_json(&encoded, key_ty)
-        .map_err(|error| format!("invalid typed durable map key: {error}"))?;
-    Ok(())
+        .map_err(|error| format!("invalid typed durable map key: {error}"))
 }
 fn match_contract_state_map_key_suffix(
     base: &str,
     key_ty: &ivm::EmbeddedStateType,
     stored_path: &str,
-) -> core::result::Result<Option<(String, String)>, String> {
+) -> core::result::Result<Option<(String, String, IrohaJson)>, String> {
     let Some(stored_key_suffix) = stored_path.strip_prefix(&format!("{base}/")) else {
         return Ok(None);
     };
-    validate_contract_state_stored_map_key_suffix(key_ty, stored_key_suffix)?;
+    let key_json = validate_contract_state_stored_map_key_suffix(key_ty, stored_key_suffix)?;
     Ok(Some((
         format!("record-{stored_key_suffix}"),
         stored_key_suffix.to_owned(),
+        key_json,
     )))
 }
 fn decode_contract_state_path_json(
@@ -12689,6 +12692,7 @@ pub async fn handle_get_contract_state(
                         value: Option<&Vec<u8>>,
                         found: bool,
                         value_json: Option<IrohaJson>,
+                        key_json: Option<IrohaJson>,
                         duplicate_path: bool|
      -> core::result::Result<ContractStateEntry, ()> {
         let path_charge = retained_string_charge(path.len())?;
@@ -12705,6 +12709,7 @@ pub async fn handle_get_contract_state(
         } else {
             0
         };
+        let key_json_len = key_json.as_ref().map_or(0, |json| json.get().len());
         let value_json_len = value_json.as_ref().map_or(0, |json| json.get().len());
         // Prefix pages grow geometrically; charging two slots per retained
         // entry covers both initialized entries and spare vector capacity.
@@ -12714,6 +12719,7 @@ pub async fn handle_get_contract_state(
             .checked_add(path_charge)
             .and_then(|charge| charge.checked_add(retained_string_charge(value_b64_len).ok()?))
             .and_then(|charge| charge.checked_add(retained_string_charge(value_json_len).ok()?))
+            .and_then(|charge| charge.checked_add(retained_string_charge(key_json_len).ok()?))
             .ok_or(())?;
         if duplicate_path {
             charge = charge.checked_add(path_charge).ok_or(())?;
@@ -12725,6 +12731,7 @@ pub async fn handle_get_contract_state(
                 found,
                 value_b64: None,
                 value_len: None,
+                key_json,
                 value_json,
             });
         }
@@ -12741,6 +12748,7 @@ pub async fn handle_get_contract_state(
             found,
             value_b64,
             value_len,
+            key_json,
             value_json,
         })
     };
@@ -12767,7 +12775,7 @@ pub async fn handle_get_contract_state(
                 iroha_data_model::query::error::QueryExecutionFail::NotFound,
             )));
         }
-        let entry = encode_entry(path, stored.as_ref(), true, value_json, true)
+        let entry = encode_entry(path, stored.as_ref(), true, value_json, None, true)
             .map_err(|()| contract_state_response_too_large())?;
         return Ok(JsonBody(ContractStateResponse {
             contract_address: contract_address_response.clone(),
@@ -12804,7 +12812,7 @@ pub async fn handle_get_contract_state(
                 _ => None,
             };
             entries.push(
-                encode_entry(path, stored.as_ref(), found, value_json, true)
+                encode_entry(path, stored.as_ref(), found, value_json, None, true)
                     .map_err(|()| contract_state_response_too_large())?,
             );
             paths.push(path.to_string());
@@ -12853,7 +12861,7 @@ pub async fn handle_get_contract_state(
                 let Some(logical_key) = strip_scope_prefix(key_str) else {
                     continue;
                 };
-                let (logical_key_suffix, stored_key_suffix) =
+                let (logical_key_suffix, stored_key_suffix, key_json) =
                     match match_contract_state_map_key_suffix(
                         prefix_str,
                         map_key,
@@ -12883,7 +12891,7 @@ pub async fn handle_get_contract_state(
                     Ok(value_json) => Some(value_json),
                     Err(err) => return Err(contract_state_decode_failed(&logical_path, &(err))),
                 };
-                match encode_entry(&logical_path, None, true, value_json, false) {
+                match encode_entry(&logical_path, None, true, value_json, Some(key_json), false) {
                     Ok(entry) => entries.push(entry),
                     Err(()) if !entries.is_empty() => {
                         has_more = true;
@@ -12938,7 +12946,7 @@ pub async fn handle_get_contract_state(
             }
             _ => None,
         };
-        match encode_entry(logical_key.as_str(), Some(value), true, value_json, false) {
+        match encode_entry(logical_key.as_str(), Some(value), true, value_json, None, false) {
             Ok(entry) => entries.push(entry),
             Err(()) if !entries.is_empty() => {
                 has_more = true;
@@ -13088,6 +13096,7 @@ mod contract_state_tests {
                         found: true,
                         value_b64: None,
                         value_len: None,
+                        key_json: None,
                         value_json: Some(projected),
                     }],
                     offset: 0,
@@ -13911,7 +13920,7 @@ mod contract_state_tests {
         assert_eq!(
             match_contract_state_map_key_suffix("Prices", &ty, &format!("Prices/{canonical}"))
                 .expect("canonical stored key"),
-            Some((format!("record-{canonical}"), canonical.clone()))
+            Some((format!("record-{canonical}"), canonical.clone(), decode_contract_state_scalar_json(&encoded, &ty).unwrap()))
         );
         let uppercase = canonical.to_ascii_uppercase();
         assert_ne!(uppercase, canonical);
@@ -13950,15 +13959,16 @@ mod contract_state_tests {
         let true_key = contract_state_stored_map_key_suffix(&ivm::EmbeddedStateType::Bool, "true")
             .expect("canonical true key");
         let invalid_bool = hex::encode(norito::to_bytes(&2_i64).expect("encode invalid bool key"));
-        for key in [false_key, true_key] {
+        for (key, expected) in [(false_key, "false"), (true_key, "true")] {
             assert_eq!(
                 match_contract_state_map_key_suffix(
                     "Flags",
                     &ivm::EmbeddedStateType::Bool,
                     &format!("Flags/{key}"),
                 )
-                .expect("canonical Bool key"),
-                Some((format!("record-{key}"), key)),
+                .expect("canonical Bool key")
+                .map(|(path, suffix, key)| (path, suffix, key.get().to_owned())),
+                Some((format!("record-{key}"), key, expected.to_owned())),
             );
         }
         assert!(
@@ -46268,9 +46278,9 @@ struct SwapFillRollupItem {
     record_id: u64,
     trader: String,
     input_is_base: i64,
-    amount_in: i64,
-    amount_out: i64,
-    min_out: i64,
+    amount_in: Quantity,
+    amount_out: Quantity,
+    min_out: Quantity,
     side: String,
     price: f64,
     protection_ratio: Option<f64>,
@@ -46293,7 +46303,7 @@ struct SwapAnalytics {
     avg_entry: Option<f64>,
     avg_exit: Option<f64>,
     open_quote_amount: f64,
-    realized_pnl_base: f64,
+    realized_pnl_base: Option<f64>,
     unrealized_pnl_base: Option<f64>,
     total_pnl_base: Option<f64>,
     total_base_spent: f64,
@@ -46324,13 +46334,6 @@ fn object_lookup_string(object: &Map, keys: &[&str]) -> Option<String> {
 fn iroha_json_to_value(value: &IrohaJson) -> Result<Value> {
     json::parse_value(value.get())
         .map_err(|err| conversion_error(format!("invalid contract view JSON: {err}")))
-}
-fn parse_contract_view_int(value: &Value) -> Option<i64> {
-    match value {
-        Value::Array(values) => values.first().and_then(value_as_i64),
-        Value::Object(object) => object_lookup_i64(object, &["value", "result"]),
-        other => value_as_i64(other),
-    }
 }
 const URANAI_DPM_VIRTUAL_SHARES_XOR: i64 = 100;
 #[derive(Debug, Clone)]
@@ -46871,99 +46874,46 @@ fn uranai_market_history_rollup_to_json_value(
     Value::Object(top)
 }
 fn parse_router_assets_from_value(value: &Value) -> Result<(String, String)> {
-    match value {
-        Value::Array(values) if values.len() >= 2 => {
-            let base = values
-                .first()
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    conversion_error("router_assets returned malformed base asset".to_owned())
-                })?;
-            let quote = values
-                .get(1)
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    conversion_error("router_assets returned malformed quote asset".to_owned())
-                })?;
-            Ok((base.to_owned(), quote.to_owned()))
-        }
-        Value::Object(object) => {
-            let base = object_lookup_string(object, &["base_asset", "baseAsset"])
-                .ok_or_else(|| conversion_error("router_assets missing base asset".to_owned()))?;
-            let quote = object_lookup_string(object, &["quote_asset", "quoteAsset"])
-                .ok_or_else(|| conversion_error("router_assets missing quote asset".to_owned()))?;
-            Ok((base, quote))
-        }
-        _ => Err(conversion_error(
-            "router_assets returned malformed value".to_owned(),
-        )),
-    }
+    let Some([base, quote]) = value.as_array().map(Vec::as_slice) else {
+        return Err(conversion_error("router_assets returned a malformed pair".to_owned()));
+    };
+    let asset = |value: &Value| {
+        value.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+            .ok_or_else(|| conversion_error("router_assets returned an invalid asset".to_owned()))
+    };
+    Ok((asset(base)?, asset(quote)?))
 }
-#[expect(clippy::cast_precision_loss, reason = "read-only analytics intentionally project exact ledger quantities into approximate f64 display statistics")]
+// Kotodama renders Int and Quantity leaves as decimal strings. Only presentation
+// statistics convert to floating point, never event joins or trade amounts.
+fn swap_quantity(value: &Value) -> Option<Quantity> {
+    let text = value.as_str()?;
+    let quantity = text.parse::<Quantity>().ok()?;
+    (quantity.to_string() == text).then_some(quantity)
+}
 fn parse_swap_history_record(record_id: u64, value: &Value) -> Result<SwapFillRollupItem> {
-    let (trader, input_is_base, amount_in, amount_out, min_out) = match value {
-        Value::Array(values) if values.len() >= 5 => (
-            values
-                .first()
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    conversion_error(format!("swap history record {record_id} missing trader"))
-                })?
-                .to_owned(),
-            values.get(1).and_then(value_as_i64).ok_or_else(|| {
-                conversion_error(format!(
-                    "swap history record {record_id} missing input_is_base"
-                ))
-            })?,
-            values.get(2).and_then(value_as_i64).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing amount_in"))
-            })?,
-            values.get(3).and_then(value_as_i64).ok_or_else(|| {
-                conversion_error(format!(
-                    "swap history record {record_id} missing amount_out"
-                ))
-            })?,
-            values.get(4).and_then(value_as_i64).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing min_out"))
-            })?,
-        ),
-        Value::Object(object) => (
-            object_lookup_string(object, &["trader", "authority"]).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing trader"))
-            })?,
-            object_lookup_i64(object, &["input_is_base", "inputIsBase"]).ok_or_else(|| {
-                conversion_error(format!(
-                    "swap history record {record_id} missing input_is_base"
-                ))
-            })?,
-            object_lookup_i64(object, &["amount_in", "amountIn"]).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing amount_in"))
-            })?,
-            object_lookup_i64(object, &["amount_out", "amountOut"]).ok_or_else(|| {
-                conversion_error(format!(
-                    "swap history record {record_id} missing amount_out"
-                ))
-            })?,
-            object_lookup_i64(object, &["min_out", "minOut"]).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing min_out"))
-            })?,
-        ),
-        _ => {
-            return Err(conversion_error(format!(
-                "swap history record {record_id} malformed"
-            )));
-        }
+    let invalid = || conversion_error(format!("invalid swap history record {record_id}"));
+    let Some([account, direction, input, output, minimum, slot]) = value.as_array().map(Vec::as_slice) else {
+        return Err(invalid());
     };
-    let side = if input_is_base == 1 { "buy" } else { "sell" }.to_owned();
-    let price = if input_is_base == 1 {
-        amount_in as f64 / (amount_out.max(1) as f64)
-    } else {
-        amount_out as f64 / (amount_in.max(1) as f64)
+    let trader = account.as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?.to_owned();
+    let (input_is_base, side) = match direction.as_str() {
+        Some("1") => (1, "buy".to_owned()),
+        Some("0") => (0, "sell".to_owned()),
+        _ => return Err(invalid()),
     };
-    let protection_ratio = (min_out > 0).then_some((amount_out - min_out) as f64 / min_out as f64);
+    let amount_in = swap_quantity(input).ok_or_else(invalid)?;
+    let amount_out = swap_quantity(output).ok_or_else(invalid)?;
+    let min_out = swap_quantity(minimum).ok_or_else(invalid)?;
+    if amount_in.is_zero() || amount_out.is_zero() || amount_out < min_out
+        || slot.as_str().and_then(|s| s.parse::<u64>().ok()).is_none()
+    {
+        return Err(invalid());
+    }
+    let input = amount_in.as_numeric().to_f64_lossy();
+    let output = amount_out.as_numeric().to_f64_lossy();
+    let minimum = min_out.as_numeric().to_f64_lossy();
+    let price = if input_is_base == 1 { input / output } else { output / input };
+    let protection_ratio = (!min_out.is_zero()).then(|| (output - minimum) / minimum);
     Ok(SwapFillRollupItem {
         record_id,
         trader,
@@ -47160,8 +47110,8 @@ fn load_swap_fill_rollup(
         None,
         gas_limit,
     )?;
-    let source_history_head = parse_contract_view_int(&history_head_value)
-        .and_then(|value| u64::try_from(value).ok())
+    let source_history_head = history_head_value.as_str()
+        .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| {
             conversion_error("swap_history_head returned an unexpected value".to_owned())
         })?;
@@ -47181,7 +47131,7 @@ fn load_swap_fill_rollup(
             "mirror_swap_history",
             Some(crate::json_object(vec![crate::json_entry(
                 "record_id",
-                &(cursor),
+                &cursor.to_string(),
             )])),
             gas_limit,
         )?;
@@ -47221,18 +47171,14 @@ fn swap_fill_record_matches_projection(
     let Some(Value::Object(object)) = projection.payload.as_ref() else {
         return false;
     };
-    if let Some(projected_record_id) =
-        object_lookup_i64(object, &["record_id", "recordId"]).and_then(|value| u64::try_from(value).ok())
-        && projected_record_id != record.record_id
-    {
-        return false;
-    }
     projection.authority.as_deref() == Some(record.trader.as_str())
-        && object_lookup_i64(object, &["amount_in", "amount"]) == Some(record.amount_in)
-        && object_lookup_i64(object, &["min_out"]) == Some(record.min_out)
-        && object_lookup_i64(object, &["input_is_base"]) == Some(record.input_is_base)
-        && object_lookup_i64(object, &["amount_out"])
-            .is_none_or(|amount_out| amount_out == record.amount_out)
+        && object.get("record_id").and_then(Value::as_str)
+            == Some(record.record_id.to_string().as_str())
+        && object.get("amount_in").and_then(swap_quantity).as_ref() == Some(&record.amount_in)
+        && object.get("min_out").and_then(swap_quantity).as_ref() == Some(&record.min_out)
+        && object.get("input_is_base").and_then(Value::as_str)
+            == Some(if record.input_is_base == 1 { "1" } else { "0" })
+        && object.get("amount_out").and_then(swap_quantity).as_ref() == Some(&record.amount_out)
 }
 fn stitch_visible_swap_fill_records(
     records: Vec<SwapFillRollupItem>,
@@ -47270,9 +47216,9 @@ fn swap_fill_rollup_to_json_value(
             object.insert("recordId".into(), Value::from(item.record_id));
             object.insert("trader".into(), Value::from(item.trader.clone()));
             object.insert("inputIsBase".into(), Value::from(item.input_is_base));
-            object.insert("amountIn".into(), Value::from(item.amount_in));
-            object.insert("amountOut".into(), Value::from(item.amount_out));
-            object.insert("minOut".into(), Value::from(item.min_out));
+            object.insert("amountIn".into(), Value::from(item.amount_in.to_string()));
+            object.insert("amountOut".into(), Value::from(item.amount_out.to_string()));
+            object.insert("minOut".into(), Value::from(item.min_out.to_string()));
             object.insert("side".into(), Value::from(item.side.clone()));
             object.insert("price".into(), Value::from(item.price));
             object.insert(
@@ -47321,10 +47267,10 @@ fn swap_fill_rollup_to_json_value(
     top.insert("items".into(), Value::Array(page.items));
     Value::Object(top)
 }
-#[expect(clippy::cast_precision_loss, reason = "read-only analytics intentionally project exact ledger quantities into approximate f64 display statistics")]
 #[expect(clippy::suboptimal_flops, reason = "preserve the existing separately rounded analytics instead of changing output through fused arithmetic")]
 fn compute_swap_analytics(items: &[SwapFillRollupItem]) -> SwapAnalytics {
-    let mut quote_inventory = 0.0_f64;
+    let mut inventory = Quantity::zero();
+    let mut known_basis = true;
     let mut cost_basis_base = 0.0_f64;
     let mut realized_pnl_base = 0.0_f64;
     let mut total_base_spent = 0.0_f64;
@@ -47337,28 +47283,37 @@ fn compute_swap_analytics(items: &[SwapFillRollupItem]) -> SwapAnalytics {
     let mut cushion_count = 0.0_f64;
     for fill in items.iter().rev() {
         if fill.side == "buy" {
-            total_base_spent += fill.amount_in as f64;
-            total_quote_bought += fill.amount_out as f64;
-            quote_inventory += fill.amount_out as f64;
-            cost_basis_base += fill.amount_in as f64;
+            total_base_spent += fill.amount_in.as_numeric().to_f64_lossy();
+            total_quote_bought += fill.amount_out.as_numeric().to_f64_lossy();
+            if let Ok(next) = inventory.checked_add(&fill.amount_out) {
+                inventory = next;
+            } else {
+                known_basis = false;
+            }
+            cost_basis_base += fill.amount_in.as_numeric().to_f64_lossy();
         } else {
-            total_base_realized += fill.amount_out as f64;
-            total_quote_sold += fill.amount_in as f64;
+            total_base_realized += fill.amount_out.as_numeric().to_f64_lossy();
+            total_quote_sold += fill.amount_in.as_numeric().to_f64_lossy();
             sell_count += 1.0;
-            let inventory_before = quote_inventory;
+            let inventory_before = inventory.as_numeric().to_f64_lossy();
+            // The bounded scan can begin after an acquisition. Proceeds from
+            // inventory with no observable basis cannot be counted as profit.
+            inventory = inventory.checked_sub(&fill.amount_in).unwrap_or_else(|_| {
+                known_basis = false;
+                Quantity::zero()
+            });
             let basis_before = cost_basis_base;
-            let sold_quote = (fill.amount_in as f64).min(inventory_before);
+            let sold_quote = (fill.amount_in.as_numeric().to_f64_lossy()).min(inventory_before);
             let cost_portion = if inventory_before > 0.0 {
                 (basis_before * sold_quote) / inventory_before
             } else {
                 0.0
             };
-            let trade_realized = fill.amount_out as f64 - cost_portion;
+            let trade_realized = fill.amount_out.as_numeric().to_f64_lossy() - cost_portion;
             realized_pnl_base += trade_realized;
             if trade_realized > 0.0 {
                 win_count += 1.0;
             }
-            quote_inventory = (inventory_before - fill.amount_in as f64).max(0.0);
             cost_basis_base = (basis_before - cost_portion).max(0.0);
         }
         if let Some(ratio) = fill.protection_ratio {
@@ -47369,19 +47324,21 @@ fn compute_swap_analytics(items: &[SwapFillRollupItem]) -> SwapAnalytics {
     let avg_entry = (total_quote_bought > 0.0).then_some(total_base_spent / total_quote_bought);
     let avg_exit = (total_quote_sold > 0.0).then_some(total_base_realized / total_quote_sold);
     let last_price = items.first().map(|item| item.price);
-    let unrealized_pnl_base = last_price.map(|price| quote_inventory * price - cost_basis_base);
+    let quote_inventory = inventory.as_numeric().to_f64_lossy();
+    let unrealized_pnl_base = last_price.filter(|_| known_basis)
+        .map(|price| quote_inventory * price - cost_basis_base);
     let total_pnl_base = unrealized_pnl_base.map(|value| realized_pnl_base + value);
     SwapAnalytics {
         avg_entry,
         avg_exit,
         open_quote_amount: quote_inventory,
-        realized_pnl_base,
+        realized_pnl_base: known_basis.then_some(realized_pnl_base),
         unrealized_pnl_base,
         total_pnl_base,
         total_base_spent,
         total_base_realized,
         last_price,
-        win_rate: (sell_count > 0.0).then_some(win_count / sell_count),
+        win_rate: (known_basis && sell_count > 0.0).then_some(win_count / sell_count),
         avg_cushion_ratio: (cushion_count > 0.0).then_some(cushion_ratio_sum / cushion_count),
     }
 }
@@ -47401,7 +47358,7 @@ fn swap_analytics_to_json_value(analytics: &SwapAnalytics) -> Value {
     );
     object.insert(
         "realizedPnlBase".into(),
-        Value::from(analytics.realized_pnl_base),
+        analytics.realized_pnl_base.map_or(Value::Null, Value::from),
     );
     object.insert(
         "unrealizedPnlBase".into(),
@@ -47522,7 +47479,6 @@ pub async fn handle_v1_contracts_rollups_swaps_candles_get(
         "{}",
     ))
 }
-#[expect(clippy::cast_precision_loss, reason = "read-only analytics intentionally project exact ledger quantities into approximate f64 display statistics")]
 fn swap_candle_rollup_to_json_value(
     fills: &SwapFillRollup,
     params: &ContractRollupSwapsCandlesParams,
@@ -47580,14 +47536,14 @@ fn swap_candle_rollup_to_json_value(
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
         let fill_base = if fill.side == "buy" {
-            fill.amount_in as f64
+            fill.amount_in.as_numeric().to_f64_lossy()
         } else {
-            fill.amount_out as f64
+            fill.amount_out.as_numeric().to_f64_lossy()
         };
         let fill_quote = if fill.side == "buy" {
-            fill.amount_out as f64
+            fill.amount_out.as_numeric().to_f64_lossy()
         } else {
-            fill.amount_in as f64
+            fill.amount_in.as_numeric().to_f64_lossy()
         };
         entry.insert("baseVolume".into(), Value::from(base_volume + fill_base));
         entry.insert("quoteVolume".into(), Value::from(quote_volume + fill_quote));
@@ -48639,9 +48595,9 @@ mod tx_projection_display_tests {
                     record_id: 7,
                     trader: ALICE_ID.to_string(),
                     input_is_base: 0,
-                    amount_in: 40,
-                    amount_out: 60,
-                    min_out: 55,
+                    amount_in: Quantity::from(40_u64),
+                    amount_out: Quantity::from(60_u64),
+                    min_out: Quantity::from(55_u64),
                     side: "sell".into(),
                     price: 1.5,
                     protection_ratio: Some(1.2),
@@ -48652,9 +48608,9 @@ mod tx_projection_display_tests {
                     record_id: 6,
                     trader: ALICE_ID.to_string(),
                     input_is_base: 1,
-                    amount_in: 50,
-                    amount_out: 100,
-                    min_out: 95,
+                    amount_in: Quantity::from(50_u64),
+                    amount_out: Quantity::from(100_u64),
+                    min_out: Quantity::from(95_u64),
                     side: "buy".into(),
                     price: 0.5,
                     protection_ratio: Some(1.1),
@@ -48788,10 +48744,12 @@ mod tx_projection_display_tests {
         let rollup = sample_swap_fill_rollup();
         let fields = ["record_id", "amount_in", "amount_out", "min_out", "input_is_base"];
         let mut nodes = vec![EntrypointValueTypeNodeV1::Struct(EntrypointStructTypeNodeV1 {
-            name: "Router::SwapFilled".into(),
+            name: "DlmmRouter::swap_executed".into(),
             fields: fields.iter().map(|field| (*field).to_owned()).collect(),
         })];
-        nodes.extend(fields.iter().map(|_| EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int)));
+        use EntrypointValueKindV1::{Int, Quantity as QuantityKind};
+        nodes.extend([Int, QuantityKind, QuantityKind, QuantityKind, Int]
+            .into_iter().map(EntrypointValueTypeNodeV1::Leaf));
         let payload_type = EntrypointValueTypeV1 { nodes };
         let emission = ContractEmissionV1 {
             contract: iroha_data_model::smart_contract::ContractAddress::derive(
@@ -48804,14 +48762,17 @@ mod tx_projection_display_tests {
             caller: ALICE_ID.clone(),
             payload: EntrypointReturnRecordV1 {
                 schema_hash: entrypoint_return_schema_hash_v1(&norito::encode_canonical(&payload_type).unwrap()),
-                atoms: [6, 50, 100, 95, 1].into_iter().map(|value| {
-                    EntrypointValueAtomV1::Pointer(ivm_abi::numeric_tlv::encode_int(
-                        &iroha_primitives::bigint::BigInt::from(value),
-                    ).unwrap())
+                atoms: [6_u64, 50, 100, 95, 1].into_iter().enumerate().map(|(index, value)| {
+                    let encoded = if matches!(index, 0 | 4) {
+                        ivm_abi::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from(value))
+                    } else {
+                        ivm_abi::numeric_tlv::encode_quantity(&Quantity::from(value))
+                    };
+                    EntrypointValueAtomV1::Pointer(encoded.unwrap())
                 }).collect(),
             },
             definition: ContractEventDescriptorV1 {
-                name: "SwapFilled".parse().unwrap(), payload_type,
+                name: "swap_executed".parse().unwrap(), payload_type,
             },
         };
         let execution_hash = Hash::new(b"visible swap execution");
@@ -48833,13 +48794,27 @@ None,
         assert_eq!(stitched[0].execution_hash.as_deref(), Some(execution_hash.to_string().as_str()));
         assert!(visible_events.is_empty());
     }
+    routing_test! { sync swap_rollups_keep_fractional_amounts_and_omit_unknown_cost_basis
+        let row = Value::Array(["trader", "0", "0.5", "0.4985", "0.49", "4"]
+            .into_iter().map(Value::from).collect());
+        let fill = parse_swap_history_record(1, &row).expect("fractional fill");
+        assert_eq!(fill.amount_out.to_string(), "0.4985");
+        let mut rollup = sample_swap_fill_rollup();
+        rollup.items = vec![fill];
+        let json = swap_fill_rollup_to_json_value(&rollup, Some(1), 0);
+        assert_eq!(json["items"][0]["amountIn"].as_str(), Some("0.5"));
+        let analytics = compute_swap_analytics(&rollup.items);
+        assert_eq!(analytics.realized_pnl_base, None);
+        assert_eq!(analytics.total_pnl_base, None);
+        assert_eq!(analytics.win_rate, None);
+    }
     routing_test! { sync compute_swap_analytics_tracks_realized_and_open_inventory
         let rollup = sample_swap_fill_rollup();
         let analytics = compute_swap_analytics(&rollup.items);
         assert_eq!(analytics.avg_entry, Some(0.5));
         assert_eq!(analytics.avg_exit, Some(1.5));
         assert_eq!(analytics.open_quote_amount.to_bits(), 60.0_f64.to_bits());
-        assert_eq!(analytics.realized_pnl_base.to_bits(), 40.0_f64.to_bits());
+        assert_eq!(analytics.realized_pnl_base, Some(40.0));
         assert_eq!(analytics.unrealized_pnl_base, Some(60.0));
         assert_eq!(analytics.total_pnl_base, Some(100.0));
         assert_eq!(analytics.win_rate, Some(1.0));
@@ -57478,7 +57453,6 @@ fn mark_explorer_econometrics_participant(
     participants.insert(participant.clone(), membership_bit);
     Ok(true)
 }
-#[expect(clippy::cast_precision_loss, reason = "read-only analytics intentionally project exact ledger quantities into approximate f64 display statistics")]
 #[expect(clippy::suboptimal_flops, reason = "preserve the existing separately rounded analytics instead of changing output through fused arithmetic")]
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_explorer_asset_definition_snapshot(

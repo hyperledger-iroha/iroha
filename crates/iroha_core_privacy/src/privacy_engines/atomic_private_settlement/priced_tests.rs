@@ -128,8 +128,12 @@ fn priced_apz1_validates_the_order_network_lifetime_and_note_only_profile() {
     );
 }
 
-#[test]
-fn priced_apz1_preparation_rebinds_the_cover_and_compiles_a_funded_leg() {
+fn funded_priced_leg() -> (
+    PrivateSettlementProofIntentV1,
+    PricedSettlementIntentV1,
+    PrivateSettlementProofStatementV1,
+    AtomicPrivateSettlementProverWitnessV1,
+) {
     let fixture = aps_sidecar_material_fixture_v1();
     let ordinary = fixture.sidecar.manifest.proof_intent();
     let priced = priced_intent(ordinary.clone());
@@ -207,7 +211,16 @@ fn priced_apz1_preparation_rebinds_the_cover_and_compiles_a_funded_leg() {
     .unwrap();
     statement.old_root = plan.old_root;
     statement.new_root = plan.new_root;
+    statement.old_epoch = plan.old_epoch;
+    statement.new_epoch = plan.new_epoch;
     let witness = plan.into_prover_witness(plaintext).unwrap();
+    (ordinary, priced, statement, witness)
+}
+
+#[test]
+fn priced_apz1_preparation_rebinds_the_cover_and_compiles_a_funded_leg() {
+    let (ordinary, priced, mut statement, witness) = funded_priced_leg();
+    let mut rng = ChaCha12Rng::seed_from_u64(0x4150_5A31);
     compile_witness_v1(LegIntentV1::Priced(&priced), &statement, &witness).unwrap();
     let genesis = *statement.network_id.as_genesis_hash().as_ref();
     let height = statement.authority_context_height;
@@ -225,6 +238,38 @@ fn priced_apz1_preparation_rebinds_the_cover_and_compiles_a_funded_leg() {
         Err(AtomicPrivateSettlementProofErrorV1::Relation(
             AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial
         )),
+    );
+}
+
+#[test]
+fn priced_auditor_checks_the_order_and_every_encrypted_output_before_approval() {
+    use AtomicPrivateSettlementRelationErrorV1::{InvalidAuditMaterial, InvalidStatement};
+
+    let (_, mut priced, statement, witness) = funded_priced_leg();
+    let plaintext = witness.audit_plaintext();
+    validate_priced_audit_openings_v1(&priced, &statement, plaintext)
+        .expect("the auditor opens the same funded leg as the prover");
+    for slot in 0..statement.encrypted_outputs.len() {
+        let mut changed = statement.clone();
+        let bytes = &mut changed.encrypted_outputs[slot].ciphertext;
+        *bytes.last_mut().expect("ciphertext authentication tag") ^= 1;
+        changed.validate().expect("well-shaped ciphertext");
+        assert_eq!(
+            validate_priced_audit_openings_v1(&priced, &changed, plaintext),
+            Err(InvalidAuditMaterial)
+        );
+    }
+    let mut short = statement.clone();
+    short.encrypted_outputs.pop();
+    assert_eq!(
+        validate_priced_audit_openings_v1(&priced, &short, plaintext),
+        Err(InvalidStatement)
+    );
+    priced.swap.order_cm = SwapOrderCommitmentV1::new([0x5B; 32]);
+    priced.bundle_id = priced.computed_bundle_id().unwrap();
+    assert_eq!(
+        validate_priced_audit_openings_v1(&priced, &statement, plaintext),
+        Err(InvalidStatement)
     );
 }
 

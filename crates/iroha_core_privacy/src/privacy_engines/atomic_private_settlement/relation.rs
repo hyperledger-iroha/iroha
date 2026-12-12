@@ -992,6 +992,25 @@ pub fn validate_audit_openings_v1(
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
     validate_audit_openings_v1_for_intent((&manifest.proof_intent()).into(), statement, plaintext)
 }
+
+/// Verify the auditor's note openings, authorizations and ciphertexts for a priced leg.
+///
+/// The caller checks the complete manifest, governance and authority. The same priced
+/// intent used by the APZ1 prover binds the opened notes to the swap and its terms.
+///
+/// # Errors
+/// Rejects malformed statement slots, account funding, or any mismatched opening.
+pub fn validate_priced_audit_openings_v1(
+    intent: &PricedSettlementIntentV1,
+    statement: &PrivateSettlementProofStatementV1,
+    plaintext: &PrivateSettlementAuditPlaintextV1,
+) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+    statement
+        .validate()
+        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
+    validate_audit_openings_v1_for_intent(LegIntentV1::Priced(intent), statement, plaintext)
+}
+
 /// Derive fixed output memos from a fully validated complete manifest.
 /// # Errors
 /// Invalid manifest or statement.

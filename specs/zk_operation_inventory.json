@@ -657,7 +657,7 @@
    "id": "settlement.priced_swap_statement",
    "family": "native STARK (privacy substrate)",
    "status": "implemented",
-   "guarantee": "Swap proof of a priced private settlement and the digest of its public statement: the APX1 STARK of `iroha_core_privacy::privacy_engines::private_swap`, linked through `Apx1PrivateSwapProofSystemV1`. `verify_private_swap_proof_v1` is the check a committee validator runs before it signs a priced Prepare vote: the wire has exactly the statement's bound length (2,529,520 bytes for every APX1 statement, under the 8 MiB ceiling) and verifies. The priced committee check `verify_priced_prepare_leg_v1` calls it before a priced Prepare vote, after the registration gates, both leg statements, the slot-zero roles and `P` matched, and before the APZ1 proof of the member's own leg; the phase signer stages the result before it signs. No Torii route reaches that check yet, and a priced leg's APZ1 proof has no linked verifier. The global ledger never sees the proof; it recomputes only the APX1 public-input digest of the statement resolved under the pool's authenticated configuration.",
+   "guarantee": "Each availability signer checks the exact APX1 wire (2,529,520 bytes under the 8 MiB ceiling) and its own APZ1 payment against the priced intent. Before Prepare the signer checks the two proofs again, verifies the joint availability certificate and local approvals and stages the result. Both committees bind the same APX1 statement and the same two payment statements. No Torii route reaches the priced signer yet. The global ledger checks committee certificates and recomputes the APX1 public-input digest under the authenticated pool configuration. It receives neither proof.",
    "verifier": {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_private_swap_proof_v1<P: PrivateSwapProofSystemV1>("},
    "tests": [
     {
@@ -3732,7 +3732,7 @@
     "verification": "signature_only",
     "state_effects": "gated",
     "delivery": "not_delivered",
-    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Repair of missing priced custody and Prepare certificates, activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.20"],
    "sdk": {
@@ -3779,7 +3779,7 @@
     "verification": "signature_only",
     "state_effects": "gated",
     "delivery": "not_delivered",
-    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Repair of missing priced custody and Prepare certificates, activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.20"],
    "sdk": {
@@ -3814,7 +3814,7 @@
     "verification": "not_applicable",
     "state_effects": "gated",
     "delivery": "not_delivered",
-    "missing": "A linked APZ1 verifier of a priced leg for the priced committee check (`verify_priced_prepare_leg_v1`), the priced Commit vote and Prepare-QC repair; activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Repair of missing priced custody and Prepare certificates, activation of the `iroha.private_swap.v1` addition by a governed change set, which today composes with the baseline family only; a selected event definition for `PrivateSwapEventV1`; Torii routes; one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["P.20"],
    "sdk": {
@@ -11335,10 +11335,16 @@
      "what": "The priced-settlement phase certificate verifier."
     },
     {
+     "id": "priced_settlement_leg_proof",
+     "needle": "verify_priced_private_settlement_intent_v1",
+     "pattern": "\\bverify_priced_private_settlement_intent_v1\\s*\\(",
+     "what": "The local payment verifier for a priced intent at availability and Prepare."
+    },
+    {
      "id": "priced_settlement_swap_proof",
      "needle": "verify_private_swap_proof_v1",
      "pattern": "\\bverify_private_swap_proof_v1(?:<[^(]*>)?\\s*\\(",
-     "what": "The committee-side check of a priced-settlement swap proof: exact APX1 wire length, then verification. The priced committee check `verify_priced_prepare_leg_v1` calls it before a priced Prepare vote."
+     "what": "The committee checks the APX1 wire length and verifies the price proof before issuing availability shares and Prepare votes."
     },
     {
      "id": "ordinary_effects",
@@ -11568,11 +11574,38 @@
      "route": "direct_protocol_instructions"
     },
     {
+     "token": "priced_settlement_leg_proof",
+     "path": "crates/iroha_core/src/private_swap/availability.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The internal priced availability share path verifies this proof. There is no Torii entry point for priced signing. Reclassify when the route is connected."
+    },
+    {
+     "token": "priced_settlement_leg_proof",
+     "path": "crates/iroha_core/src/private_swap/committee.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The internal priced Prepare vote path verifies this proof. There is no Torii entry point for priced signing. Reclassify when the route is connected."
+    },
+    {
+     "token": "priced_settlement_leg_proof",
+     "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/facade.rs",
+     "count": 1,
+     "route": "definition"
+    },
+    {
+     "token": "priced_settlement_swap_proof",
+     "path": "crates/iroha_core/src/private_swap/availability.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The internal priced availability share path verifies this proof. There is no Torii entry point for priced signing. Reclassify when the route is connected."
+    },
+    {
      "token": "priced_settlement_swap_proof",
      "path": "crates/iroha_core/src/private_swap/committee.rs",
      "count": 1,
      "route": "not_admission",
-     "note": "The priced committee check (`verify_priced_prepare_leg_v1`), called only by the priced Prepare signer `PrivateSettlementPhaseSignerV1::priced_prepare_vote`. No Torii route or other production caller reaches the signer yet (design step 5), so it admits nothing today; it becomes a Torii-class route with the priced committee routes."
+     "note": "The internal priced Prepare vote path verifies this proof. There is no Torii entry point for priced signing. Reclassify when the route is connected."
     },
     {"token": "priced_settlement_swap_proof", "path": "crates/iroha_core/src/private_swap/protocol.rs", "count": 1, "route": "definition"},
     {"token": "proof_status_rebuild", "path": "crates/iroha_core/src/state.rs", "count": 1, "route": "restore"},

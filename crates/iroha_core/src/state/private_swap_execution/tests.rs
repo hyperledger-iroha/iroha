@@ -73,7 +73,13 @@ use crate::{
         carrier::{
             private_swap_carrier_instruction_identity_v1, signed_private_swap_carrier_binding_v1,
         },
-        committee_tests::{open_store, three_proof_tests::proven_exchange},
+        committee_tests::{
+            open_store,
+            three_proof_tests::{
+                assert_custody_files, certify_payments, check_prepare_refusals, proven_exchange,
+                with_missing_record,
+            },
+        },
         protocol::{aggregate_priced_phase_votes_v1, probe::ExecutionProbeGuardV1},
         tests::{
             BarrierSpecV1, CONTEXT_HEIGHT, EXPIRY_HEIGHT, MarketV1, PricedCoreFixtureV1,
@@ -2346,12 +2352,12 @@ fn a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head() {
 /// The linked proof systems verify the common APX1 wire and the APZ1
 /// proof of each payment. The two routes share a four-key committee.
 /// Both phases use the signer with a separate store per member and route.
-/// Audit approval collection,
-/// availability certification and fee charging are outside this harness.
+/// Each auditor opens its own encrypted payment after the members certify
+/// both local and shared custody. The harness omits executor fee charging.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn priced_relayer_atomic_end_to_end() {
-    let (fixture, evidence) = proven_exchange();
+    let (fixture, mut evidence, audits) = proven_exchange();
     let mut harness = harness_of(fixture.clone());
     let market = fixture.market.clone();
     register_markets(&mut harness, std::slice::from_ref(&market));
@@ -2363,12 +2369,20 @@ fn priced_relayer_atomic_end_to_end() {
             .append_committed_block_header_for_tests(header(height));
     }
     let pool_id = market.config.pool_id;
-    let manifest = evidence.manifest.clone();
-    let bundle_id = manifest.intent.bundle_id;
-    let routes = manifest.routes();
     let stores: Vec<_> = (0..6)
         .map(|_| tempfile::tempdir().expect("tempdir"))
         .collect();
+    let certified = certify_payments(
+        &fixture,
+        &mut evidence,
+        &audits,
+        &harness.state,
+        &stores,
+        PREPARE_HEIGHT,
+    );
+    let manifest = evidence.manifest.clone();
+    let bundle_id = manifest.intent.bundle_id;
+    let routes = manifest.routes();
 
     // Prepare: three members of each leg's committee check their own leg
     // against the committed State, stage it, then sign.
@@ -2387,40 +2401,46 @@ fn priced_relayer_atomic_end_to_end() {
             )
         );
 
-        // A member given a flipped wire byte, everything else rebound, signs
-        // and stages nothing.
-        let mut flipped = evidence.clone();
-        let middle = flipped.apx.len() / 2;
-        flipped.apx[middle] ^= 1;
-        flipped.rebind(&fixture);
-        let store = open_store(stores[0].path());
-        let signer =
-            PrivateSettlementPhaseSignerV1::new(fixture.keys[0].clone()).expect("phase signer");
-        // Even an intact proof pair cannot authorize a vote against another height.
-        assert_eq!(
-            signer.priced_prepare_vote(&view, &store, &evidence.request(0), PREPARE_HEIGHT + 1),
-            Err(PrivateSettlementCommitteeErrorV1::Rejected)
+        check_prepare_refusals(
+            &fixture,
+            &evidence,
+            &audits[0],
+            &certified[0],
+            &view,
+            stores[0].path(),
+            PREPARE_HEIGHT,
         );
-        assert_eq!(store.staged_priced_prepare_v1(bundle_id.0, 0), Ok(None));
-        assert_eq!(
-            signer.priced_prepare_vote(&view, &store, &flipped.request(0), PREPARE_HEIGHT),
-            Err(PrivateSettlementCommitteeErrorV1::Rejected)
-        );
-        assert_eq!(store.staged_priced_prepare_v1(bundle_id.0, 0), Ok(None));
-        drop(store);
 
         [0_usize, 1].map(|leg| {
             let authority = priced_authority_for_leg_v1(&evidence.authorities, &routes, leg)
                 .expect("leg authority");
             let request = evidence.request(leg);
             let votes = [0_usize, 1, 2].map(|member| {
-                let store = open_store(stores[leg * 3 + member].path());
+                let root = stores[leg * 3 + member].path();
+                let store = open_store(root);
                 let signer = PrivateSettlementPhaseSignerV1::new(fixture.keys[member].clone())
                     .expect("phase signer");
                 assert!(authority.validators.contains(signer.peer_id()));
-                let vote = signer
-                    .priced_prepare_vote(&view, &store, &request, PREPARE_HEIGHT)
-                    .expect("a member's priced Prepare vote");
+                let prepare = || {
+                    signer.priced_prepare_vote(
+                        &view,
+                        &store,
+                        &request,
+                        &certified[leg],
+                        PREPARE_HEIGHT,
+                    )
+                };
+                let vote = prepare().expect("a member's priced Prepare vote");
+                assert_custody_files(root, &["apl1", "apq1", "apw1"]);
+                if leg == 0 && member == 0 {
+                    for extension in ["apl1", "apw1"] {
+                        with_missing_record(root, extension, || {
+                            assert_eq!(prepare(), Err(PrivateSettlementCommitteeErrorV1::Rejected));
+                        });
+                    }
+                    assert_eq!(prepare(), Ok(vote.clone()));
+                    assert_custody_files(root, &["apl1", "apq1", "apw1"]);
+                }
                 let staged = store
                     .staged_priced_prepare_v1(bundle_id.0, request.leg_ordinal)
                     .expect("store read")
@@ -2453,6 +2473,16 @@ fn priced_relayer_atomic_end_to_end() {
         prepares,
     )
     .expect("the committees' Prepare barrier");
+    // The public registration carries commitments and certificates. The
+    // private proofs, audit capsules and approvals stay off the ledger.
+    let public = norito::encode_canonical(&barrier).unwrap();
+    let contains = |bytes: &[u8]| public.windows(bytes.len()).any(|window| window == bytes);
+    assert!(!contains(&evidence.apx[..64]));
+    for (payment, proof) in certified.iter().zip(&evidence.apz) {
+        assert!(!contains(&proof[..64]));
+        assert!(!contains(&payment.capsule.ciphertext[..64]));
+        assert!(!contains(payment.approvals[0].signature.payload()));
+    }
     let before_registration = harness.model.clone();
 
     // Block 20: the sponsor registers the barrier through its signed carrier,
@@ -2496,6 +2526,24 @@ fn priced_relayer_atomic_end_to_end() {
     harness
         .state
         .append_committed_block_header_for_tests(header(20));
+    for extension in ["apl1", "apw1"] {
+        let root = stores[0].path();
+        with_missing_record(root, extension, || {
+            use crate::private_settlement::sidecar_store::{
+                PrivateSettlementFileSidecarStoreV1 as Store,
+                PrivateSettlementSidecarStoreErrorV1 as Error,
+            };
+            assert!(matches!(
+                Store::open(root.join("sidecar"), Default::default()),
+                Err(Error::Corrupt)
+            ));
+        });
+    }
+    let charged_sponsor = &manifest.intent.material.sponsor;
+    assert_eq!(
+        open_store(stores[0].path()).unbound_leg_count_v1(charged_sponsor),
+        1
+    );
     let certificates = {
         let view = harness.state.view();
         [0_u8, 1].map(|leg| {
@@ -2513,21 +2561,14 @@ fn priced_relayer_atomic_end_to_end() {
                     );
                 }
                 if member == 0 {
-                    // An intact index cannot substitute for either durable object.
-                    let directory = root.join("sidecar/.priced");
-                    for extension in ["apq1", "apw1"] {
-                        let file = std::fs::read_dir(&directory)
-                            .unwrap()
-                            .map(|entry| entry.unwrap().path())
-                            .find(|path| path.extension().is_some_and(|ext| ext == extension))
-                            .unwrap();
-                        let removed = root.join("missing");
-                        std::fs::rename(&file, &removed).unwrap();
-                        assert_eq!(
-                            signer.priced_commit_vote(&view, &store, bundle_id, leg, 20),
-                            Err(PrivateSettlementPhaseErrorV1)
-                        );
-                        std::fs::rename(&removed, &file).unwrap();
+                    // An intact index cannot substitute for any of the three records.
+                    for extension in ["apl1", "apq1", "apw1"] {
+                        with_missing_record(root, extension, || {
+                            assert_eq!(
+                                signer.priced_commit_vote(&view, &store, bundle_id, leg, 20),
+                                Err(PrivateSettlementPhaseErrorV1)
+                            );
+                        });
                     }
                 }
                 signer
@@ -2537,6 +2578,15 @@ fn priced_relayer_atomic_end_to_end() {
             aggregate_priced_phase_votes_v1(votes[0].body, &authority, &votes).expect("Commit QC")
         })
     };
+
+    // The matching registration frees unbound quota without dropping custody.
+    for directory in &stores {
+        assert_eq!(
+            open_store(directory.path()).unbound_leg_count_v1(charged_sponsor),
+            0
+        );
+        assert_custody_files(directory.path(), &["apl1", "apq1", "apw1"]);
+    }
 
     // Block 30: a third account relays the first Commit QC. Note heads, book
     // and receipts stay as registered; only the certificate slot changes.
@@ -2750,4 +2800,12 @@ fn priced_relayer_atomic_end_to_end() {
         ),
         Ok(true)
     );
+    // The signed retention deadline remains inclusive after settlement.
+    let root = stores[0].path();
+    let deadline = certified[0].availability.body.local.retention_until_height;
+    assert_eq!(open_store(root).prune(deadline), Ok(0));
+    assert_custody_files(root, &["apl1", "apq1", "apw1"]);
+    assert_eq!(open_store(root).prune(deadline + 1), Ok(1));
+    assert_custody_files(root, &[]);
+    assert_eq!(open_store(root).prune(deadline + 1), Ok(0));
 }

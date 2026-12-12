@@ -13,6 +13,7 @@ mod account_history_multisig_tests;
 mod account_permissions_tests;
 
 mod account_aliases;
+mod account_fees;
 #[cfg(test)]
 mod account_aliases_tests;
 mod roles;
@@ -1342,6 +1343,19 @@ fn account_subrow_page(
                 expansion_exceeded = true;
                 return std::ops::ControlFlow::Break(());
             }
+            let mut fee = match account_fees::account_fee_row(
+                entrypoint,
+                position.height(),
+                result.nexus_fee_receipt(),
+                &account_literal,
+                &projected.items,
+            ) {
+                Ok(fee) => fee,
+                Err(error) => {
+                    projection_error = Some(conversion_error(error));
+                    return std::ops::ControlFlow::Break(());
+                }
+            };
             for (index, projection) in projected.items.iter().enumerate().rev() {
                 let coordinate = (position.height(), position.block_index(), index as u64);
                 if after.is_some_and(|after| coordinate >= after) {
@@ -1367,6 +1381,9 @@ fn account_subrow_page(
                 row.insert("block_height".into(), Value::from(position.height()));
                 row.insert("block_index".into(), Value::from(position.block_index()));
                 row.insert("movement_index".into(), Value::from(index as u64));
+                if let Some((_, receipt)) = fee.take_if(|(at, _)| *at == index) {
+                    row.insert("nexus_fee_receipt".into(), receipt);
+                }
                 if prepared.matches(&row) {
                     if items.len() == prepared.limit() {
                         return std::ops::ControlFlow::Break(());

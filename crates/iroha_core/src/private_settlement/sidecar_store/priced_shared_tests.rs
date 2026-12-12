@@ -2,12 +2,16 @@
 // record count and byte total, and staged legs of both kinds hold their keys
 // against each other, also across a restart.
 
-use crate::private_settlement::state::ValidatedPrivateSettlementLegV1;
+use crate::private_settlement::{
+    sidecar_store::priced::tests::priced_local_and_reserve_bytes_v1,
+    state::ValidatedPrivateSettlementLegV1,
+};
 use crate::private_swap::{
-    apx1_tests::shape_apx1_market_v1,
     committee::{PricedSharedEvidenceV1, PricedVerifiedLegKeysV1, PricedVerifiedLegV1},
-    committee_tests::PricedEvidenceV1,
-    tests::priced_fixture_with_market,
+    committee_tests::{
+        PricedEvidenceV1,
+        three_proof_tests::{AuditLegV1, ExchangeProofsV1, exchange_with_proofs, fixture_upload},
+    },
 };
 use iroha_data_model::nexus::{PrivateSettlementPhaseV1, priced_phase_body_v1};
 
@@ -18,11 +22,23 @@ const STAGE_HEIGHT: u64 = 12;
 
 /// A priced swap whose APX1 wire is a placeholder: the store addresses and
 /// bounds the shared object but never verifies it.
-fn priced_evidence_v1() -> (PricedEvidenceV1, PricedSharedEvidenceV1) {
-    let fixture = priced_fixture_with_market(false, shape_apx1_market_v1);
-    let evidence = PricedEvidenceV1::build(&fixture, &fixture.ledger, |_, _| vec![0xA5; 4096]);
+fn priced_evidence_v1() -> (PricedEvidenceV1, PricedSharedEvidenceV1, [AuditLegV1; 2]) {
+    let (_, evidence, audits) = exchange_with_proofs(ExchangeProofsV1::CustodyOnly);
     let shared = evidence.shared();
-    (evidence, shared)
+    (evidence, shared, audits)
+}
+
+/// Hold the actual capsule and policy even when a lock test selects synthetic keys.
+fn retain_payment_v1(
+    store: &PrivateSettlementFileSidecarStoreV1,
+    evidence: &PricedEvidenceV1,
+    audits: &[AuditLegV1; 2],
+    ordinal: u8,
+) -> Result<(), StoreError> {
+    let index = usize::from(ordinal);
+    let request = evidence.request(index);
+    let (upload, body) = fixture_upload(&request, &audits[index]);
+    store.retain_priced_material_v1(&upload, body)
 }
 
 /// A verified priced leg `ordinal` of `evidence` over `keys`, verified at
@@ -49,7 +65,11 @@ fn priced_leg_v1(
     let leg = PricedVerifiedLegV1::from_parts_for_store_tests_v1(
         body,
         shared.digest().expect("shared evidence digest"),
-        Hash::new([b'L', ordinal]),
+        evidence
+            .request(usize::from(ordinal))
+            .local
+            .digest()
+            .unwrap(),
         keys,
         verified_at,
     );
@@ -148,7 +168,7 @@ fn open_default(root: &Path) -> PrivateSettlementFileSidecarStoreV1 {
 #[test]
 fn a_priced_leg_holds_its_keys_against_ordinary_staging_until_it_expires_also_after_reopen() {
     let fixture = sidecar_fixture();
-    let (evidence, shared) = priced_evidence_v1();
+    let (evidence, shared, audits) = priced_evidence_v1();
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // A priced leg settleable at the staging height holds the parent head:
@@ -163,6 +183,7 @@ fn a_priced_leg_holds_its_keys_against_ordinary_staging_until_it_expires_also_af
         ..keys.clone()
     };
     let live = priced_leg_v1(&evidence, &shared, 0, head_only, 10, STAGE_HEIGHT);
+    retain_payment_v1(&store, &evidence, &audits, live.leg_ordinal()).unwrap();
     store
         .stage_priced_prepare_v1(&shared, &live)
         .expect("stage the priced leg");
@@ -185,6 +206,7 @@ fn a_priced_leg_holds_its_keys_against_ordinary_staging_until_it_expires_also_af
     let mut one_nullifier = disjoint_keys_v1(&keys, 0x50);
     one_nullifier.nullifiers[1] = keys.nullifiers[0];
     let live = priced_leg_v1(&evidence, &shared, 1, one_nullifier, 10, STAGE_HEIGHT + 5);
+    retain_payment_v1(&store, &evidence, &audits, live.leg_ordinal()).unwrap();
     store
         .stage_priced_prepare_v1(&shared, &live)
         .expect("stage the priced leg");
@@ -199,6 +221,7 @@ fn a_priced_leg_holds_its_keys_against_ordinary_staging_until_it_expires_also_af
     let store = open_default(&root);
     let (digest, verified) = audited_ordinary_v1(&store, &fixture);
     let expired = priced_leg_v1(&evidence, &shared, 0, keys.clone(), 10, STAGE_HEIGHT - 1);
+    retain_payment_v1(&store, &evidence, &audits, expired.leg_ordinal()).unwrap();
     store
         .stage_priced_prepare_v1(&shared, &expired)
         .expect("stage the priced leg");
@@ -219,7 +242,7 @@ fn a_priced_leg_holds_its_keys_against_ordinary_staging_until_it_expires_also_af
 #[test]
 fn a_staged_ordinary_leg_holds_its_keys_against_priced_staging_also_after_reopen() {
     let fixture = sidecar_fixture();
-    let (evidence, shared) = priced_evidence_v1();
+    let (evidence, shared, audits) = priced_evidence_v1();
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("store");
     let store = open_default(&root);
@@ -239,6 +262,7 @@ fn a_staged_ordinary_leg_holds_its_keys_against_priced_staging_also_after_reopen
         STAGE_HEIGHT,
         STAGE_HEIGHT + 5,
     );
+    retain_payment_v1(&store, &evidence, &audits, held.leg_ordinal()).unwrap();
     assert_eq!(
         store.stage_priced_prepare_v1(&shared, &held),
         Err(StoreError::Conflict)
@@ -270,7 +294,7 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
     // An ordinary upload's frame plus its growth reserve.
     let ordinary =
         private_settlement_empty_store_admission_bytes_for_tests_v1(&material, stored_at);
-    let (evidence, shared) = priced_evidence_v1();
+    let (evidence, shared, audits) = priced_evidence_v1();
     let keys = PricedVerifiedLegKeysV1 {
         route: fixture.sidecar.payload.statement.route,
         pool_id: fixture.sidecar.payload.statement.pool_id,
@@ -289,16 +313,32 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
         STAGE_HEIGHT,
         STAGE_HEIGHT + 5,
     );
-    // The shared object and the staged leg.
-    let priced = (priced_shared_record_len_v1(&shared) + priced_staged_record_len_v1(&leg)) as u64;
     let tmp = tempfile::tempdir().expect("tempdir");
+    let retain = |store: &PrivateSettlementFileSidecarStoreV1| {
+        retain_payment_v1(store, &evidence, &audits, leg.leg_ordinal())
+    };
 
-    // Priced first: the ordinary upload counts the priced records and bytes.
+    // Priced first. Even on reopen, the ordinary upload must leave room
+    // for the entire Prepare slot behind the two retained objects.
     let root = tmp.path().join("priced-first");
-    open_default(&root)
+    retain(&open_default(&root)).unwrap();
+    let (local, reserve) = priced_local_and_reserve_bytes_v1(&root, &leg);
+    let pair = local + u64::try_from(priced_shared_record_len_v1(&shared)).unwrap();
+    let reserved = pair + reserve;
+    let priced = pair + u64::try_from(priced_staged_record_len_v1(&leg)).unwrap();
+    assert!(priced < reserved);
+    assert_eq!(
+        open_with(&root, 4, ordinary + reserved - 1)
+            .store_provisional_unverified_for_tests(material.clone(), stored_at)
+            .map(|_| ()),
+        Err(StoreError::CapacityExceeded)
+    );
+    // Lowering capacity cannot prevent a promised Prepare. Once staged,
+    // the exact APQ1 frame replaces the larger admission reserve.
+    open_with(&root, 2, pair)
         .stage_priced_prepare_v1(&shared, &leg)
-        .expect("stage the priced leg");
-    for (records, bytes) in [(3, ordinary + priced - 1), (2, ordinary + priced)] {
+        .expect("consume the reserved Prepare slot");
+    for (records, bytes) in [(4, ordinary + priced - 1), (3, ordinary + priced)] {
         assert_eq!(
             open_with(&root, records, bytes)
                 .store_provisional_unverified_for_tests(material.clone(), stored_at)
@@ -307,7 +347,7 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
             "{records} records, {bytes} bytes"
         );
     }
-    open_with(&root, 3, ordinary + priced)
+    open_with(&root, 4, ordinary + priced)
         .store_provisional_unverified_for_tests(material.clone(), stored_at)
         .expect("exactly at the shared bounds");
 
@@ -317,14 +357,15 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
     open_default(&root)
         .store_provisional_unverified_for_tests(material.clone(), stored_at)
         .expect("store the ordinary record");
-    for (records, bytes) in [(3, ordinary + priced - 1), (2, ordinary + priced)] {
+    for (records, bytes) in [(4, ordinary + reserved - 1), (3, ordinary + reserved)] {
         assert_eq!(
-            open_with(&root, records, bytes).stage_priced_prepare_v1(&shared, &leg),
+            retain(&open_with(&root, records, bytes)),
             Err(StoreError::CapacityExceeded),
             "{records} records, {bytes} bytes"
         );
     }
-    let store = open_with(&root, 3, ordinary + priced);
+    let store = open_with(&root, 4, ordinary + reserved);
+    retain(&store).expect("admit at the shared record and byte bounds");
     store
         .stage_priced_prepare_v1(&shared, &leg)
         .expect("exactly at the shared bounds");
@@ -338,8 +379,12 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
         STAGE_HEIGHT + 5,
     );
     assert_eq!(
-        store.stage_priced_prepare_v1(&shared, &other),
+        retain_payment_v1(&store, &evidence, &audits, other.leg_ordinal()),
         Err(StoreError::CapacityExceeded)
+    );
+    assert_eq!(
+        store.stage_priced_prepare_v1(&shared, &other),
+        Err(StoreError::InvalidTransition)
     );
     // An exact retry of the staged leg writes nothing and is not refused.
     store
@@ -349,22 +394,37 @@ fn ordinary_and_priced_custody_share_one_capacity_total_in_both_orders() {
     // An upload admitted for proof verification but not yet written holds
     // its share, reserve included, until it is published or dropped.
     let root = tmp.path().join("pending");
-    let store = open_with(&root, 3, ordinary + priced - 1);
+    let store = open_with(&root, 4, ordinary + priced - 1);
     let pending = store
         .admit_provisional_unverified_for_tests(material.clone(), stored_at)
         .expect("admit the upload");
-    assert_eq!(
-        store.stage_priced_prepare_v1(&shared, &leg),
-        Err(StoreError::CapacityExceeded)
-    );
+    assert_eq!(retain(&store), Err(StoreError::CapacityExceeded));
     drop(pending);
+    retain(&store).expect("the dropped upload returned its share");
     store
         .stage_priced_prepare_v1(&shared, &leg)
         .expect("the dropped upload returned its share");
     assert_eq!(
         store
-            .store_provisional_unverified_for_tests(material, stored_at)
+            .store_provisional_unverified_for_tests(material.clone(), stored_at)
             .map(|_| ()),
         Err(StoreError::CapacityExceeded)
     );
+
+    // The reverse order spends precisely the same pending capacity.
+    let root = tmp.path().join("pending-priced");
+    let store = open_with(&root, 4, ordinary + reserved - 1);
+    let request = evidence.request(0);
+    let (upload, body) = fixture_upload(&request, &audits[0]);
+    let pending = store.admit_priced_material_v1(&upload, body).unwrap();
+    assert_eq!(
+        store
+            .store_provisional_unverified_for_tests(material.clone(), stored_at)
+            .map(|_| ()),
+        Err(StoreError::CapacityExceeded)
+    );
+    drop(pending);
+    store
+        .store_provisional_unverified_for_tests(material, stored_at)
+        .expect("dropping the priced upload releases the slot and both objects");
 }
