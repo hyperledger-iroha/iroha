@@ -149,8 +149,8 @@
     {
       "path": "crates/ivm/docs/examples/08_call_transfer_asset.to",
       "mode": "0644",
-      "size": 3137,
-      "sha256": "84cc21aaef9524c1a262841b6153ed2762b41daab77fd412e274713368586b95"
+      "size": 3385,
+      "sha256": "516cc3ead784e8198b2412738211ba94c706496990b0d4f1f76c9f8181a3587d"
     },
     {
       "path": "crates/ivm/docs/examples/09_struct_and_state.to",
@@ -167,20 +167,20 @@
     {
       "path": "crates/ivm/docs/examples/11_detail_and_transfer.to",
       "mode": "0644",
-      "size": 3581,
-      "sha256": "1403dd395d73e393f13fed41c354720b71281db23bb87191282c275c13b6dda1"
+      "size": 3825,
+      "sha256": "c528994e132551e6f4639a95406b09681df3f26baeb2f777e829c422954389ac"
     },
     {
       "path": "crates/ivm/docs/examples/12_nft_flow.to",
       "mode": "0644",
-      "size": 2457,
-      "sha256": "14c991f2916eed588189added4f114efa37922c19c604d6a2a89d93ef64303d5"
+      "size": 2509,
+      "sha256": "fcfaf89ec78b91753e2e33a4b101c3faabe2b8beb5736113263c81bed3d5e462"
     },
     {
       "path": "crates/ivm/docs/examples/13_register_and_mint.to",
       "mode": "0644",
-      "size": 2613,
-      "sha256": "726dae2adf1ca07b0ad0b3c42afd2e8e2e1ef4eae7b545782d8503612608745a"
+      "size": 2773,
+      "sha256": "98f5710856b50b89387623c701a3bbe3916c53258ba7381ff909b847e455496e"
     },
     {
       "path": "crates/ivm/docs/examples/14_map_sum_take2.to",
@@ -347,8 +347,8 @@
     {
       "path": "crates/kotodama_lang/src/samples/threshold_escrow.to",
       "mode": "0644",
-      "size": 11093,
-      "sha256": "970d117d82fd0b1411985aec389c4f2f01046efefdbd417127be8e3fbd0fdc37"
+      "size": 11453,
+      "sha256": "e73f4770f81d7095efa2b926b5f1bb9968cbce36e310a17dfe595affb915bbfb"
     },
     {
       "path": "crates/kotodama_lang/src/samples/tuple_return_demo.to",
@@ -366,13 +366,13 @@
       "path": "demo/authority_probe.manifest.json",
       "mode": "0644",
       "size": 2684,
-      "sha256": "4e56b10d04adfc4241ca6bcdc9d3036b498e957c45cd074543c33a374f279fff"
+      "sha256": "386ed01e6f5132acce65fec697e0cfd50f9b0aed89d87a8e26a7c4edd1b987de"
     },
     {
       "path": "demo/authority_probe.to",
       "mode": "0644",
-      "size": 1797,
-      "sha256": "69f81ddcd243d4d4bcb0bb2a04cb34f5248979dbc1ded8fe149034c1568ccbb7"
+      "size": 1777,
+      "sha256": "68931d16d56b4bb2edeaa4f023c84973aeef5ae6ea8e2874e24cfa6af5d1e62c"
     },
     {
       "path": "demo/irohaswap.manifest.json",
@@ -389,32 +389,32 @@
     {
       "path": "demo/ivm_smoke.manifest.json",
       "mode": "0644",
-      "size": 4131,
-      "sha256": "8dcd2b2080b44571d7c707af7f52f137cdc78842d3ee090b151d5f9f6d1dc980"
+      "size": 4407,
+      "sha256": "7c02e506f59dd5adee38569e871d314a6ec4b2225e82a8b328e10b0eb6b09746"
     },
     {
       "path": "demo/ivm_smoke.to",
       "mode": "0644",
-      "size": 3117,
-      "sha256": "41754a0ace5facd186809426566a9932250fabc01bb3ad8812c47b711d50a338"
+      "size": 3361,
+      "sha256": "447f65272a63288c9854ed8baabe1ec1baa6481312b1656561f215e3182a95d0"
     },
     {
       "path": "demo/prediction_market.manifest.json",
       "mode": "0644",
-      "size": 6393,
-      "sha256": "5d39a04b5679bc3ccdc892eb7391da7421505b8ff4912a08888ea9ceea3b26a7"
+      "size": 6867,
+      "sha256": "880c013f30ad45726c6f1c57b53dbc8cdcdb748f89a178ce97a7308339a8aa5e"
     },
     {
       "path": "demo/prediction_market.to",
       "mode": "0644",
-      "size": 6873,
-      "sha256": "69e4a623031bb2932255947fe41179cdb683d131aa0335465d2f5927bfbcb3a0"
+      "size": 7257,
+      "sha256": "09e9b52466365958db6f6165e0a45a062414fe39462495db10f7071e4febc7b3"
     },
     {
       "path": "demo/transfer.to",
       "mode": "0644",
-      "size": 3145,
-      "sha256": "42842e1f1e96008ad07a34c1e7802ed463bdce59848ca276ccf67494ae6c8795"
+      "size": 3393,
+      "sha256": "343314988afa9df3b4529d32140446869d5c391781dfd986c2f12c9390d39673"
     },
     {
       "path": "examples/hello/hello.to",
@@ -431,14 +431,14 @@
     {
       "path": "examples/nft/nft.to",
       "mode": "0644",
-      "size": 2697,
-      "sha256": "a70a7d9a77e91f075e60af1f06a5fe65bd431f7adbd2c2d53901c9419cc9d11e"
+      "size": 2793,
+      "sha256": "2aaba6cd099344ca6a94df7666b7e849873b3fc51eeefaa5fd5a9cc323ca5e2b"
     },
     {
       "path": "examples/transfer/transfer.to",
       "mode": "0644",
-      "size": 3145,
-      "sha256": "42842e1f1e96008ad07a34c1e7802ed463bdce59848ca276ccf67494ae6c8795"
+      "size": 3393,
+      "sha256": "343314988afa9df3b4529d32140446869d5c391781dfd986c2f12c9390d39673"
     },
     {
       "path": "integration_tests/fixtures/ivm/create_nft_for_every_user_trigger.to",
@@ -467,8 +467,8 @@
     {
       "path": "integration_tests/fixtures/ivm/threshold_escrow.to",
       "mode": "0644",
-      "size": 11093,
-      "sha256": "970d117d82fd0b1411985aec389c4f2f01046efefdbd417127be8e3fbd0fdc37"
+      "size": 11453,
+      "sha256": "e73f4770f81d7095efa2b926b5f1bb9968cbce36e310a17dfe595affb915bbfb"
     }
   ]
 }
