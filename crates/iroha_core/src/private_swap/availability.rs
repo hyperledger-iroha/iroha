@@ -396,6 +396,9 @@ impl PricedAvailabilityRequestV1<'_> {
         let ledger = &view.ledger;
         let height = view.context.position.height;
         let admission = view.admission();
+        // A sponsor unable to sign a registration within the carrier bound
+        // must not consume a retention slot, even for an otherwise valid leg.
+        material.validate_sponsor().map_err(|_| refused)?;
         admission
             .limits
             .validate_admission(

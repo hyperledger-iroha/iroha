@@ -241,6 +241,7 @@ before the LP produces the APX1 proof. The committee compares each slot to its s
 
 Before the final manifest exists, `priced_availability_share` takes the priced intent,
 the committee catalog, the shared evidence and one payment with its capsule and policy.
+It checks that the sponsor can meet its threshold within the carrier signature limit.
 It checks both routes, slot-zero roles, the local pool and unspent inputs, the book head
 and the governed proof, capsule, padding and auditor limits. It reserves storage before
 checking APX1 and the local APZ1. It reads committed State again at the same height,
