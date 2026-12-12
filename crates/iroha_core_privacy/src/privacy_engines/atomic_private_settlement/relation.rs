@@ -17,8 +17,9 @@ use iroha_data_model::{
     block::BlockHeader,
     nexus::{
         PRIVATE_SETTLEMENT_INPUT_SLOTS_V1, PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1,
-        PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1, PrivateSettlementAuditNoteOpeningV1,
-        PrivateSettlementAuditPlaintextV1, PrivateSettlementProofIntentV1,
+        PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1, PricedSettlementIntentV1,
+        PrivateSettlementAuditNoteOpeningV1, PrivateSettlementAuditPlaintextV1,
+        PrivateSettlementBundleIdMaterialV1, PrivateSettlementProofIntentV1,
         PrivateSettlementProofStatementV1,
     },
     privacy::{
@@ -228,33 +229,92 @@ fn synthetic_asset_v1() -> Result<AssetDefinitionId, AtomicPrivateSettlementRela
     Ok(AssetDefinitionId::derive_from_components(domain, name))
 }
 
-pub fn validate_public_binding_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+/// Closed set of pre-proof intents. Both the internal action and the outer
+/// transcript derive their binding from the same typed object. A caller cannot
+/// supply a digest, a projected ordinary identifier or post-proof artifacts.
+#[derive(Clone, Copy)]
+pub(super) enum LegIntentV1<'a> {
+    Ordinary(&'a PrivateSettlementProofIntentV1),
+    Priced(&'a PricedSettlementIntentV1),
+}
+
+impl<'a> From<&'a PrivateSettlementProofIntentV1> for LegIntentV1<'a> {
+    fn from(intent: &'a PrivateSettlementProofIntentV1) -> Self {
+        Self::Ordinary(intent)
+    }
+}
+
+impl<'a> LegIntentV1<'a> {
+    pub(super) fn validate(self) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+        let invalid = AtomicPrivateSettlementRelationErrorV1::InvalidManifest;
+        match self {
+            Self::Ordinary(intent) => intent.validate().map_err(|_| invalid),
+            Self::Priced(intent) => intent.validate().map_err(|_| invalid),
+        }
+    }
+
+    pub(super) fn material(self) -> &'a PrivateSettlementBundleIdMaterialV1 {
+        match self {
+            Self::Ordinary(intent) => &intent.material,
+            Self::Priced(intent) => &intent.material,
+        }
+    }
+
+    fn bundle_id(self) -> Hash {
+        match self {
+            Self::Ordinary(intent) => intent.bundle_id,
+            Self::Priced(intent) => intent.bundle_id.0,
+        }
+    }
+
+    pub(super) fn proof_binding_digest(self) -> Result<Hash, norito::Error> {
+        match self {
+            Self::Ordinary(intent) => intent.proof_binding_digest(),
+            Self::Priced(intent) => intent.proof_binding_digest(),
+        }
+    }
+}
+
+pub(super) fn validate_public_binding_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     canonical_genesis_hash: [u8; 32],
     current_height: u64,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    manifest
-        .validate()
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
+    let manifest = manifest.into();
+    manifest.validate()?;
     statement
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
     if canonical_genesis_hash.iter().all(|byte| *byte == 0)
-        || network_from_genesis_v1(canonical_genesis_hash) != manifest.network_id
-        || statement.network_id != manifest.network_id
+        || network_from_genesis_v1(canonical_genesis_hash) != manifest.material().network_id
+        || statement.network_id != manifest.material().network_id
     {
         return Err(AtomicPrivateSettlementRelationErrorV1::InvalidNetworkBinding);
     }
-    if current_height < manifest.authority_context_height || current_height > manifest.expiry_height
+    if current_height < manifest.material().authority_context_height
+        || current_height > manifest.material().expiry_height
     {
         return Err(AtomicPrivateSettlementRelationErrorV1::NotLive);
     }
+    validate_leg_terms_v1(manifest, statement)
+}
+
+/// The exact public terms shared by preparation and final verification.
+/// Preparation has no outputs, capsule or successor yet. Verification also
+/// requires an independently valid statement and a live, trusted network.
+pub(super) fn validate_leg_terms_v1(
+    intent: LegIntentV1<'_>,
+    statement: &PrivateSettlementProofStatementV1,
+) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = intent.material();
     let leg = manifest
         .legs
         .get(usize::from(statement.leg_ordinal))
         .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
-    if statement.bundle_id != manifest.bundle_id
+    if (matches!(intent, LegIntentV1::Priced(_)) && statement.account_funding.is_some())
+        || statement.network_id != manifest.network_id
+        || statement.bundle_id != intent.bundle_id()
         || statement.route != leg.route
         || statement.authority_context_height != manifest.authority_context_height
         || statement.pool_id != leg.pool_id
@@ -276,13 +336,11 @@ pub fn validate_public_binding_v1(
 /// payer-change role to the exact leg, and slot two binds the private sponsor
 /// reimbursement terms selected by the public bundle.
 pub(super) fn atomic_private_settlement_output_memo_digests_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<[[u8; 32]; PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1], AtomicPrivateSettlementRelationErrorV1>
 {
-    manifest
-        .validate()
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
+    manifest.validate()?;
     statement
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
@@ -294,7 +352,7 @@ pub(super) fn atomic_private_settlement_output_memo_digests_v1_for_intent(
 /// The digest commits the bundle, leg, fixed slot index, and auditor-visible
 /// nonzero dummy domain without exposing that domain on the public plane.
 pub(super) fn atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     input_index: usize,
     dummy_domain: Hash,
@@ -303,7 +361,7 @@ pub(super) fn atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
 }
 
 pub(super) fn dummy_input_memo_from_bound_leg_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     leg_ordinal: u8,
     input_index: usize,
     dummy_domain: Hash,
@@ -311,7 +369,7 @@ pub(super) fn dummy_input_memo_from_bound_leg_v1(
     framed_digest_v1(
         SETTLEMENT_DUMMY_INPUT_MEMO_DOMAIN_V1,
         &[
-            manifest.bundle_id.as_ref(),
+            manifest.bundle_id().as_ref(),
             &[leg_ordinal],
             &u64::try_from(input_index)
                 .map_err(|_| AtomicPrivateSettlementRelationErrorV1::Invariant)?
@@ -332,10 +390,11 @@ fn context_digest_v1(
     Ok(digest)
 }
 
-pub fn internal_statement_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn internal_statement_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<IrohaIvmPrivateNoteStarkStatementV1, AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = manifest.into();
     let proof_binding_digest = manifest
         .proof_binding_digest()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::CanonicalEncoding)?;
@@ -402,10 +461,11 @@ pub fn internal_statement_v1(
     Ok(internal)
 }
 
-pub fn relation_profile_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn relation_profile_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<PrivateNoteRelationProfileV1, AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = manifest.into();
     let profile = PrivateNoteRelationProfileV1::exact_three_output_balanced(
         atomic_private_settlement_output_memo_digests_v1_for_intent(manifest, statement)?,
         statement.audit_input_commitment,
@@ -483,20 +543,39 @@ pub fn atomic_private_settlement_audit_input_commitment_v1(
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
 }
 
-fn validate_audit_plaintext_against_statement_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn validate_audit_plaintext_against_statement_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     plaintext: &PrivateSettlementAuditPlaintextV1,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    plaintext
-        .validate_against_proof_intent(manifest)
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+    let manifest = manifest.into();
+    match manifest {
+        LegIntentV1::Ordinary(intent) => plaintext.validate_against_proof_intent(intent),
+        LegIntentV1::Priced(intent) => {
+            // The priced identifier cannot be projected onto an ordinary intent.
+            // Bind the entire public statement to the validated priced terms,
+            // then use the same opening, authorization, asset, fee and
+            // reimbursement checks below. Only the sponsor is absent from the
+            // statement and must be compared directly with the intent.
+            manifest.validate()?;
+            validate_leg_terms_v1(manifest, statement)?;
+            if plaintext.account_batch.is_some()
+                || plaintext.network_id != statement.network_id
+                || plaintext.bundle_id != statement.bundle_id
+                || plaintext.sponsor != intent.material.sponsor
+            {
+                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
+            }
+            plaintext.validate()
+        }
+    }
+    .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
     let account_batch = plaintext
         .account_batch
         .as_ref()
         .map(|batch| {
             batch
-                .verify_principal(plaintext, manifest.legs.len())
+                .verify_principal(plaintext, manifest.material().legs.len())
                 .map(iroha_crypto::Hash::new)
         })
         .transpose()
@@ -685,7 +764,7 @@ pub(super) fn validate_wallet_authorizations_v1(
 /// without revealing a spending secret to ordinary committee validators.
 #[doc(hidden)]
 pub(super) fn validate_audit_openings_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     plaintext: &PrivateSettlementAuditPlaintextV1,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
@@ -775,11 +854,12 @@ pub struct CompiledAtomicPrivateSettlementRelationV1 {
     pub(crate) profile: PrivateNoteRelationProfileV1,
 }
 
-pub fn compile_witness_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn compile_witness_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     witness: &AtomicPrivateSettlementProverWitnessV1,
 ) -> Result<CompiledAtomicPrivateSettlementRelationV1, AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = manifest.into();
     validate_audit_openings_v1_for_intent(manifest, statement, &witness.audit_plaintext)?;
     let internal_statement = internal_statement_v1(manifest, statement)?;
     let profile = relation_profile_v1(manifest, statement)?;
@@ -910,7 +990,7 @@ pub fn validate_audit_openings_v1(
     manifest
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
-    validate_audit_openings_v1_for_intent(&manifest.proof_intent(), statement, plaintext)
+    validate_audit_openings_v1_for_intent((&manifest.proof_intent()).into(), statement, plaintext)
 }
 /// Derive fixed output memos from a fully validated complete manifest.
 /// # Errors
@@ -923,7 +1003,10 @@ pub fn atomic_private_settlement_output_memo_digests_v1(
     manifest
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
-    atomic_private_settlement_output_memo_digests_v1_for_intent(&manifest.proof_intent(), statement)
+    atomic_private_settlement_output_memo_digests_v1_for_intent(
+        (&manifest.proof_intent()).into(),
+        statement,
+    )
 }
 /// Derive an input cover memo from a fully validated complete manifest.
 /// # Errors
@@ -938,7 +1021,7 @@ pub fn atomic_private_settlement_dummy_input_memo_digest_v1(
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
     atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
-        &manifest.proof_intent(),
+        (&manifest.proof_intent()).into(),
         statement,
         input_index,
         dummy_domain,

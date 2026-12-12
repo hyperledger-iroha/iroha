@@ -73,11 +73,8 @@ use crate::{
         carrier::{
             private_swap_carrier_instruction_identity_v1, signed_private_swap_carrier_binding_v1,
         },
-        committee_tests::{PricedEvidenceV1, ProbeLegProofsV1, open_store},
-        protocol::{
-            Apx1PrivateSwapProofSystemV1, aggregate_priced_phase_votes_v1,
-            probe::ExecutionProbeGuardV1,
-        },
+        committee_tests::{open_store, three_proof_tests::proven_exchange},
+        protocol::{aggregate_priced_phase_votes_v1, probe::ExecutionProbeGuardV1},
         tests::{
             BarrierSpecV1, CONTEXT_HEIGHT, EXPIRY_HEIGHT, MarketV1, PricedCoreFixtureV1,
             TestLedgerV1, account, priced_fixture_with_market, priced_state_fixture,
@@ -396,15 +393,17 @@ fn ledger_refusal(error: PrivateSwapLedgerErrorV1) -> PrivateSwapExecutionErrorV
 /// Register both fixture pools in block six through the liquidity provider's
 /// signed carriers, as the planner fixture registers them.
 fn register_pools(harness: &mut HarnessV1) {
-    let owner = account(LP);
-    let mut block = harness.state.block(header(6));
-    for (index, market) in [
+    let markets = [
         harness.fixture.market.clone(),
         harness.fixture.other_market.clone(),
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    register_markets(harness, &markets);
+}
+
+fn register_markets(harness: &mut HarnessV1, markets: &[MarketV1]) {
+    let owner = account(LP);
+    let mut block = harness.state.block(header(6));
+    for (index, market) in markets.iter().enumerate() {
         let index = u32::try_from(index).expect("fixture index");
         let ran = run(
             &mut block,
@@ -2344,20 +2343,23 @@ fn a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head() {
 /// registration, and both Commit QCs recorded by a third account through
 /// signed native dispatch.
 ///
-/// The leg proofs are the APZ1 probe with matching public statements
-/// (`committee_tests`); both routes share the fixture's four-key committee;
-/// the Commit QCs are signed by the fixture keys, because no priced Commit
-/// vote exists yet; and the harness does not charge fees (see the module
-/// TODO).
+/// The linked proof systems verify the common APX1 wire and the APZ1
+/// proof of each payment. The two routes share a four-key committee.
+/// Commit certificates use fixture keys. Audit approval collection,
+/// availability certification and fee charging are outside this harness.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn priced_relayer_atomic_end_to_end() {
-    let mut harness = harness_of(priced_fixture_with_market(true, shape_apx1_market_v1));
-    register_pools(&mut harness);
-    let fixture = harness.fixture.clone();
+    let (fixture, evidence) = proven_exchange();
+    let mut harness = harness_of(fixture.clone());
     let market = fixture.market.clone();
+    register_markets(&mut harness, std::slice::from_ref(&market));
+    for height in 1..=20 {
+        harness
+            .state
+            .append_committed_block_header_for_tests(header(height));
+    }
     let pool_id = market.config.pool_id;
-    let evidence = PricedEvidenceV1::genuine(&fixture, &harness.model);
     let manifest = evidence.manifest.clone();
     let bundle_id = manifest.intent.bundle_id;
     let routes = manifest.routes();
@@ -2391,15 +2393,7 @@ fn priced_relayer_atomic_end_to_end() {
         let signer =
             PrivateSettlementPhaseSignerV1::new(fixture.keys[0].clone()).expect("phase signer");
         assert_eq!(
-            signer.priced_prepare_vote_with(
-                &committee.ledger,
-                &committee.context,
-                &committee.admission(),
-                &store,
-                &flipped.request(0),
-                &Apx1PrivateSwapProofSystemV1,
-                &ProbeLegProofsV1::default(),
-            ),
+            signer.priced_prepare_vote(&view, &store, &flipped.request(0), 20),
             Err(PrivateSettlementCommitteeErrorV1::Rejected)
         );
         assert_eq!(store.staged_priced_prepare_v1(bundle_id.0, 0), Ok(None));
@@ -2414,19 +2408,9 @@ fn priced_relayer_atomic_end_to_end() {
                 let signer = PrivateSettlementPhaseSignerV1::new(fixture.keys[member].clone())
                     .expect("phase signer");
                 assert!(authority.validators.contains(signer.peer_id()));
-                let probe = ProbeLegProofsV1::default();
                 let vote = signer
-                    .priced_prepare_vote_with(
-                        &committee.ledger,
-                        &committee.context,
-                        &committee.admission(),
-                        &store,
-                        &request,
-                        &Apx1PrivateSwapProofSystemV1,
-                        &probe,
-                    )
+                    .priced_prepare_vote(&view, &store, &request, 20)
                     .expect("a member's priced Prepare vote");
-                assert_eq!(probe.calls(), 1);
                 let staged = store
                     .staged_priced_prepare_v1(bundle_id.0, request.leg_ordinal)
                     .expect("store read")

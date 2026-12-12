@@ -26,8 +26,8 @@ use super::{
 use crate::{
     private_swap::{
         committee::{
-            PricedCommitteeRefusalV1, PricedLegProofSystemV1, PricedPrepareRequestV1,
-            verify_priced_prepare_leg_v1,
+            Apz1PricedLegProofSystemV1, PricedCommitteeRefusalV1, PricedLegProofSystemV1,
+            PricedPrepareRequestV1, verify_priced_prepare_leg_v1,
         },
         planner::{PricedAdmissionV1, PricedExecutionContextV1, PrivateSwapLedgerReadV1},
         protocol::{
@@ -163,9 +163,9 @@ impl PrivateSettlementPhaseSignerV1 {
     /// Verify one priced leg against a committed view, stage it durably with
     /// the shared evidence, then sign its priced Prepare body.
     ///
-    /// The view must be at `authoritative_height`. The swap proof is checked
-    /// by the linked APX1 system; `leg_proofs` checks the member's own APZ1
-    /// leg proof.
+    /// The view must be at `authoritative_height`. Verify the shared APX1
+    /// swap and the member's own APZ1 payment with the linked systems.
+    /// The committed view supplies the trusted genesis hash.
     ///
     /// # Errors
     ///
@@ -173,13 +173,12 @@ impl PrivateSettlementPhaseSignerV1 {
     /// or the class of a proof verifier that stopped before it judged a proof.
     /// No vote is signed on any error, and nothing is staged unless every
     /// check passed.
-    pub fn priced_prepare_vote<L: PricedLegProofSystemV1>(
+    pub fn priced_prepare_vote(
         &self,
         state: &StateView<'_>,
         store: &PrivateSettlementFileSidecarStoreV1,
         request: &PricedPrepareRequestV1,
         authoritative_height: u64,
-        leg_proofs: &L,
     ) -> Result<PricedPhaseVoteV1, PrivateSettlementCommitteeErrorV1> {
         let state_height = u64::try_from(state.height())
             .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
@@ -195,7 +194,9 @@ impl PrivateSettlementPhaseSignerV1 {
             store,
             request,
             &Apx1PrivateSwapProofSystemV1,
-            leg_proofs,
+            &Apz1PricedLegProofSystemV1 {
+                canonical_genesis_hash: *state.network_id.as_bytes(),
+            },
         )
     }
 

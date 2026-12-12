@@ -185,9 +185,52 @@ pub fn prepare_atomic_private_settlement_authorization_inputs_v1(
     [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
     AtomicPrivateSettlementPreparationErrorV1,
 > {
+    prepare_authorization_inputs_v1(
+        LegIntentV1::Ordinary(intent),
+        ordinal,
+        openings,
+        spending_secrets,
+    )
+}
+
+/// Derive input openings and stable nullifiers for signatures on a priced leg.
+/// Inactive covers take the priced bundle identifier in their memo domain.
+///
+/// # Errors
+/// An invalid priced intent, foreign leg, wrong shape, bad secret or duplicate nullifier.
+pub fn prepare_priced_private_settlement_authorization_inputs_v1(
+    intent: &PricedSettlementIntentV1,
+    ordinal: u8,
+    openings: &mut [PrivateSettlementAuditNoteOpeningV1],
+    spending_secrets: &[[u8; 32]; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+) -> Result<
+    [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+    AtomicPrivateSettlementPreparationErrorV1,
+> {
+    prepare_authorization_inputs_v1(
+        LegIntentV1::Priced(intent),
+        ordinal,
+        openings,
+        spending_secrets,
+    )
+}
+
+fn prepare_authorization_inputs_v1(
+    intent: LegIntentV1<'_>,
+    ordinal: u8,
+    openings: &mut [PrivateSettlementAuditNoteOpeningV1],
+    spending_secrets: &[[u8; 32]; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+) -> Result<
+    [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+    AtomicPrivateSettlementPreparationErrorV1,
+> {
     use AtomicPrivateSettlementPreparationErrorV1 as E;
     intent.validate().map_err(|_| E::Binding)?;
-    let leg = intent.legs.get(usize::from(ordinal)).ok_or(E::Binding)?;
+    let leg = intent
+        .material()
+        .legs
+        .get(usize::from(ordinal))
+        .ok_or(E::Binding)?;
     if openings.len() != PRIVATE_SETTLEMENT_INPUT_SLOTS_V1 {
         return Err(E::Binding);
     }
@@ -357,7 +400,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         reimbursement_leg_ordinal: manifest.reimbursement_leg_ordinal,
         expiry_height: manifest.expiry_height,
     };
-    prepare_input_openings_from_bound_context_v1(manifest, ordinal, &mut plaintext.inputs)?;
+    prepare_input_openings_from_bound_context_v1(manifest.into(), ordinal, &mut plaintext.inputs)?;
     for (opening, secret) in plaintext.inputs.iter().zip(&inputs) {
         if derive_note_authority_v1(&secret.spending_secret).map_err(|_| E::Binding)?
             != opening.spending_authority

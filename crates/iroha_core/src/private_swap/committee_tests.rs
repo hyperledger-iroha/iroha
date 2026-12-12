@@ -1,10 +1,11 @@
 //! The priced committee check and its Prepare signer.
 //!
-//! The swap proof is a genuine APX1 wire, checked by the linked adapter. The
-//! leg proofs are the test-only APZ1 probe [`ProbeLegProofsV1`] over the same
-//! public leg statements: no linked verifier accepts a leg bound to a priced
-//! intent yet (`committee.rs`, TODO). The genuine three-proof test, with both
-//! legs proved by APZ1, is still to be written once that entry exists.
+//! The three-proof test verifies the shared APX1 swap and both local APZ1
+//! payments with the linked systems. The refusal and staging tests also use
+//! [`ProbeLegProofsV1`] for call counts and verifier fault injection.
+
+#[path = "three_proof_tests.rs"]
+pub(crate) mod three_proof_tests;
 
 use std::cell::Cell;
 
@@ -420,6 +421,45 @@ fn the_new_record_envelope_holds_the_shared_evidence_of_any_admitted_swap_wire()
         priced_shared_record_admitted_v1(&oversized),
         Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded)
     );
+}
+
+#[test]
+fn priced_prepare_rejects_account_funding_on_either_shared_leg() {
+    use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
+
+    let fixture = priced_fixture_with_market(false, shape_apx1_market_v1);
+    let evidence = PricedEvidenceV1::build(&fixture, &fixture.ledger, |_, _| {
+        vec![0xA5; APX1_WIRE_BYTES]
+    });
+    for index in 0..2 {
+        let mut changed = evidence.clone();
+        let statement = &mut changed.statements[index];
+        let batch_digest = Hash::new(b"public payout plan");
+        statement.account_funding = Some(PrivateSettlementFundingRootV1 {
+            batch_digest,
+            commitment: statement.output_commitments[0],
+            retirement_nonce: [7; 32],
+            root: statement.new_root,
+        });
+        changed.deltas[index].account_batch_digest = Some(batch_digest);
+        changed.apz[index] = probe_leg_proof_v1(statement, 0);
+        changed.rebind(&fixture);
+        changed.deltas[index]
+            .validate_against(&changed.statements[index])
+            .expect("aligned account statement and delta");
+        for leg in 0..2 {
+            let probe = ProbeLegProofsV1::default();
+            let result = verify_as(
+                &fixture,
+                &fixture.ledger,
+                &probe,
+                leg,
+                &changed.request(leg),
+            );
+            assert!(matches!(result, Err(PricedCommitteeRefusalV1::Statement)));
+            assert_eq!(probe.calls(), 0);
+        }
+    }
 }
 
 /// The committee check over a genuine APX1 wire: what it accepts, what it

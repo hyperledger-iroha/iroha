@@ -32,12 +32,10 @@
 //! nothing is staged or signed; every other refusal is the uniform redacted
 //! one.
 //!
-//! TODO: the linked APZ1 verifier of a priced leg. The public APZ1 entry
-//! derives the proof-binding digest from an ordinary intent, so it cannot
-//! verify a leg bound to a priced intent unchanged (`SWAP_LEDGER_DESIGN.md`,
-//! detail 1). Until a typed priced-intent entry exists, the leg proof system
-//! is a parameter ([`PricedLegProofSystemV1`]) with no linked production
-//! implementation.
+//! The linked [`Apz1PricedLegProofSystemV1`] verifies the local leg against
+//! the full priced intent, including the pool head and the order commitment.
+//! The trusted genesis hash comes from the node, outside the request.
+//!
 //! TODO: the local audit capsule, auditor approvals, availability certificate
 //! and both retention bindings of the local leg, and the leg material digest
 //! `legs[i].payload_digest` over statement, proof, delta and capsule.
@@ -69,7 +67,9 @@ use super::{
     protocol::{PrivateSwapProofErrorV1, PrivateSwapProofSystemV1, verify_private_swap_proof_v1},
 };
 use crate::{
-    privacy_engines::atomic_private_settlement::AtomicPrivateSettlementProofErrorV1,
+    privacy_engines::atomic_private_settlement::{
+        AtomicPrivateSettlementProofErrorV1, verify_priced_private_settlement_intent_v1,
+    },
     private_settlement::committee::PrivateSettlementCommitteeErrorV1,
 };
 
@@ -198,6 +198,40 @@ pub trait PricedLegProofSystemV1 {
         proof: &[u8],
         current_height: u64,
     ) -> Result<(), AtomicPrivateSettlementProofErrorV1>;
+}
+
+/// Native APZ1 verification for a member of a priced settlement committee.
+#[derive(Clone, Copy, Debug)]
+pub struct Apz1PricedLegProofSystemV1 {
+    /// Canonical genesis hash from the committed ledger.
+    pub canonical_genesis_hash: [u8; 32],
+}
+
+impl PricedLegProofSystemV1 for Apz1PricedLegProofSystemV1 {
+    fn verify_leg(
+        &self,
+        manifest: &PricedPrivateSettlementV1,
+        statement: &PrivateSettlementProofStatementV1,
+        proof: &[u8],
+        current_height: u64,
+    ) -> Result<(), AtomicPrivateSettlementProofErrorV1> {
+        // The committee has already checked both shared statements. Keep this
+        // adapter bound to the declared leg when used independently, too.
+        let digest = manifest
+            .leg_statement_digests
+            .get(usize::from(statement.leg_ordinal))
+            .ok_or(AtomicPrivateSettlementProofErrorV1::InvalidProof)?;
+        if statement.digest().as_ref().ok() != Some(digest) {
+            return Err(AtomicPrivateSettlementProofErrorV1::InvalidProof);
+        }
+        verify_priced_private_settlement_intent_v1(
+            &manifest.intent,
+            statement,
+            self.canonical_genesis_hash,
+            current_height,
+            proof,
+        )
+    }
 }
 
 /// The parent note-pool head, replay keys and successor of one verified leg.
@@ -429,7 +463,10 @@ fn check_shared_statement_v1(
     let leg = material.legs.get(index).ok_or(refused)?;
     let claimed = manifest.leg_statement_digests.get(index).ok_or(refused)?;
     statement.validate().map_err(|_| refused)?;
-    if statement.digest().map_err(|_| refused)? != *claimed
+    // Neither side of a priced trade may select the account bridge. Its
+    // principal retires to a public payout, while a swap delivers a note.
+    if statement.account_funding.is_some()
+        || statement.digest().map_err(|_| refused)? != *claimed
         || statement.network_id != material.network_id
         || statement.bundle_id != intent.bundle_id.0
         || usize::from(statement.leg_ordinal) != index

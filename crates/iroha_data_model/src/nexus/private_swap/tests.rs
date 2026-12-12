@@ -1943,6 +1943,22 @@ fn barrier_validation_accepts_every_role_layout() {
 }
 
 #[test]
+fn priced_barrier_rejects_account_funding_even_when_resealed() {
+    for index in 0..2 {
+        let mut barrier = fixture(BASE_IN, [0, 1]).barrier;
+        barrier.deltas[index].account_batch_digest = Some(Hash::new(b"public payout plan"));
+        barrier.deltas[index]
+            .validate_public_shape()
+            .expect("a well-formed account delta");
+        reseal_intent(&mut barrier);
+        assert_eq!(
+            barrier.validate_shape(),
+            Err(PrivateSwapValidationErrorV1::InvalidPrepareBarrier)
+        );
+    }
+}
+
+#[test]
 fn barrier_validation_rejects_each_misalignment() {
     let fixture = fixture(BASE_IN, [0, 1]);
     let barrier = &fixture.barrier;

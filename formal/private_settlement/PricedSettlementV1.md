@@ -1,13 +1,17 @@
 # PricedSettlementV1 model
 
-Status: checked once with TLC 2.19 (pinned TLA+ tools 1.7.4, SHA-256
-`936a2620...050e88`, OpenJDK 21.0.13.1) on 2026-12-09, module SHA-256
-`26c4a2d2...0900ab6`, with the runner's options (`-workers 1 -fp 0 -seed
-20260829`). SANY accepted the module. All eleven configurations gave the
-outcome in the table below. The module is not in the release matrix of
-`scripts/formal/run_atomic_private_settlement_tlc.sh` and is not covered by
-`MODEL_CHECK_EVIDENCE.md`; the run's logs are outside the repository
-(`~/dev/iroha-bck26-tla-tools/priced-run1`).
+TLC 2.19 checked the model on 9 and 12 December 2026 with TLA+ tools
+1.7.4 (SHA-256 `936a2620...050e88`), OpenJDK 21, module SHA-256
+`26c4a2d2...0900ab6` and the runner's options (`-workers 1 -fp 0 -seed
+20260829`). SANY accepted the module. Both runs reproduced all eleven
+expected outcomes and the four complete graph sizes. The table records
+the first run. TLC detected the two liveness violations after exploring
+3,778 and 4,604 distinct states on the second run. Counts at early
+termination can vary.
+
+The priced model runs separately from the release matrix in
+`scripts/formal/run_atomic_private_settlement_tlc.sh`. Its results fall
+outside the scope of `MODEL_CHECK_EVIDENCE.md`.
 
 ## What is modelled
 

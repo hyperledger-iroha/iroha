@@ -12,10 +12,12 @@ Payment versus payment between two currencies at a price, where neither currency
 issuer's private data space. The payer pays `x` of currency X inside data space A; the payee
 receives `y` of currency Y inside data space B; a liquidity provider (LP) holds notes in both and
 quotes from a discretized liquidity book. Observers and both committees learn that a swap against
-a named pool happened and which bins it crossed. They do not learn `x`, `y` or the reserves.
+a named pool happened and which bins it crossed. The public statement omits `x`, `y` and the reserves.
 
-The two legs are ordinary `AtomicPrivateSettlementV1` legs (same note relation, same proof). One
-additional proof, the **swap relation**, ties the two hidden amounts to the pool's committed state.
+Both legs use the private-note relation. One additional proof, the **swap relation**, ties the
+two hidden amounts to the pool's committed state. Priced registration carries no public payout
+plan and pins no account funding locks. Each committee therefore rejects `account_funding` on
+either shared statement, and the public barrier rejects any delta with `account_batch_digest`.
 
 ## 2. Roles and flow
 
@@ -212,9 +214,21 @@ statements, the slot-zero pair of each economic role (output commitment 0 and th
 `audit_plaintext_commitment`) and `P` matched, and before the APZ1 proof of its own leg. The
 phase signer (`PrivateSettlementPhaseSignerV1::priced_prepare_vote`) stages the verified leg and
 the shared object in the restricted store before it signs; a verifier resource stop or local fault
-answers its class and signs and stages nothing, every other refusal is the uniform one. TODO: the
-APZ1 check of a leg bound to a priced intent is a parameter with no linked verifier (the public
-APZ1 entry derives its binding from an ordinary intent), and no Torii route calls the signer yet.
+answers its class and signs and stages nothing, every other refusal is the uniform one.
+The native `Apz1PricedLegProofSystemV1` receives the canonical genesis hash from the ledger.
+It invokes `verify_priced_private_settlement_intent_v1` on the typed priced intent. Both the
+internal action and the APZ1 transcript bind the priced intent digest. The ordinary verifier
+continues to derive its own identifier and digest from the ordinary intent.
+
+To produce the proofs, fix the payee authority and order commitment before deriving the
+priced bundle identifier. For each leg, derive the input nullifiers, authorize the payer
+and output view keys, then commit to the audit plaintext. This commitment omits the derived
+output memos and commitments. It supplies memo zero, so both APZ1 outputs are available
+before the LP produces the APX1 proof. The committee compares each slot to its signed role.
+
+TODO: bind and verify the encrypted audit material, approvals, availability and retention
+evidence in the priced signer and connect the verified request to Torii. The in-memory
+three-proof test exercises the proof and ledger boundary separately from those steps.
 
 ## 6. Binding to the settlement
 
@@ -241,9 +255,10 @@ APZ1 entry derives its binding from an ordinary intent), and no Torii route call
 | Auditor of one leg | its leg in clear as today; with the public price interval it can bound the other amount |
 | LP | `x`, `y`, the order |
 
-Reserves and amounts are hidden from everyone but the LP. Crossing bins shows that the visited
-bins could not fill the order alone; it does not give the amount without the reserves. The claim
-is conditional on the proof system's zero-knowledge argument (§9).
+The payer and payee know their own transfers. Each local auditor can read its leg. The LP
+knows both openings and the book. Observers can combine the public path with prior information
+about liquidity. Each nonterminal bin was exhausted or empty. Hiding the remaining private
+values is conditional on the proof system's zero-knowledge argument (§9).
 
 ## 8. Completion without a sponsor option
 
@@ -296,13 +311,17 @@ After registration no single party may hold a free option on a locked quote:
   proofs per direction and visit count, 2026-12-10 01:40–01:43 UTC, 16-core host under a
   one-minute load average of 185 to 219): prove, including the prover's mandatory verification
   of its own proof, 4.60 to 10.90 s wall and 6.96 to 8.00 s process CPU (median 7.25 s); verify
-  0.28 to 0.71 s wall and 0.26 to 0.32 s CPU. Prover CPU does not depend on the visit count
-  because the trace domain is fixed. Wall times on this loaded host are upper bounds: a release
-  build of the earlier APX1 tree on a quiet host measured 1.72 s prove and 0.097 s verify wall.
-  The earlier 206 s prove and 7.3 s verify figures came from the debug (opt-level 0) test build.
+  0.28 to 0.71 s wall and 0.26 to 0.32 s CPU. The trace domain stays fixed as the visit count
+  varies. These timings characterize the measured binary and load only.
+- A separate local-release run on the account bridge (four Rayon threads, same 24 cases,
+  2026-12-11 23:39–23:49 UTC, one-minute load samples 562 to 934) measured median process
+  CPU of 7.208 s including self-verification and 0.248 s for independent verification.
+  Proving took 16.418 to 46.957 s wall time. This interval excludes the two APZ1 legs, audit,
+  availability and certification.
 - Zero knowledge: the masking argument of `specs/private_settlement.md` covers ideal evaluation
-  answers. The shared driver commits unsalted Merkle leaves. A programmable-oracle simulation
-  of the serialized Fiat–Shamir transcript remains open for this profile and for the leg proof.
+  answers. The shared driver commits unsalted Merkle leaves. The leg profile has a proposed
+  single-proof programmable-oracle argument. Its independent validation, extension to APX1
+  and composition across the exchange remain open.
 
 ## 10. Not in this version
 

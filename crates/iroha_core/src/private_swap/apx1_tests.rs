@@ -137,7 +137,7 @@ pub(crate) struct Apx1SwapV1 {
     /// Active rank after the walk.
     pub(crate) new_active_rank: u32,
     /// The prover's witness.
-    witness: PrivateSwapWitnessV1,
+    pub(crate) witness: PrivateSwapWitnessV1,
 }
 
 impl Apx1SwapV1 {
@@ -167,9 +167,15 @@ impl Apx1SwapV1 {
         assert_eq!(outcome.visits.len(), 4, "the honest walk visits four bins");
         let paying = PrivateNotePlaintextV1::new(AMOUNT_IN, [2; 32], [3; 32], [4; 32], [5; 32])
             .expect("paying note");
-        let delivering =
-            PrivateNotePlaintextV1::new(outcome.out, [6; 32], [7; 32], [8; 32], [9; 32])
-                .expect("delivering note");
+        let delivering = PrivateNotePlaintextV1::new(
+            outcome.out,
+            crate::privacy_engines::ivm_private_note::derive_note_authority_v1(&[6; 32])
+                .expect("delivery authority"),
+            [7; 32],
+            [8; 32],
+            [9; 32],
+        )
+        .expect("delivering note");
         let order = PrivateSwapOrderV1 {
             pool_id: market.config.pool_id.into_bytes(),
             direction: Direction::BaseIn,
