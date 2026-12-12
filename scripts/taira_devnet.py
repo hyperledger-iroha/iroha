@@ -681,6 +681,9 @@ def _decode_canonical_i105_account_id(
         if spec is None or spec.loader is None:
             fail("cannot load the canonical I105 AccountId codec")
         codec = importlib.util.module_from_spec(spec)
+        # The codec defines dataclasses under postponed annotations, which look
+        # their module up in sys.modules while the class is created.
+        sys.modules[spec.name] = codec
         spec.loader.exec_module(codec)
         decoder = getattr(codec, "decode_canonical_i105_account_id", None)
         if not callable(decoder):

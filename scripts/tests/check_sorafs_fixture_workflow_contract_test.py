@@ -787,7 +787,7 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
     assert "swift test --filter SorafsOrchestratorParityTests" in parity_runner
     assert "swift test --filter CancelAssetLockV1Tests" in parity_runner
     assert "swift test --filter SorafsReferenceValidatorsTests" in parity_runner
-    assert "name: Build exact ABI-33 NoritoBridge XCFramework" in parity
+    assert "name: Build exact-ABI NoritoBridge XCFramework" in parity
     assert "check_mobile_sdk_artifacts.sh --apple-only" in parity
     assert parity.count("IROHA_JS_NATIVE_BUILD_PROFILE:") == 1
     assert 'IROHA_JS_NATIVE_BUILD_PROFILE: "release"' in parity
@@ -817,7 +817,7 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
     )
     assert "check_native_sdk_artifact.py record" in parity
     assert "check_native_sdk_artifact.py verify" in parity
-    assert "native-sdk-abi33.json" in parity
+    assert "native-sdk-abi.json" in parity
     assert "ABI-21" not in parity
     assert (
         "dotnet build Hyperledger.Iroha.Sdk.sln -c Release --no-restore "

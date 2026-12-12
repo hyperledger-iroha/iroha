@@ -37,7 +37,7 @@ retention itself never acquires payment priority.
 private permit bound to the selected source and exact Archive request. The shared scheduler
 atomically checks exchange inactivity, no fold backlog, charging/count/age eligibility and
 one Archive at a time. Native dispatch validates that permit before fresh execution; the
-next turn must repeat admission. ABI33 bridge routes retain Core exchange leases and
+next turn must repeat admission. Bridge routes retain Core exchange leases and
 accepted children, and the maintenance worker discovers, verifies and drains eligible
 receipts. Swift and Kotlin expose the same exchange lifetime.
 

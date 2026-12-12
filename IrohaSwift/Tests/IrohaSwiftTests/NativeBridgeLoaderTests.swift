@@ -135,7 +135,7 @@ final class NativeBridgeLoaderTests: XCTestCase {
         }))
     }
 
-    func testExactABI33AdmissionRejectsOlderAndFutureVersions() {
+    func testExactABIAdmissionRejectsOlderAndFutureVersions() {
         for identifier in ["macos-arm64_x86_64", "ios-arm64", "ios-arm64_x86_64-simulator"] {
             XCTAssertEqual(NoritoBridgeLoader.expectedBridgeAbiVersion(for: identifier), 33)
             XCTAssertTrue(NoritoBridgeLoader.isSupportedBridgeAbiVersion(33, for: identifier))
@@ -146,7 +146,7 @@ final class NativeBridgeLoaderTests: XCTestCase {
         }
     }
 
-    func testRetiredTimedOvnExportsAndStatusAreNotPartOfABI33Admission() {
+    func testRetiredTimedOvnExportsAndStatusAreNotPartOfABIAdmission() {
         XCTAssertTrue(NoritoBridgeLoader.hasRequiredExports(resolving: {
             !$0.hasPrefix("connect_norito_parliament_timed_ovn_")
         }))

@@ -321,7 +321,7 @@ def test_mobile_native_qualification_cannot_skip_or_reorder_execution(
     workflow = tmp_path / ".github/workflows/sorafs-orchestrator-sdk.yml"
     source = workflow.read_text(encoding="utf-8")
     before = (
-        "      - name: Require fresh ABI-33 JNI bridge "
+        "      - name: Require fresh exact-ABI JNI bridge "
         "in complete Kotlin and Java suites\n"
     )
     after = "      - name: Reauthenticate the consumed Kotlin bridge\n"
@@ -1521,7 +1521,7 @@ def test_native_governance_sdk_contract_rejects_unconditional_skip(
         ),
         (
             ".github/workflows/sorafs-orchestrator-sdk.yml",
-            "Build and authenticate the exact ABI-33 C# bridge",
+            "Build and authenticate the exact-ABI C# bridge",
         ),
         (
             ".github/workflows/sorafs-orchestrator-sdk.yml",

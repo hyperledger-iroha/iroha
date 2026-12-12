@@ -21191,6 +21191,26 @@
         ]
       },
       {
+        "path": "crates/iroha_data_model/src/account/adoption_rekey/sora2_claim.rs",
+        "reason": "The SORA 2 block at which burns start reserving Minamoto XOR (account_id_commitment.md §9.3.5). Earlier burns need eligibility review. This historical threshold determines which claims need review and has no role in transaction or block sizing.",
+        "symbols": [
+          "RESERVATION_START_BLOCK"
+        ],
+        "exprs": {
+          "RESERVATION_START_BLOCK": "25_867_650"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/account/adoption_rekey/sora2_claim/remark_v1.rs",
+        "reason": "The version 1 SORA 2 claim reader bounds the retired I105 payload after the chain sentinel before quadratic decoding. It sends longer remarks to review during adoption. The node does not run this predecessor reader on submitted transactions or blocks.",
+        "symbols": [
+          "MAX_PAYLOAD_SYMBOLS"
+        ],
+        "exprs": {
+          "MAX_PAYLOAD_SYMBOLS": "1 << 16"
+        }
+      },
+      {
         "path": "crates/iroha_data_model/src/bech32.rs",
         "reason": "The Bech32 and Bech32m codec (BIP-173, BIP-350) that spells contract addresses and checks the checksum of I105 account addresses: the six-character checksum width, the 83-byte ceiling of the human-readable part and the 1,023-byte ceiling of a whole string, the length up to which its BCH checksum is specified. Each bounds one string the codec parses or builds and no amount; a string that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) whatever its own ceiling says.",
         "symbols": [

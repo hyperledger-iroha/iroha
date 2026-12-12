@@ -55,6 +55,11 @@ pub(super) struct OtherDomains {
 /// Every discovered domain literal that no commitment and no application accumulator owns.
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
+        usage: Use::Record,
+        reason: "Digest of one derived SORA 2 burn inventory used to review adoption claims.",
+        literals: &[r"iroha:sora2-claim:derived-inventory:v1"],
+    },
+    OtherDomains {
         usage: Use::Name,
         reason: "Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.",
         literals: &[
@@ -411,9 +416,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)",
+        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, availability certificate, availability signature preimage, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)",
         literals: &[
             r"iroha:nexus:priced-private-settlement:apx-proof:v1\0",
+            r"iroha:nexus:priced-private-settlement:availability-certificate:v1\0",
+            r"iroha:nexus:priced-private-settlement:availability-signature:v1\0",
             r"iroha:nexus:priced-private-settlement:bundle-id:v1\0",
             r"iroha:nexus:priced-private-settlement:carrier:v1\0",
             r"iroha:nexus:priced-private-settlement:manifest:v1\0",

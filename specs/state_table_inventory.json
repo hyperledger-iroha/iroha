@@ -19,7 +19,7 @@
     "table_catalog_readers": 243,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1360,
+    "classified_domain_literals": 1363,
     "construction_users": 55,
     "state_hash_functions": 268,
     "protocol_carriers": 12,
@@ -1274,6 +1274,8 @@
       {"literal":"iroha:nexus:lane-manifest-policy-set:v1\\0","owner":"root:execution_policy_digest","sources":{"crates/iroha_core/src/governance/manifest.rs":1}},
       {"literal":"iroha:nexus:lane-manifest-source-set:v1\\0","owner":"root:execution_policy_digest","sources":{"crates/iroha_core/src/governance/manifest.rs":1,"crates/iroha_core/src/governance/manifest/authority.rs":1}},
       {"literal":"iroha:nexus:priced-private-settlement:apx-proof:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/nexus/private_swap.rs":1}},
+      {"literal":"iroha:nexus:priced-private-settlement:availability-certificate:v1\\0","owner":"use:record","sources":{"crates/iroha_core/src/private_swap/availability.rs":1}},
+      {"literal":"iroha:nexus:priced-private-settlement:availability-signature:v1\\0","owner":"use:record","sources":{"crates/iroha_core/src/private_swap/availability.rs":1}},
       {"literal":"iroha:nexus:priced-private-settlement:bundle-id:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/nexus/private_swap/intent.rs":1}},
       {"literal":"iroha:nexus:priced-private-settlement:carrier:v1\\0","owner":"use:record","sources":{"crates/iroha_core/src/private_swap/carrier.rs":1}},
       {"literal":"iroha:nexus:priced-private-settlement:committee-local-leg:v1\\0","owner":"use:local_artifact","sources":{"crates/iroha_core/src/private_swap/committee.rs":1}},
@@ -1434,6 +1436,7 @@
       {"literal":"iroha:settlement:pvp-intent:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/isi/settlement.rs":1}},
       {"literal":"iroha:snapshot-bundle:v1\\0","owner":"root:state_snapshot_chunk_root","sources":{"crates/iroha_core/src/snapshot.rs":1}},
       {"literal":"iroha:sns:native-maintenance-source:v1","owner":"use:record","sources":{"crates/iroha_core/src/sns.rs":1}},
+      {"literal":"iroha:sora2-claim:derived-inventory:v1","owner":"use:record","sources":{"crates/iroha_data_model/src/account/adoption_rekey/sora2_claim.rs":1}},
       {"literal":"iroha:soracloud:runtime-provenance:v1\\x00","owner":"use:record","sources":{"crates/iroha_data_model/src/soracloud.rs":1}},
       {"literal":"iroha:sorafs:authority:paired-terms-64-epochs:cutoff-1-epoch:17-units-per-role:deadline-closure:controller-bound-http:signed-operating-effects:v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/sorafs_authority.rs":1}},
       {"literal":"iroha:sorafs:repair:plan:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/sorafs_repair.rs":1}},
@@ -1783,6 +1786,9 @@
       {"literal":"zk-ace-pq-authorization-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":1}}
     ],
     "other_domains": [
+      {"use":"record","reason":"Digest of one derived SORA 2 burn inventory used to review adoption claims.","literals":[
+        "iroha:sora2-claim:derived-inventory:v1"
+      ]},
       {"use":"name","reason":"Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.","literals":[
         "carrier:compact-v1:",
         "iroha.kernel.generic_carriers.v1",
@@ -1992,8 +1998,10 @@
         "iroha.private_swap.release_expired.v1",
         "iroha.private_swap.update_pool.v1"
       ]},
-      {"use":"record","reason":"Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)","literals":[
+      {"use":"record","reason":"Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, availability certificate, availability signature preimage, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)","literals":[
         "iroha:nexus:priced-private-settlement:apx-proof:v1\\0",
+        "iroha:nexus:priced-private-settlement:availability-certificate:v1\\0",
+        "iroha:nexus:priced-private-settlement:availability-signature:v1\\0",
         "iroha:nexus:priced-private-settlement:bundle-id:v1\\0",
         "iroha:nexus:priced-private-settlement:carrier:v1\\0",
         "iroha:nexus:priced-private-settlement:manifest:v1\\0",
