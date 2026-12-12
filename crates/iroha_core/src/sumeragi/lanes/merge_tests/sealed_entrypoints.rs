@@ -812,9 +812,15 @@ fn native_lane_stateless_checks_require_each_carriers_original_network_and_signa
     let TransactionEntrypoint::SealedCommitment(original) = &commitment else {
         unreachable!()
     };
-    let invalid_commitment =
-        SignedSealedTransactionCommitment::sign(original.payload().clone(), bad_key.private_key());
-    assert!(invalid_commitment.verify_signature().is_err());
+    let invalid_commitment = SignedSealedTransactionCommitment::new(
+        SignatureOf::new(bad_key.private_key(), original.payload()),
+        original.payload().clone(),
+        original.authority_key().unwrap().to_witness(),
+    );
+    assert!(matches!(
+        invalid_commitment.verify_signature(),
+        Err(iroha_data_model::transaction::signed::TransactionSignatureError::CryptoError(_))
+    ));
     let TransactionEntrypoint::SealedReveal(original_reveal) = &reveal else {
         unreachable!()
     };

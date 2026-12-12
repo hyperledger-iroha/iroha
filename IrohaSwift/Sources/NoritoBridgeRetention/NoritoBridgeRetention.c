@@ -42,7 +42,7 @@ static NoritoBridgeExportReference volatile required_exports[] = {
     (NoritoBridgeExportReference)connect_norito_chain_discriminant_scope_enter,
     (NoritoBridgeExportReference)connect_norito_chain_discriminant_scope_exit,
     (NoritoBridgeExportReference)connect_norito_committed_transaction_candidate_block_hash_v1,
-    (NoritoBridgeExportReference)connect_norito_committed_transaction_query_finalize_v1,
+    (NoritoBridgeExportReference)connect_norito_committed_transaction_query_finalize_with_authority_key_v1,
     (NoritoBridgeExportReference)connect_norito_committed_transaction_query_payload_hash_v1,
     (NoritoBridgeExportReference)connect_norito_confidential_asset_tag_derive_v3,
     (NoritoBridgeExportReference)connect_norito_confidential_default_diversifier_v3,

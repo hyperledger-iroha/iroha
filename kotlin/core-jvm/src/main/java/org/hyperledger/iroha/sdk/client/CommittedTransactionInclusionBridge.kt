@@ -94,7 +94,14 @@ class CommittedTransactionInclusionBridge private constructor() {
             return hash
         }
 
-        /** Finalize the same query from the wallet controller's Ed25519 prehash signature. */
+        /**
+         * Finalize the same query from the wallet controller's Ed25519 prehash signature.
+         *
+         * [authorityPublicKey] is the wallet's 32-byte Ed25519 public key. The signed query
+         * carries it as its single-key witness (`SignedQuery.authority_key`,
+         * `specs/account_id_commitment.md` section 5.5): the native finalizer refuses a key that
+         * does not control [walletAccountId] and verifies [signature] under it.
+         */
         @JvmStatic
         fun finalizeCommittedTransactionQuery(
             networkId: NetworkId,
@@ -102,14 +109,17 @@ class CommittedTransactionInclusionBridge private constructor() {
             transactionHash: ByteArray,
             creationTimeMs: Long,
             nonce: ByteArray,
+            authorityPublicKey: ByteArray,
             signature: ByteArray,
         ): ByteArray {
             requireQueryArguments(walletAccountId, transactionHash, creationTimeMs, nonce)
+            require(authorityPublicKey.size == 32) { "wallet public key must be 32-byte Ed25519" }
             require(signature.size == 64) { "wallet query signature must be 64-byte Ed25519" }
             check(nativeAvailable) { "$LIBRARY_NAME committed-query signer is unavailable" }
-            val wire = checkNotNull(nativeFinalizeCommittedTransactionQuery(
+            val wire = checkNotNull(nativeFinalizeCommittedTransactionQueryWithAuthorityKey(
                 networkId.bytes(), walletAccountId.toByteArray(StandardCharsets.UTF_8),
-                transactionHash.copyOf(), creationTimeMs, nonce.copyOf(), signature.copyOf(),
+                transactionHash.copyOf(), creationTimeMs, nonce.copyOf(),
+                authorityPublicKey.copyOf(), signature.copyOf(),
             )) { "native committed-query finalization returned null" }
             require(wire.isNotEmpty() && wire.size <= 16 * 1024) {
                 "native committed-query finalization returned invalid wire"
@@ -216,12 +226,13 @@ class CommittedTransactionInclusionBridge private constructor() {
             creationTimeMs: Long,
             nonce: ByteArray,
         ): ByteArray?
-        @JvmStatic private external fun nativeFinalizeCommittedTransactionQuery(
+        @JvmStatic private external fun nativeFinalizeCommittedTransactionQueryWithAuthorityKey(
             networkId: ByteArray,
             walletAccountId: ByteArray,
             transactionHash: ByteArray,
             creationTimeMs: Long,
             nonce: ByteArray,
+            authorityPublicKey: ByteArray,
             signature: ByteArray,
         ): ByteArray?
         @JvmStatic private external fun nativeVerifyCommittedTransactionInclusion(

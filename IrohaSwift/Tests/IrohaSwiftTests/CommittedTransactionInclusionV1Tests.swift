@@ -50,6 +50,27 @@ final class CommittedTransactionInclusionV1Tests: XCTestCase {
         }
     }
 
+    func testQueryFinalizationRequiresThe32ByteWalletKeyBeforeNativeDispatch() throws {
+        let query = try CommittedTransactionQueryV1(
+            networkId: NetworkId(bytes: Data(repeating: 1, count: 32)),
+            walletAccountId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+            transactionHash: Data(repeating: 1, count: 32),
+            creationTimeMs: 1,
+            nonce: Data(repeating: 7, count: 32)
+        )
+        let inputs: [(Data, Data)] = [
+            (Data(), Data(repeating: 1, count: 64)),
+            (Data(repeating: 9, count: 31), Data(repeating: 1, count: 64)),
+            (Data(repeating: 9, count: 33), Data(repeating: 1, count: 64)),
+            (Data(repeating: 9, count: 32), Data(repeating: 1, count: 63))
+        ]
+        for (key, signature) in inputs {
+            XCTAssertThrowsError(try query.finalize(authorityPublicKey: key, signature: signature)) { error in
+                XCTAssertEqual(error as? CommittedTransactionInclusionErrorV1, .invalidInput)
+            }
+        }
+    }
+
     func testExactSuccessfulStillRequiresIndependentCheckpoint() throws {
         let network = try NetworkId(bytes: Data(repeating: 1, count: 32))
         XCTAssertThrowsError(try CommittedTransactionInclusionV1.verifyExactSuccessful(

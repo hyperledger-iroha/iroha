@@ -454,6 +454,11 @@ mod model {
         pub(super) signature: SignatureOf<SealedTransactionCommitmentPayload>,
         /// Commitment payload.
         pub(super) payload: SealedTransactionCommitmentPayload,
+        /// The authority's key as a single-key witness
+        /// (`specs/account_id_commitment.md` section 5.6).
+        ///
+        /// Outside the signed payload, inside the entrypoint hash and the wire.
+        pub(super) authority_key: AuthorityWitness,
     }
     /// Reveal data for a previously committed sealed transaction.
     #[derive(norito::NoritoSchema)]
@@ -2309,22 +2314,60 @@ impl SealedTransactionCommitmentPayload {
     }
 }
 impl SignedSealedTransactionCommitment {
-    /// Try to sign a sealed transaction commitment payload.
+    /// Try to sign a sealed transaction commitment payload, attaching the
+    /// signing key's public key as the authority's witness
+    /// (`specs/account_id_commitment.md` section 5.6).
+    ///
+    /// The witness must bind `payload.authority` before anything is signed. No
+    /// single key binds a multisig or protocol authority, so those are refused
+    /// the same way.
     ///
     /// # Errors
     ///
-    /// Returns an error when the configured signature backend cannot sign the
-    /// commitment payload with the supplied private key.
+    /// [`TransactionSignatureError::AuthorityWitnessMismatch`] when the
+    /// signing key does not bind the authority, and the signature backend's
+    /// error when it cannot derive the public key or sign the payload.
     pub fn try_sign(
         payload: SealedTransactionCommitmentPayload,
         private_key: &iroha_crypto::PrivateKey,
-    ) -> Result<Self, iroha_crypto::Error> {
+    ) -> Result<Self, TransactionSignatureError> {
+        let public_key = PublicKey::from_private_key(private_key)?;
+        let authority_key = single_key_witness(&public_key)
+            .map_err(|_| TransactionSignatureError::AuthorityWitnessMismatch)?;
+        payload
+            .authority
+            .bind_signer_witness(authority_key.view())
+            .map_err(|_| TransactionSignatureError::AuthorityWitnessMismatch)?;
         Ok(Self {
             signature: SignatureOf::try_new(private_key, &payload)?,
             payload,
+            authority_key,
         })
     }
+    /// Assemble a commitment from its three fields without any check, as a
+    /// decoder does (`specs/account_id_commitment.md` section 6.2, carried
+    /// fields): for a commitment signed elsewhere, and for tests of the
+    /// verifiers that receive one. Nothing is bound or verified here;
+    /// [`Self::authority_key`] binds the carried key and
+    /// [`Self::verify_signature`] verifies the commitment.
+    #[must_use]
+    pub fn new(
+        signature: SignatureOf<SealedTransactionCommitmentPayload>,
+        payload: SealedTransactionCommitmentPayload,
+        authority_key: AuthorityWitness,
+    ) -> Self {
+        Self {
+            signature,
+            payload,
+            authority_key,
+        }
+    }
     /// Sign a sealed transaction commitment payload.
+    ///
+    /// # Panics
+    ///
+    /// Where [`Self::try_sign`] returns an error, including a signing key that
+    /// does not bind the authority.
     #[must_use]
     pub fn sign(
         payload: SealedTransactionCommitmentPayload,
@@ -2345,31 +2388,42 @@ impl SignedSealedTransactionCommitment {
     pub fn authority(&self) -> &AccountId {
         &self.payload.authority
     }
-    /// The authority's key as algorithm-tagged bytes, once its structure is
-    /// checked and it is bound to [`Self::authority`]
-    /// (`specs/account_id_commitment.md` sections 5.6 and 6.2). Always
+    /// The carried `authority_key` once the class, variant, structure and
+    /// binding checks of `specs/account_id_commitment.md` section 5.6 pass
+    /// ([`AccountId::bind_signer_witness`]). Always
     /// [`AuthorityWitnessRef::Single`]; no key is decoded.
     ///
-    /// A verifier maps the error before anything else: a protocol class to
-    /// `ProtocolAuthority`, a multisig class to `UnsupportedMultisigAuthority`,
-    /// [`SignerKeyError::MalformedKey`] to `MalformedAuthorityWitness` and a
-    /// mismatch to `AuthorityWitnessMismatch`. It then admits the algorithm,
-    /// decodes the key with [`AuthorityWitnessRef::single_public_key`]
-    /// (`UnsupportedImplementation` or `MalformedAuthorityWitness`) and
-    /// verifies the signature under it.
+    /// [`Self::verify_signature`] maps the error before anything else: a
+    /// protocol class to `ProtocolAuthority`, a multisig class to
+    /// `UnsupportedMultisigAuthority`, a multisig witness or a mismatch to
+    /// `AuthorityWitnessMismatch` and [`SignerKeyError::MalformedKey`] to
+    /// `MalformedAuthorityWitness`. Admission then admits the algorithm; the
+    /// key is decoded with [`AuthorityWitnessRef::single_public_key`]
+    /// (`UnsupportedImplementation` or `MalformedAuthorityWitness`) and the
+    /// signature verified under it.
     ///
-    /// TODO(account-id cutover): checks the carried `authority_key` bytes with
-    /// [`AccountId::bind_signer_witness`]. Until then the view borrows the key
-    /// embedded in the authority, so only the class can fail.
+    /// TODO(account-id cutover): until the flip the binding compares the
+    /// bytes with the key the authority embeds; from it, their commitment with
+    /// the ID bytes.
     ///
     /// # Errors
     ///
     /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol authority,
-    /// and from the cutover [`SignerKeyError::MalformedKey`] and
-    /// [`SignerKeyError::KeyMismatch`] for bytes that are not the authority's
-    /// key.
+    /// [`SignerKeyError::KeyMismatch`] for a multisig witness, and
+    /// [`SignerKeyError::MalformedKey`] or [`SignerKeyError::KeyMismatch`] for
+    /// bytes that are not the authority's key.
     pub fn authority_key(&self) -> Result<AuthorityWitnessRef<'_>, SignerKeyError> {
-        self.payload.authority.embedded_signer_witness()
+        self.payload
+            .authority
+            .bind_signer_witness(self.authority_key.view())
+    }
+    /// The carried `authority_key` as the commitment carries it, before any
+    /// check: for encoding, size accounting and diagnostics only. It yields
+    /// no key or algorithm; those come from [`Self::authority_key`], after
+    /// the binding.
+    #[must_use]
+    pub fn carried_authority_key(&self) -> CarriedAuthorityWitness<'_> {
+        CarriedAuthorityWitness::new(&self.authority_key)
     }
     /// Commitment hash.
     #[inline]
@@ -2383,24 +2437,47 @@ impl SignedSealedTransactionCommitment {
     pub fn signature(&self) -> &SignatureOf<SealedTransactionCommitmentPayload> {
         &self.signature
     }
-    /// Verify the commitment signature.
+    /// Verify the commitment in the order of
+    /// `specs/account_id_commitment.md` section 5.6: the authority class, the
+    /// witness variant, its structure and its binding
+    /// ([`Self::authority_key`]), then the key decoding and the signature.
+    /// Algorithm admission belongs to the committed crypto policy, which the
+    /// caller checks.
     ///
     /// # Errors
     ///
-    /// Returns an error if the authority is multisig or signature verification fails.
+    /// [`TransactionSignatureError::ProtocolAuthority`],
+    /// [`TransactionSignatureError::UnsupportedMultisigAuthority`],
+    /// [`TransactionSignatureError::AuthorityWitnessMismatch`] or
+    /// [`TransactionSignatureError::MalformedAuthorityWitness`] for the
+    /// witness; [`TransactionSignatureError::UnsupportedImplementation`] or
+    /// [`TransactionSignatureError::MalformedAuthorityWitness`] when the key
+    /// does not decode; [`TransactionSignatureError::MessageUnencoded`] when
+    /// the payload cannot be encoded; the signature's error otherwise.
     #[inline]
     pub fn verify_signature(&self) -> Result<(), TransactionSignatureError> {
-        // TODO(account-id cutover): verify the carried `authority_key`, read
-        // through `Self::authority_key`, in the section 5.6 order (class,
-        // variant, structure, binding, admission, decoding, signature).
         let signatory = self
-            .payload
-            .authority
-            .embedded_signer_key()
-            .map_err(|_| TransactionSignatureError::UnsupportedMultisigAuthority)?;
+            .authority_key()
+            .map_err(sealed_authority_key_error)?
+            .single_public_key()
+            .map_err(witness_key_error_to_signature_error)?;
         let message = signed_message_hash(&self.payload)?;
-        verify_typed_signature_for_signer(&self.signature, signatory, &message)
+        verify_typed_signature_for_signer(&self.signature, &signatory, &message)
             .map_err(TransactionSignatureError::from)
+    }
+}
+/// Section 5.6's refusal of a sealed commitment's `authority_key`, before any
+/// key is decoded.
+fn sealed_authority_key_error(error: SignerKeyError) -> TransactionSignatureError {
+    match error {
+        SignerKeyError::NotSingleKey(AccountClass::Protocol) => {
+            TransactionSignatureError::ProtocolAuthority
+        }
+        SignerKeyError::NotSingleKey(_) => TransactionSignatureError::UnsupportedMultisigAuthority,
+        SignerKeyError::KeyMismatch => TransactionSignatureError::AuthorityWitnessMismatch,
+        malformed @ SignerKeyError::MalformedKey => {
+            TransactionSignatureError::MalformedAuthorityWitness(malformed.to_string())
+        }
     }
 }
 impl core::fmt::Display for SignedSealedTransactionCommitment {
@@ -2730,15 +2807,25 @@ impl<'a> BoundAuthorityWitness<'a> {
             .map(|keys| keys.to_authorizing_keys())
     }
 }
-/// An authority witness as a transaction carries it, before any check
-/// (`specs/account_id_commitment.md` section 5.2), as
-/// [`SignedTransaction::carried_authority_witness`] returns it.
+/// An authority witness as a transaction, signed query or sealed commitment
+/// carries it, before any check (`specs/account_id_commitment.md` sections
+/// 5.2, 5.5 and 5.6), as [`SignedTransaction::carried_authority_witness`],
+/// [`crate::query::SignedQuery::carried_authority_key`] and
+/// [`SignedSealedTransactionCommitment::carried_authority_key`] return it.
 ///
 /// For encoding, size accounting and diagnostics only: it yields no key,
 /// algorithm or member. Those are read from
-/// [`SignedTransaction::bound_authority_witness`], after steps W1 to W4.
+/// [`SignedTransaction::bound_authority_witness`], after steps W1 to W4, and
+/// from the `authority_key()` accessors of queries and sealed commitments,
+/// after the binding.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CarriedAuthorityWitness<'a>(&'a AuthorityWitness);
+impl<'a> CarriedAuthorityWitness<'a> {
+    /// Wrap a carried witness; only the data model's carriers build one.
+    pub(crate) const fn new(witness: &'a AuthorityWitness) -> Self {
+        Self(witness)
+    }
+}
 impl CarriedAuthorityWitness<'_> {
     /// The bare Norito encoding of the witness value
     /// (`norito::codec::encode_adaptive`), without a header or the envelope's
@@ -4188,6 +4275,7 @@ mod implementation_cause_tests {
         let sealed = SignedSealedTransactionCommitment {
             signature: signature(key.as_ref(), &payload),
             payload,
+            authority_key: single_key_witness(&public).unwrap(),
         };
         assert_eq!(sealed.verify_signature(), expected);
         let policy = MultisigPolicy::new(1, vec![MultisigMember::new(public, 1).unwrap()]).unwrap();

@@ -134,7 +134,7 @@ pub use fi_context_continuation::{
 };
 mod committed_transaction_query;
 pub use committed_transaction_query::{
-    connect_norito_committed_transaction_query_finalize_v1,
+    connect_norito_committed_transaction_query_finalize_with_authority_key_v1,
     connect_norito_committed_transaction_query_payload_hash_v1,
 };
 mod connect_approval_ffi;

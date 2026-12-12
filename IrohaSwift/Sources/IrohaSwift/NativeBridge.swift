@@ -142,7 +142,7 @@ enum NoritoBridgeLoader {
         "connect_norito_account_read_permission_multisig_payload_hash",
         "connect_norito_account_read_permission_multisig_finalize",
         "connect_norito_committed_transaction_query_payload_hash_v1",
-        "connect_norito_committed_transaction_query_finalize_v1",
+        "connect_norito_committed_transaction_query_finalize_with_authority_key_v1",
         "connect_norito_verify_committed_transaction_inclusion_v1",
         "connect_norito_verify_exact_successful_committed_transaction_v1",
         "connect_norito_verify_fi_checkpoint_selection_v1",

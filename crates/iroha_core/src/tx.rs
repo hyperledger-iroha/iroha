@@ -704,11 +704,11 @@ fn sealed_commitment_key_malformed(error: &dyn core::fmt::Display) -> AcceptTran
 /// class, structure and binding, the algorithm policy and the implementation. Gossip runs them
 /// before it hashes the commitment (section 9.4, D3); stateless validation continues with the
 /// key decode and the signature ([`validate_sealed_commitment_stateless`]).
-fn sealed_commitment_checks_before_decode<'c>(
-    commitment: &'c SignedSealedTransactionCommitment,
+fn sealed_commitment_checks_before_decode(
+    commitment: &SignedSealedTransactionCommitment,
     expected_network_id: &NetworkId,
     admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
-) -> Result<iroha_data_model::account::AuthorityWitnessRef<'c>, AcceptTransactionFail> {
+) -> Result<(), AcceptTransactionFail> {
     let payload = commitment.payload();
     if &payload.network_id != expected_network_id {
         return Err(AcceptTransactionFail::TransactionDomainMismatch(Mismatch {
@@ -754,7 +754,7 @@ fn sealed_commitment_checks_before_decode<'c>(
             admitted(algorithm)?
                 .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
                 .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)?;
-            Ok(witness)
+            Ok(())
         }
         Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
             // TODO(account-id cutover): refuse a multisig authority by its class
@@ -780,13 +780,15 @@ fn sealed_commitment_checks_before_decode<'c>(
                 },
             ));
         }
-        // TODO(account-id cutover): `MalformedAuthorityWitness` and `AuthorityWitnessMismatch`
-        // for carried bytes. Until then the bytes are the embedded key's: a decoded key is
-        // always well formed and a wiped one cannot be encoded to sign, so neither occurs.
-        Err(
-            error @ (iroha_data_model::account::SignerKeyError::MalformedKey
-            | iroha_data_model::account::SignerKeyError::KeyMismatch),
-        ) => Err(malformed(&error)),
+        Err(error @ iroha_data_model::account::SignerKeyError::MalformedKey) => {
+            Err(malformed(&error))
+        }
+        // A multisig witness or another account's key fails binding before algorithm admission.
+        Err(iroha_data_model::account::SignerKeyError::KeyMismatch) => Err(
+            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+                reason: TransactionSignatureError::AuthorityWitnessMismatch.to_string(),
+            }),
+        ),
     }
 }
 pub(crate) fn validate_sealed_commitment_stateless(
@@ -795,22 +797,17 @@ pub(crate) fn validate_sealed_commitment_stateless(
     _limits: TransactionParameters,
     admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
 ) -> Result<(), AcceptTransactionFail> {
-    let witness =
-        sealed_commitment_checks_before_decode(commitment, expected_network_id, admission_policy)?;
-    // Decoding the admitted key costs one key decode that the signature check below repeats
-    // until the cutover, when `verify_signature` verifies under this key.
-    witness.single_public_key().map_err(|error| match error {
-        iroha_data_model::account::WitnessKeyError::UnsupportedImplementation(original) => {
-            AcceptTransactionFail::CryptoImplementationUnavailable(original)
-        }
-        error => sealed_commitment_key_malformed(&error),
-    })?;
+    sealed_commitment_checks_before_decode(commitment, expected_network_id, admission_policy)?;
     let refused = |error: &TransactionSignatureError| {
         AcceptTransactionFail::TransactionLimit(TransactionLimitError {
             reason: format!("sealed transaction commitment signature verification failed: {error}"),
         })
     };
+    // The verifier decodes the carried key once, after the policy check above.
     commitment.verify_signature().map_err(|err| match err {
+        TransactionSignatureError::MalformedAuthorityWitness(detail) => {
+            sealed_commitment_key_malformed(&detail)
+        }
         TransactionSignatureError::UnsupportedImplementation(original) => {
             AcceptTransactionFail::CryptoImplementationUnavailable(original)
         }
@@ -17813,16 +17810,19 @@ pub mod tests {
         let ed25519_only = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
         let both =
             CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1]).unwrap();
-        let sealed = |authority: AccountId, signer: &KeyPair| {
+        let payload = |authority: AccountId| {
+            SealedTransactionCommitmentPayload::new(
+                test_network_id(),
+                authority,
+                Hash::new(b"sealed authority key"),
+                2,
+                9,
+                None,
+            )
+        };
+        let sealed = |signer: &KeyPair| {
             SignedSealedTransactionCommitment::sign(
-                SealedTransactionCommitmentPayload::new(
-                    test_network_id(),
-                    authority,
-                    Hash::new(b"sealed authority key"),
-                    2,
-                    9,
-                    None,
-                ),
+                payload(AccountId::new(signer.public_key().clone())),
                 signer.private_key(),
             )
         };
@@ -17843,7 +17843,7 @@ pub mod tests {
             Algorithm::Secp256k1
         );
         // A single-key authority: the accessor's key is admitted, decoded and then verified.
-        let single = sealed(AccountId::new(ed25519.public_key().clone()), &ed25519);
+        let single = sealed(&ed25519);
         assert_eq!(
             single
                 .authority_key()
@@ -17854,7 +17854,7 @@ pub mod tests {
         );
         validate_sealed_commitment_stateless(&single, &test_network_id(), limits, &ed25519_only)
             .expect("an admitted single-key authority is accepted");
-        let secp_single = sealed(AccountId::new(secp256k1.public_key().clone()), &secp256k1);
+        let secp_single = sealed(&secp256k1);
         assert_eq!(refusal(&secp_single, &ed25519_only), not_permitted);
         // A multisig authority: every member's algorithm is checked before the carrier refuses
         // the multisig authority.
@@ -17868,7 +17868,13 @@ pub mod tests {
             )
             .unwrap(),
         );
-        let multisig = sealed(multisig, &ed25519);
+        // No single key binds a multisig authority. Assemble the received fields directly.
+        let payload = payload(multisig);
+        let multisig = SignedSealedTransactionCommitment::new(
+            checked_signature_of(ed25519.private_key(), &payload),
+            payload,
+            single.authority_key().unwrap().to_witness(),
+        );
         assert_eq!(refusal(&multisig, &ed25519_only), not_permitted);
         assert_eq!(
             refusal(&multisig, &both),
@@ -17906,6 +17912,68 @@ pub mod tests {
         check().expect("outside a scope the commitment verifies");
     }
     #[test]
+    fn sealed_commitment_refuses_a_foreign_key_or_variant_before_algorithm_admission() {
+        use iroha_data_model::{
+            account::{
+                AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy, SignerKeyError,
+            },
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+        };
+        let owner = checked_fixture_keypair(vec![0x51; 32], Algorithm::Secp256k1);
+        let other = checked_fixture_keypair(vec![0x52; 32], Algorithm::Secp256k1);
+        let payload = SealedTransactionCommitmentPayload::new(
+            test_network_id(),
+            AccountId::new(owner.public_key().clone()),
+            Hash::new(b"sealed binding"),
+            2,
+            9,
+            None,
+        );
+        let (algorithm, key) = other.public_key().borrowed_parts().unwrap();
+        let foreign = AuthorityWitness::single(algorithm, key.to_vec());
+        let policy = AuthorityWitness::Multisig(AuthorityWitnessPolicy::new(
+            1,
+            1,
+            vec![AuthorityWitnessMember::new(algorithm, key.to_vec(), 1)],
+        ));
+        let malformed = AuthorityWitness::single(algorithm, Vec::new());
+        let mismatch = TransactionSignatureError::AuthorityWitnessMismatch.to_string();
+        let malformed_reason = format!(
+            "sealed commitment authority key is malformed: {}",
+            SignerKeyError::MalformedKey
+        );
+        let denied = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        let allowed = transaction_fixture_policy();
+        for (witness, reason) in [
+            (foreign, &mismatch),
+            (policy, &mismatch),
+            (malformed, &malformed_reason),
+        ] {
+            // The signature verifies under the foreign key. Binding must fail even when
+            // the algorithm would otherwise be allowed, and precede a policy refusal.
+            let commitment = SignedSealedTransactionCommitment::new(
+                checked_signature_of(other.private_key(), &payload),
+                payload.clone(),
+                witness,
+            );
+            for admission in [&allowed, &denied] {
+                assert_eq!(
+                    validate_sealed_commitment_stateless(
+                        &commitment,
+                        &test_network_id(),
+                        TransactionParameters::default(),
+                        admission,
+                    ),
+                    Err(AcceptTransactionFail::TransactionLimit(
+                        TransactionLimitError {
+                            reason: reason.clone(),
+                        }
+                    ))
+                );
+            }
+        }
+    }
+    #[test]
     fn sealed_commitment_requires_original_policy_before_real_signature_verification() {
         use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
         let key = checked_fixture_keypair(vec![0x53; 32], Algorithm::Secp256k1);
@@ -17933,7 +18001,12 @@ pub mod tests {
         validate_sealed_commitment_stateless(&commitment, &test_network_id(), limits, &allowed)
             .unwrap();
         let other = checked_fixture_keypair(vec![0x54; 32], Algorithm::Secp256k1);
-        let forged = SignedSealedTransactionCommitment::sign(original, other.private_key());
+        // Keep the bound witness so the bad signature reaches verification.
+        let forged = SignedSealedTransactionCommitment::new(
+            checked_signature_of(other.private_key(), &original),
+            original,
+            commitment.authority_key().unwrap().to_witness(),
+        );
         assert!(
             matches!(validate_sealed_commitment_stateless(&forged, &test_network_id(), limits, &allowed),
             Err(AcceptTransactionFail::TransactionLimit(error)) if error.reason.contains("signature verification failed"))

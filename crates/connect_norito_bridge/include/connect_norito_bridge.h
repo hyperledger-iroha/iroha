@@ -266,9 +266,11 @@ int32_t connect_norito_committed_transaction_candidate_block_hash_v1(
 // FindTransactions with canonical AND(authority_eq, entry_eq), default selector
 // and params, a caller-supplied unique 32-byte nonce, and fixed 100-second TTL.
 // The external Ed25519 signer signs the returned exact 32-byte payload hash.
-// Both calls must receive identical arguments; finalization verifies the
-// signature against the authority's single controller. The signed query is
-// versioned Norito for one POST /v1/query; Torii nonce replay rules prohibit retry.
+// Both calls must receive identical arguments. Finalization also takes the
+// authority's 32-byte Ed25519 public key, which the signed query carries as its
+// single-key witness: it must control the authority, and the signature is
+// verified under it. The signed query is versioned Norito for one
+// POST /v1/query; Torii nonce replay rules prohibit retry.
 int32_t connect_norito_committed_transaction_query_payload_hash_v1(
     const uint8_t* network_id,
     unsigned long network_id_len,
@@ -281,7 +283,7 @@ int32_t connect_norito_committed_transaction_query_payload_hash_v1(
     unsigned long nonce_len,
     uint8_t* out_payload_hash_32);
 
-int32_t connect_norito_committed_transaction_query_finalize_v1(
+int32_t connect_norito_committed_transaction_query_finalize_with_authority_key_v1(
     const uint8_t* network_id,
     unsigned long network_id_len,
     const uint8_t* authority_utf8,
@@ -291,6 +293,8 @@ int32_t connect_norito_committed_transaction_query_finalize_v1(
     uint64_t creation_time_ms,
     const uint8_t* nonce_32,
     unsigned long nonce_len,
+    const uint8_t* authority_public_key_32,
+    unsigned long authority_public_key_len,
     const uint8_t* signature_64,
     unsigned long signature_len,
     uint8_t** out_signed_query,

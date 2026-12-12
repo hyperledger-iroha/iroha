@@ -23,12 +23,15 @@
 //! an [`AuthorityWitnessRef::Single`] view, and the caller decodes it with
 //! [`AuthorityWitnessRef::single_public_key`] after its own algorithm checks.
 //!
-//! TODO(account-id cutover): until then no object carries a key or policy: the
-//! ID embeds its controller, the accessors read it from there, and only the
-//! class can fail. At the cutover each object gains its section 6.2 field, its
-//! accessor checks that field with `bind_signer_key`, `bind_signer_witness` or
-//! `bind_signer_policy`, the three compare the commitment of the carried value
-//! with the ID bytes, and a protocol ID is refused by its class.
+//! TODO(account-id cutover): the signed query and the sealed commitment carry
+//! their key (series step 2) and their accessors check it with
+//! `bind_signer_witness`. The other objects carry no key or policy yet: their
+//! accessors read the controller the ID embeds, and only the class can fail.
+//! Each gains its section 6.2 field, checked with `bind_signer_key`,
+//! `bind_signer_witness` or `bind_signer_policy`. Until the flip the three
+//! compare a carried value with the embedded controller; from the flip they
+//! compare the commitment of the carried value with the ID bytes, and a
+//! protocol ID is refused by its class.
 
 use iroha_crypto::PublicKey;
 use thiserror::Error;
@@ -171,23 +174,6 @@ impl AccountId {
     pub(crate) fn embedded_signer_key(&self) -> Result<&PublicKey, SignerKeyError> {
         self.try_signatory()
             .ok_or_else(|| SignerKeyError::NotSingleKey(self.class()))
-    }
-
-    /// The key embedded in a single-key ID as algorithm-tagged bytes, checked
-    /// by [`Self::bind_signer_witness`], as the raw-key accessors of section
-    /// 6.2 read it until the cutover.
-    ///
-    /// TODO(account-id cutover): deleted with the embedded controller; each
-    /// raw-key accessor then checks its carried bytes with
-    /// [`Self::bind_signer_witness`].
-    pub(crate) fn embedded_signer_witness(
-        &self,
-    ) -> Result<AuthorityWitnessRef<'_>, SignerKeyError> {
-        let (algorithm, key) = self
-            .embedded_signer_key()?
-            .borrowed_parts()
-            .map_err(|_| SignerKeyError::MalformedKey)?;
-        self.bind_signer_witness(AuthorityWitnessRef::Single { algorithm, key })
     }
 
     /// The policy embedded in a multisig ID, and `None` for a single-key ID,
@@ -378,26 +364,6 @@ mod tests {
         assert_eq!(
             SignerKeyError::MalformedKey.to_string(),
             "the signer key bytes are not a structurally valid key"
-        );
-    }
-
-    #[test]
-    fn embedded_signer_witness_is_the_bound_raw_key_of_a_single_key_id() {
-        let account = AccountId::new(key(8));
-        let own = key(8).to_bytes().1.to_vec();
-        let witness = account.embedded_signer_witness().unwrap();
-        assert_eq!(
-            witness,
-            AuthorityWitnessRef::Single {
-                algorithm: Algorithm::Ed25519,
-                key: &own,
-            }
-        );
-        assert!(witness.binds(&account));
-        assert_eq!(witness.single_public_key(), Ok(key(8)));
-        assert_eq!(
-            AccountId::new_multisig(policy(&[8, 9], 2)).embedded_signer_witness(),
-            Err(SignerKeyError::NotSingleKey(AccountClass::Multisig))
         );
     }
 }
