@@ -321,7 +321,8 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             if let TransactionEntrypoint::SealedReveal(reveal) = input {
                 reveal_positions.push(index);
                 sorted_reveals.push((
-                    crate::tx::sealed_reveal_execution_key(self.state, reveal),
+                    crate::tx::sealed_reveal_execution_key(self.state, reveal)
+                        .map_err(ExecutionAttemptError::Deferred)?,
                     index,
                 ));
             }

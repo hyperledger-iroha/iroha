@@ -141,16 +141,24 @@ pub(crate) fn canonical_replay_alias_hashes(
 ///
 /// Every entrypoint commits its outer carrier identity. A sealed reveal commits
 /// the enclosed signed identity only when it exactly authenticates a pending
-/// commitment from the pre-block state at this block's height. Re-reading the
-/// pre-block value keeps the classification stable after successful removal,
-/// rejected execution rollback, or end-of-block expiry pruning.
+/// commitment from the pre-block state at this block's height. Production retains
+/// the original identities through execution, rollback and expiry pruning.
 #[cfg(test)]
 pub(crate) fn canonical_carrier_membership_hashes(
     state_block: &StateBlock<'_>,
     entrypoints: &[TransactionEntrypoint],
 ) -> Vec<HashOf<TransactionEntrypoint>> {
     let mut hashes = Vec::with_capacity(entrypoints.len().saturating_mul(2));
-    for_each_canonical_carrier_membership_hash(state_block, entrypoints, |hash| hashes.push(hash));
+    for_each_canonical_carrier_membership_hash(
+        &state_block.world,
+        state_block._curr_block.height().get(),
+        entrypoints,
+        |carrier, alias| {
+            hashes.push(carrier);
+            hashes.extend(alias);
+        },
+    )
+    .expect("fixture pending records are readable");
     hashes
 }
 /// Visit the exact canonical carrier identities without allocating an intermediate collection.
@@ -158,39 +166,65 @@ pub(crate) fn canonical_carrier_membership_hashes(
 /// The caller owns any storage needed to retain these hashes. This keeps the
 /// ordinary carrier's pre-effect source buffer on its original charged owner.
 pub(crate) fn for_each_canonical_carrier_membership_hash(
-    state_block: &StateBlock<'_>,
+    world: &crate::state::WorldBlock<'_>,
+    height: u64,
     entrypoints: &[TransactionEntrypoint],
-    mut visit: impl FnMut(HashOf<TransactionEntrypoint>),
-) {
+    mut visit: impl FnMut(HashOf<TransactionEntrypoint>, Option<HashOf<TransactionEntrypoint>>),
+) -> Result<(), ExecutionDeferred> {
     for entrypoint in entrypoints {
-        // A signerless ballot is identified by `(scope, nullifier)`, never by its carrier
-        // hash: the same bytes may be relayed by anyone and may reach a later block, where
-        // the casting window and the corpus decide them again
-        // (`specs/parliament_private_ballot_design.md` §3.5, §5 item 3). Its carrier
-        // therefore joins no committed replay membership.
-        if matches!(entrypoint, TransactionEntrypoint::AnonymousBallot(_)) {
+        let Some(carrier) = carrier_outer_identity(entrypoint)? else {
             continue;
-        }
-        let carrier_hash = entrypoint.hash();
-        visit(carrier_hash);
-        if let Some(execution_hash) = authenticated_signed_replay_alias(state_block, entrypoint)
-            && execution_hash != carrier_hash
-        {
-            visit(execution_hash);
-        }
+        };
+        let alias = authenticated_signed_replay_alias(world, height, entrypoint)?
+            .filter(|hash| *hash != carrier);
+        visit(carrier, alias);
     }
+    Ok(())
+}
+/// These identities belong to an already encoded canonical carrier. If this
+/// owner cannot reproduce its encoding, keep the local cause for the caller.
+fn carrier_encoding_refusal(error: norito::Error) -> ExecutionDeferred {
+    encode_refusal_deferral(EncodeRefusal::classify(&error))
+        .unwrap_or(ivm::error::ExecutionDeferral::LocalInvariantViolation)
+        .into()
+}
+/// Compute the canonical carrier identity without panicking on local encode refusal.
+pub(crate) fn carrier_outer_identity(
+    entrypoint: &TransactionEntrypoint,
+) -> Result<Option<HashOf<TransactionEntrypoint>>, ExecutionDeferred> {
+    match entrypoint {
+        // A signerless ballot is identified by (scope, nullifier). Its carrier
+        // joins no committed replay membership (parliament ballot spec §3.5).
+        TransactionEntrypoint::AnonymousBallot(_) => return Ok(None),
+        TransactionEntrypoint::External(signed) => signed.try_hash_as_entrypoint(),
+        _ => HashOf::try_new(entrypoint),
+    }
+    .map(Some)
+    .map_err(carrier_encoding_refusal)
 }
 /// Return the signed replay alias authenticated by the pre-block state, if any.
-#[must_use]
 pub(crate) fn authenticated_signed_replay_alias(
-    state_block: &StateBlock<'_>,
+    world: &crate::state::WorldBlock<'_>,
+    height: u64,
     entrypoint: &TransactionEntrypoint,
-) -> Option<HashOf<TransactionEntrypoint>> {
+) -> Result<Option<HashOf<TransactionEntrypoint>>, ExecutionDeferred> {
     let TransactionEntrypoint::SealedReveal(reveal) = entrypoint else {
-        return None;
+        return Ok(None);
     };
-    sealed_reveal_authenticated_at_block_start(state_block, reveal)
-        .then(|| reveal.signed_transaction().hash_as_entrypoint())
+    let key = sealed_commitment_state_key(&reveal.commitment);
+    let Some(record) = pending_sealed_record(world.smart_contract_state.get_before_block(&key))?
+    else {
+        return Ok(None);
+    };
+    match validate_sealed_reveal_authentication(reveal, &record, height) {
+        Ok(()) => reveal
+            .signed_transaction()
+            .try_hash_as_entrypoint()
+            .map(Some)
+            .map_err(carrier_encoding_refusal),
+        Err(ExecutionAttemptError::Rejected(_)) => Ok(None),
+        Err(ExecutionAttemptError::Deferred(original)) => Err(original),
+    }
 }
 /// Signed metadata key selecting restricted quarantine admission.
 pub(crate) const QUARANTINE_METADATA_KEY: &str = "quarantine";
@@ -575,10 +609,26 @@ fn sealed_commitment_state_key(commitment: &iroha_crypto::Hash) -> StatePath {
     ))
     .expect("sealed transaction commitment key is a valid state path")
 }
-fn sealed_state_decode_error(error: impl fmt::Display) -> TransactionRejectionReason {
-    TransactionRejectionReason::Validation(ValidationFail::InternalError(format!(
-        "sealed transaction commitment state decode failed: {error}"
-    )))
+/// The caller selects the pre-block or current overlay value. Only a missing key
+/// means absent. A malformed native-owned record requires local recovery, and a
+/// refused read retains its original cause through replay, ordering and execution.
+fn pending_sealed_record(
+    bytes: Option<&Vec<u8>>,
+) -> Result<Option<PendingSealedTransactionCommitment>, ExecutionDeferred> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    norito::core::classify_decode_attempt(|| norito::decode_from_bytes(bytes))
+        .map(Some)
+        .map_err(|error| match error.into_local_refusal() {
+            Ok(original) => original.into(),
+            Err(error) => {
+                crate::execution_attempt::crypto_public_key_decode_deferred(error.error())
+                    .unwrap_or_else(|| {
+                        ivm::error::ExecutionDeferral::LocalInvariantViolation.into()
+                    })
+            }
+        })
 }
 fn sealed_state_encode_error(error: impl fmt::Display) -> TransactionRejectionReason {
     TransactionRejectionReason::Validation(ValidationFail::InternalError(format!(
@@ -638,37 +688,6 @@ fn validate_sealed_reveal_authentication(
         )));
     }
     Ok(())
-}
-fn sealed_reveal_authenticated_at_block_start(
-    state_block: &StateBlock<'_>,
-    reveal: &SealedTransactionReveal,
-) -> bool {
-    let key = sealed_commitment_state_key(&reveal.commitment);
-    let Some(bytes) = state_block
-        .world
-        .smart_contract_state
-        .get_before_block(&key)
-    else {
-        return false;
-    };
-    let Ok(record) = norito::decode_from_bytes::<PendingSealedTransactionCommitment>(bytes) else {
-        return false;
-    };
-    match validate_sealed_reveal_authentication(
-        reveal,
-        &record,
-        state_block._curr_block.height().get(),
-    ) {
-        Ok(()) => true,
-        Err(ExecutionAttemptError::Rejected(_)) => false,
-        // Reading this node's encode refusal as an unauthenticated reveal would commit a
-        // membership other nodes do not, so it stops here, as the membership's funded append
-        // does. TODO(account-id cutover): give replay membership a deferral so a refusal here
-        // defers the block as step S does.
-        Err(ExecutionAttemptError::Deferred(cause)) => {
-            panic!("sealed reveal membership could not recompute its commitment: {cause:?}")
-        }
-    }
 }
 fn sealed_commitment_key_malformed(error: &dyn core::fmt::Display) -> AcceptTransactionFail {
     AcceptTransactionFail::TransactionLimit(TransactionLimitError {
@@ -811,45 +830,37 @@ pub(crate) fn sealed_commitment_checks_before_identity(
 pub(crate) fn sealed_reveal_execution_key(
     state_block: &StateBlock<'_>,
     reveal: &SealedTransactionReveal,
-) -> (u64, iroha_crypto::Hash, u64) {
+) -> Result<(u64, iroha_crypto::Hash, u64), ExecutionDeferred> {
     let key = sealed_commitment_state_key(&reveal.commitment);
-    let Some(bytes) = state_block.world.smart_contract_state.get(&key) else {
-        return (u64::MAX, reveal.commitment, u64::MAX);
+    let Some(record) = pending_sealed_record(state_block.world.smart_contract_state.get(&key))?
+    else {
+        return Ok((u64::MAX, reveal.commitment, u64::MAX));
     };
-    let Ok(record) = norito::decode_from_bytes::<PendingSealedTransactionCommitment>(bytes) else {
-        return (u64::MAX, reveal.commitment, u64::MAX);
-    };
-    (record.commit_height, reveal.commitment, record.commit_index)
+    Ok((record.commit_height, reveal.commitment, record.commit_index))
 }
-pub(crate) fn prune_expired_sealed_commitments(state_block: &mut StateBlock<'_>) -> usize {
+/// Complete every pending read before changing the World. Even an unrelated
+/// block must defer when its post-execution expiry set cannot be established.
+pub(crate) fn prune_expired_sealed_commitments(
+    state_block: &mut StateBlock<'_>,
+) -> Result<usize, ExecutionDeferred> {
     let height = state_block._curr_block.height().get();
-    let expired_keys: Vec<_> = state_block
-        .world
-        .smart_contract_state
-        .iter()
-        .filter_map(|(key, bytes)| {
-            if !key.as_ref().starts_with(SEALED_TRANSACTION_STATE_PREFIX) {
-                return None;
-            }
-            let record: PendingSealedTransactionCommitment = match norito::decode_from_bytes(bytes)
-            {
-                Ok(record) => record,
-                Err(error) => {
-                    warn!(
-                        %key,
-                        %error,
-                        "skipping invalid sealed transaction commitment state during expiry pruning"
-                    );
-                    return None;
-                }
-            };
-            (height > record.payload.reveal_deadline_height).then(|| key.clone())
-        })
-        .collect();
-    for key in &expired_keys {
-        state_block.world.smart_contract_state.remove(key.clone());
+    let mut expired = Vec::new();
+    for (key, bytes) in state_block.world.smart_contract_state.iter() {
+        if key.as_ref().starts_with(SEALED_TRANSACTION_STATE_PREFIX)
+            && let Some(record) = pending_sealed_record(Some(bytes))?
+            && height > record.payload.reveal_deadline_height
+        {
+            expired
+                .try_reserve(1)
+                .map_err(|_| ivm::error::ExecutionDeferral::AllocationUnavailable)?;
+            expired.push(key.clone());
+        }
     }
-    expired_keys.len()
+    let count = expired.len();
+    for key in expired {
+        state_block.world.smart_contract_state.remove(key);
+    }
+    Ok(count)
 }
 macro_rules! metadata_names {
     ($($name:ident => $value:expr),+ $(,)?) => {
@@ -5379,7 +5390,10 @@ impl StateBlock<'_> {
         policy_route: &CapturedNetworkPolicyRoute,
     ) -> Result<DataTriggerSequence, ExecutionAttemptError<TransactionRejectionReason>> {
         let key = sealed_commitment_state_key(&reveal.commitment);
-        let Some(bytes) = state_transaction.world.smart_contract_state.get(&key) else {
+        let Some(record) =
+            pending_sealed_record(state_transaction.world.smart_contract_state.get(&key))
+                .map_err(ExecutionAttemptError::Deferred)?
+        else {
             return Err(
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "sealed transaction commitment is not pending".into(),
@@ -5387,8 +5401,6 @@ impl StateBlock<'_> {
                 .into(),
             );
         };
-        let record: PendingSealedTransactionCommitment =
-            norito::decode_from_bytes(bytes).map_err(sealed_state_decode_error)?;
         let height = state_transaction._curr_block.height().get();
         validate_sealed_reveal_authentication(reveal, &record, height)?;
         let signed = reveal.signed_transaction();
@@ -19952,6 +19964,42 @@ pub mod tests {
             let policy_route =
                 CapturedNetworkPolicyRoute::for_component(&accepted, &overlay, route)
                     .expect("capture the actual outer route");
+            if let TransactionEntrypoint::SealedReveal(reveal) = &entrypoint {
+                let read = |reveal: &SealedTransactionReveal,
+                            overlay: &mut StateTransaction<'_, '_>| {
+                    StateBlock::validate_sealed_transaction_reveal(
+                        reveal,
+                        overlay,
+                        &mut IvmCache::new(),
+                        route,
+                        &policy_route,
+                    )
+                };
+                let budget =
+                    norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+                let refused =
+                    norito::with_decode_limits_scope(budget, || read(reveal, &mut overlay));
+                assert!(matches!(
+                    refused,
+                    Err(ExecutionAttemptError::Deferred(original))
+                        if original.decode_refusal().is_some()
+                ));
+                let mut wrong = reveal.clone();
+                wrong.salt[0] ^= 1;
+                assert!(matches!(
+                    read(&wrong, &mut overlay),
+                    Err(ExecutionAttemptError::Rejected(TransactionRejectionReason::Validation(
+                        ValidationFail::NotPermitted(reason)
+                    ))) if reason == "sealed transaction reveal does not match commitment"
+                ));
+                assert!(
+                    overlay
+                        .world
+                        .smart_contract_state
+                        .get(&pending_key)
+                        .is_some()
+                );
+            }
             StateBlock::execute_accepted_transaction_in_overlay(
                 accepted,
                 &mut overlay,
@@ -20259,6 +20307,30 @@ pub mod tests {
         drop(early_block);
 
         let open_block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
+        let TransactionEntrypoint::SealedReveal(pending) = &exact else {
+            unreachable!()
+        };
+        let TransactionEntrypoint::SealedReveal(absent) = &missing else {
+            unreachable!()
+        };
+        let budget = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+        norito::with_decode_limits_scope(budget, || {
+            let refused = sealed_reveal_execution_key(&open_block, pending).unwrap_err();
+            assert!(refused.decode_refusal().is_some());
+            assert_eq!(
+                sealed_reveal_execution_key(&open_block, absent).unwrap(),
+                (u64::MAX, absent.commitment, u64::MAX)
+            );
+            let refused =
+                authenticated_signed_replay_alias(&open_block.world, 2, &exact).unwrap_err();
+            assert!(refused.decode_refusal().is_some());
+        });
+        assert_eq!(
+            sealed_reveal_execution_key(&open_block, pending).unwrap(),
+            (record.commit_height, commitment, record.commit_index)
+        );
+        assert!(matches!(pending_sealed_record(Some(&wrong_owner)),
+            Err(failure) if failure.reason() == ivm::error::ExecutionDeferral::LocalInvariantViolation));
         let missing_identities =
             canonical_carrier_membership_hashes(&open_block, core::slice::from_ref(&missing));
         assert_eq!(missing_identities, vec![missing.hash()]);
@@ -20269,10 +20341,15 @@ pub mod tests {
             canonical_carrier_membership_hashes(&open_block, core::slice::from_ref(&exact));
         let mut visited = Vec::new();
         for_each_canonical_carrier_membership_hash(
-            &open_block,
+            &open_block.world,
+            2,
             core::slice::from_ref(&exact),
-            |hash| visited.push(hash),
-        );
+            |carrier, alias| {
+                visited.push(carrier);
+                visited.extend(alias);
+            },
+        )
+        .unwrap();
         assert_eq!(visited, exact_identities);
         assert_eq!(exact_identities.len(), 2);
         let alias_bytes = std::alloc::Layout::array::<HashOf<TransactionEntrypoint>>(2)
@@ -20282,12 +20359,15 @@ pub mod tests {
         let mut paid_aliases = iroha_allocation::ChargedBuffer::new(2, &alias_budget)
             .expect("exact two-identity backing admits at its capacity boundary");
         for_each_canonical_carrier_membership_hash(
-            &open_block,
+            &open_block.world,
+            2,
             core::slice::from_ref(&exact),
-            |hash| {
-                paid_aliases.append(std::slice::from_ref(&hash)).unwrap();
+            |carrier, alias| {
+                paid_aliases.append(std::slice::from_ref(&carrier)).unwrap();
+                paid_aliases.append(alias.as_slice()).unwrap();
             },
-        );
+        )
+        .unwrap();
         assert_eq!(paid_aliases.as_slice(), exact_identities);
         assert_eq!(alias_budget.reserved_bytes(), alias_bytes);
         drop(paid_aliases);

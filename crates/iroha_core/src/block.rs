@@ -11053,7 +11053,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn state_with_transaction_policy(
+    pub(super) fn state_with_transaction_policy(
         chain_id: &ChainId,
         authority: &AccountId,
         require_height_ttl: bool,
@@ -13217,6 +13217,66 @@ seiyaku DynamicTarget { permission CanWriteCounters;
         );
     }
     #[test]
+    fn sealed_reveal_pending_read_defers_before_membership_and_retries() {
+        let (authority, keypair) = gen_account_in("wonderland");
+        let state =
+            state_with_transaction_policy(&ChainId::from("sealed-read"), &authority, false, false);
+        let mut chain = component_chain(state);
+        let state = Arc::clone(chain.state());
+        let (commitment, reveal) = sealed_set_key_entrypoints(
+            state.network_id,
+            &authority,
+            &keypair,
+            3,
+            4,
+            "read".parse().unwrap(),
+        );
+        chain.commit_entrypoints(vec![commitment]);
+        let height = nonzero!(3_usize);
+        let source = chain.proposal_entrypoints(vec![reveal.clone()]);
+        let start = || state.block_with_pristine_carrier_stage(&source, |_| Ok::<_, ()>(()));
+        let budget = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+        let refused = norito::with_decode_limits_scope(budget, start);
+        assert!(matches!(
+            refused,
+            Err(crate::state::StateBlockStartError::ExecutionDeferred(ref original))
+                if original.decode_refusal().is_some()
+        ));
+        drop(refused);
+        let mut retry = start().expect("the same pending record is readable");
+        // A local refusal to re-encode the outer reveal must retain the prepaid source.
+        let mut staged = None;
+        let _ = norito::core::with_bounded_encode_work(
+            norito::core::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: 0,
+                max_depth: usize::MAX,
+            },
+            || {
+                staged = Some(retry.stage_prepaid_ordinary_carrier_membership(&source, height));
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            staged,
+            Some(Err(crate::state::MergeLedgerCommitError::ExecutionDeferred(original)))
+                if original.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        ));
+        // Repeated staging must need no second pending-record decode.
+        norito::with_decode_limits_scope(budget, || {
+            for _ in 0..3 {
+                retry
+                    .stage_prepaid_ordinary_carrier_membership(&source, height)
+                    .unwrap();
+            }
+        });
+        let expected = [reveal.hash(), reveal.execution_call_hash()]
+            .into_iter()
+            .collect();
+        assert!(retry.transactions.has_exact_staged_block(height, &expected));
+    }
+    #[test]
     fn prune_expired_sealed_commitments_removes_pending_state_after_deadline() {
         let chain_id = ChainId::from("sealed-prune-pipeline");
         let (authority, keypair) = gen_account_in("wonderland");
@@ -13250,7 +13310,7 @@ seiyaku DynamicTarget { permission CanWriteCounters;
             initial_smart_contract_state_len + 1,
             "pending commitment should still be visible before pruning"
         );
-        let pruned = crate::tx::prune_expired_sealed_commitments(&mut prune_state_block);
+        let pruned = crate::tx::prune_expired_sealed_commitments(&mut prune_state_block).unwrap();
         assert_eq!(pruned, 1);
         assert_eq!(
             prune_state_block.world.smart_contract_state.len(),

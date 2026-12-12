@@ -31140,7 +31140,9 @@ impl State {
         let mut sb = self.construct_acquired_block(acquired, curr_block, Box::new);
         sb.admit_keyed_execution()?;
         if let (Some(source), Some(prepaid)) = (carrier, ordinary_source.as_mut()) {
-            prepaid.fill_from_preblock(&sb, source);
+            prepaid
+                .fill_from_preblock(&sb.world, source)
+                .map_err(StateBlockStartError::ExecutionDeferred)?;
         }
         sb.ordinary_carrier_membership_source = ordinary_source;
         if let (Some(source), Some(routes)) = (carrier, policy_routes.as_mut()) {
@@ -31973,6 +31975,12 @@ impl State {
             .transpose()
             .map_err(StateBlockStartError::Membership)?;
         let mut acquired = self.acquire_canonical_runtime_block(true)?;
+        // Authenticate against the acquired predecessor before changing live DA indexes.
+        if let (Some(source), Some(prepaid)) = (carrier, ordinary_source.as_mut()) {
+            prepaid
+                .fill_from_preblock(&acquired.fields().world, source)
+                .map_err(StateBlockStartError::ExecutionDeferred)?;
+        }
         // Keep the prepaid original successor through the rewind. A local
         // capacity refusal must happen before changing any live DA projection.
         let current_height = self.block_hashes.committed_height() as u64;
@@ -31985,9 +31993,6 @@ impl State {
         let mut state_block =
             self.construct_acquired_block(acquired, curr_block, core::convert::identity);
         state_block.admit_keyed_execution()?;
-        if let (Some(source), Some(prepaid)) = (carrier, ordinary_source.as_mut()) {
-            prepaid.fill_from_preblock(&state_block, source);
-        }
         state_block.ordinary_carrier_membership_source = ordinary_source;
         if let (Some(source), Some(routes)) = (carrier, policy_routes.as_mut()) {
             routes
