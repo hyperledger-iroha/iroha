@@ -28868,9 +28868,7 @@
             {
               "path": "crates/iroha_torii/src/routing.rs",
               "sites": {
-                "policy.threshold() < 2": 1,
-                "values.len() >= 2": 1,
-                "values.len() >= 5": 1
+                "policy.threshold() < 2": 1
               }
             },
             {
