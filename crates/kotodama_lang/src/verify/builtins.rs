@@ -108,52 +108,123 @@ pub(super) fn is_view_method(method: &ContractMethod) -> bool {
     )
 }
 
-/// A no-argument account view. The binding authenticates the entire imported
-/// artifact and its public ordinal, including the argument and return schemas.
-pub(super) fn account_view_binding(method: &ContractMethod) -> Option<Vec<u8>> {
+/// Only flat arguments and flat results are compared across an import boundary.
+/// The binding identifies the exact imported artifact and public ordinal.
+pub(super) struct CallSignature {
+    pub(super) binding: Vec<u8>,
+    pub(super) view: bool,
+    pub(super) arguments: Vec<Type>,
+    pub(super) result: Type,
+}
+
+pub(super) fn call_signature(method: &ContractMethod) -> Option<CallSignature> {
+    use crate::semantic::contract_imports::schema_type;
+    let scalar = |ty: &Type| {
+        matches!(
+            ty,
+            Type::AccountId
+                | Type::AssetDefinitionId
+                | Type::Bytes
+                | Type::Name
+                | Type::Int
+                | Type::Bool
+                | Type::Quantity
+                | Type::Decimal
+        )
+    };
+    use iroha_data_model::smart_contract::manifest::EntryPointKind;
     let descriptor = method.descriptor();
-    if !is_view_method(method)
-        || descriptor.argument_schema.is_some()
-        || descriptor.return_schema
-            != crate::ir::entrypoint_return_schema(&descriptor.name, Some(&Type::AccountId)).ok()?
+    if !matches!(
+        descriptor.kind,
+        EntryPointKind::View | EntryPointKind::Kotoage
+    ) {
+        return None;
+    }
+    let mut arguments = Vec::new();
+    if let Some(schema) = &descriptor.argument_schema {
+        for field in &schema.fields {
+            let ty = schema_type(&field.ty).ok()?;
+            if !scalar(&ty) {
+                return None;
+            }
+            arguments.push(ty);
+        }
+    }
+    let result = schema_type(descriptor.return_schema.as_ref()?).ok()?;
+    if !scalar(&result)
+        && !matches!(&result, Type::Tuple(items) if !items.is_empty() && items.iter().all(scalar))
     {
         return None;
     }
-    ivm_abi::contract_call::ContractCallBindingV1 {
+    let binding = ivm_abi::contract_call::ContractCallBindingV1 {
         code_hash: method.contract.code_hash,
         entrypoint: method.entrypoint,
     }
     .to_bytes()
-    .ok()
+    .ok()?;
+    Some(CallSignature {
+        binding,
+        view: is_view_method(method),
+        arguments,
+        result,
+    })
 }
 
-/// Compare a single view on an unchanged snapshot. The host can refuse the
-/// call or return any account. Record the read in the exact effect trace,
-/// without changing any balance, so a dropped or duplicated call cannot pass.
-pub(super) fn account_view(
+/// One deterministic imported call at a fixed context. The input includes
+/// the entire ordered prefix of queued transfers, including on refusal. On
+/// success the call is itself an effect, even if its result is discarded.
+/// This is a comparison of the caller, never a summary of child balances.
+pub(super) fn nested_call(
     machine: &mut Machine<'_>,
     state: &mut State,
-    binding: &[u8],
-    address: Poly,
+    signature: &CallSignature,
+    values: &[Value],
 ) -> Modelled<Value> {
-    if machine.view_snapshot.as_ref() != Some(&state.durable) {
-        return Err(Unsupported::new("a nested view after another effect"));
+    let Some(entry) = machine.call_snapshot.as_ref() else {
+        return Err(Unsupported::new("a nested call without an entry snapshot"));
+    };
+    if entry.scalars != state.durable.scalars
+        || entry.maps != state.durable.maps
+        || !state.durable.ledger.transfers_only
+    {
+        return Err(Unsupported::new(
+            "a nested call after effects other than asset transfers",
+        ));
     }
-    let label = format!("view_account:{}", hex::encode(binding));
-    let args = [Value::Scalar(address.clone())];
-    accepted(
-        machine,
+    let label = format!("nested_call:{}", hex::encode(&signature.binding));
+    let prefix = state.durable.ledger.queued.clone();
+    let mut trace = vec![prefix.clone()];
+    for value in values {
+        value.leaves(&mut machine.arena, &mut trace)?;
+    }
+    let predicate = machine
+        .arena
+        .predicate(&format!("accepts:{label}/{}", trace.len()));
+    let condition = machine.arena.pred(predicate, trace.clone());
+    machine.condition(
         state,
-        &label,
-        &args,
-        "the host accepts the nested account view".to_owned(),
-    )?;
-    let value = machine.opaque(state, &label, &args, &Type::AccountId)?;
+        condition,
+        Failure::NestedCall {
+            binding: signature.binding.clone(),
+            inputs: trace.clone(),
+        },
+    );
+    let mut inputs = vec![Value::Scalar(prefix.clone())];
+    inputs.extend_from_slice(values);
+    let result = machine.opaque(state, &label, &inputs, &signature.result)?;
+    if !signature.view {
+        // Post-call principal and NFT projections are unknown. Executable
+        // host reads still use the invocation snapshot. The effect trace is
+        // sufficient to replay the child under the same authorization.
+        state.durable.ledger = Ledger::unrestricted(&mut machine.arena, &mut machine.fresh);
+        state.durable.ledger.queued = prefix;
+    }
+    // queue already includes its predecessor as the first argument.
     state
         .durable
         .ledger
-        .queue(&mut machine.arena, &label, &[address]);
-    Ok(value)
+        .queue(&mut machine.arena, &label, &trace[1..]);
+    Ok(result)
 }
 
 // ----- syntactic effects ------------------------------------------------------------------------
@@ -1205,6 +1276,20 @@ pub(super) fn transfer(
     let destination = values[1].scalar()?.clone();
     let definition = values[2].scalar()?.clone();
     let amount = values[3].scalar()?.clone();
+    // CoreHost resolves the definition policy and transfer scope before
+    // enqueueing. An unavailable definition, or a restricted definition
+    // with no explicit dataspace, traps even on a path that later rejects.
+    // Prior registrations and successful children can change this lookup.
+    let title = "the asset definition has an available transfer scope";
+    machine.may_fault(state, ObligationKind::Presence, title);
+    if machine.is_exact() {
+        let mut lookup = vec![
+            Value::Scalar(state.durable.ledger.queued.clone()),
+            Value::Scalar(definition.clone()),
+        ];
+        lookup.extend_from_slice(&values[4..]);
+        accepted(machine, state, "transfer_scope", &lookup, title.to_owned())?;
+    }
     queue_instruction(machine, state, Builtin::TransferAsset, values)?;
     let restricted = restricted(machine, &definition);
     let global = machine.arena.not(restricted);

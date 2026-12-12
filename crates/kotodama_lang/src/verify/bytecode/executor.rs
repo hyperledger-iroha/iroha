@@ -102,10 +102,13 @@ pub(super) struct Path {
 }
 
 impl Path {
+    /// A value used by a typed operation, as opposed to a local word copy.
+    pub(super) fn observed<'w>(&self, word: &'w Word) -> Stepped<&'w Word> {
+        word.resolve(&self.forks).map_err(Stop::Fork)
+    }
+
     pub(super) fn get(&self, register: usize) -> Stepped<&Word> {
-        self.registers[register]
-            .resolve(&self.forks)
-            .map_err(Stop::Fork)
+        self.observed(&self.registers[register])
     }
 
     pub(super) fn set(&mut self, register: usize, word: Word) {
@@ -563,7 +566,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                     return unsupported("a load outside its allocation");
                 }
                 match region.words.get(&offset) {
-                    Some(word) => Ok(word.clone()),
+                    Some(word) => word.resolve(&path.forks).cloned().map_err(Stop::Fork),
                     None => unsupported("heap memory that was never written is read"),
                 }
             }
@@ -581,7 +584,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             Space::Region(region) => path.regions[region].words.get(&offset),
         };
         match word {
-            Some(word) => Ok(word.clone()),
+            Some(word) => word.resolve(&path.forks).cloned().map_err(Stop::Fork),
             None => trap("an uninitialized argument word is read"),
         }
     }
@@ -694,6 +697,75 @@ impl<'m, 'p> Executor<'m, 'p> {
     ) -> Stepped<()> {
         self.settle(path, layout, value)?;
         self.encode_decided(path, layout, value, out)
+    }
+
+    /// A successful asset definition query allocates two independent,
+    /// fixed-width optional leaves. Their tags need not be decided just
+    /// because another field was read. In particular the description
+    /// must not multiply the paths of every precision check. Only the
+    /// outer tag decides which allocations exist.
+    pub(super) fn encode_definition(
+        &mut self,
+        path: &mut Path,
+        layout: &Layout,
+        value: &Value,
+        out: &mut Vec<Word>,
+    ) -> Stepped<()> {
+        let (Layout::Option(view), Value::Option { some, payload }) = (layout, value) else {
+            return unsupported("an asset definition read is not optional");
+        };
+        if !self.decide(path, *some)? {
+            out.push(self.sum(path, layout, false, None)?);
+            return Ok(());
+        }
+        let (Layout::Product(kinds), Value::Product(fields)) = (view.as_ref(), payload.as_ref())
+        else {
+            return unsupported("an asset definition read is not a record");
+        };
+        if kinds.len() != 7 || fields.len() != 7 || layout.payload_capacity() != 7 {
+            return unsupported("an asset definition read does not occupy seven words");
+        }
+        let mut words = vec![Word::Const(1)];
+        for (kind, field) in kinds.iter().zip(fields) {
+            match (kind, field) {
+                (Layout::Pointer(kind), Value::Scalar(value)) => {
+                    words.push(Word::scalar(*kind, value.clone()));
+                }
+                (Layout::Option(inner), Value::Option { some, payload }) => {
+                    let (Layout::Pointer(kind), Value::Scalar(value)) =
+                        (inner.as_ref(), payload.as_ref())
+                    else {
+                        return unsupported("an asset definition option is not a pointer");
+                    };
+                    let pointer = Word::scalar(*kind, value.clone());
+                    let (tag, payload) = match self.decided(path, *some) {
+                        Some(true) => (Word::Const(1), pointer),
+                        Some(false) => (Word::Const(0), Word::Const(0)),
+                        None => (
+                            self.truth(*some),
+                            Word::Choice {
+                                yes: *some,
+                                no: self.machine.arena.not(*some),
+                                arms: std::rc::Rc::new((pointer, Word::Const(0))),
+                            },
+                        ),
+                    };
+                    let region = path.allocate(Access::Heap, 2 * WORD);
+                    path.regions[region].words.insert(0, tag);
+                    path.regions[region].words.insert(WORD, payload);
+                    words.push(Word::Address(Space::Region(region), 0));
+                }
+                _ => return unsupported("unexpected field in an asset definition read"),
+            }
+        }
+        let region = path.allocate(Access::Heap, 8 * WORD);
+        for (index, word) in words.into_iter().enumerate() {
+            path.regions[region]
+                .words
+                .insert(signed(index)? * WORD, word);
+        }
+        out.push(Word::Address(Space::Region(region), 0));
+        Ok(())
     }
 
     fn encode_decided(
@@ -840,12 +912,13 @@ impl<'m, 'p> Executor<'m, 'p> {
                     .map(|known| self.machine.arena.eq(&code, &Poly::int(i64::from(*known))))
                     .collect();
                 let known = self.machine.arena.or(cases);
-                if known == self.machine.arena.falsity() {
-                    return trap("a code is not declared");
-                }
-                if known != self.machine.arena.truth() && self.decided(path, known).is_none() {
-                    let fault = Failure::Fault("a code is declared".to_owned());
-                    self.machine.condition(&mut path.state, known, fault);
+                match self.decided(path, known) {
+                    Some(false) => return trap("a code is not declared"),
+                    Some(true) => {}
+                    None => {
+                        let fault = Failure::Fault("a code is declared".to_owned());
+                        self.machine.condition(&mut path.state, known, fault);
+                    }
                 }
                 Value::Scalar(code)
             }
@@ -1009,14 +1082,16 @@ impl<'m, 'p> Executor<'m, 'p> {
             return unsupported("a sum reaches past its allocation");
         }
         // The heap is zero where nothing was written.
-        let at = |index: i64| {
+        let at = |index: i64| -> Stepped<Word> {
             allocation
                 .words
                 .get(&(index * WORD))
+                .unwrap_or(&Word::Const(0))
+                .resolve(&path.forks)
                 .cloned()
-                .unwrap_or(Word::Const(0))
+                .map_err(Stop::Fork)
         };
-        let tag = match at(0) {
+        let tag = match at(0)? {
             Word::Const(0) => false,
             Word::Const(1) => true,
             Word::Bool(formula) => self.decide(path, formula)?,
@@ -1025,14 +1100,19 @@ impl<'m, 'p> Executor<'m, 'p> {
         };
         let active = signed(layout.branch(tag).map_or(0, Layout::width))?;
         for index in active..capacity {
-            match at(1 + index) {
+            match at(1 + index)? {
                 Word::Const(0) => {}
                 Word::Const(_) => return trap("an inactive payload word is not zero"),
                 word if word.is_pointer() => return trap("an inactive payload word is not zero"),
                 _ => return unsupported("an inactive payload word is not constant"),
             }
         }
-        Ok((tag, (0..active).map(|index| at(1 + index)).collect()))
+        Ok((
+            tag,
+            (0..active)
+                .map(|index| at(1 + index))
+                .collect::<Stepped<_>>()?,
+        ))
     }
 
     // ----- calls --------------------------------------------------------------------------------
@@ -1166,7 +1246,7 @@ impl<'m, 'p> Executor<'m, 'p> {
         if let Some(table) = arguments {
             for index in 0..table.words {
                 match parent.words.get(&(table.start + index * WORD)) {
-                    Some(word) => words.push(word.clone()),
+                    Some(word) => words.push(path.observed(word)?.clone()),
                     None => return trap("an argument word is not initialized"),
                 }
             }
@@ -1272,7 +1352,19 @@ impl<'m, 'p> Executor<'m, 'p> {
                 offset,
             } => {
                 let (space, address) = effective_address(path.get(base)?, offset, &path.frames)?;
-                let word = path.get(value)?.clone();
+                // A local spill copies bits without inspecting them. Preserve
+                // both alternatives until a register, call or syscall actually
+                // consumes the word. Results and heap writes are still strict.
+                let local = space == Space::Stack
+                    && path
+                        .frames
+                        .last()
+                        .is_some_and(|frame| (frame.base..frame.top).contains(&address));
+                let word = if local {
+                    path.registers[value].clone()
+                } else {
+                    path.get(value)?.clone()
+                };
                 self.store(path, space, address, word)?;
                 Ok(Flow::Next)
             }

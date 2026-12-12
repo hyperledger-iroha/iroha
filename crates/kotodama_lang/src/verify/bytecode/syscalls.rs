@@ -362,7 +362,7 @@ impl Executor<'_, '_> {
             return Ok(None);
         }
         match number {
-            syscalls::SYSCALL_CALL_CONTRACT => self.account_view(path)?,
+            syscalls::SYSCALL_CALL_CONTRACT => self.nested_call(path)?,
             syscalls::SYSCALL_CORE_QUERY_GET => self.core_query_get(path)?,
             syscalls::SYSCALL_GET_PUBLIC_INPUT => {
                 // Only this exact reserved Name is the invocation's trigger JSON.
@@ -674,42 +674,84 @@ impl Executor<'_, '_> {
             })
     }
 
-    /// CALL_CONTRACT leaves r10..r15 unchanged and writes the result into
-    /// the caller's reserved output table. Require a complete literal binding
-    /// to a source-imported view and the exact no-argument, one-word ABI.
-    fn account_view(&mut self, path: &mut Path) -> Stepped<()> {
+    /// CALL_CONTRACT leaves r10..r15 unchanged and publishes the return
+    /// record in the caller's output table. Require disjoint heap arguments
+    /// and stack results, with the exact ABI from the imported artifact.
+    fn nested_call(&mut self, path: &mut Path) -> Stepped<()> {
         let address = self.typed(path, 10, PointerType::Blob)?;
         let binding = self.literal_payload(path, 11, PointerType::NoritoBytes)?;
-        let mut matched = false;
+        let mut matched = None;
         for TypedItem::Function(function) in &self.machine.program.items {
             builtins::visit_calls(&function.body, &mut |target, _| {
                 if let CallTarget::Contract(method) = target
-                    && builtins::account_view_binding(method).as_ref() == Some(&binding)
+                    && let Some(signature) = builtins::call_signature(method)
+                    && signature.binding == binding
                 {
-                    matched = true;
+                    matched = Some(signature);
                 }
             });
         }
-        if !matched {
-            return unsupported("a nested call without a matching imported account view");
+        let Some(signature) = matched else {
+            return unsupported("a nested call without a matching imported flat method");
+        };
+        let mut values = vec![Value::Scalar(address)];
+        if signature.arguments.is_empty() {
+            self.zeros(path, &[12, 13])?;
+        } else {
+            let (Word::Address(Space::Region(region), 0), Word::Const(width)) =
+                (path.get(12)?, path.get(13)?)
+            else {
+                return unsupported("a nested call requires a heap argument table");
+            };
+            let region = *region;
+            if usize::try_from(*width).ok() != Some(signature.arguments.len())
+                || path.regions[region].access != Access::Heap
+            {
+                return unsupported("a nested argument table has the wrong extent or ownership");
+            }
+            for (i, ty) in signature.arguments.iter().enumerate() {
+                let layout = Layout::of_type(ty)?;
+                let offset = i64::try_from(i)
+                    .ok()
+                    .and_then(|k| k.checked_mul(WORD))
+                    .ok_or_else(|| {
+                        Stop::Unsupported("a nested argument offset overflows".into())
+                    })?;
+                let word = self.load(path, Space::Region(region), offset)?;
+                values.push(self.decode(path, &layout, &mut std::iter::once(word))?);
+            }
         }
-        self.zeros(path, &[12, 13])?;
-        let (Word::Address(Space::Stack, start), Word::Const(1)) = (path.get(14)?, path.get(15)?)
+        let layout = Layout::of_type(&signature.result)?;
+        let (Word::Address(Space::Stack, start), Word::Const(width)) =
+            (path.get(14)?, path.get(15)?)
         else {
-            return unsupported("a nested account view needs one output word on the stack");
+            return unsupported("a nested call needs an output table on the stack");
         };
         let start = *start;
-        if start % WORD != 0
+        let bytes = i64::try_from(*width)
+            .ok()
+            .and_then(|w| w.checked_mul(WORD))
+            .ok_or_else(|| Stop::Unsupported("a nested return size overflows".into()))?;
+        let end = checked_offset(start, bytes)?;
+        if usize::try_from(*width).ok() != Some(layout.width())
+            || start % WORD != 0
             || !path
                 .frames
                 .last()
-                .is_some_and(|frame| (frame.base..frame.top).contains(&start))
+                .is_some_and(|frame| start >= frame.base && end <= frame.top)
         {
-            return unsupported("the nested result is outside the active stack frame");
+            return unsupported("the nested result does not fit the required active frame table");
         }
-        let value = builtins::account_view(self.machine, &mut path.state, &binding, address)?;
-        let result = Word::scalar(PointerType::AccountId, value.scalar()?.clone());
-        self.store(path, Space::Stack, start, result)
+        let result = builtins::nested_call(self.machine, &mut path.state, &signature, &values)?;
+        let mut words = Vec::new();
+        self.encode(path, &layout, &result, &mut words)?;
+        if words.len() != layout.width() {
+            return unsupported("a nested call returned the wrong number of words");
+        }
+        for (offset, word) in (start..end).step_by(8).zip(words) {
+            self.store(path, Space::Stack, offset, word)?;
+        }
+        Ok(())
     }
 
     /// A singular read uses the query snapshot, not the queued balance
@@ -750,7 +792,12 @@ impl Executor<'_, '_> {
             )?),
         };
         let mut words = Vec::new();
-        if let Err(stop) = self.encode(path, &layout, &value, &mut words) {
+        let encoded = if builtin == Builtin::QueryGetAssetDefinition {
+            self.encode_definition(path, &layout, &value, &mut words)
+        } else {
+            self.encode(path, &layout, &value, &mut words)
+        };
+        if let Err(stop) = encoded {
             if matches!(stop, Stop::Fork(_)) {
                 path.pending_query = Some(value);
             }
@@ -1762,7 +1809,8 @@ impl Executor<'_, '_> {
                     .ok()
                     .and_then(|index| index.checked_mul(WORD))
                     .ok_or_else(|| Stop::Unsupported("a value table is too large".to_owned()))?;
-                self.load(path, space, checked_offset(start, offset)?)
+                let word = self.load(path, space, checked_offset(start, offset)?)?;
+                path.observed(&word).cloned()
             })
             .collect()
     }

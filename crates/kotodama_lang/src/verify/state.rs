@@ -256,6 +256,8 @@ pub(super) struct Ledger {
     /// The instructions queued so far, as a term that determines the whole sequence. Balances say
     /// what a sequence does together; this says what it consists of.
     pub(super) queued: Poly,
+    /// Only an unscoped asset transfer prefix is supported before an imported call.
+    pub(super) transfers_only: bool,
 }
 
 impl Ledger {
@@ -265,6 +267,9 @@ impl Ledger {
         let mut all = vec![self.queued.clone()];
         all.extend_from_slice(args);
         self.queued = arena.app(symbol, all);
+        self.transfers_only &= label
+            == kotodama_surface::builtins::Builtin::TransferAsset.source_name()
+            && args.len() == 4;
     }
 
     /// The ledger at entry: the invocation's snapshot, whose balances and totals are nonnegative.
@@ -284,6 +289,7 @@ impl Ledger {
             balance: arena.map_var(&fresh.name("ledger.balance"), SCALAR_SORT, nonnegative),
             supply: arena.map_var(&fresh.name("ledger.supply"), SCALAR_SORT, nonnegative),
             nft_owner: arena.map_var(&fresh.name("ledger.nft_owner"), SCALAR_SORT, false),
+            transfers_only: true,
             queued: Poly::term(arena.var(&fresh.name("ledger.queued"), SCALAR_SORT)),
         }
     }
@@ -293,6 +299,7 @@ impl Ledger {
             balance: arena.map_ite(cond, then.balance, els.balance),
             supply: arena.map_ite(cond, then.supply, els.supply),
             nft_owner: arena.map_ite(cond, then.nft_owner, els.nft_owner),
+            transfers_only: then.transfers_only && els.transfers_only,
             queued: arena.ite(cond, then.queued.clone(), els.queued.clone()),
         }
     }

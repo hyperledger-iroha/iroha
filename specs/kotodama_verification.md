@@ -475,8 +475,10 @@ instruction budget. The executor follows both arms for at most 96 instructions e
 local operations, state decoding, allocation and pointer publication. Joins require a common
 instruction, unchanged durable state and facts, and agreement on frames and existing memory.
 The arms use disjoint new allocations. A pair of numeric envelopes with the same type can be
-selected by the membership formula. A register with incompatible representations forces another
-split on that formula if read. A trap, additional check or fork during speculation preserves the
+selected by the membership formula. Registers and local stack spills may retain both representations
+through word copies. Consuming a conditional word, including in an argument or syscall table,
+forces the corresponding decision. Heap and result writes still resolve it immediately.
+A trap, additional check or fork during speculation preserves the
 original split. This restart never follows a failed proof or a counterexample.
 
 Address arithmetic checks offsets against the allocation or active stack. A temporary
@@ -506,6 +508,10 @@ The singular `ledger::query::asset_definition` read uses a fixed authority and q
 Refusal, absence and all seven view fields, including the optional description and numeric scale,
 are modeled as functions of the typed definition ID. The checker compares the option layout
 without assuming that a definition exists or that it has a particular precision.
+For a present definition, each optional leaf has its own two-word allocation. Its
+tag is symbolic until observed and its payload is the corresponding typed pointer
+when present or zero when absent. Reading or decoding a conditional payload forces
+the decision even when the code did not inspect its tag.
 For `quantity::try_from_int` and `quantity::try_from_decimal`, canonical nonnegative inputs
 convert exactly. Negative inputs return a null pointer and the `NegativeQuantity` status (8).
 Decimal truncation and rounding to a whole number compare the value and, for explicit rounding,
@@ -517,8 +523,34 @@ The `Json` getters for `Name` and `int` compare both the JSON value and the fiel
 can fault, return an absent option or return a typed payload. This compares how the invocation
 uses the event. Trigger delivery, authentication and the contents of the JSON remain external.
 
+The transfer syscall can trap before enqueueing. Exact execution compares the
+synchronous scope lookup as an opaque predicate of the queued prefix, definition and
+optional dataspace. This includes definitions changed by an earlier registration or
+child invocation. Admission of a positive transfer and sufficient funds at settlement
+are separate from the scope lookup.
+
+The comparison supports one imported view or kotoage per execution path. The caller's
+durable maps and scalars must still match their initial values. Only ordinary four-argument
+asset transfers may precede the call in the effect trace. The comparison checks the exact
+literal binding to the admitted code hash and entrypoint ordinal, destination address,
+argument and result widths, parameter order and typed values. Arguments are absent or
+occupy a heap table. The result must fit the current stack frame. The supported fields are
+accounts, asset definitions, names, bytes, integers, decimals, quantities and Booleans.
+A result may also be a nonempty tuple of those fields.
+
+The child's acceptance and typed result are opaque functions of the complete ordered
+transfer prefix, binding, receiver and arguments at a fixed invocation context. Even a
+failed call must match all these inputs on the source failure path, so a local trap or
+a call with different prefunding cannot stand in for a child error. A successful call
+enters the effect trace at that position. A kotoage invalidates the projected principal
+balances, totals and NFT owners. A view rolls back. Executable host reads still use the
+invocation's query snapshot. This comparison assumes deterministic authenticated child
+execution, no reentry, isolated caller storage and sufficient resources. It establishes
+the caller's dispatch and ordering, without proving the child's behavior or successful
+settlement.
+
 Not covered, and reported as `unsupported`: lists in events, JSON values and `StateMap` values;
-numbers that become machine words outside `0..=64`; calls to another seiyaku;
+numbers that become machine words outside `0..=64`; other calls to another seiyaku;
 other recoverable numeric operations; private (`Secret`)
 values and the zero-knowledge host calls; other ledger operations and queries; other JSON readers
 and generic encodings; raw state paths; bytes accessed as words; loops whose bound is not constant;
