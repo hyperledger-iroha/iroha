@@ -1114,6 +1114,20 @@ impl<'a> Candidate<'a> {
         }
     }
 }
+/// Lookup key for the exact replay of one expired detached transfer (section 5.3 of
+/// `specs/account_id_commitment.md`). This borrows the checked transaction and exposes
+/// only its intent. A matching intent says nothing about the submitted signature.
+#[must_use]
+pub struct ReplayLookupIdentity<'tx>(
+    iroha_data_model::transaction::signed::PreparedEntrypointIdentity<'tx>,
+);
+impl ReplayLookupIdentity<'_> {
+    /// The original intent, in the same domain as [`SignedTransaction::hash`].
+    #[must_use]
+    pub fn intent_hash(&self) -> HashOf<SignedTransaction> {
+        HashOf::from_untyped_unchecked(Hash::from(self.0.hash()))
+    }
+}
 /// Proof that every check before step S passed for one candidate, with the keys its bound
 /// witness authorizes (`specs/account_id_commitment.md` section 5.3).
 ///
@@ -3311,11 +3325,24 @@ impl<'tx> AcceptedTransaction<'tx> {
                 now_ms: now.as_millis(),
             });
         }
-        let encoded_len = Self::ensure_admission_limits(tx, &limits, prepared)?;
-        let referenced = Self::bound_referenced_keys(tx)?;
-        Self::ensure_signing_allowed(tx, &referenced, admission_policy)?;
+        let (referenced, encoded_len) =
+            Self::admitted_referenced_keys(candidate, &limits, admission_policy)?;
         let keys = Self::allocate_authorizing_keys(tx, &referenced);
         Ok((PreSignatureChecked { tx, keys, prepared }, encoded_len))
+    }
+    /// Steps L, W (including bundle checks) and A, shared with the expired replay lookup.
+    /// The borrowed keys alone confer no admission or signature evidence.
+    fn admitted_referenced_keys<'a>(
+        candidate: Candidate<'a>,
+        limits: &TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    ) -> Result<(iroha_data_model::transaction::ReferencedKeys<'a>, usize), AcceptTransactionFail>
+    {
+        let Candidate { tx, prepared } = candidate;
+        let encoded_len = Self::ensure_admission_limits(tx, limits, prepared)?;
+        let referenced = Self::bound_referenced_keys(tx)?;
+        Self::ensure_signing_allowed(tx, &referenced, admission_policy)?;
+        Ok((referenced, encoded_len))
     }
     /// Every check before step S ([`Self::pre_signature_checks`]) at the instant `at`, for a
     /// caller outside Core that then verifies the signature itself, such as a Torii route that
@@ -3343,6 +3370,56 @@ impl<'tx> AcceptedTransaction<'tx> {
             at.now,
         )
         .map(drop)
+    }
+    /// Derive the lookup key for an expired detached transfer after
+    /// [`Self::check_before_signature`] returned [`AcceptTransactionFail::TransactionExpired`].
+    /// Pass the same admission parameters and instant. A miss must return the original
+    /// expiry. A hit still requires verifying the submitted signature before reporting
+    /// the known outcome. Never enqueue this replay.
+    ///
+    /// Recheck the envelope here so the proof is bound to this transaction. A transaction
+    /// that passes ordinary checks returns `Ok(None)`. Only expiry allows continuing through
+    /// L, W and A without making an admission proof or touching signature evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns any earlier envelope refusal unchanged. A completed refusal at L, W or A
+    /// preserves the original expiry. Local codec or implementation refusals defer lookup.
+    pub fn expired_replay_lookup(
+        tx: &'tx SignedTransaction,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        at: &AdmissionTime,
+    ) -> Result<Option<ReplayLookupIdentity<'tx>>, AcceptTransactionFail> {
+        let expired = match Self::check_before_signature(
+            tx,
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            admission_policy,
+            at,
+        ) {
+            Ok(()) => return Ok(None),
+            Err(error @ AcceptTransactionFail::TransactionExpired { .. }) => error,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) =
+            Self::admitted_referenced_keys(Candidate::bare(tx), &limits, admission_policy)
+        {
+            return Err(match error {
+                AcceptTransactionFail::TransactionLimit(_)
+                | AcceptTransactionFail::SignatureVerification(_) => expired,
+                local => local,
+            });
+        }
+        let identity = tx.prepare_entrypoint_identity().map_err(|error| {
+            encode_refusal_deferral(EncodeRefusal::classify(&error))
+                .map_or(expired, AcceptTransactionFail::MessageUnencoded)
+        })?;
+        identity.install();
+        Ok(Some(ReplayLookupIdentity(identity)))
     }
     /// Decode the single Ed25519 key of the transaction `checked` was made for
     /// ([`PreparedEd25519Key::get`]).
@@ -10951,6 +11028,228 @@ pub mod tests {
             AcceptTransactionFail::SignatureVerification(failure)
                 if failure.code() == SignatureRejectionCode::AuthorityWitnessMismatch
         ));
+    }
+    /// A fresh authority per watch, with expiry fixed at 15 seconds.
+    fn expired_replay_fixture() -> SignedTransaction {
+        let (authority, keypair) = gen_ed25519_account();
+        let mut builder = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "detached replay".into())]);
+        builder.set_creation_time(Duration::from_secs(5));
+        builder.set_ttl(Duration::from_secs(10));
+        builder.sign(keypair.private_key())
+    }
+    #[test]
+    fn expired_replay_lookup_binds_one_intent_and_does_not_verify_or_admit() {
+        use admission_work::{Watch, Work};
+        let signed = expired_replay_fixture();
+        let other = signed.clone();
+        let expected = other.hash();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let policy = transaction_fixture_policy();
+        let lookup = |ms| {
+            AcceptedTransaction::expired_replay_lookup(
+                &signed,
+                &network,
+                Duration::ZERO,
+                limits,
+                &policy,
+                &AdmissionTime::fixed_for_test(Duration::from_millis(ms)),
+            )
+        };
+        let raw = identity_probe::Watch::new(signed.authority());
+        assert!(matches!(lookup(15_000), Ok(None)), "still live at expiry");
+        assert_eq!(raw.hashes(), 0);
+        let watch = Watch::new(signed.authority());
+        let proof = lookup(15_001).expect("checks pass").expect("expired");
+        assert!(proof.0.is_of(&signed));
+        assert!(!proof.0.is_of(&other), "same bytes, distinct transaction");
+        assert_eq!(proof.intent_hash(), expected);
+        assert_eq!((raw.hashes(), raw.computations()), (1, 1));
+        assert_eq!(signed.hash(), expected);
+        assert_eq!(raw.computations(), 1, "the response reuses the intent");
+        assert_eq!(
+            watch.work(),
+            Work {
+                witness_walks: 1,
+                ..Work::default()
+            }
+        );
+        assert!(matches!(
+            AcceptedTransaction::validate_with_now(
+                &signed,
+                &network,
+                Duration::ZERO,
+                limits,
+                &policy,
+                Duration::from_millis(15_001)
+            ),
+            Err(AcceptTransactionFail::TransactionExpired { .. })
+        ));
+        // Another signature can name the very same intent. A lookup hit cannot replace S.
+        let mut substituted = signed.clone();
+        substituted.set_signature(TransactionSignature(checked_signature_of(
+            checked_random_tx_keypair().private_key(),
+            signed.payload(),
+        )));
+        let replay = AcceptedTransaction::expired_replay_lookup(
+            &substituted,
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            &AdmissionTime::fixed_for_test(Duration::from_millis(15_001)),
+        )
+        .expect("checks before S pass")
+        .expect("expired");
+        assert_eq!(replay.intent_hash(), expected);
+        assert!(substituted.verify_signature().is_err());
+    }
+    #[test]
+    fn expired_replay_lookup_honours_the_envelope_then_l_w_and_a_before_hashing() {
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        use iroha_data_model::transaction::signed::{MultisigSignature, MultisigSignatures};
+        let signed = expired_replay_fixture();
+        let forged = crate::unit_test_support::forged_witness_transaction(
+            &signed,
+            &checked_random_tx_keypair(),
+        );
+        let mut bundled = signed.clone();
+        bundled.set_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+            0,
+            checked_signature_of(checked_random_tx_keypair().private_key(), signed.payload()),
+        )]));
+        let at = AdmissionTime::fixed_for_test(Duration::from_millis(15_001));
+        let network = test_network_id();
+        let policy = transaction_fixture_policy();
+        let denied = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1]).expect("policy");
+        let normal = TransactionParameters::default();
+        let bytes = u64::try_from(signed.canonical_frame_len().expect("frame")).expect("length");
+        let small = TransactionParameters::with_max_signatures(
+            normal.max_signatures(),
+            normal.max_instructions(),
+            normal.ivm_bytecode_size(),
+            NonZeroU64::new(bytes - 1).expect("nonempty frame"),
+            normal.max_decompressed_bytes(),
+            normal.max_metadata_depth(),
+        );
+        let raw = identity_probe::Watch::new(signed.authority());
+        for (tx, limits, algorithms, walks, case) in [
+            (&signed, small, &policy, 0, "one byte over L"),
+            (&bundled, normal, &policy, 1, "unexpected bundle"),
+            (&forged, normal, &policy, 1, "unbound witness"),
+            (&signed, normal, &denied, 1, "denied algorithm"),
+        ] {
+            let watch = admission_work::Watch::new(tx.authority());
+            let error = AcceptedTransaction::expired_replay_lookup(
+                tx,
+                &network,
+                Duration::ZERO,
+                limits,
+                algorithms,
+                &at,
+            )
+            .err()
+            .expect(case);
+            assert_eq!(
+                error,
+                AcceptTransactionFail::TransactionExpired {
+                    expires_at_ms: 15_000,
+                    now_ms: 15_001,
+                },
+                "{case}"
+            );
+            let work = watch.work();
+            assert_eq!(work.witness_walks, walks, "{case}");
+            assert_eq!(
+                (work.signature_checks, work.evidence_lookups),
+                (0, 0),
+                "{case}"
+            );
+            assert_eq!(raw.hashes(), 0, "{case}");
+        }
+        let watch = admission_work::Watch::new(signed.authority());
+        let foreign = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([0x77; Hash::LENGTH]),
+        ));
+        let short = normal.with_max_time_to_live_ms(nonzero!(9_999_u64));
+        for (domain, limits) in [(&foreign, normal), (&network, short)] {
+            let expected = AcceptedTransaction::check_before_signature(
+                &signed,
+                domain,
+                Duration::ZERO,
+                limits,
+                &policy,
+                &at,
+            )
+            .expect_err("an earlier envelope check refuses the transaction");
+            assert!(!matches!(
+                expected,
+                AcceptTransactionFail::TransactionExpired { .. }
+            ));
+            let actual = AcceptedTransaction::expired_replay_lookup(
+                &signed,
+                domain,
+                Duration::ZERO,
+                limits,
+                &policy,
+                &at,
+            )
+            .err()
+            .expect("no proof");
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(watch.work(), admission_work::Work::default());
+        assert_eq!(raw.hashes(), 0);
+    }
+    #[test]
+    fn expired_replay_lookup_defers_local_length_and_intent_refusals() {
+        use norito::core::{EncodeWorkBudget, with_cumulative_encode_work};
+        let signed = expired_replay_fixture();
+        let at = AdmissionTime::fixed_for_test(Duration::from_millis(15_001));
+        let policy = transaction_fixture_policy();
+        let lookup = || {
+            AcceptedTransaction::expired_replay_lookup(
+                &signed,
+                &test_network_id(),
+                Duration::ZERO,
+                TransactionParameters::default(),
+                &policy,
+                &at,
+            )
+        };
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        with_cumulative_encode_work(&mut budget, || {
+            under_an_encode_allowance(usize::MAX, || signed.canonical_frame_len())
+        })
+        .expect("measured the count")
+        .expect("canonical frame");
+        let count_only = usize::MAX - budget.remaining_operations();
+        let raw = identity_probe::Watch::new(signed.authority());
+        let local = ivm::error::ExecutionDeferral::ActiveMemoryCapacity;
+        assert_eq!(
+            under_an_encode_allowance(0, lookup).err(),
+            Some(AcceptTransactionFail::LengthUnmeasured(local))
+        );
+        assert_eq!(raw.hashes(), 0);
+        assert_eq!(
+            under_an_encode_allowance(count_only, lookup).err(),
+            Some(AcceptTransactionFail::MessageUnencoded(local))
+        );
+        assert_eq!(raw.computations(), 1);
+        let proof = lookup()
+            .expect("retry under a fresh budget")
+            .expect("expired");
+        assert_eq!(
+            raw.computations(),
+            2,
+            "the refused hash was never installed"
+        );
+        assert_eq!(proof.intent_hash(), signed.hash());
     }
     /// Step L precedes every witness walk, and steps L and A precede every key decoding,
     /// proof-of-possession check and signature equation (`specs/account_id_commitment.md`
