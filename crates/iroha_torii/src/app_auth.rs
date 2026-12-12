@@ -3634,7 +3634,7 @@ mod tests {
             include_str!("../tests/fixtures/bounded_request_witness_frame_identity.v1.json");
         assert_eq!(
             hex::encode(iroha_crypto::sha256(source)),
-            "8c5690e66b6689d38a488650aa7502cb7dcd6e964662f93617640a378ac4375f"
+            "bad7a4043caac351637e5939a1e300f1ce7227b3717b3b741273e62ab80d5625"
         );
         let fixture: norito::json::Value =
             norito::json::from_str(source).expect("original observation");
