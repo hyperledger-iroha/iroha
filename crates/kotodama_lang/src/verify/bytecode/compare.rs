@@ -14,6 +14,7 @@ use super::{
     super::{
         VerificationOptions,
         exec::{Check, Failure, Machine},
+        replay_obligation,
         report::{self, CertificateSummary, ObligationReport, ObligationStatus},
         state::State,
         value::{Modelled, SCALAR_SORT, Unsupported, Value, leaf_kinds, representable},
@@ -481,6 +482,9 @@ fn decisive(
     assumptions: &[FormulaId],
     goal: FormulaId,
 ) -> Option<Vec<FormulaId>> {
+    if goal == machine.arena.truth() {
+        return Some(Vec::new());
+    }
     let mut facts = BTreeSet::new();
     let mut pending = assumptions.to_vec();
     while let Some(fact) = pending.pop() {
@@ -488,9 +492,6 @@ fn decisive(
             pending.extend(parts.iter().copied());
         }
         facts.insert(fact);
-    }
-    if goal == machine.arena.truth() {
-        return Some(Vec::new());
     }
     if facts.contains(&goal) {
         // The goal may be a part of one conjunction.
@@ -591,21 +592,28 @@ pub(super) fn discharge(
             attempts.push(assumptions);
         }
         attempts.push(goal.assumptions);
-        if !seen.insert((attempts[0].clone(), goal.goal)) {
-            continue;
-        }
         let last = attempts.len() - 1;
         for (attempt, assumptions) in attempts.into_iter().enumerate() {
+            // A proof from a fallback's full path must not be reused as a
+            // proof from a smaller set of assumptions on another path.
+            let key = (assumptions, goal.goal);
+            if seen.contains(&key) {
+                break;
+            }
             let obligation = Obligation {
-                assumptions,
+                assumptions: key.0,
                 goal: goal.goal,
             };
             let verdict = prove(&mut machine.arena, &obligation, limits);
             if let Verdict::Proved(certificate) = &verdict {
+                let obligation = replay_obligation(&mut machine.arena, obligation, certificate);
+                if seen.contains(&(obligation.assumptions.clone(), obligation.goal)) {
+                    break;
+                }
                 proofs.nodes += certificate.nodes();
                 proofs.rendered.push_str(&format!("{certificate:?}\n"));
                 if let Some(lean) = &mut proofs.lean {
-                    let theorem = format!("{name}_{}", seen.len());
+                    let theorem = format!("{name}_{}", seen.len() + 1);
                     let text = kotodama_verify::lean::export(
                         &machine.arena,
                         &theorem,
@@ -615,6 +623,7 @@ pub(super) fn discharge(
                     lean.push_str(&text);
                     lean.push('\n');
                 }
+                seen.insert((obligation.assumptions, obligation.goal));
                 break;
             }
             if attempt == last {

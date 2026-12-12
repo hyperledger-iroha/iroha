@@ -316,6 +316,12 @@ function, and the theorem that a checked certificate implies the obligation in e
 Lean file; `koto verify --lean` runs the pinned Lean on them. The native kernel and the Lean
 checker are separate implementations of one specification.
 
+The exporter may remove path premises unused by a certificate. It collects the formulas
+named at conflict leaves and checks the same certificate against the reduced premises in
+the native kernel before exporting the stronger implication. The goal is unchanged. Every
+retained premise came from the original obligation. Bytecode comparisons can reuse an
+identical checked implication across paths. No premise is removed for counterexample search.
+
 ## 6. Commands
 
 | Command | Behaviour |
@@ -450,7 +456,9 @@ arithmetic, comparison, conversion and rounding; branches, counted loops that un
 bounds, private calls; products, `Option`, `Result`, enums and nominal errors as values, arguments,
 results and stored values; durable scalars and `StateMap` read, write, removal and membership;
 identifier, text and number literals; context values; asset and NFT transfer, mint and burn, account
-and NFT metadata, role grants and domain registration; events; JSON construction; hashes and lengths;
+and NFT metadata, role grants, domain and asset registration, permission grants and revocations,
+trigger enablement (name and nonzero flag),
+events, JSON construction, hashes and lengths,
 lists a function allocates, read, changed, copied and traversed, including through shared handles;
 lists, including nested ones, as public arguments and results, inside products and sums, and as
 durable scalars; cursors as arguments, results and stored values; `StateMap` pages (`page` and
@@ -460,6 +468,22 @@ per list with its active elements written, and the result table and a state enco
 with the machine's checks (on the heap, the declared capacity, a length within it, active slots
 only) and compared by contents, as the source compares them. Each symbolic list length, like each
 sum tag, is decided before such a list is laid out: one path per length up to the capacity.
+
+If path enumeration exceeds the limit before comparison, execution restarts once at the public
+entry and may join the two outcomes of a StateMap read. Both attempts share the two million
+instruction budget. The executor follows both arms for at most 96 instructions each, through
+local operations, state decoding, allocation and pointer publication. Joins require a common
+instruction, unchanged durable state and facts, and agreement on frames and existing memory.
+The arms use disjoint new allocations. A pair of numeric envelopes with the same type can be
+selected by the membership formula. A register with incompatible representations forces another
+split on that formula if read. A trap, additional check or fork during speculation preserves the
+original split. This restart never follows a failed proof or a counterexample.
+
+Address arithmetic checks offsets against the allocation or active stack. A temporary
+base beyond the stack top has no nonzero guarantee. A load or store using that base needs
+a displacement back into the live stack. End pointers are permitted, but each memory access
+still requires a valid word. Allocation rounding is checked for overflow.
+
 A cursor is a pointer to a `StateCursorV1` frame, checked against the key schema of its type at
 every typed boundary, as the machine does. A scan is the host call of the source's page
 (`SYSCALL_STATE_SCAN`): it checks the limit, the reserved registers, the map and the continuation's
@@ -472,12 +496,33 @@ split into one path per value in `0..=64`; the path where it is none of them is 
 the kernel proves its facts contradictory, and that proof is reported as `every number the bytecode
 uses as a machine word is enumerated`.
 
+For asset registration the comparison checks the definition ID, display name, numeric-spec and
+mintability words and owning domain. The bytecode words must decode as valid registration
+parameters. The host may reject the display name. Permission instructions compare the account,
+operation and exact token including its encoding (`Name` or `Json`). Decoding a JSON token may fail.
+The comparison of queued instructions leaves ledger authorization and execution to the host.
+
+The singular `ledger::query::asset_definition` read uses a fixed authority and query snapshot.
+Refusal, absence and all seven view fields, including the optional description and numeric scale,
+are modeled as functions of the typed definition ID. The checker compares the option layout
+without assuming that a definition exists or that it has a particular precision.
+For `quantity::try_from_int` and `quantity::try_from_decimal`, canonical nonnegative inputs
+convert exactly. Negative inputs return a null pointer and the `NegativeQuantity` status (8).
+Decimal truncation and rounding to a whole number compare the value and, for explicit rounding,
+the constant mode. The result is a deterministic integer for those inputs. The comparison does
+not independently calculate the rounded integer.
+
+The reserved literal `trigger_event_json` is the only supported public input. It may be unavailable.
+The `Json` getters for `Name` and `int` compare both the JSON value and the field key. Each getter
+can fault, return an absent option or return a typed payload. This compares how the invocation
+uses the event. Trigger delivery, authentication and the contents of the JSON remain external.
+
 Not covered, and reported as `unsupported`: lists in events, JSON values and `StateMap` values;
 numbers that become machine words outside `0..=64`; calls to another seiyaku;
-recoverable numeric operations (`try_from`) and decimal-to-integer rounding; private (`Secret`)
-values and the zero-knowledge host calls; other ledger operations and ledger queries; JSON readers
+other recoverable numeric operations; private (`Secret`)
+values and the zero-knowledge host calls; other ledger operations and queries; other JSON readers
 and generic encodings; raw state paths; bytes accessed as words; loops whose bound is not constant;
-functions with more than 1,024 bytecode paths, 256 joined source outcomes or 4,096 iterations of one
+functions still exceeding 1,024 bytecode paths, 256 joined source outcomes or 4,096 iterations of one
 loop.
 
 The result relies on the symbolic executor (`kotodama_lang::verify::bytecode`) describing the

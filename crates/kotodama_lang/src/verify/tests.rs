@@ -9,6 +9,32 @@ use crate::{
     session::{CompileRequest, CompilerSession},
 };
 
+#[test]
+fn certificate_replay_keeps_all_required_premises() {
+    use kotodama_verify::{
+        Verdict,
+        kernel::{self, Obligation},
+        prove,
+        term::Arena,
+    };
+    let mut arena = Arena::new();
+    let p = arena.bool_var("needed");
+    let q = arena.bool_var("irrelevant");
+    let original = Obligation {
+        assumptions: vec![p, q],
+        goal: p,
+    };
+    let Verdict::Proved(proof) = prove(&mut arena, &original, Default::default()) else {
+        panic!("identity");
+    };
+    let mut reduced = super::replay_obligation(&mut arena, original, &proof);
+    assert_eq!(reduced.assumptions, vec![p]);
+    assert_eq!(reduced.goal, p);
+    assert!(kernel::check(&mut arena, &reduced, &proof).is_ok());
+    reduced.assumptions.clear();
+    assert!(kernel::check(&mut arena, &reduced, &proof).is_err());
+}
+
 fn session() -> CompilerSession {
     CompilerSession::new(CompilerOptions::default())
 }

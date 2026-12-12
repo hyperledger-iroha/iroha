@@ -195,6 +195,8 @@ pub(super) struct Machine<'p> {
     entry: Option<State>,
     /// What ledger reads return during execution: the snapshot the invocation started from.
     pub(super) observed: Ledger,
+    /// Invocation snapshot for exact comparison of imported view calls.
+    pub(super) view_snapshot: Option<Durable>,
     call_depth: usize,
     /// Execute what the program does instead of what its specification says about it: calls are
     /// unfolded, loops unrolled, and anything with more than one possible result is refused.
@@ -236,6 +238,7 @@ impl<'p> Machine<'p> {
             return_types: Vec::new(),
             entry: None,
             observed,
+            view_snapshot: None,
             call_depth: 0,
             exact: false,
             checks: Vec::new(),
@@ -1254,15 +1257,13 @@ impl<'p> Machine<'p> {
                 }
                 out
             }
-            ExprKind::NumericTryCast { .. } if self.exact => {
-                return Err(Unsupported::new(
-                    "a recoverable numeric conversion is not compared with bytecode",
-                ));
-            }
             ExprKind::NumericTryCast { expr: inner } => {
                 let Type::Result(target, error) = resolve_struct_type(&expr.ty) else {
                     return Err(Unsupported::new("a recoverable cast without a Result type"));
                 };
+                if *target != Type::Quantity || !matches!(inner.ty, Type::Int | Type::Decimal) {
+                    return Err(Unsupported::new("an unmodelled recoverable conversion"));
+                }
                 let mut out = Vec::new();
                 for (state, value) in self.eval(state, inner)? {
                     let units = self.to_units(&inner.ty, value.scalar()?);
@@ -1278,7 +1279,6 @@ impl<'p> Machine<'p> {
                         .find(|variant| variant.name == "NegativeQuantity")
                         .ok_or_else(|| Unsupported::new("an unknown numeric error"))?;
                     let error = Value::Scalar(Poly::int(i64::from(negative.code)));
-                    let _ = &target;
                     out.push((
                         state,
                         Value::Result {
@@ -2006,9 +2006,29 @@ impl<'p> Machine<'p> {
     ) -> Modelled<Outcomes> {
         match target {
             CallTarget::User(name) => self.user_call(state, name, args, order),
-            CallTarget::Contract(_) if self.exact => Err(Unsupported::new(
-                "a call to another seiyaku is not compared with bytecode",
-            )),
+            CallTarget::Contract(method) if self.exact => {
+                let [receiver] = args else {
+                    return Err(Unsupported::new("a nested call with arguments"));
+                };
+                let binding = builtins::account_view_binding(method)
+                    .ok_or_else(|| Unsupported::new("a nested call other than an account view"))?;
+                if expr.ty != Type::AccountId {
+                    return Err(Unsupported::new(
+                        "a nested view with a different result type",
+                    ));
+                }
+                let mut out = Vec::new();
+                for (mut state, target) in self.eval(state, receiver)? {
+                    let value = builtins::account_view(
+                        self,
+                        &mut state,
+                        &binding,
+                        target.scalar()?.clone(),
+                    )?;
+                    out.push((state, value));
+                }
+                Ok(out)
+            }
             CallTarget::Contract(method) => {
                 let ordered: Vec<&TypedExpr> = order.iter().map(|index| &args[*index]).collect();
                 let view = builtins::is_view_method(method);
@@ -2434,6 +2454,9 @@ impl<'p> Machine<'p> {
                     .map(|(state, _)| (state, Value::Unit))
                     .collect())
             }
+            // The receiver is its address. The authenticated call binding
+            // carries the type and ordinal independently of the address.
+            I::ContractAt if self.exact && args.len() == 1 => self.eval(state, &args[0]),
             I::ContractAt => {
                 let exprs: Vec<&TypedExpr> = args.iter().collect();
                 self.opaque_call(state, "contract_at", &exprs, &expr.ty)
