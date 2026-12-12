@@ -2317,7 +2317,7 @@ def test_validate_release_automation_requires_two_candidate_builds(
     _copy_workflows(tmp_path)
     workflow = tmp_path / ".github/workflows/sorafs-cli-release.yml"
     source = workflow.read_text(encoding="utf-8")
-    first = "python3 scripts/package_sorafs_cli_candidate.py"
+    first = "python scripts/package_sorafs_cli_candidate.py"
     assert source.count(first) == 2
     workflow.write_text(
         source.replace(first, "python3 removed-packager.py", 1),

@@ -24760,7 +24760,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff, 0xff, 0xff, 0x7f,
         ];
-        let (state, multisig_account_id, _authority_account_id, signer_two_id, _alias_literal, _) =
+        let (state, multisig_account_id, signer_id, _, _, signer_keypair) =
             multisig_contract_test_fixture();
         let instruction: dm::InstructionBox =
             dm::Log::new(dm::Level::INFO, "multisig propose".to_owned()).into();
@@ -24771,7 +24771,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some("not hex".to_owned()),
                 signature_b64: Some("AQID".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24796,7 +24796,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
                 NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                     selector: concrete_selector(multisig_account_id.clone()),
-                    signer_account_id: signer_two_id.clone(),
+                    signer_account_id: signer_id.clone(),
                     public_key_hex: Some(hex::encode(public_key)),
                     signature_b64: Some("AQID".to_owned()),
                     creation_time_ms: Some(1_700_000_000_345),
@@ -24829,7 +24829,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some(other_public_key_hex),
                 signature_b64: Some("AQID".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24842,10 +24842,8 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
         .await
         .expect_err("mismatched public key must be rejected");
         assert!(expect_conversion(err).contains("public_key_hex does not match signer_account_id"));
-        let signer_two_keypair =
-            checked_multisig_selector_keypair(0x61, "derive multisig selector signer two key");
-        assert_eq!(signer_two_id, dm::AccountId::new(signer_two_keypair.public_key().clone()));
-        let (_, signer_public_key) = signer_two_keypair
+        assert_eq!(signer_id, dm::AccountId::new(signer_keypair.public_key().clone()));
+        let (_, signer_public_key) = signer_keypair
             .public_key()
             .try_to_bytes()
             .expect("fixture signer public key must be well-formed");
@@ -24857,7 +24855,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some(signer_public_key_hex.clone()),
                 signature_b64: Some("not base64".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24878,7 +24876,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id),
-                signer_account_id: signer_two_id,
+                signer_account_id: signer_id,
                 public_key_hex: Some(signer_public_key_hex),
                 signature_b64: Some(forged_signature_b64),
                 creation_time_ms: Some(1_700_000_000_345),

@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, closing
 import gzip
 import hashlib
 import io
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 import re
 import stat
 import subprocess
@@ -28,6 +29,11 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from sorafs_path_identity import resolve_path_identity  # noqa: E402
+
+if os.name == "nt":
+    import workspace_source_keeper_windows as native
+
+    FILE_SHARE_WRITE = 2
 
 
 SCHEMA = "sorafs.cli.candidate-manifest.v1"
@@ -116,17 +122,67 @@ def _absolute_without_resolving(path: Path) -> Path:
     return path if path.is_absolute() else Path.cwd() / path
 
 
-def _reject_symlink_components(path: Path, *, label: str) -> None:
-    absolute = _absolute_without_resolving(path)
-    current = Path(absolute.anchor)
-    for component in absolute.parts[1:]:
-        current /= component
+def _check_separation(source: PurePath, destination: PurePath) -> None:
+    # The build workspace and runner temporary directory can be on different
+    # Windows drives, for which os.path.commonpath raises ValueError.
+    if destination.is_relative_to(source) or source.is_relative_to(destination):
+        _fail("candidate input and output directories must not overlap")
+
+
+def _linked(info: os.stat_result) -> bool:
+    # A junction has directory mode even when inspected without following it.
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _retain_directory(directory: Path, originals: ExitStack, *, publication: bool = False) -> None:
+    """Exclude Windows directory replacement through archive verification."""
+    if os.name != "nt":
+        return
+    try:
+        original = native.WindowsOriginal(directory, ancestor=True)
+        if not publication:
+            originals.callback(original.close)
+            native.require_local_ntfs(directory, original)
+            return
+        with closing(original):
+            native.require_local_ntfs(directory, original)
+            # A rename in the output directory needs FILE_SHARE_WRITE on the
+            # directory itself. Retain the same original without delete sharing.
+            handle = native._create(
+                str(directory), native.GENERIC_READ | native.READ_CONTROL,
+                native.SHARE_READ | FILE_SHARE_WRITE, None, native.OPEN_EXISTING,
+                native.OPEN_REPARSE_POINT | native.BACKUP_SEMANTICS, None,
+            )
+            if handle == native.INVALID_HANDLE:
+                raise native._error()
+            originals.callback(native._close, handle)
+            if native._snapshot(handle) != original.before:
+                _fail("candidate publication directory changed while opening")
+    except OSError as error:
+        _fail(f"cannot retain candidate directory `{directory}`: {error}")
+
+
+def _check_directory_components(
+    path: Path,
+    *,
+    label: str,
+    originals: ExitStack,
+    output: bool = False,
+    create: bool = False,
+) -> None:
+    for current in (*reversed(path.parents), path):
         try:
             current_stat = current.lstat()
         except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(current_stat.st_mode):
-            _fail(f"{label} `{path}` must not contain symlink components")
+            if not create:
+                break
+            current.mkdir()
+            current_stat = current.lstat()
+        if _linked(current_stat):
+            _fail(f"{label} `{path}` must not contain symlink components or reparse points")
+        _retain_directory(current, originals, publication=output and current == path)
 
 
 def _validate_relative_path(relative: str) -> None:
@@ -143,6 +199,14 @@ def _validate_relative_path(relative: str) -> None:
 
 
 def _open_read_no_follow(path: Path) -> int:
+    if os.name == "nt":
+        try:
+            # The duplicate retains the original deny-write/delete sharing and
+            # uses binary mode, including for the second read by the tar writer.
+            with closing(native.WindowsOriginal(path)) as original:
+                return original.duplicate_reader()
+        except OSError as error:
+            _fail(f"cannot retain candidate file `{path}`: {error}")
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if nofollow:
@@ -202,14 +266,15 @@ def _signer_inventory(target: str) -> set[str]:
     return common | launchd_assets
 
 
-def _scan_candidate(input_dir: Path, *, version: str, target: str) -> list[FileRecord]:
+def _scan_candidate(
+    input_dir: Path, *, version: str, target: str, originals: ExitStack
+) -> list[FileRecord]:
     suffix = TARGET_SUFFIXES[target]
-    _reject_symlink_components(input_dir, label="candidate input directory")
     try:
         root_stat = input_dir.lstat()
     except FileNotFoundError:
         _fail(f"candidate input directory `{input_dir}` is missing")
-    if not stat.S_ISDIR(root_stat.st_mode):
+    if _linked(root_stat) or not stat.S_ISDIR(root_stat.st_mode):
         _fail(f"candidate input directory `{input_dir}` must be a regular directory")
 
     records: list[FileRecord] = []
@@ -226,10 +291,18 @@ def _scan_candidate(input_dir: Path, *, version: str, target: str) -> list[FileR
             relative = path.relative_to(input_dir).as_posix()
             _validate_relative_path(relative)
             try:
-                entry_stat = entry.stat(follow_symlinks=False)
+                # Windows DirEntry.stat() returns zero device, inode and link
+                # count. lstat provides the real identity for fd comparison.
+                entry_stat = path.lstat()
             except OSError as error:
                 _fail(f"failed to inspect candidate entry `{relative}`: {error}")
+            if _linked(entry_stat):
+                _fail(
+                    f"candidate entry `{relative}` must be a regular file or directory "
+                    "without reparse points"
+                )
             if stat.S_ISDIR(entry_stat.st_mode):
+                _retain_directory(path, originals)
                 pending.append(path)
                 continue
             if not stat.S_ISREG(entry_stat.st_mode):
@@ -530,7 +603,8 @@ def _write_archive(
 ) -> None:
     descriptor = os.open(
         temporary_archive,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0),
         0o600,
     )
     try:
@@ -584,6 +658,10 @@ def _safe_extract_and_smoke(
         len(manifest_bytes),
         0o644,
     )
+    if os.name == "nt":
+        # Nested release assets can exceed MAX_PATH even when the workspace
+        # and archive name do not. The caller already pinned this local drive.
+        work_dir = Path("\\\\?\\" + os.path.abspath(work_dir))
     with tempfile.TemporaryDirectory(prefix=".sorafs-clean-consumer-", dir=work_dir) as raw:
         extract_root = Path(raw)
         seen: set[str] = set()
@@ -698,6 +776,7 @@ def _write_exclusive(path: Path, payload: bytes) -> None:
         os.O_WRONLY
         | os.O_CREAT
         | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NOFOLLOW", 0),
         0o644,
@@ -721,29 +800,43 @@ def package_candidate(
     version: str,
     target: str,
 ) -> dict[str, object]:
+    with ExitStack() as originals:
+        return _package_candidate(
+            input_dir=_absolute_without_resolving(input_dir),
+            output_dir=_absolute_without_resolving(output_dir),
+            version=version,
+            target=target,
+            originals=originals,
+        )
+
+
+def _package_candidate(
+    *, input_dir: Path, output_dir: Path, version: str, target: str, originals: ExitStack
+) -> dict[str, object]:
     if not VERSION_RE.fullmatch(version):
         _fail("release version must be canonical SemVer")
     if target not in TARGET_SUFFIXES:
         _fail(f"unsupported release target `{target}`")
 
-    _reject_symlink_components(output_dir, label="candidate output directory")
+    _check_directory_components(input_dir, label="candidate input directory", originals=originals)
+    _check_directory_components(
+        output_dir, label="candidate output directory", originals=originals, output=True
+    )
     input_resolved = _resolved_identity(input_dir, label="candidate input directory")
     output_resolved = _resolved_identity(output_dir, label="candidate output directory")
-    common = Path(os.path.commonpath((input_resolved, output_resolved)))
-    if common in {input_resolved, output_resolved}:
-        _fail("candidate input and output directories must not overlap")
+    _check_separation(input_resolved, output_resolved)
 
-    records = _scan_candidate(input_dir, version=version, target=target)
+    records = _scan_candidate(input_dir, version=version, target=target, originals=originals)
     _validate_version_map(input_dir, records, version=version)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    _reject_symlink_components(output_dir, label="candidate output directory")
+    _check_directory_components(
+        output_dir, label="candidate output directory", originals=originals,
+        output=True, create=True,
+    )
     if not output_dir.is_dir():
         _fail(f"candidate output directory `{output_dir}` must be a directory")
     output_resolved = _resolved_identity(output_dir, label="candidate output directory")
-    common = Path(os.path.commonpath((input_resolved, output_resolved)))
-    if common in {input_resolved, output_resolved}:
-        _fail("candidate input and output directories must not overlap")
+    _check_separation(input_resolved, output_resolved)
 
     manifest_bytes = _manifest_bytes(records, version=version, target=target)
     package_name = f"sorafs-cli-{version}-{target}"
@@ -776,7 +869,11 @@ def package_candidate(
             work_dir=output_dir,
         )
         archive_digest = _sha256(temporary_archive)
-        os.replace(temporary_archive, archive_path)
+        if os.name == "nt":
+            # Windows rename refuses a destination created during verification.
+            os.rename(temporary_archive, archive_path)
+        else:
+            os.replace(temporary_archive, archive_path)
         archive_path.chmod(0o644)
         _write_exclusive(manifest_path, manifest_bytes)
         _write_exclusive(

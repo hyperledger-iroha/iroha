@@ -16,6 +16,12 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Mapping, NoReturn
 
+if os.name == "nt":
+    if __package__:
+        from . import release_artifact_windows as windows
+    else:
+        import release_artifact_windows as windows
+
 
 # These are artifact targets, not permission to execute or deploy on a host.
 LINUX_GNU_TARGETS = ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
@@ -581,6 +587,11 @@ def stable_read_relative(
     file_fd = -1
     parent_fd = -1
     try:
+        if os.name == "nt":
+            return windows.read(
+                root, normalized, max_size=max_size, return_payload=return_payload,
+                allow_empty=allow_empty,
+            )
         file_fd, before_path, parent_fd = _open_anchored_regular(root, normalized)
         before = os.fstat(file_fd)
         if not stat.S_ISREG(before.st_mode):
@@ -715,6 +726,10 @@ def stable_open_relative(
         "st_nlink",
     )
     try:
+        if os.name == "nt":
+            with windows.stream(root, normalized, expected) as fd:
+                yield fd
+            return
         file_fd, before_path, parent_fd = _open_anchored_regular(root, normalized)
         before = os.fstat(file_fd)
         if not stat.S_ISREG(before.st_mode):
@@ -799,7 +814,7 @@ def stable_read_path(
     *,
     max_size: int | None = None,
 ) -> tuple[StableFile, bytes]:
-    absolute = Path(os.path.abspath(path))
+    absolute = Path(path) if os.name == "nt" else Path(os.path.abspath(path))
     info, payload = stable_read_relative(
         absolute.parent,
         absolute.name,
@@ -818,7 +833,7 @@ def stable_hash_path(
 ) -> StableFile:
     """Hash one absolute or working-directory-relative stable file."""
 
-    absolute = Path(os.path.abspath(path))
+    absolute = Path(path) if os.name == "nt" else Path(os.path.abspath(path))
     return stable_hash_relative(
         absolute.parent,
         absolute.name,
@@ -835,6 +850,11 @@ def scan_inventory_paths(
     """Return a sorted closed inventory, rejecting links and special files."""
 
     ignored_set = {canonical_relative_path(value) for value in ignored}
+    if os.name == "nt":
+        try:
+            return windows.inventory(root, ignored_set)
+        except OSError as exc:
+            raise ReleaseArtifactError(f"failed to scan release inventory {root}: {exc}") from exc
     paths: list[str] = []
 
     def visit(directory_fd: int, prefix: PurePosixPath) -> None:
@@ -1258,6 +1278,13 @@ def exclusive_output_fd(path: Path, *, mode: int = 0o644):
 
     if mode not in {0o600, 0o644, 0o755}:
         _fail("release output mode must be exactly 0600, 0644, or 0755")
+    if os.name == "nt":
+        try:
+            with windows.output(path, mode) as fd:
+                yield fd
+        except OSError as exc:
+            raise ReleaseArtifactError(f"failed to create release output {path}: {exc}") from exc
+        return
     absolute = Path(os.path.abspath(path))
     parent_fd = -1
     reopened_parent_fd = -1

@@ -136,10 +136,9 @@ impl<R: io::Read> io::Read for CountedReader<R> {
 const CHILD_FIXTURE: &str = "IROHAD_INPUT_CLOSE_TEST_CHILD";
 
 #[test]
+#[ignore = "subprocess fixture invoked by the original stdin pipe test"]
 fn stdin_shutdown_child_fixture() {
-    let Some(mode) = std::env::var_os(CHILD_FIXTURE) else {
-        return;
-    };
+    let mode = std::env::var_os(CHILD_FIXTURE).expect("parent supplies shutdown mode");
     assert_eq!(mode, "stdin");
     let signal = ShutdownSignal::new();
     let bytes = Arc::new(AtomicUsize::new(0));
@@ -204,6 +203,7 @@ fn actual_child_stdin_data_and_original_pipe_close_drive_shutdown() {
     let (_, module) = module_path!().split_once("::").expect("test module path");
     let child = Command::new(std::env::current_exe().expect("test executable"))
         .args([
+            "--ignored",
             "--exact",
             &format!("{module}::stdin_shutdown_child_fixture"),
             "--nocapture",

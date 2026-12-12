@@ -43,6 +43,43 @@ class Suite:
         return [*args, *self.filters]
 
 
+# The native workflow also checks these selections on its other hosts. Use the
+# same serial libtest accounting there, including the platform-specific cases.
+GAS_BENCH_POLICY = Suite(
+    "ivm",
+    ("gas_bench_policy::",),
+    target=("--test", "ivm_group_03"),
+    minimum={
+        "gas_bench_policy::policy_parser_requires_an_explicit_known_selection": 1,
+        "gas_bench_policy::scalar_policy_is_observed_and_runtime_does_not_override_it": 1,
+        "gas_bench_policy::environment_entry_refuses_invalid_policy_in_an_isolated_process": 1,
+    },
+)
+
+
+def workflow_suites(*, windows: bool) -> dict[str, Suite]:
+    """Required SDK storage and engine passes in the native workflow logs."""
+    storage = {"workflow::storage::tests::": 12}
+    if windows:
+        storage.update({
+            "workflow::storage::tests::original_journal_read_pins_native_name_through_both_read_boundaries": 1,
+            "workflow::storage::tests::file_runner_lease_retains_native_ancestry_after_all_stores_drop": 1,
+        })
+    return {
+        "storage": Suite("iroha", ("workflow::storage::",), minimum=storage),
+        "engine_tests": Suite(
+            "iroha",
+            ("workflow::engine_tests::",),
+            minimum={
+                "workflow::engine_tests::": 14,
+                "workflow::engine_tests::round_continuation_tests::": 2,
+                "workflow::engine_tests::a_secret_held_by_the_driver_never_reaches_the_durable_journal": 1,
+                "workflow::engine_tests::a_file_backed_workflow_resumes_in_a_new_process_without_resubmitting": 1,
+            },
+        ),
+    }
+
+
 GROUPS = {
     "core": (
         Suite(
@@ -211,16 +248,20 @@ GROUPS = {
         Suite(
             "irohad_lib",
             (
+                "input_close::tests::",
                 "runtime_credential::tests::",
                 "sorafs_repair_source::tests::",
                 "sorafs_native_software_signers::tests::",
                 "sorafs_provider_ingest_runtime::native_software::tests::",
             ),
             minimum={
+                "input_close::tests::": 5,
+                "actual_child_stdin_data_and_original_pipe_close_drive_shutdown": 1,
                 "sorafs_repair_source::tests::native_repair_": 2,
                 "windows_native_signer_refuses_inherited_dacl_reparse_and_competing_writer": 1,
                 "native_checkpoint_windows_ownership_denies_write_delete_and_reopen_can_recover": 1,
             },
+            allowed_ignores=("input_close::tests::stdin_shutdown_child_fixture",),
         ),
         Suite(
             "iroha_telemetry",
@@ -429,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         "IROHA_TEST_RELEASE_CACHE_CONTROL",
         "IROHA_TEST_NETWORK_LIVENESS_CHILD",
         "IROHA_TEST_PEER_SHUTDOWN_CHILD",
+        "IROHAD_INPUT_CLOSE_TEST_CHILD",
         "IROHA_PORT_LEASE_TEST_ROOT",
         "IROHA_PORT_LEASE_TEST_MODE",
         "IROHA_PORT_LEASE_TEST_PORT",
