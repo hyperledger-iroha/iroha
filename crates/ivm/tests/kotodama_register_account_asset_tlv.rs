@@ -9,10 +9,10 @@ fn kotodama_register_account_and_unregister_asset() {
         seiyaku RegisterAndUnregisterEntities { permission ManageEntities;
         kotoage fn main() authorize(ManageEntities) {
           ledger::domain::register(domain: DomainId::parse("default.universal"));
-          ledger::account::register(account: AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"));
+          ledger::account::register(account: AccountId::parse("soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"));
           ledger::asset::register(asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), name: "ROSE", spec: NumericSpec::integer(), mintable: Mintable::Once, owning_domain: DomainId::parse("default.universal"));
           ledger::asset::unregister(asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"));
-          ledger::account::unregister(account: AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"));
+          ledger::account::unregister(account: AccountId::parse("soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"));
         }
         }
     "#;

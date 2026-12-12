@@ -883,8 +883,8 @@
     {
       "path": "crates/kotodama_lang/src/ir/fixtures/v1/i041.ko",
       "owner": "crates/kotodama_lang/src/ir.rs",
-      "bytes": 654,
-      "sha256": "06084bf9e149c0d61a47c807c4f59e63534173a73604ab324ed2ea4e42a2b608"
+      "bytes": 683,
+      "sha256": "06a589689c610b859f15ed5c41480f5e2df3e4baa693cda980a1001f03a907bb"
     },
     {
       "path": "crates/kotodama_lang/src/ir/fixtures/v1/i042.ko",

@@ -1840,7 +1840,7 @@ mod tests {
     #[test]
     fn session_chain_discriminant_accepts_exact_taira_account_and_rejects_mismatch() {
         const TAIRA_RECIPIENT: &str =
-            "testﾜヰ8ｽuimdh9FﾂｦUｸﾈbﾕﾆヱMUYｴGｷﾙｹﾐRヱbﾐｷwﾄ6ﾃdDLPQﾋW496uﾙﾜFpﾈtHd4Hﾙﾎ45M1L5";
+            "testQﾃﾕ7ﾛｴrﾉx6DXc9ﾔﾇ9ﾓｵｶsﾁ1bｶfﾓｼKﾜZTﾓwｳ2uﾘﾇﾗｿdpS3nu9ｱyXｺQLdｶzjBUXP47C";
         let source = format!(
             "seiyaku TairaLiteral {{ view fn recipient() authorize(anyone) -> AccountId {{ return AccountId::parse(\"{TAIRA_RECIPIENT}\"); }} }}"
         );

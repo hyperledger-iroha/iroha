@@ -107,7 +107,7 @@ fn ir_lower_ensure_pointer_variants_use_pointer_syscalls() {
         ("Name", r#"Name::parse("alias")"#),
         (
             "AccountId",
-            r#"AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")"#,
+            r#"AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")"#,
         ),
         (
             "AssetDefinitionId",

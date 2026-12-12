@@ -6,7 +6,7 @@ use ivm::{
     mock_wsv::{AccountId, MockWorldStateView, WsvHost},
 };
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
-const TEST_ACCOUNT_LITERAL: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+const TEST_ACCOUNT_LITERAL: &str = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const TEST_ASSET_LITERAL: &str = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 fn make_vm_with_wsv() -> (IVM, AccountId) {
     let alice: AccountId =

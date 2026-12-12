@@ -3928,8 +3928,8 @@
     },
     {
       "asset": "crates/kotodama_lang/src/ir/fixtures/v1/i041.ko",
-      "byte_len": 654,
-      "content_sha256": "06084bf9e149c0d61a47c807c4f59e63534173a73604ab324ed2ea4e42a2b608",
+      "byte_len": 683,
+      "content_sha256": "06a589689c610b859f15ed5c41480f5e2df3e4baa693cda980a1001f03a907bb",
       "ends_with_lf": false,
       "include_path": "ir/fixtures/v1/i041.ko",
       "newline_count": 15,
@@ -4122,7 +4122,7 @@
       "starts_with_lf": false
     }
   ],
-  "fixtures_sha256": "645eed7d86b2cb538be8061c8866382eb848d3aebc085d3bb7f1f2bafb4fa974",
+  "fixtures_sha256": "92c99ed9dc0802ddb921d767f8b293820d564ad235e5627b7b79271fa4e69be6",
   "format": "iroha.kotodama.test-sources",
   "schema_version": 1,
   "source_files": [
