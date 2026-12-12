@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use norito::json::Value;
 
 use super::*;
-use crate::account::{AccountId, address::CHAIN_DISCRIMINANT_SORA};
+use crate::account::{AccountId, MultisigMember, MultisigPolicy, address::CHAIN_DISCRIMINANT_SORA};
 
 pub(super) const SORA: u16 = CHAIN_DISCRIMINANT_SORA;
 
@@ -715,4 +715,420 @@ fn commitment_of_controller_is_the_section_3_commitment() {
         }
     }
     assert_eq!(printed, 18);
+}
+
+/// Retired single-key ID bytes as the retired layout writes them
+/// (`account_structure.md` §2.3): header `0x02`, then tag `0x00`, the curve
+/// byte and a one-byte length when the key fits one, otherwise tag `0x02`, the
+/// curve byte and a two-byte length, then the key.
+fn retired_single(curve: u8, key: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x02];
+    match u8::try_from(key.len()) {
+        Ok(length) => bytes.extend_from_slice(&[0x00, curve, length]),
+        Err(_) => {
+            let length = u16::try_from(key.len()).expect("a key length fits two bytes");
+            bytes.extend_from_slice(&[0x02, curve]);
+            bytes.extend_from_slice(&length.to_be_bytes());
+        }
+    }
+    bytes.extend_from_slice(key);
+    bytes
+}
+
+/// Retired multisig ID bytes as the retired layout writes them: header `0x0A`,
+/// tag `0x01`, the policy version, threshold and member count, then each
+/// member's curve byte, weight, key length and key, in the order given.
+pub(super) fn retired_multisig(
+    version: u8,
+    threshold: u16,
+    members: &[(u8, u16, &[u8])],
+) -> Vec<u8> {
+    let count = u16::try_from(members.len()).expect("a member count fits two bytes");
+    let mut bytes = vec![0x0A, 0x01, version];
+    bytes.extend_from_slice(&threshold.to_be_bytes());
+    bytes.extend_from_slice(&count.to_be_bytes());
+    for (curve, weight, key) in members {
+        let length = u16::try_from(key.len()).expect("a key length fits two bytes");
+        bytes.push(*curve);
+        bytes.extend_from_slice(&weight.to_be_bytes());
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(key);
+    }
+    bytes
+}
+
+/// A deterministic key of `algorithm`.
+fn seeded_key(algorithm: Algorithm, seed: u8) -> iroha_crypto::PublicKey {
+    iroha_crypto::KeyPair::from_seed(vec![seed; 32], algorithm)
+        .public_key()
+        .clone()
+}
+
+/// `R` is total over the single keys the retired layout encodes, enumerated
+/// from its curve registry (`CurveId: TryFrom<u8>` over every byte) rather
+/// than from a list: every admitted curve names one algorithm and back, a key
+/// of each maps to `AccountIdBytes::single_key` of that algorithm under the
+/// short or extended length form its size selects, its literal reads back and
+/// the version 1 claim path pays that ID. Every other curve byte is refused as
+/// an unassigned curve, as a single key and as a multisig member.
+#[test]
+fn r_is_total_over_every_curve_the_retired_layout_admits() {
+    let mut admitted = Vec::new();
+    for byte in 0..=u8::MAX {
+        let Ok(curve) = CurveId::try_from(byte) else {
+            for retired in [
+                retired_single(byte, &[0x11; 32]),
+                retired_multisig(1, 1, &[(byte, 1, &[0x11_u8; 32][..])]),
+            ] {
+                let refused = rekey_controller_id(&retired).expect_err("an unassigned curve");
+                assert_eq!(refused.code_str(), "ERR_UNKNOWN_CURVE", "curve {byte:#04x}");
+                assert_eq!(
+                    RetiredRefusalCategory::of(&refused),
+                    RetiredRefusalCategory::UnassignedCurve,
+                    "curve {byte:#04x}"
+                );
+            }
+            continue;
+        };
+        let algorithm = curve
+            .try_algorithm()
+            .unwrap_or_else(|| panic!("curve {byte:#04x} names no algorithm"));
+        assert_eq!(
+            CurveId::from_algorithm(algorithm).as_u8(),
+            byte,
+            "{algorithm}"
+        );
+        assert!(
+            !admitted.contains(&algorithm),
+            "{algorithm} has two curve bytes"
+        );
+        admitted.push(algorithm);
+
+        let key = seeded_key(algorithm, byte);
+        let (_, payload) = key.to_bytes();
+        let retired = retired_single(byte, payload);
+        assert_eq!(retired[1], if payload.len() <= 255 { 0x00 } else { 0x02 });
+        let expected = AccountIdBytes::single_key(algorithm, payload).expect("a single key");
+        let rekeyed =
+            rekey_controller_id(&retired).unwrap_or_else(|error| panic!("{algorithm}: {error}"));
+        assert_eq!(rekeyed, expected, "{algorithm}");
+        assert_eq!(rekeyed.class(), AccountClass::SingleKey, "{algorithm}");
+        assert_eq!(rekeyed.as_bytes()[1], byte, "{algorithm}");
+        assert_eq!(
+            retired_controller(&retired).expect("decodes"),
+            AccountController::Single(key.clone()),
+            "{algorithm}"
+        );
+        let literal = retired_literal(&retired, SORA).expect("encodes");
+        assert_eq!(
+            decode_retired_literal(&literal, SORA).expect("reads back"),
+            retired,
+            "{algorithm}"
+        );
+        match sora2_claim::resolve_recipient(
+            sora2_claim::ClaimRemarkVersion::V1,
+            &literal,
+            &AdoptionRekey::new(),
+        ) {
+            Ok(sora2_claim::ResolvedRecipient {
+                retired: Some(read),
+                recipient: sora2_claim::ClaimRecipient::SingleKey(id),
+            }) => {
+                assert_eq!(read, retired, "{algorithm}");
+                assert_eq!(id, expected, "{algorithm}");
+            }
+            other => panic!("{algorithm}: {other:?}"),
+        }
+
+        // A key that fits a one-byte length has no extended spelling.
+        if let Ok(length) = u8::try_from(payload.len()) {
+            let mut extended = vec![0x02, 0x02, byte, 0x00, length];
+            extended.extend_from_slice(payload);
+            let refused = rekey_controller_id(&extended).expect_err("non-canonical");
+            assert_eq!(refused.code_str(), "ERR_INVALID_LENGTH", "{algorithm}");
+            assert_eq!(
+                RetiredRefusalCategory::of(&refused),
+                RetiredRefusalCategory::NonCanonicalEncoding,
+                "{algorithm}"
+            );
+        }
+    }
+    let mut every = Algorithm::ALL.to_vec();
+    every.sort();
+    admitted.sort();
+    assert_eq!(admitted, every);
+}
+
+/// `R` is total over the multisig policies the retired layout encodes: a
+/// policy with a member of every admitted curve (short and extended keys, in
+/// canonical member order) maps to the section 3.2 commitment of its policy,
+/// and the version 1 claim path pays that ID with the policy to register. Each
+/// policy rule the retired decoder applied refuses with its typed error.
+#[test]
+fn r_is_total_over_multisig_policies_and_refuses_each_policy_rule() {
+    let members: Vec<MultisigMember> = Algorithm::ALL
+        .iter()
+        .zip(1_u16..)
+        .map(|(&algorithm, weight)| {
+            MultisigMember::new(seeded_key(algorithm, 0x40), weight).expect("a member")
+        })
+        .collect();
+    let total: u16 = (1..=u16::try_from(Algorithm::ALL.len()).expect("fits")).sum();
+    for threshold in [1, total] {
+        let policy = MultisigPolicy::new(threshold, members.clone()).expect("a policy");
+        let encoded: Vec<(u8, u16, Vec<u8>)> = policy
+            .members()
+            .iter()
+            .map(|member| {
+                let (algorithm, key) = member.public_key().to_bytes();
+                (
+                    CurveId::from_algorithm(algorithm).as_u8(),
+                    member.weight(),
+                    key.to_vec(),
+                )
+            })
+            .collect();
+        let borrowed: Vec<(u8, u16, &[u8])> = encoded
+            .iter()
+            .map(|(curve, weight, key)| (*curve, *weight, key.as_slice()))
+            .collect();
+        let retired = retired_multisig(1, threshold, &borrowed);
+        let committed = commitment_of_controller(&AccountController::Multisig(policy.clone()))
+            .expect("a commitment");
+        assert_eq!(rekey_controller_id(&retired).expect("maps"), committed);
+        assert_eq!(committed.class(), AccountClass::Multisig);
+        assert_eq!(
+            retired_controller(&retired).expect("decodes"),
+            AccountController::Multisig(policy.clone())
+        );
+        let literal = retired_literal(&retired, SORA).expect("encodes");
+        match sora2_claim::resolve_recipient(
+            sora2_claim::ClaimRemarkVersion::V1,
+            &literal,
+            &AdoptionRekey::new(),
+        ) {
+            Ok(sora2_claim::ResolvedRecipient {
+                recipient:
+                    sora2_claim::ClaimRecipient::Multisig {
+                        id,
+                        policy: Some(paid),
+                    },
+                ..
+            }) => {
+                assert_eq!(id, committed);
+                assert_eq!(paid, policy);
+            }
+            other => panic!("threshold {threshold}: {other:?}"),
+        }
+
+        if threshold != total {
+            continue;
+        }
+        let ed25519 = |seed: u8| {
+            let key = seeded_key(Algorithm::Ed25519, seed);
+            key.to_bytes().1.to_vec()
+        };
+        let (low, high) = {
+            let (a, b) = (ed25519(1), ed25519(2));
+            if a < b { (a, b) } else { (b, a) }
+        };
+        let refusals: [(&str, Vec<u8>, &str); 8] = [
+            (
+                "threshold above the total weight",
+                retired_multisig(1, total + 1, &borrowed),
+                "ThresholdExceedsTotal",
+            ),
+            (
+                "zero threshold",
+                retired_multisig(1, 0, &borrowed),
+                "ZeroThreshold",
+            ),
+            (
+                "policy version 0",
+                retired_multisig(0, 1, &borrowed),
+                "UnsupportedVersion",
+            ),
+            (
+                "policy version 2",
+                retired_multisig(2, 1, &borrowed),
+                "UnsupportedVersion",
+            ),
+            ("no members", retired_multisig(1, 1, &[]), "EmptyMembers"),
+            (
+                "zero weight",
+                retired_multisig(
+                    1,
+                    1,
+                    &[(0x01, 0, low.as_slice()), (0x01, 1, high.as_slice())],
+                ),
+                "MemberWeightZero",
+            ),
+            (
+                "duplicate member",
+                retired_multisig(
+                    1,
+                    1,
+                    &[(0x01, 1, low.as_slice()), (0x01, 1, low.as_slice())],
+                ),
+                "DuplicateMember",
+            ),
+            (
+                "members out of canonical order",
+                retired_multisig(
+                    1,
+                    1,
+                    &[(0x01, 1, high.as_slice()), (0x01, 1, low.as_slice())],
+                ),
+                "NonCanonicalMemberOrder",
+            ),
+        ];
+        for (case, retired, rule) in refusals {
+            let refused = rekey_controller_id(&retired).expect_err(case);
+            assert_eq!(refused.code_str(), "ERR_INVALID_MULTISIG_POLICY", "{case}");
+            assert!(format!("{refused:?}").contains(rule), "{case}: {refused:?}");
+            assert_eq!(
+                RetiredRefusalCategory::of(&refused),
+                RetiredRefusalCategory::InvalidMultisigPolicy,
+                "{case}"
+            );
+            // The literal decoder applies the same rules, so no literal of
+            // these bytes exists for a claim to carry.
+            assert!(retired_literal(&retired, SORA).is_err(), "{case}");
+        }
+    }
+}
+
+/// Every header byte and every controller tag other than the retired layout's
+/// own is refused with a typed error, and only the header that names the
+/// payload's class maps. A header with the commitment form's class 2 or
+/// normalization version 2 is a commitment-form literal, every other refusal a
+/// non-canonical encoding, as the retired header check orders them.
+#[test]
+fn r_refuses_every_other_header_and_controller_tag() {
+    let key = seeded_key(Algorithm::Ed25519, 9);
+    let (_, payload) = key.to_bytes();
+    let single = retired_single(0x01, payload);
+    let multisig = retired_multisig(1, 1, &[(0x01, 1, payload)]);
+    for header in 0..=u8::MAX {
+        for (class_header, base) in [(0x02_u8, &single), (0x0A, &multisig)] {
+            let mut bytes = base.clone();
+            bytes[0] = header;
+            match rekey_controller_id(&bytes) {
+                Ok(id) => {
+                    assert_eq!(header, class_header, "header {header:#04x}");
+                    assert_eq!(rekey_controller_id(base).expect("maps"), id);
+                }
+                Err(error) => {
+                    assert_ne!(header, class_header, "header {header:#04x}: {error}");
+                    let class = (header >> 3) & 0b11;
+                    let commitment_form = header & 1 == 0
+                        && (class == 2
+                            || (class < 2 && header >> 5 == 0 && (header >> 1) & 0b11 == 2));
+                    let expected = if commitment_form {
+                        RetiredRefusalCategory::CommitmentFormLiteral
+                    } else {
+                        RetiredRefusalCategory::NonCanonicalEncoding
+                    };
+                    assert_eq!(
+                        RetiredRefusalCategory::of(&error),
+                        expected,
+                        "header {header:#04x}: {error}"
+                    );
+                }
+            }
+        }
+    }
+    for tag in 0..=u8::MAX {
+        for (class_tag, base) in [(0x00_u8, &single), (0x01, &multisig)] {
+            let mut bytes = base.clone();
+            bytes[1] = tag;
+            match rekey_controller_id(&bytes) {
+                Ok(_) => assert_eq!(tag, class_tag, "tag {tag:#04x}"),
+                Err(error) => {
+                    assert_ne!(tag, class_tag, "tag {tag:#04x}: {error}");
+                    if tag > 0x02 {
+                        assert_eq!(error.code_str(), "ERR_UNKNOWN_CONTROLLER_TAG", "{tag:#04x}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Retired ID bytes that are not an ID, built at random from a fixed seed
+/// around the layout's fields, and every truncation and byte change of the
+/// vectors' IDs: each is refused with a typed error or maps to its
+/// controller's commitment, and nothing panics.
+#[test]
+fn malformed_retired_bytes_refuse_with_typed_errors() {
+    fn check(bytes: &[u8]) {
+        match rekey_controller_id(bytes) {
+            Ok(id) => {
+                let controller = retired_controller(bytes).expect("a mapped ID decodes");
+                assert_eq!(commitment_of_controller(&controller), Ok(id));
+            }
+            Err(error) => {
+                assert!(error.code_str().starts_with("ERR_"), "{error}");
+                assert!(!RetiredRefusalCategory::of(&error).as_str().is_empty());
+                // A refusal is the decoder's, or the canonical-encoding check
+                // of a decodable input.
+                assert!(
+                    retired_controller(bytes).is_err()
+                        || error.code_str() == "ERR_UNSUPPORTED_ADDRESS_FORMAT",
+                    "{error}"
+                );
+            }
+        }
+    }
+    // xorshift64*: a fixed, platform-independent sequence.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let low_byte = |value: u64| value.to_le_bytes()[0];
+    let pick = |value: u64, len: usize| {
+        usize::try_from(value % u64::try_from(len).expect("a small length"))
+            .expect("an index below a small length")
+    };
+    let curves = [
+        0x00_u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0A, 0x0F, 0x10, 0x11, 0x12, 0xFF,
+    ];
+    for _ in 0..4_000 {
+        let draw = next();
+        let headers = [0x02_u8, 0x0A, 0x04, 0x0C, low_byte(draw >> 8)];
+        let tags = [0x00_u8, 0x01, 0x02, low_byte(draw >> 16)];
+        let mut bytes = vec![
+            headers[pick(draw, headers.len())],
+            tags[pick(draw >> 3, tags.len())],
+            curves[pick(draw >> 24, curves.len())],
+        ];
+        let length = pick(next(), 300);
+        bytes.extend((0..length).map(|_| low_byte(next())));
+        if length > 0 && draw & 1 == 1 {
+            // A length byte that matches the rest.
+            bytes[3] = u8::try_from(length - 1).unwrap_or(u8::MAX);
+        }
+        check(&bytes);
+    }
+    let root = vectors();
+    for entry in list(&root, "positive").iter().chain(list(&root, "derived")) {
+        let retired = bytes(entry, "retired_id_hex");
+        let step = (retired.len() / 64).max(1);
+        for cut in (0..retired.len()).step_by(step) {
+            check(&retired[..cut]);
+        }
+        for position in (0..retired.len()).step_by(step) {
+            for flip in [0x01_u8, 0x80, 0xFF] {
+                let mut changed = retired.clone();
+                changed[position] ^= flip;
+                check(&changed);
+            }
+        }
+        let mut longer = retired.clone();
+        longer.push(0);
+        check(&longer);
+    }
 }

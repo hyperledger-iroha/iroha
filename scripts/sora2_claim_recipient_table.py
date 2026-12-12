@@ -3,24 +3,74 @@
 
 Purpose
     `specs/account_id_commitment.md` section 9.3.5, plan steps 3 and 4: from SORA 2
-    burn records and Minamoto claim transactions, produce
+    burn records, Minamoto claim transactions, the derived table `D` at H and the
+    claim application's store, produce
 
     * the recipient table: one row per burn with its SORA 2 hash, block, amount,
       the retired recipient, the new recipient or the reason for manual review,
-      and whether the burn is consumed;
+      whether the burn is consumed at H, and whether it is payable;
     * the consumed set at height H: every applied claim transaction at or below H
       whose `sora_v2_claim_tx_hash` the executor accepts;
     * the SORA 2 hashes claimed more than once, and the claims that name no burn,
       carry a hash the executor does not accept, come after H, were rejected,
-      name an alias recipient, pay a different amount or a different recipient;
-    * the reconciliation against an optional export of the claim application's
-      store;
-    * `claim_refusal`, the predicate the claim application applies after adoption.
+      name an alias recipient, pay a different amount or a different recipient,
+      or whose metadata recipient is not the mint's destination;
+    * the reconciliation against an export of the claim application's store;
+    * the payment exclusions (`payment_exclusions`) and `claim_refusal`, the
+      predicate the claim application applies after adoption.
 
     Every function is pure over JSON values. The output has sorted keys, a stable
     row order and canonical spellings, and carries the SHA-256 digest of its own
     canonical rendering without the `digest` field; it does not depend on the
     order of the input records.
+
+Payability
+    A row is payable (`payable: true`) only when its burn is not consumed at H, it
+    is not listed for review, and nothing holds it.
+
+    Review (`review_code`, `review_reason`), checked in this order, as the data
+    model's `recipient_table` checks it: several burns in one SORA 2 transaction
+    (a claim names only the transaction hash); a burn before SORA 2 block
+    25,867,650, from which each burned XOR reserves one Minamoto XOR, so its
+    eligibility and amount are established by review; an amount that is not a
+    network XOR quantity (more than nine fractional digits); a remark that is not
+    exactly one claim object; the recipient (below); then, for a version 1
+    recipient that would be paid, a derived table `D` without inventory evidence
+    (`derived_inventory_unattested`, below).
+
+    Holds (`payment_holds`): an applied claim of the hash above H; a store record
+    that marks the hash claimed while no applied claim at or below H does; a store
+    record marked claimed whose hash the executor would not accept, which may
+    name any burn, so it holds every row. While section 11 item 20 is open,
+    the conservative default is to hold every row until each applied mint
+    with an unreadable burn hash is reconciled, on either side of H.
+    A hold preserves the resolution and historical `consumed` flag.
+
+    `payment_exclusions` lists the consumed hashes at H and these holds. The
+    claim application refuses a hash with `claim_refusal(value, exclusions)`,
+    where `exclusions` is a `PaymentExclusions`: the published one
+    (`PaymentExclusions.from_table`) with the application's own payments and
+    reservations since the table was built added. It must reserve a hash durably
+    before it signs the mint that pays it (section 9.3.1, blocker 1); this
+    program decides nothing between runs.
+
+The derived table and its evidence
+    `D` decides whether a version 1 recipient is a derived account, which maps to
+    a protocol ID nobody can spend from; it cannot be recognized from the
+    recipient's bytes. Supply the records as `--derived` and the independently
+    published `{"height": H, "count": n, "sha256": hex}` as `--derived-inventory`.
+    The caller authenticates the inventory against the checkpoint publication
+    (section 9.3.1, blocker 2). Hashing the submitted records alone cannot
+    establish completeness. The table refuses mismatched evidence and includes
+    the checked inventory in `inputs`. Without it every otherwise eligible
+    version 1 row goes to review as `derived_inventory_unattested`.
+
+    The digest (`derived_inventory_sha256`, the data model's
+    `DerivedInventory::of`) is SHA-256 over `iroha:sora2-claim:derived-inventory:v1`
+    and then, for each record in the byte order of its retired ID, the retired ID,
+    the domain's ASCII bytes and the number of fields, then each field, every
+    byte string preceded by its length and every length and count an unsigned
+    64-bit big-endian integer.
 
 Recipient resolution
     A remark is `{"type":"soraNexusXorClaim","version":N,"recipient":"..."}`. The
@@ -28,31 +78,64 @@ Recipient resolution
 
     * version 1: the retired-layout parser of `scripts/account_rekey_vectors.py`
       (the claim path's `AccountAddress` decoder for chain 753 with its canonical
-      spelling check), then the derived table `D`, then `R` of section 9.3.2;
-    * version 2: the commitment-form parser of
-      `scripts/account_id_commitment_vectors.py`; single-key and multisig only.
+      spelling check, every key validated as `iroha_crypto` validates it), then the
+      derived table `D`, then `R` of section 9.3.2;
+    * version 2: `AccountIdBytes::from_i105_for_discriminant` for chain 753, with
+      its 16,384-symbol bound and its numeric-sentinel readings; single-key and
+      multisig only.
 
-    Manual review, with a reason: a recipient in `D`; a remark that is not exactly
-    one such object; a malformed literal; an invalid key; an unassigned curve; a
-    key this tool cannot validate (BLS, GOST, SM2: the Rust codec decides); a
-    commitment-form literal in a version 1 remark; several burns in one SORA 2
-    transaction (a claim names only the transaction hash). A multisig recipient is
-    flagged: it must be registered with its policy before the claim unless State
-    at H already holds it, and that takes its own transaction.
+    Manual review, with a code: a recipient in `D`; a malformed literal; a version
+    1 literal longer than the decoder's bound (`resource_limit`, below); an invalid
+    key; an unassigned curve; a commitment-form literal in a version 1 remark; a
+    protocol ID or a non-canonical spelling in a version 2 remark. A multisig
+    recipient is flagged: it must be registered with its policy before the claim
+    unless State at H already holds it, and that takes its own transaction.
+
+    A version 1 literal is checked against the Rust claim path's bound before
+    anything else, its surrounding whitespace included
+    (`remark_v1::exceeds_payload_bound`; decoding grows with the square of the
+    length): more than 65,536 symbols after a named sentinel or after any
+    canonical numeric sentinel, or more than that plus the longest sentinel (six
+    symbols) in all, is a `resource_limit` review. Metadata recipients use the bounds
+    of the layout at the mint height. A remark nested deeper than 32 JSON levels is a
+    `remark` review before it is parsed (a claim remark is one flat object).
+
+    `fixtures/account/sora2_claim_recipient_vectors.json` pins these answers; the
+    data model's claim path gives the same ones.
 
 Hash spelling
     `normalize_claim_hash` accepts what the executor accepts
     (`iroha_core::executor::metadata_string` then `is_sora_v2_tx_hash_literal`):
     a JSON string, trimmed with Rust's `str::trim`, an optional lowercase `0x`,
     then exactly 64 ASCII hex digits of either case. It returns the lowercase
-    digits without the prefix.
+    digits without the prefix. It reads claim metadata and store records.
 
-Inputs (JSON files; see `build_table` for the record fields)
+    A burn record's hash comes from SORA 2's history, not from a claimant, and
+    has one accepted spelling (`history_hash`, the data model's
+    `Sora2TxHash::from_hex`): exactly 64 lowercase hex digits without a prefix.
+    Any other spelling refuses the whole input, so two records of one
+    transaction are never split into a readable and an unreadable one.
+
+Amounts
+    Decimal strings in a narrower syntax than `Numeric`'s parser: ASCII digits,
+    optionally a point and more digits, no sign, exponent or separator, at most
+    1,024 characters. In `Numeric`'s range: at most 28 fractional digits after
+    trailing zeros are removed and a mantissa below 2^511, checked on the digits
+    after leading zeros are removed, so the interpreter's integer conversion
+    limit never changes what is accepted. They are compared and written exactly,
+    with integers, never through a decimal context. A burn is paid only in an
+    amount the network XOR quantity represents (`XorQuantity`, at most nine
+    fractional digits); another burn amount goes to review
+    (`amount_not_xor_quantity`) and is written exactly.
+
+Inputs (JSON files without repeated keys; see `build_table` for the record fields)
     --burns   SORA 2 burn records
-    --claims  Minamoto claim transactions
+    --claims  Minamoto claim transactions, with the mint's destination: the
+              retired ID at or below H, the adopted 50-byte ID above it
     --height  H
-    --derived optional: `D` at H, as retired ID and protocol domain and fields
-    --store   optional: export of the claim application's store
+    --derived the records of `D` at H
+    --derived-inventory independently authenticated evidence, required for version 1 payment
+    --store   the claim application's store export
 
 TODO: delete this program and its tests after Minamoto's adoption (section 9.3.5,
 plan step 6: the recipient table is frozen and the version 1 parser is deleted).
@@ -61,26 +144,55 @@ plan step 6: the recipient table is frozen and the version 1 parser is deleted).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
+import re
 import sys
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import account_rekey_vectors as rekey_vectors  # noqa: E402  (sibling module)
+from account_rekey_vectors import (  # noqa: E402
+    LONGEST_SENTINEL_SYMBOLS, MAX_PAYLOAD_SYMBOLS, exceeds_payload_bound, numeric_sentinel_digits,
+)
 
 commitment = rekey_vectors.commitment
 
 SCHEMA = "iroha.sora2-claim-recipient-table.v1"
 CLAIM_REMARK_TYPE = "soraNexusXorClaim"
+SORA = rekey_vectors.SORA
 # Section 9.3.5: from this SORA 2 block, each burned XOR reserves one Minamoto XOR.
 RESERVATION_START_BLOCK = 25_867_650
 OUTCOMES = ("applied", "rejected")
+# `account::commitment::MAX_I105_PAYLOAD_SYMBOLS`, and the payload of the longest
+# 50-byte ID literal (60 digits and the checksum).
+COMMITMENT_MAX_PAYLOAD_SYMBOLS = 16_384
+LONGEST_ID_PAYLOAD_SYMBOLS = 60 + commitment.CHECKSUM_LEN
+# `iroha_primitives::numeric`: `MAX_DECIMAL_SCALE` and the 512-bit signed mantissa.
+MAX_AMOUNT_SCALE = 28
+AMOUNT_MANTISSA_BOUND = 1 << 511
+AMOUNT_MANTISSA_DIGITS = len(str(AMOUNT_MANTISSA_BOUND))
+AMOUNT_TEXT_LIMIT = 1024
+# `iroha_primitives::numeric::XOR_QUANTITY_SCALE`: network XOR has nine decimals.
+XOR_QUANTITY_SCALE = 9
+# The data model's `BurnRemark` fields: `burn_index: u32`, `sora2_block: u64`.
+BURN_INDEX_LIMIT = (1 << 32) - 1
+BLOCK_LIMIT = (1 << 64) - 1
+# A claim remark is one flat object; nesting deeper than this is reviewed unparsed.
+MAX_REMARK_DEPTH = 32
+DERIVED_INVENTORY_DOMAIN = b"iroha:sora2-claim:derived-inventory:v1"
+# Retired IDs carry one key or a u16 count of weighted keys (sections 3.2 and 9.3.2).
+MIN_KEY_BYTES = min(entry[3] for entry in commitment.ALGORITHMS)
+MAX_KEY_BYTES = max(entry[4] for entry in commitment.ALGORITHMS)
+MAX_RETIRED_ID_BYTES = 7 + 0xFFFF * (5 + MAX_KEY_BYTES)
+HEX_BYTES = re.compile(r"[0-9a-f]+")
+HISTORY_HASH = re.compile(r"[0-9a-f]{64}")
+DECIMAL = re.compile(r"([0-9]+)(?:\.([0-9]+))?")
 
 # `char::is_whitespace` (Unicode White_Space), which Rust's `str::trim` removes.
 # Python's `str.strip()` also removes U+001C..U+001F, so it is not used.
@@ -88,6 +200,8 @@ RUST_WHITESPACE = frozenset(
     "\u0009\u000a\u000b\u000c\u000d \u0085        "
     "         　"
 )
+
+Amount = Tuple[int, int]  # (mantissa, scale), trailing fractional zeros removed
 
 
 class InputError(ValueError):
@@ -97,8 +211,9 @@ class InputError(ValueError):
 class Review(Exception):
     """A recipient that is listed for manual review instead of being paid."""
 
-    def __init__(self, reason: str, details: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, code: str, reason: str, details: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(reason)
+        self.code = code
         self.reason = reason
         self.details = details or {}
 
@@ -128,26 +243,61 @@ def normalize_claim_hash(value: Any) -> Optional[str]:
     return digits.lower()
 
 
-def canonical_amount(value: Any, what: str) -> Decimal:
+def history_hash(value: Any) -> Optional[str]:
+    """A SORA 2 transaction hash as a burn record from SORA 2's history spells it:
+    exactly 64 lowercase hex digits without a prefix (the data model's
+    `Sora2TxHash::from_hex`); `None` for any other value or spelling."""
+
+    if not isinstance(value, str) or HISTORY_HASH.fullmatch(value) is None:
+        return None
+    return value
+
+
+def canonical_amount(value: Any, what: str) -> Amount:
+    """A decimal string as `Numeric`'s canonical `(mantissa, scale)`.
+
+    The range is checked on the digits after leading zeros are removed, before
+    any integer conversion, so the interpreter's conversion limit
+    (`sys.set_int_max_str_digits`) never changes the answer."""
+
     if not isinstance(value, str):
         raise InputError(f"{what}: amount must be a decimal string")
-    try:
-        amount = Decimal(value)
-    except InvalidOperation as error:
-        raise InputError(f"{what}: amount {value!r} is not a decimal") from error
-    if not amount.is_finite() or amount < 0:
-        raise InputError(f"{what}: amount {value!r} is not a finite non-negative decimal")
-    return amount
+    match = DECIMAL.fullmatch(value) if len(value) <= AMOUNT_TEXT_LIMIT else None
+    if match is None:
+        raise InputError(f"{what}: amount {value[:80]!r} is not ASCII digits with an optional fraction "
+                         f"of at most {AMOUNT_TEXT_LIMIT} characters")
+    whole, fraction = match.group(1), (match.group(2) or "").rstrip("0")
+    if len(fraction) > MAX_AMOUNT_SCALE:
+        raise InputError(f"{what}: amount {value[:80]!r} has more than {MAX_AMOUNT_SCALE} fractional digits")
+    digits = (whole + fraction).lstrip("0")
+    if len(digits) > AMOUNT_MANTISSA_DIGITS or (digits and int(digits) >= AMOUNT_MANTISSA_BOUND):
+        raise InputError(f"{what}: amount {value[:80]!r} is outside Numeric's range")
+    mantissa = int(digits) if digits else 0
+    return mantissa, len(fraction) if mantissa else 0
 
 
-def amount_text(amount: Decimal) -> str:
-    return format(amount.normalize(), "f")
+def is_xor_quantity(amount: Amount) -> bool:
+    """Whether the network XOR quantity represents `amount` exactly
+    (`XorQuantity::try_from_quantity`: at most nine fractional digits)."""
+
+    return amount[1] <= XOR_QUANTITY_SCALE
 
 
-def _integer(record: Mapping[str, Any], key: str, what: str) -> int:
+def amount_text(amount: Amount) -> str:
+    """The exact canonical decimal text of an amount."""
+
+    mantissa, scale = amount
+    digits = str(mantissa)
+    if scale == 0:
+        return digits
+    digits = digits.rjust(scale + 1, "0")
+    return f"{digits[:-scale]}.{digits[-scale:]}"
+
+
+def _integer(record: Mapping[str, Any], key: str, what: str, limit: int = BLOCK_LIMIT) -> int:
     value = record.get(key)
-    if type(value) is not int or value < 0:
-        raise InputError(f"{what}: `{key}` must be a non-negative integer")
+    if type(value) is not int or value < 0 or value > limit:
+        raise InputError(f"{what}: `{key}` must be an integer from 0 to {limit}")
     return value
 
 
@@ -157,12 +307,12 @@ def _integer(record: Mapping[str, Any], key: str, what: str) -> int:
 def _object_without_repeats(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     keys = [key for key, _ in pairs]
     if len(set(keys)) != len(keys):
-        raise Review("remark repeats a JSON key")
+        raise Review("remark", "remark repeats a JSON key")
     return dict(pairs)
 
 
 def _reject_constant(name: str) -> Any:
-    raise Review(f"remark contains the non-JSON constant {name}")
+    raise Review("remark", f"remark contains the non-JSON constant {name}")
 
 
 def is_text(value: str) -> bool:
@@ -200,41 +350,78 @@ def remark_text(burn: Mapping[str, Any], what: str) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as error:
-        raise Review("remark is not UTF-8") from error
+        raise Review("remark", "remark is not UTF-8") from error
+
+
+def json_depth_exceeds(text: str, limit: int) -> bool:
+    """Whether arrays and objects in the JSON text `text` nest deeper than `limit`,
+    counted outside strings in one pass, without parsing (so without recursion)."""
+
+    depth, in_string, escape = 0, False, False
+    for char in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in "]}":
+            depth -= 1
+    return False
+
+
+def _remark_integer(digits: str) -> int:
+    """Only the integer version is meaningful. Bound conversion before int()."""
+
+    if len(digits) > 20:
+        raise Review("remark", "remark integer exceeds the version field")
+    return int(digits)
 
 
 def parse_remark(text: str) -> Tuple[int, str]:
-    """`(version, recipient)` of a claim remark; `Review` for anything else."""
+    """`(version, recipient)` of a claim remark; `Review` for anything else. A
+    remark nested deeper than `MAX_REMARK_DEPTH` is reviewed before it is parsed,
+    so no remark can exhaust the parser's recursion."""
 
+    if json_depth_exceeds(text, MAX_REMARK_DEPTH):
+        raise Review("remark", f"remark nests JSON values deeper than {MAX_REMARK_DEPTH} levels")
     try:
-        value = json.loads(text, object_pairs_hook=_object_without_repeats, parse_constant=_reject_constant)
-    except json.JSONDecodeError as error:
-        raise Review("remark is not JSON") from error
+        value = json.loads(text, object_pairs_hook=_object_without_repeats, parse_constant=_reject_constant,
+                           parse_int=_remark_integer)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise Review("remark", "remark is not JSON") from error
     if not isinstance(value, dict):
-        raise Review("remark is not a JSON object")
+        raise Review("remark", "remark is not a JSON object")
     if value.get("type") != CLAIM_REMARK_TYPE:
-        raise Review(f"remark type is not {CLAIM_REMARK_TYPE}")
+        raise Review("remark", f"remark type is not {CLAIM_REMARK_TYPE}")
     if set(value) != {"type", "version", "recipient"}:
-        raise Review("remark keys are not exactly type, version and recipient")
+        raise Review("remark", "remark keys are not exactly type, version and recipient")
     version = value["version"]
     if type(version) is not int or version not in (1, 2):
-        raise Review(f"remark version {json.dumps(version)} is not the JSON integer 1 or 2")
+        raise Review("remark", f"remark version {json.dumps(version)} is not the JSON integer 1 or 2")
     recipient = value["recipient"]
     if not isinstance(recipient, str):
-        raise Review("remark recipient is not a string")
+        raise Review("remark", "remark recipient is not a string")
     if not is_text(recipient):
-        raise Review("remark recipient is not Unicode text (lone surrogate)")
+        raise Review("remark", "remark recipient is not Unicode text (lone surrogate)")
     return version, recipient
 
 
 # ---- recipients -------------------------------------------------------------
 
 
-def derived_index(derived: Optional[Iterable[Mapping[str, Any]]]) -> Dict[str, Dict[str, Any]]:
+def derived_index(derived: Iterable[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """`D` at H keyed by retired ID hex, each with the protocol ID it maps to."""
 
     index: Dict[str, Dict[str, Any]] = {}
-    for number, entry in enumerate(derived or ()):
+    for number, entry in enumerate(derived):
         what = f"derived record {number}"
         try:
             retired = bytes.fromhex(entry["retired_id_hex"])
@@ -245,8 +432,47 @@ def derived_index(derived: Optional[Iterable[Mapping[str, Any]]]) -> Dict[str, D
         if retired.hex() in index:
             raise InputError(f"{what}: retired ID {retired.hex()} repeats")
         _, protocol = commitment.protocol_id(domain, fields)
-        index[retired.hex()] = {"domain_ascii": entry["domain_ascii"], "protocol_id_hex": protocol.hex()}
+        index[retired.hex()] = {"domain_ascii": entry["domain_ascii"], "protocol_id_hex": protocol.hex(),
+                                "fields_hex": [field.hex() for field in fields]}
     return index
+
+
+def derived_inventory_sha256(index: Mapping[str, Mapping[str, Any]]) -> str:
+    """The inventory digest of `D` (module docstring; the data model's
+    `DerivedInventory::of`), over `derived_index`'s records."""
+
+    def framed(data: bytes) -> bytes:
+        return len(data).to_bytes(8, "big") + data
+
+    digest = hashlib.sha256(DERIVED_INVENTORY_DOMAIN)
+    for retired_hex in sorted(index):
+        entry = index[retired_hex]
+        digest.update(framed(bytes.fromhex(retired_hex)) + framed(entry["domain_ascii"].encode("ascii")))
+        digest.update(len(entry["fields_hex"]).to_bytes(8, "big"))
+        for field in entry["fields_hex"]:
+            digest.update(framed(bytes.fromhex(field)))
+    return digest.hexdigest()
+
+
+def derived_inventory(derived: Sequence[Mapping[str, Any]], height: int,
+                      inventory: Optional[Mapping[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Check D against the independently published count and SHA-256 at H."""
+
+    if not isinstance(derived, Sequence) or isinstance(derived, (str, bytes)):
+        raise InputError("`derived` must be a list of records")
+    index = derived_index(derived)
+    if inventory is None:
+        return index, None
+    if not isinstance(inventory, Mapping) or set(inventory) != {"height", "count", "sha256"}:
+        raise InputError("`derived-inventory` must have exactly height, count and sha256")
+    if type(inventory["height"]) is not int or inventory["height"] != height:
+        raise InputError(f"derived inventory is at height {escaped(inventory['height'])}, not at H = {height}")
+    if type(inventory["count"]) is not int or inventory["count"] != len(index):
+        raise InputError(f"derived inventory names {escaped(inventory['count'])} records and holds {len(index)}")
+    actual = derived_inventory_sha256(index)
+    if inventory["sha256"] != actual:
+        raise InputError(f"derived inventory names the digest {escaped(inventory['sha256'])[:80]}, records have {actual}")
+    return index, {"height": height, "count": len(index), "sha256": actual}
 
 
 def _new_recipient(identifier: bytes) -> Dict[str, str]:
@@ -264,27 +490,36 @@ def _policy(controller: "rekey_vectors.RetiredController") -> Dict[str, Any]:
     }
 
 
-def resolve_version_1(recipient: str, derived: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
-    """Validate a retired literal, apply `D`, then `R`."""
+def _retired_review(error: "rekey_vectors.RetiredIdError") -> Review:
+    category = rekey_vectors.refusal_category(error)
+    return Review(f"retired:{category}", f"{category}: {error.code} ({error.detail})")
 
+
+def resolve_version_1(recipient: str, derived: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
+    """Bound the literal (its whitespace included), then validate it as a retired
+    literal, apply `D`, then `R`."""
+
+    if exceeds_payload_bound(recipient):
+        raise Review(
+            "retired:resource_limit",
+            f"resource_limit: ERR_DECODE_RESOURCE_LIMIT ({len(recipient)} symbols; the payload "
+            f"bound is {MAX_PAYLOAD_SYMBOLS} after the sentinel)",
+        )
     if rust_trim(recipient) != recipient or rekey_vectors.js_trim(recipient) != recipient:
-        raise Review("recipient has surrounding whitespace")
+        raise Review("surrounding_whitespace", "recipient has surrounding whitespace")
     try:
         retired, controller = rekey_vectors.decode_retired_literal(recipient)
     except rekey_vectors.RetiredIdError as error:
-        raise Review(f"{rekey_vectors.refusal_category(error)}: {error.code} ({error.detail})") from error
+        raise _retired_review(error) from error
     resolved: Dict[str, Any] = {"retired_id_hex": retired.hex()}
     entry = derived.get(retired.hex())
     if entry is not None:
         raise Review(
+            "derived_account",
             f"derived protocol account (D, domain {entry['domain_ascii']}): maps to protocol ID "
             f"{entry['protocol_id_hex']}, which no key controls",
             resolved,
         )
-    if controller.key_check != "full":
-        unchecked = sorted({a for a in controller.algorithms if a not in rekey_vectors.FULLY_CHECKED})
-        raise Review(f"key validity of {', '.join(unchecked)} is not checked by this tool; "
-                     "confirm with the Rust codec", resolved)
     resolved["new_recipient"] = _new_recipient(rekey_vectors.rekey(retired).new_id)
     if controller.kind == "multisig":
         resolved["multisig"] = {"policy": _policy(controller),
@@ -292,54 +527,174 @@ def resolve_version_1(recipient: str, derived: Mapping[str, Mapping[str, Any]]) 
     return resolved
 
 
+def _commitment_payload_symbols(payload: str) -> int:
+    """`check_i105_payload`: the bound, the alphabet, the minimum length."""
+
+    symbols = len(payload)
+    if symbols > COMMITMENT_MAX_PAYLOAD_SYMBOLS:
+        raise commitment.IdError("ERR_DECODE_RESOURCE_LIMIT")
+    if any(symbol not in commitment.SYMBOL_INDEX for symbol in payload):
+        raise commitment.IdError("ERR_INVALID_I105_CHAR")
+    if symbols <= commitment.CHECKSUM_LEN:
+        raise commitment.IdError("ERR_I105_TOO_SHORT")
+    return symbols
+
+
+def _commitment_payload_bytes(payload: str) -> bytes:
+    """`decode_i105_payload`: the checks, the conversion, the checksum."""
+
+    _commitment_payload_symbols(payload)
+    digits = [commitment.SYMBOL_INDEX[symbol] for symbol in payload]
+    body, checksum = digits[:-commitment.CHECKSUM_LEN], digits[-commitment.CHECKSUM_LEN:]
+    zeros = len(body) - len(body[next((i for i, d in enumerate(body) if d), len(body)):])
+    number = 0
+    for digit in body[zeros:]:
+        number = number * 105 + digit
+    data = b"\0" * zeros + (number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b"")
+    if commitment.i105_checksum(data) != checksum:
+        raise commitment.IdError("ERR_CHECKSUM_MISMATCH")
+    return data
+
+
+def _commitment_numeric(rest: str, expected: int) -> Tuple[int, bytes]:
+    """`decode_numeric_i105`: every reading is bounded before any conversion; each
+    payload no longer than an ID literal's is converted, and of the longer ones
+    only the reading under `expected`, else the first that passes its checks.
+    The bound is checked on lengths, before any payload is copied."""
+
+    if any(len(rest) - digits > COMMITMENT_MAX_PAYLOAD_SYMBOLS for digits in numeric_sentinel_digits(rest)):
+        raise commitment.IdError("ERR_DECODE_RESOURCE_LIMIT")
+    candidates = [rekey_vectors.numeric_candidate(rest, digits) for digits in range(1, 6)]
+    checks: List[Optional[Tuple[bool, Any]]] = []
+    for candidate in candidates:
+        if candidate is None:
+            checks.append(None)
+            continue
+        try:
+            checks.append((True, _commitment_payload_symbols(candidate[1])))
+        except commitment.IdError as error:
+            checks.append((False, error.code))
+    if (False, "ERR_DECODE_RESOURCE_LIMIT") in checks:
+        raise commitment.IdError("ERR_DECODE_RESOURCE_LIMIT")
+    long = [check is not None and check[0] and check[1] > LONGEST_ID_PAYLOAD_SYMBOLS for check in checks]
+    preferred = next((i for i, c in enumerate(candidates) if c is not None and c[0] == expected), None)
+    converted = preferred if preferred is not None and long[preferred] else next(
+        (i for i in range(5) if long[i]), None)
+    readings: List[Tuple[int, str, Any]] = []
+    for index, candidate in enumerate(candidates):
+        check = checks[index]
+        if candidate is None or check is None:
+            continue
+        if not check[0]:
+            readings.append((candidate[0], "undecodable", check[1]))
+            continue
+        if long[index] and index != converted:
+            readings.append((candidate[0], "unread", None))
+            continue
+        try:
+            data = _commitment_payload_bytes(candidate[1])
+        except commitment.IdError as error:
+            readings.append((candidate[0], "undecodable", error.code))
+            continue
+        try:
+            commitment.parse_id(data)
+        except commitment.IdError as error:
+            readings.append((candidate[0], "refused", error.code))
+            continue
+        readings.append((candidate[0], "id", data))
+    decoded = [(discriminant, value) for discriminant, kind, value in readings if kind == "id"]
+    if len(decoded) > 1:
+        raise commitment.IdError("ERR_UNSUPPORTED_ADDRESS_FORMAT")
+    if decoded:
+        return decoded[0]
+    under_expected = next((r for r in readings if r[0] == expected), None)
+    if under_expected is not None and under_expected[1] == "undecodable":
+        raise commitment.IdError(under_expected[2])
+    refused = next((r[2] for r in readings if r[1] == "refused"), None)
+    undecodable = next((r[2] for r in readings if r[1] == "undecodable"), None)
+    raise commitment.IdError(refused or undecodable or "ERR_MISSING_I105_SENTINEL")
+
+
+def decode_commitment_literal(literal: str, expected: int = SORA) -> bytes:
+    """`AccountIdBytes::from_i105_for_discriminant(literal, expected)` (section 2.4)."""
+
+    for name, discriminant in rekey_vectors.SENTINELS.items():
+        if literal.startswith(name):
+            if len(literal) - len(name) > COMMITMENT_MAX_PAYLOAD_SYMBOLS:
+                raise commitment.IdError("ERR_DECODE_RESOURCE_LIMIT")
+            data = _commitment_payload_bytes(literal[len(name):])
+            commitment.parse_id(data)
+            found = discriminant
+            break
+    else:
+        if not literal.startswith("n"):
+            raise commitment.IdError("ERR_MISSING_I105_SENTINEL")
+        # Even stripping the leading n would copy the entire suffix.
+        digits = numeric_sentinel_digits(literal[1:LONGEST_SENTINEL_SYMBOLS])
+        if not digits:
+            raise commitment.IdError("ERR_MISSING_I105_SENTINEL")
+        if len(literal) - 1 - min(digits) > COMMITMENT_MAX_PAYLOAD_SYMBOLS:
+            raise commitment.IdError("ERR_DECODE_RESOURCE_LIMIT")
+        found, data = _commitment_numeric(literal[1:], expected)
+    if found != expected:
+        raise commitment.IdError("ERR_UNEXPECTED_NETWORK_PREFIX")
+    return data
+
+
 def resolve_version_2(recipient: str) -> Dict[str, Any]:
-    """Read a commitment-form literal (section 2): single-key or multisig only."""
+    """Read a commitment-form literal (section 2): single-key or multisig only. A
+    review after the literal decodes keeps the decoded ID (`decoded_id_hex`), which
+    reconciliation compares with a claim's destination."""
 
     if rust_trim(recipient) != recipient or rekey_vectors.js_trim(recipient) != recipient:
-        raise Review("recipient has surrounding whitespace")
-    if not recipient.startswith("sora"):
-        raise Review("malformed literal: not a `sora` commitment-form literal")
+        raise Review("surrounding_whitespace", "recipient has surrounding whitespace")
     try:
-        identifier = commitment.i105_decode(recipient, "sora")
+        identifier = decode_commitment_literal(recipient)
     except commitment.IdError as error:
-        raise Review(f"malformed literal: {error.code}") from error
-    except (KeyError, ValueError) as error:
-        raise Review("malformed literal: not an I105 commitment-form literal") from error
+        raise Review(f"commitment:{error.code}", f"malformed literal: {error.code}") from error
+    decoded = {"decoded_id_hex": identifier.hex()}
     if commitment.i105_encode(identifier, "sora") != recipient:
-        raise Review("malformed literal: not the canonical I105 spelling")
+        raise Review("non_canonical_spelling", "malformed literal: not the canonical I105 spelling", decoded)
     parsed = commitment.parse_id(identifier)
     if parsed["class"] == "protocol":
-        raise Review("protocol-class recipient: no key controls it")
+        raise Review("protocol_account", "protocol-class recipient: no key controls it", decoded)
     if parsed["class"] == "single" and parsed["curve_id"] not in rekey_vectors.ALGORITHM_BY_CURVE:
-        raise Review(f"unassigned curve {parsed['curve_id']:#04x}")
+        raise Review("unassigned_curve", f"unassigned curve {parsed['curve_id']:#04x}", decoded)
     resolved: Dict[str, Any] = {"new_recipient": _new_recipient(identifier)}
     if parsed["class"] == "multisig":
         resolved["multisig"] = {"policy": None, "needs_registration_unless_in_state_at_h": True}
     return resolved
 
 
+def resolve_literal(version: int, recipient: str, derived: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
+    """Resolve a recipient with the parser its version selects: `retired_id_hex`
+    for a decoded retired literal, and either `new_recipient` or `review_code` and
+    `review_reason`. A version other than the integers 1 and 2 has no parser and is
+    a `remark` review, as the data model's `TableReview::UnknownVersion` is."""
+
+    try:
+        if type(version) is not int or version not in (1, 2):
+            raise Review("remark", f"remark version {escaped(version)} has no recipient parser")
+        return resolve_version_1(recipient, derived) if version == 1 else resolve_version_2(recipient)
+    except Review as review:
+        return {**review.details, "review_code": review.code, "review_reason": review.reason}
+
+
 def resolve_recipient(remark: str, derived: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
     """Resolve one remark: `version`, `remark_recipient` (the literal the remark
-    names; for version 1 the retired recipient), `retired_id_hex` for a decoded
-    retired literal, and either `new_recipient` or `review_reason`."""
+    names; for version 1 the retired recipient), and `resolve_literal`'s fields."""
 
     try:
         version, recipient = parse_remark(remark)
     except Review as review:
-        return {"version": None, "remark_recipient": None, "review_reason": review.reason}
-    out: Dict[str, Any] = {"version": version, "remark_recipient": recipient}
-    try:
-        out.update(resolve_version_1(recipient, derived) if version == 1 else resolve_version_2(recipient))
-    except Review as review:
-        out.update(review.details)
-        out["review_reason"] = review.reason
-    return out
+        return {"version": None, "remark_recipient": None, "review_code": review.code,
+                "review_reason": review.reason}
+    return {"version": version, "remark_recipient": recipient, **resolve_literal(version, recipient, derived)}
 
 
-def claim_recipient(value: Any) -> Dict[str, Any]:
-    """The executor's reading of `sora_nexus_claim_recipient` on Minamoto today
-    (`metadata_string`, then `parse_account_literal_with_world`): a retired literal
-    without `@`, otherwise an alias to resolve against State."""
+def claim_recipient(value: Any, *, adopted: bool) -> Dict[str, Any]:
+    """Read the metadata with the layout at the claim height, after the
+    executor's trimming. Aliases need a separate State lookup."""
 
     if not isinstance(value, str) or not rust_trim(value):
         return {"kind": "absent"}
@@ -348,6 +703,13 @@ def claim_recipient(value: Any) -> Dict[str, Any]:
         return {"kind": "unparseable", "literal": escaped(literal), "error": "not Unicode text"}
     if "@" in literal:
         return {"kind": "alias", "alias": literal}
+    if adopted:
+        try:
+            return {"kind": "adopted", "new_id_hex": decode_commitment_literal(literal).hex()}
+        except commitment.IdError as error:
+            return {"kind": "unparseable", "literal": literal, "error": error.code}
+    if exceeds_payload_bound(literal):
+        return {"kind": "unparseable", "symbols": len(literal), "error": "ERR_DECODE_RESOURCE_LIMIT"}
     try:
         retired, _ = rekey_vectors.decode_retired_literal(literal)
     except rekey_vectors.RetiredIdError as error:
@@ -355,21 +717,76 @@ def claim_recipient(value: Any) -> Dict[str, Any]:
     return {"kind": "retired", "retired_id_hex": retired.hex()}
 
 
+def _retired_mint_size_ok(value: str) -> bool:
+    """Check the predecessor layout's size before matching or decoding the full hex.
+
+    A single key has a four- or five-byte header with its key length.
+    Multisig has a seven-byte header, then five bytes per member plus the
+    key. Read only the four count digits to tighten its structural bound.
+    """
+
+    if len(value) % 2 or len(value) > 2 * MAX_RETIRED_ID_BYTES:
+        return False
+    size = len(value) // 2
+    if value.startswith("0200"):
+        return MIN_KEY_BYTES <= size - 4 <= 0xFF and value[6:8] == f"{size - 4:02x}"
+    if value.startswith("0202"):
+        return 0xFF < size - 5 <= MAX_KEY_BYTES and value[6:10] == f"{size - 5:04x}"
+    if not value.startswith("0a01") or size < 7:
+        return False
+    try:
+        count = int(value[10:14], 16)
+    except ValueError:
+        return False
+    return count > 0 and count * (5 + MIN_KEY_BYTES) <= size - 7 <= count * (5 + MAX_KEY_BYTES)
+
+
+def _mint_destination(claim: Mapping[str, Any], what: str, claim_height: int, height: int) -> str:
+    """The mint's destination, the account the claim paid, in lowercase hex. The
+    checkpoint selects the decoder: a claim at or below H paid a retired ID (the
+    predecessor's layout), a claim above H the adopted 50-byte ID (section 2.3)."""
+
+    value = claim.get("mint_destination_hex")
+    layout = "retired ID" if claim_height <= height else "adopted 50-byte ID"
+    if not isinstance(value, str):
+        raise InputError(f"{what}: `mint_destination_hex` must be the destination's {layout} in lowercase hex")
+    size_ok = _retired_mint_size_ok(value) if claim_height <= height else len(value) == 2 * commitment.ID_LEN
+    if not size_ok:
+        raise InputError(f"{what}: the mint destination at height {claim_height} has invalid length for a {layout}")
+    if HEX_BYTES.fullmatch(value) is None:
+        raise InputError(f"{what}: `mint_destination_hex` must be the destination's {layout} in lowercase hex")
+    data = bytes.fromhex(value)
+    try:
+        if claim_height <= height:
+            rekey_vectors.decode_retired_id(data)
+        else:
+            commitment.parse_id(data)
+    except (rekey_vectors.RetiredIdError, commitment.IdError) as error:
+        raise InputError(f"{what}: the mint destination at height {claim_height} is not a {layout}: "
+                         f"{error.code}") from error
+    return value
+
+
 # ---- table ------------------------------------------------------------------
 
 
 def _burns(burns: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """The burn records in the data model's order (`VerifiedBurns`): SORA 2 block,
+    hash, then the burn's index in its transaction. Each hash has the one spelling
+    of `history_hash`, and a hash and index name one burn."""
+
     out, seen = [], set()
     for number, burn in enumerate(burns):
         what = f"burn record {number}"
         if not isinstance(burn, Mapping):
             raise InputError(f"{what}: not an object")
-        tx_hash = normalize_claim_hash(burn.get("sora2_tx_hash"))
+        tx_hash = history_hash(burn.get("sora2_tx_hash"))
         if tx_hash is None:
-            raise InputError(f"{what}: `sora2_tx_hash` is not a 64-digit hex hash")
+            raise InputError(f"{what}: `sora2_tx_hash` {escaped(burn.get('sora2_tx_hash'))[:80]} is not 64 "
+                             "lowercase hex digits without a prefix (the one spelling of SORA 2's history)")
         index = burn.get("burn_index", 0)
-        if type(index) is not int or index < 0:
-            raise InputError(f"{what}: `burn_index` must be a non-negative integer")
+        if type(index) is not int or index < 0 or index > BURN_INDEX_LIMIT:
+            raise InputError(f"{what}: `burn_index` must be an integer from 0 to {BURN_INDEX_LIMIT}")
         if (tx_hash, index) in seen:
             raise InputError(f"{what}: burn {tx_hash} index {index} repeats")
         seen.add((tx_hash, index))
@@ -384,19 +801,19 @@ def _burns(burns: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         try:
             record["remark"] = remark_text(burn, what)
         except Review as review:
-            record["remark_review"] = review.reason
+            record["remark_review"] = review
         out.append(record)
     return sorted(out, key=lambda b: (b["block"], b["sora2_tx_hash"], b["burn_index"]))
 
 
-def _claims(claims: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+def _claims(claims: Sequence[Mapping[str, Any]], height: int) -> List[Dict[str, Any]]:
     out, seen = [], set()
     for number, claim in enumerate(claims):
         what = f"claim record {number}"
         if not isinstance(claim, Mapping):
             raise InputError(f"{what}: not an object")
         tx_hash = claim.get("minamoto_tx_hash")
-        if not isinstance(tx_hash, str) or not tx_hash:
+        if not isinstance(tx_hash, str) or not tx_hash or not is_text(tx_hash):
             raise InputError(f"{what}: `minamoto_tx_hash` must be a string")
         if tx_hash in seen:
             raise InputError(f"{what}: Minamoto transaction {tx_hash} repeats")
@@ -405,14 +822,16 @@ def _claims(claims: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
             raise InputError(f"{what}: `outcome` must be one of {', '.join(OUTCOMES)}")
         if "sora_v2_claim_tx_hash" not in claim:
             raise InputError(f"{what}: `sora_v2_claim_tx_hash` metadata is missing")
+        claim_height = _integer(claim, "height", what)
         out.append({
             "minamoto_tx_hash": tx_hash,
-            "height": _integer(claim, "height", what),
+            "height": claim_height,
             "outcome": claim["outcome"],
             "metadata_hash": escaped(claim["sora_v2_claim_tx_hash"]),
             "sora2_tx_hash": normalize_claim_hash(claim["sora_v2_claim_tx_hash"]),
-            "recipient": claim_recipient(claim.get("sora_nexus_claim_recipient")),
-            "recipient_metadata": escaped(claim.get("sora_nexus_claim_recipient")),
+            "mint_destination_hex": _mint_destination(claim, what, claim_height, height),
+            "recipient_metadata": claim_recipient(claim.get("sora_nexus_claim_recipient"), adopted=claim_height > height),
+            "recipient_metadata_value": escaped(claim.get("sora_nexus_claim_recipient")),
             "amount": canonical_amount(claim.get("amount"), what),
         })
     return sorted(out, key=lambda c: (c["height"], c["minamoto_tx_hash"]))
@@ -423,7 +842,8 @@ def _claim_view(claim: Mapping[str, Any]) -> Dict[str, Any]:
         "minamoto_tx_hash": claim["minamoto_tx_hash"],
         "height": claim["height"],
         "sora2_tx_hash": claim["sora2_tx_hash"],
-        "recipient": claim["recipient"],
+        "mint_destination_hex": claim["mint_destination_hex"],
+        "recipient_metadata": claim["recipient_metadata"],
         "amount": amount_text(claim["amount"]),
     }
 
@@ -435,21 +855,105 @@ def consumed_set(claims: Sequence[Mapping[str, Any]], height: int) -> List[str]:
                    if c["outcome"] == "applied" and c["height"] <= height and c["sora2_tx_hash"]})
 
 
-def claim_refusal(value: Any, consumed: Iterable[str]) -> Optional[str]:
-    """Why the claim application must refuse a claim of `value` after adoption, or
-    `None` when the hash is claimable (section 9.3.5, plan step 3). Claims the
-    application makes after H are added to `consumed` by the application."""
+HOLD_REASONS = {
+    "unparseable_applied_claim_hash": "an applied mint has an unreadable SORA 2 hash, reconcile before payment",
+    "claimed_after_height": "SORA 2 hash claimed after H",
+    "store_claimed_not_consumed_at_height": "the claim application's store marks the SORA 2 hash claimed while "
+                                            "no applied claim at or below H does: reconcile first",
+    "store_has_unparseable_claimed_hash": "the claim application's store marks claimed a hash the executor "
+                                          "does not accept, which may name any burn: every claim waits for "
+                                          "reconciliation",
+}
 
+
+@dataclasses.dataclass(frozen=True)
+class PaymentExclusions:
+    """What excludes a SORA 2 hash from payment now (section 9.3.5, plan step 3),
+    the data model's `PaymentExclusions`: the consumed set at H and the current
+    holds. Every field is required: there is no exclusion set without the holds.
+
+    `consumed_at_height`: normalized hashes of applied claims at or below H.
+    `claimed_after_height`: normalized hashes of applied claims above H, and the
+    claim application's own payments since. `store_claimed_not_consumed_at_height`:
+    hashes the application's store marks claimed (its durable reservations
+    included) that no applied claim at or below H consumes.
+    `store_unparseable_claimed_hashes`: store values marked claimed that the
+    executor would not accept. `unparseable_applied_claims` lists Minamoto
+    transaction IDs whose applied mints cannot be assigned a burn. Either
+    unresolved list holds every claim until reconciliation."""
+
+    consumed_at_height: FrozenSet[str]
+    claimed_after_height: FrozenSet[str]
+    store_claimed_not_consumed_at_height: FrozenSet[str]
+    store_unparseable_claimed_hashes: Tuple[str, ...]
+    unparseable_applied_claims: Tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if field.name in ("store_unparseable_claimed_hashes", "unparseable_applied_claims"):
+                if not isinstance(value, tuple) or not all(isinstance(item, str) for item in value):
+                    raise TypeError(f"PaymentExclusions.{field.name} must be a tuple of strings")
+            elif not isinstance(value, frozenset) or any(history_hash(item) is None for item in value):
+                raise TypeError(f"PaymentExclusions.{field.name} must be a frozenset of normalized hashes")
+
+    @classmethod
+    def from_table(cls, table: Mapping[str, Any]) -> "PaymentExclusions":
+        """Read every exclusion list without treating a string as a list of keys."""
+
+        published = table.get("payment_exclusions")
+        if not isinstance(published, Mapping) or set(published) != {field.name for field in dataclasses.fields(cls)}:
+            raise InputError("expected every payment exclusion list")
+        for key, values in published.items():
+            if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+                raise InputError(f"payment_exclusions.{key} must be a list of strings")
+        return cls(
+            consumed_at_height=frozenset(published["consumed_at_height"]),
+            claimed_after_height=frozenset(published["claimed_after_height"]),
+            store_claimed_not_consumed_at_height=frozenset(published["store_claimed_not_consumed_at_height"]),
+            store_unparseable_claimed_hashes=tuple(published["store_unparseable_claimed_hashes"]),
+            unparseable_applied_claims=tuple(published["unparseable_applied_claims"]),
+        )
+
+    def holds(self, normalized: str) -> List[str]:
+        """The holds on a normalized hash, in the order of `payment_holds`."""
+
+        found = []
+        if normalized in self.claimed_after_height:
+            found.append("claimed_after_height")
+        if normalized in self.store_claimed_not_consumed_at_height:
+            found.append("store_claimed_not_consumed_at_height")
+        if self.store_unparseable_claimed_hashes:
+            found.append("store_has_unparseable_claimed_hash")
+        # Conservative default while section 11 item 20 is open. An applied
+        # mint with no readable burn hash can correspond to any payment.
+        if self.unparseable_applied_claims:
+            found.append("unparseable_applied_claim_hash")
+        return found
+
+
+def claim_refusal(value: Any, exclusions: PaymentExclusions) -> Optional[str]:
+    """Why the claim application must refuse a claim of `value` now, or `None` when
+    the hash alone does not exclude it (section 9.3.5, plan step 3): not a hash the
+    executor accepts, consumed at H, then each hold of `exclusions`. The burns of
+    the transaction, its recipient and its amount are decided after this (the data
+    model's `decide_claims`)."""
+
+    if not isinstance(exclusions, PaymentExclusions):
+        raise TypeError("claim_refusal needs the current PaymentExclusions, not a consumed set alone")
     normalized = normalize_claim_hash(value)
     if normalized is None:
         return "not a SORA 2 transaction hash the executor accepts"
-    if normalized in set(consumed):
+    if normalized in exclusions.consumed_at_height:
         return "SORA 2 hash already claimed"
+    holds = exclusions.holds(normalized)
+    if holds:
+        return HOLD_REASONS[holds[0]]
     return None
 
 
 def _reconcile(store: Sequence[Mapping[str, Any]], consumed: Sequence[str]) -> Dict[str, Any]:
-    claimed, unparseable, repeated = set(), [], set()
+    claimed, unparseable, unparseable_claimed, repeated = set(), [], [], set()
     for number, record in enumerate(store):
         what = f"store record {number}"
         if not isinstance(record, Mapping) or type(record.get("claimed")) is not bool:
@@ -457,6 +961,8 @@ def _reconcile(store: Sequence[Mapping[str, Any]], consumed: Sequence[str]) -> D
         normalized = normalize_claim_hash(record.get("sora_v2_claim_tx_hash"))
         if normalized is None:
             unparseable.append(escaped(record.get("sora_v2_claim_tx_hash")))
+            if record["claimed"]:
+                unparseable_claimed.append(escaped(record.get("sora_v2_claim_tx_hash")))
             continue
         if record["claimed"]:
             if normalized in claimed:
@@ -468,6 +974,7 @@ def _reconcile(store: Sequence[Mapping[str, Any]], consumed: Sequence[str]) -> D
         "consumed_on_chain_not_claimed_in_store": sorted(on_chain - claimed),
         "store_hashes_claimed_twice": sorted(repeated),
         "store_unparseable_hashes": sorted(unparseable),
+        "store_unparseable_claimed_hashes": sorted(unparseable_claimed),
     }
 
 
@@ -477,76 +984,169 @@ def _digest(records: Any) -> str:
 
 def _input_view(burns: List[Dict[str, Any]], claims: List[Dict[str, Any]]) -> Tuple[Any, Any]:
     burn_view = [{**b, "amount": amount_text(b["amount"]),
-                  "remark": None if b["remark"] is None else escaped(b["remark"])} for b in burns]
+                  "remark": None if b["remark"] is None else escaped(b["remark"]),
+                  "remark_review": None if b["remark_review"] is None else b["remark_review"].reason}
+                 for b in burns]
     claim_view = [{key: (amount_text(value) if key == "amount" else value) for key, value in c.items()}
                   for c in claims]
     return burn_view, claim_view
+
+
+def _rekeyed_hex(retired_hex: str, derived: Mapping[str, Mapping[str, Any]]) -> str:
+    """The ID a retired destination maps to: `D` first, then `R`."""
+
+    entry = derived.get(retired_hex)
+    if entry is not None:
+        return entry["protocol_id_hex"]
+    return rekey_vectors.rekey(bytes.fromhex(retired_hex)).new_id.hex()
+
+
+def _comparison(resolved: Mapping[str, Any], d_index: Mapping[str, Any]) -> Dict[str, Optional[str]]:
+    """The IDs a claim's destination is compared with, whatever the row's
+    eligibility: the retired ID a version 1 remark names and the ID it maps to (`D`
+    first, then `R`), or the ID a version 2 remark decodes to."""
+
+    retired = resolved.get("retired_id_hex")
+    if retired is not None:
+        return {"retired_id_hex": retired, "new_id_hex": _rekeyed_hex(retired, d_index)}
+    new = resolved.get("new_recipient", {}).get("id_hex") or resolved.get("decoded_id_hex")
+    return {"retired_id_hex": None, "new_id_hex": new}
+
+
+def _row_review(burn: Mapping[str, Any], burns_in_tx: int, d_index: Mapping[str, Any],
+                attested: bool) -> Tuple[Dict[str, Any], Dict[str, Optional[str]]]:
+    """The remark's resolution, then the row's review in the data model's order:
+    several burns, the reservation start, the amount, the remark, the recipient,
+    then a version 1 recipient without evidence for `D`. Also the IDs a claim's
+    destination is compared with, kept before any review."""
+
+    if burn["remark_review"] is not None:
+        resolved = {"version": None, "remark_recipient": None, "review_code": burn["remark_review"].code,
+                    "review_reason": burn["remark_review"].reason}
+    else:
+        resolved = resolve_recipient(burn["remark"], d_index)
+    comparison = _comparison(resolved, d_index)
+    held: Optional[Tuple[str, str]] = None
+    if burns_in_tx > 1:
+        held = ("several_burns", f"several burns ({burns_in_tx}) in one SORA 2 transaction; a claim "
+                                 "names only the transaction hash")
+    elif burn["block"] < RESERVATION_START_BLOCK:
+        held = ("before_reservation_start", f"burned before SORA 2 block {RESERVATION_START_BLOCK:,}, "
+                                            "from which each burned XOR reserves one Minamoto XOR: "
+                                            "eligibility and amount need review")
+    elif not is_xor_quantity(burn["amount"]):
+        held = ("amount_not_xor_quantity", f"amount {amount_text(burn['amount'])} has {burn['amount'][1]} "
+                                           f"fractional digits; network XOR has {XOR_QUANTITY_SCALE}")
+    elif "review_code" not in resolved and resolved["version"] == 1 and not attested:
+        held = ("derived_inventory_unattested", "version 1 recipient read without evidence that D is the "
+                                                "complete derived inventory at H: it may be a derived account")
+    if held is not None:
+        resolved.pop("new_recipient", None)
+        resolved["review_code"], resolved["review_reason"] = held
+    return resolved, comparison
+
+
+def _paid_elsewhere(claim: Mapping[str, Any], comparison: Mapping[str, Optional[str]],
+                    d_index: Mapping[str, Any], height: int) -> bool:
+    """Whether a claim's mint paid another account than the remark names: a
+    retired destination (at or below H) against the retired ID, or mapped through
+    `D` and `R` against a version 2 remark's ID; an adopted destination (above H)
+    against the ID the remark maps to."""
+
+    paid = claim["mint_destination_hex"]
+    if claim["height"] <= height:
+        if comparison["retired_id_hex"] is not None:
+            return paid != comparison["retired_id_hex"]
+        return comparison["new_id_hex"] is not None and _rekeyed_hex(paid, d_index) != comparison["new_id_hex"]
+    return comparison["new_id_hex"] is not None and paid != comparison["new_id_hex"]
 
 
 def build_table(
     burns: Sequence[Mapping[str, Any]],
     claims: Sequence[Mapping[str, Any]],
     height: int,
-    derived: Optional[Sequence[Mapping[str, Any]]] = None,
-    store: Optional[Sequence[Mapping[str, Any]]] = None,
+    derived: Sequence[Mapping[str, Any]],
+    store: Sequence[Mapping[str, Any]],
+    *,
+    inventory: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """The recipient table and its lists.
 
-    Burn record: `sora2_tx_hash`, `block`, `amount` (decimal string), `remark` or
-    `remark_hex`, and `burn_index` when one SORA 2 transaction burned more than
-    once. Claim record: `minamoto_tx_hash`, `height`, `outcome` (`applied` or
-    `rejected`), `amount` (decimal string) and the transaction metadata values
-    `sora_v2_claim_tx_hash` and `sora_nexus_claim_recipient` as committed.
-    Derived record: `retired_id_hex`, `domain_ascii`, `fields_hex`. Store record:
-    `sora_v2_claim_tx_hash` and boolean `claimed`.
+    Burn record: `sora2_tx_hash` (64 lowercase hex digits), `block`, `amount`
+    (decimal string), `remark` or `remark_hex`, and `burn_index`, the burn's
+    position in its SORA 2 transaction (0 when omitted). Claim record:
+    `minamoto_tx_hash`, `height`, `outcome` (`applied` or `rejected`), `amount`
+    (decimal string), `mint_destination_hex` (the ID the mint paid: retired at or
+    below H, adopted above it) and the transaction metadata values
+    `sora_v2_claim_tx_hash` and `sora_nexus_claim_recipient` as committed. Derived:
+    each record has `retired_id_hex`, `domain_ascii` and `fields_hex`.
+    The independently published `inventory` attests D at H. Each store record
+    carries `sora_v2_claim_tx_hash` and a boolean `claimed`.
     """
 
-    if type(height) is not int or height < 0:
-        raise InputError("height must be a non-negative integer")
-    burn_records, claim_records = _burns(burns), _claims(claims)
-    d_index = derived_index(derived)
+    if type(height) is not int or height < 0 or height > BLOCK_LIMIT:
+        raise InputError("height must be an integer from 0 to 2^64 - 1")
+    for name, records in (("burns", burns), ("claims", claims), ("store", store)):
+        if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
+            raise InputError(f"`{name}` must be a list of records")
+    d_index, evidence = derived_inventory(derived, height, inventory)
+    burn_records, claim_records = _burns(burns), _claims(claims, height)
     consumed = consumed_set(claim_records, height)
+    consumed_lookup = frozenset(consumed)
+    reconciliation = _reconcile(store, consumed)
     applied = [c for c in claim_records if c["outcome"] == "applied" and c["height"] <= height]
+    after = [c for c in claim_records if c["outcome"] == "applied" and c["height"] > height]
     by_hash: Dict[str, List[Dict[str, Any]]] = {}
     for claim in applied:
         if claim["sora2_tx_hash"]:
             by_hash.setdefault(claim["sora2_tx_hash"], []).append(claim)
+    after_by_hash: Dict[str, List[Dict[str, Any]]] = {}
+    for claim in after:
+        if claim["sora2_tx_hash"]:
+            after_by_hash.setdefault(claim["sora2_tx_hash"], []).append(claim)
+    exclusions = PaymentExclusions(
+        consumed_at_height=consumed_lookup,
+        claimed_after_height=frozenset(after_by_hash),
+        store_claimed_not_consumed_at_height=frozenset(reconciliation["claimed_in_store_not_consumed_on_chain"]),
+        store_unparseable_claimed_hashes=tuple(reconciliation["store_unparseable_claimed_hashes"]),
+        unparseable_applied_claims=tuple(c["minamoto_tx_hash"] for c in applied + after if c["sora2_tx_hash"] is None),
+    )
     burns_per_tx: Dict[str, int] = {}
     for burn in burn_records:
         burns_per_tx[burn["sora2_tx_hash"]] = burns_per_tx.get(burn["sora2_tx_hash"], 0) + 1
 
     rows, amount_mismatches, recipient_mismatches = [], [], []
     for burn in burn_records:
-        if burn["remark_review"] is not None:
-            resolved = {"version": None, "remark_recipient": None, "review_reason": burn["remark_review"]}
-        else:
-            resolved = resolve_recipient(burn["remark"], d_index)
-        if burns_per_tx[burn["sora2_tx_hash"]] > 1 and "review_reason" not in resolved:
-            resolved.pop("new_recipient", None)
-            resolved["review_reason"] = ("several burns in one SORA 2 transaction; a claim names only "
-                                         "the transaction hash")
-        tx_claims = by_hash.get(burn["sora2_tx_hash"], [])
+        tx_hash = burn["sora2_tx_hash"]
+        resolved, comparison = _row_review(burn, burns_per_tx[tx_hash], d_index, evidence is not None)
+        tx_claims = by_hash.get(tx_hash, [])
+        later_claims = after_by_hash.get(tx_hash, [])
+        holds = exclusions.holds(tx_hash)
+        consumed_here = tx_hash in consumed_lookup
         row = {
-            "sora2_tx_hash": burn["sora2_tx_hash"],
+            "sora2_tx_hash": tx_hash,
             "burn_index": burn["burn_index"],
             "block": burn["block"],
             "amount": amount_text(burn["amount"]),
             "before_reservation_start_block": burn["block"] < RESERVATION_START_BLOCK,
-            "consumed": burn["sora2_tx_hash"] in consumed,
+            "consumed": consumed_here,
             "consumed_by": [c["minamoto_tx_hash"] for c in tx_claims],
+            "claimed_after_height_by": [c["minamoto_tx_hash"] for c in later_claims],
+            "payment_holds": holds,
+            "payable": not consumed_here and "review_code" not in resolved and not holds,
             **resolved,
         }
         rows.append(row)
-        for claim in tx_claims:
+        for claim in tx_claims + later_claims:
             if claim["amount"] != burn["amount"]:
-                amount_mismatches.append({"sora2_tx_hash": burn["sora2_tx_hash"], "burn_index": burn["burn_index"],
+                amount_mismatches.append({"sora2_tx_hash": tx_hash, "burn_index": burn["burn_index"],
                                           "burn_amount": row["amount"], "claim": _claim_view(claim),
                                           "before_reservation_start_block": row["before_reservation_start_block"]})
-            paid = claim["recipient"].get("retired_id_hex")
-            named = resolved.get("retired_id_hex")
-            if paid is not None and named is not None and paid != named:
-                recipient_mismatches.append({"sora2_tx_hash": burn["sora2_tx_hash"],
-                                             "remark_retired_id_hex": named, "claim": _claim_view(claim)})
+            if _paid_elsewhere(claim, comparison, d_index, height):
+                recipient_mismatches.append({"sora2_tx_hash": tx_hash, "burn_index": burn["burn_index"],
+                                             "remark_retired_id_hex": comparison["retired_id_hex"],
+                                             "remark_new_id_hex": comparison["new_id_hex"],
+                                             "claim": _claim_view(claim)})
 
     burn_hashes = set(burns_per_tx)
     table: Dict[str, Any] = {
@@ -557,36 +1157,50 @@ def build_table(
         "inputs": {
             "burns_sha256": _digest(_input_view(burn_records, [])[0]),
             "claims_sha256": _digest(_input_view([], claim_records)[1]),
-            "derived_sha256": _digest(sorted(d_index.items())) if derived is not None else None,
-            "store_sha256": _digest(sorted(escaped(r) for r in store))
-            if store is not None else None,
+            "derived_sha256": _digest(sorted(d_index.items())),
+            "derived_inventory": evidence,
+            "store_sha256": _digest(sorted(escaped(r) for r in store)),
         },
         "rows": rows,
+        "payable_rows": sum(1 for row in rows if row["payable"]),
+        "payment_exclusions": {
+            "consumed_at_height": consumed,
+            "claimed_after_height": sorted(exclusions.claimed_after_height),
+            "store_claimed_not_consumed_at_height": sorted(exclusions.store_claimed_not_consumed_at_height),
+            "store_unparseable_claimed_hashes": list(exclusions.store_unparseable_claimed_hashes),
+            "unparseable_applied_claims": list(exclusions.unparseable_applied_claims),
+        },
         "consumed_at_height": [_claim_view(c) for c in applied if c["sora2_tx_hash"]],
         "consumed_hashes": consumed,
         "claimed_more_than_once": [
             {"sora2_tx_hash": tx_hash, "claims": [_claim_view(c) for c in tx_claims]}
-            for tx_hash, tx_claims in sorted(by_hash.items()) if len(tx_claims) > 1
+            for tx_hash in sorted(by_hash.keys() | after_by_hash.keys())
+            if len(tx_claims := by_hash.get(tx_hash, []) + after_by_hash.get(tx_hash, [])) > 1
         ],
-        "orphan_claims": [_claim_view(c) for c in applied
+        "orphan_claims": [_claim_view(c) for c in applied + after
                           if c["sora2_tx_hash"] and c["sora2_tx_hash"] not in burn_hashes],
         "unparseable_claim_hashes": [
-            {"minamoto_tx_hash": c["minamoto_tx_hash"], "height": c["height"], "outcome": c["outcome"],
-             "metadata_value": c["metadata_hash"]}
+            {**_claim_view(c), "outcome": c["outcome"], "metadata_value": c["metadata_hash"]}
             for c in claim_records if c["sora2_tx_hash"] is None
         ],
-        "claims_after_height": [_claim_view(c) for c in claim_records
-                                if c["outcome"] == "applied" and c["height"] > height],
+        "claims_after_height": [_claim_view(c) for c in after],
         "rejected_claims": [_claim_view(c) for c in claim_records if c["outcome"] == "rejected"],
         "alias_recipients_to_resolve_at_height": [
-            {**_claim_view(c), "note": "resolve against State at H"}
-            for c in claim_records if c["recipient"]["kind"] == "alias"
+            {**_claim_view(c), "note": "resolve against State at H" if c["height"] <= height
+                                       else "resolve against State at the claim height"}
+            for c in claim_records if c["recipient_metadata"]["kind"] == "alias"
         ],
         "unparseable_claim_recipients": [_claim_view(c) for c in claim_records
-                                         if c["recipient"]["kind"] in ("absent", "unparseable")],
+                                         if c["recipient_metadata"]["kind"] in ("absent", "unparseable")],
+        "metadata_recipient_not_mint_destination": [
+            _claim_view(c) for c in claim_records
+            if c["recipient_metadata"]["kind"] in ("retired", "adopted")
+            and c["recipient_metadata"]["retired_id_hex" if c["height"] <= height else "new_id_hex"]
+            != c["mint_destination_hex"]
+        ],
         "amount_mismatches": amount_mismatches,
         "recipient_mismatches": recipient_mismatches,
-        "reconciliation": _reconcile(store, consumed) if store is not None else None,
+        "reconciliation": reconciliation,
     }
     table["digest"] = _digest(table)
     return table
@@ -596,8 +1210,33 @@ def render(table: Mapping[str, Any]) -> str:
     return commitment.render(table)
 
 
-def _load(path: Optional[Path]) -> Any:
-    return None if path is None else json.loads(path.read_text(encoding="utf-8"))
+def _input_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise InputError(f"an input object repeats the key {escaped(key)}")
+        result[key] = value
+    return result
+
+
+def _input_constant(name: str) -> Any:
+    raise InputError(f"an input contains the non-JSON constant {name}")
+
+
+def _load(path: Path) -> Any:
+    """An input file as JSON. A repeated key in any object (which `json.loads`
+    would resolve silently to its last value), a non-JSON constant or nesting the
+    parser cannot hold refuses the input."""
+
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_input_object,
+                          parse_constant=_input_constant)
+    except InputError:
+        raise
+    except ValueError as error:
+        raise InputError(f"{path}: cannot read JSON: {error}") from error
+    except RecursionError as error:
+        raise InputError(f"{path}: nested too deeply to read") from error
 
 
 def main(arguments: Optional[Sequence[str]] = None) -> int:
@@ -605,14 +1244,18 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--burns", type=Path, required=True)
     parser.add_argument("--claims", type=Path, required=True)
     parser.add_argument("--height", type=int, required=True)
-    parser.add_argument("--derived", type=Path)
-    parser.add_argument("--store", type=Path)
+    parser.add_argument("--derived", type=Path, required=True,
+                        help="the list of derived records at H")
+    parser.add_argument("--derived-inventory", type=Path,
+                        help="independently published height, count and digest of D for version 1 payments")
+    parser.add_argument("--store", type=Path, required=True, help="the claim application's store export")
     parser.add_argument("--out", type=Path, help="write the table here instead of standard output")
     parsed = parser.parse_args(arguments)
     try:
         table = build_table(_load(parsed.burns), _load(parsed.claims), parsed.height,
-                            _load(parsed.derived), _load(parsed.store))
-    except (InputError, json.JSONDecodeError) as error:
+                            _load(parsed.derived), _load(parsed.store),
+                            inventory=_load(parsed.derived_inventory) if parsed.derived_inventory else None)
+    except InputError as error:
         print(f"sora2 claim recipient table: {error}", file=sys.stderr)
         return 2
     text = render(table)
@@ -620,7 +1263,8 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(text)
     else:
         parsed.out.write_text(text, encoding="utf-8")
-        print(f"wrote {parsed.out}: {len(table['rows'])} rows, digest {table['digest']}")
+        print(f"wrote {parsed.out}: {len(table['rows'])} rows, {table['payable_rows']} payable, "
+              f"digest {table['digest']}")
     return 0
 
 
