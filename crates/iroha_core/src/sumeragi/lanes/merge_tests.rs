@@ -594,6 +594,90 @@ fn native_lane_queue_splits_at_global_input_capacity_and_merges_both_frames() {
     assert_eq!(fixture.record().merged.height, 2);
 }
 
+/// The last allocation in this expansion reads the single candidate's JSON array.
+/// An unfunded read must not produce a successful expansion with that candidate missing.
+#[test]
+fn merge_metadata_depth_one_short_defers_then_includes_the_same_candidate() {
+    use iroha_data_model::transaction::{FeePaymentIntent, TransactionBuilder};
+    use norito::core::{
+        DecodeLimits, DecodeResourceError, with_decode_limits_measured, with_decode_limits_scope,
+    };
+
+    let mut fixture = Fixture::start();
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    let key = lane_user();
+    let mut builder = TransactionBuilder::new(
+        fixture.chain.network_id(),
+        AccountId::new(key.public_key().clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    );
+    builder.set_creation_time(Duration::from_millis(GENESIS_MS - 7));
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    metadata.insert(
+        "depth".parse().unwrap(),
+        iroha_primitives::json::Json::from_str_norito("[1]").unwrap(),
+    );
+    let candidate = builder
+        .with_instructions([Log::new(Level::INFO, "lane array".into())])
+        .with_metadata(metadata)
+        .sign(key.private_key());
+    fixture.certify(1, 3, vec![candidate.clone()]);
+    let proposal = fixture.chain.proposal(
+        None,
+        vec![fixture.log(&other_user(), "global", GENESIS_MS - 1)],
+    );
+    let input = TransactionEntrypoint::External(candidate);
+    let original = norito::codec::Encode::encode(&input);
+    let state = fixture.chain.state();
+    let attempt = || {
+        expand(
+            state,
+            &proposal,
+            &*fixture.stores,
+            Duration::ZERO,
+            &mut ProposalReadScope::new(),
+        )
+    };
+    let budget = |bytes| DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX);
+    let (funded, usage) = with_decode_limits_measured(budget(usize::MAX), attempt);
+    let funded = funded.unwrap();
+    assert_eq!(funded.entrypoints.as_slice(), std::slice::from_ref(&input));
+    drop(funded);
+
+    let exact = usage.total_allocated_bytes();
+    let short = exact.checked_sub(1).expect("array allocation charged");
+    match with_decode_limits_scope(budget(short), attempt) {
+        Err(MergeError::RoutingDeferred(owner)) => {
+            let refusal = owner.decode_refusal().expect("original array read");
+            assert!(
+                matches!(refusal.resource_error(),
+                    DecodeResourceError::TotalAllocationExceeded { attempted, limit }
+                        if usize::try_from(attempted) == Ok(exact) && usize::try_from(limit) == Ok(short)
+                ),
+                "{refusal:?}"
+            );
+        }
+        Err(other) => panic!("unexpected merge error: {other:?}"),
+        Ok(expansion) => panic!(
+            "local refusal produced a completed merge of {} candidates",
+            expansion.entrypoints.len()
+        ),
+    }
+    let retry = with_decode_limits_scope(budget(exact), attempt).unwrap();
+    assert_eq!(retry.entrypoints.len(), 1);
+    assert_eq!(
+        norito::codec::Encode::encode(&retry.entrypoints[0]),
+        original
+    );
+
+    // The same bytes really do violate a protocol depth limit of one.
+    let view = state.view();
+    let mut admission = Admissibility::of(&view).unwrap();
+    admission.limits.max_metadata_depth = std::num::NonZeroU16::new(1).unwrap();
+    assert!(!admission.admits(&input, &proposal).unwrap());
+}
+
 #[test]
 fn global_blocks_merge_fresh_lane_blocks_and_drop_what_they_must_not_execute() {
     let mut fixture = Fixture::start();

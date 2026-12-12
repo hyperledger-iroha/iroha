@@ -8,6 +8,7 @@
 use super::*;
 use crate::{
     exec_witness,
+    execution_attempt::ExecutionAttemptError,
     smartcontracts::ivm::cache::IvmCache,
     state::{
         CellField, State, StateReadOnly, StorageField, WorldBlock, WorldReadOnly,
@@ -364,6 +365,13 @@ impl State {
                     },
                 )
                 .map(|()| accepted);
+            let admitted = match admitted {
+                Ok(accepted) => Ok(accepted),
+                Err(ExecutionAttemptError::Rejected(completed)) => Err(completed),
+                Err(ExecutionAttemptError::Deferred(original)) => {
+                    return Err(format!("repair fraud policy deferred: {original:?}"));
+                }
+            };
             let quarantine_overflow = admitted.is_ok()
                 && crate::tx::is_quarantine_transaction(source)
                 && block.pipeline.quarantine_max_txs_per_block == 0;

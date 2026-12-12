@@ -276,6 +276,9 @@ pub(crate) fn execution_attempt_from_admission_failure(
                 ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
             );
         }
+        AcceptTransactionFail::MetadataDecode(original) => {
+            return ExecutionAttemptError::Deferred(original.into());
+        }
         AcceptTransactionFail::LengthUnmeasured(deferral)
         | AcceptTransactionFail::MessageUnencoded(deferral) => {
             return ExecutionAttemptError::Deferred(deferral.into());
@@ -995,9 +998,8 @@ pub(crate) struct PreparedTransactionMetadata {
     single_ed25519_key: PreparedEd25519Key,
     /// The envelope's identities, derived on first use.
     identities: OnceLock<PreparedIdentities>,
-    /// Parsed transaction metadata nesting depths, in canonical metadata iteration order,
-    /// derived on first use.
-    metadata_depths: OnceLock<Result<Vec<(String, usize)>, TransactionLimitError>>,
+    /// Completed metadata depths, in canonical order. A local refusal leaves this empty.
+    metadata_depths: OnceLock<Vec<(String, usize)>>,
 }
 /// The identities of one signed envelope, derived once after its pre-signature checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1179,7 +1181,7 @@ impl<'a> PreSignatureChecked<'a> {
     /// first use. `None` for a bare candidate.
     pub(crate) fn metadata_depths(
         &self,
-    ) -> Option<&'a Result<Vec<(String, usize)>, TransactionLimitError>> {
+    ) -> Option<Result<&'a [(String, usize)], AcceptTransactionFail>> {
         self.prepared.map(|prepared| prepared.depths_of(self.tx))
     }
     /// The checked candidate's single Ed25519 key, decoded only now: retained in its own
@@ -1292,15 +1294,6 @@ impl<'t> PreparedSigned<'t> {
         checked
             .covers(self.tx)
             .then(|| self.metadata.identities_of(self.tx))
-    }
-    /// The metadata depths of this block input, parsed on first use, if `checked` covers it.
-    pub(crate) fn block_input_depths(
-        &self,
-        checked: &BlockInputsChecked<'t>,
-    ) -> Option<&Result<Vec<(String, usize)>, TransactionLimitError>> {
-        checked
-            .covers(self.tx)
-            .then(|| self.metadata.depths_of(self.tx))
     }
     /// The key and identities an earlier step derived after this candidate's checks, for a
     /// speculative equation. Never decodes or derives.
@@ -1772,7 +1765,7 @@ impl PreparedTransactionMetadata {
     fn with_derivation(
         identities: PreparedIdentities,
         encoded_len: usize,
-        metadata_depths: Result<Vec<(String, usize)>, TransactionLimitError>,
+        metadata_depths: Option<Vec<(String, usize)>>,
         single_ed25519_key: PreparedEd25519Key,
     ) -> Self {
         let metadata = Self {
@@ -1780,7 +1773,9 @@ impl PreparedTransactionMetadata {
             ..Self::framed(encoded_len, None, None)
         };
         let _ = metadata.identities.set(identities);
-        let _ = metadata.metadata_depths.set(metadata_depths);
+        if let Some(depths) = metadata_depths {
+            let _ = metadata.metadata_depths.set(depths);
+        }
         metadata
     }
     /// The identities of `tx`, this metadata's envelope, derived on first use. Private to this
@@ -1799,19 +1794,21 @@ impl PreparedTransactionMetadata {
     fn metadata_depths_with_decoded_key(
         &self,
         tx: &SignedTransaction,
-    ) -> Option<&Result<Vec<(String, usize)>, TransactionLimitError>> {
+    ) -> Option<Result<&[(String, usize)], AcceptTransactionFail>> {
         self.single_ed25519_key.decoded_key()?;
         Some(self.depths_of(tx))
     }
     fn depths_of(
         &self,
         tx: &SignedTransaction,
-    ) -> &Result<Vec<(String, usize)>, TransactionLimitError> {
-        self.metadata_depths.get_or_init(|| {
-            #[cfg(any(test, feature = "iroha-core-tests"))]
-            admission_work::note(tx, |work| work.json_traversals += 1);
-            prepare_metadata_depths(tx.metadata())
-        })
+    ) -> Result<&[(String, usize)], AcceptTransactionFail> {
+        if let Some(depths) = self.metadata_depths.get() {
+            return Ok(depths);
+        }
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        admission_work::note(tx, |work| work.json_traversals += 1);
+        let depths = prepare_metadata_depths(tx.metadata())?;
+        Ok(self.metadata_depths.get_or_init(|| depths))
     }
 }
 #[cfg(test)]
@@ -1828,6 +1825,10 @@ impl PreparedTransactionMetadata {
     /// compared by callers.
     pub(crate) fn assert_same_derivation(&self, original: &Self, tx: &SignedTransaction) {
         assert_eq!(
+            self.identities_for_test(tx).stateless_cache_key,
+            StatelessValidationCacheKey::new(tx)
+        );
+        assert_eq!(
             self.identities_for_test(tx),
             original.identities_for_test(tx)
         );
@@ -1839,7 +1840,17 @@ impl PreparedTransactionMetadata {
         ) {
             assert_eq!(key, original_key);
         }
-        assert_eq!(self.depths_of(tx), original.depths_of(tx));
+        // Depths are parsed on first use and cached only once a parse completes, so either
+        // side may still be cold. Every cached side must equal an independent parse of
+        // `tx`'s metadata. That parse fills neither cache: the assertion leaves both
+        // preparations as it found them.
+        let derived = prepare_metadata_depths(tx.metadata()).ok();
+        for cached in [self.metadata_depths.get(), original.metadata_depths.get()]
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(Some(cached), derived.as_ref());
+        }
     }
     /// The identities of `tx`, this metadata's envelope, derived on first use without a proof.
     pub(crate) fn identities_for_test(&self, tx: &SignedTransaction) -> &PreparedIdentities {
@@ -1927,29 +1938,46 @@ fn json_value_depth(value: &norito::json::Value) -> usize {
         _ => 1,
     }
 }
-fn ensure_metadata_depth(
-    metadata: &Metadata,
-    max_depth: usize,
-) -> Result<(), TransactionLimitError> {
-    for (key, depth) in prepare_metadata_depths(metadata)? {
-        if depth > max_depth {
-            return Err(TransactionLimitError {
-                reason: format!("Metadata `{key}` nesting depth {depth} exceeds limit {max_depth}"),
-            });
-        }
+/// Interface and debug sections can run out of the caller's allowance. The
+/// instruction scan currently only checks fixed-width words and reports traps.
+fn ivm_admission_failure(error: ivm::VMError, operation: &str) -> AcceptTransactionFail {
+    if let ivm::VMError::Deferred(ivm::error::VmDeferral::DecodeDeferred(original)) = error {
+        return AcceptTransactionFail::MetadataDecode(original);
     }
-    Ok(())
+    AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+        reason: format!("Failed to {operation}: {error}"),
+    })
+}
+
+/// Capture the parser's allocator or enclosing budget refusal before the observer retires.
+/// Only a completed error can supply the diagnostic for a transaction limit verdict.
+fn read_transaction_metadata<T>(
+    read: impl FnOnce() -> Result<T, norito::Error>,
+    invalid: impl FnOnce(norito::Error) -> String,
+) -> Result<T, AcceptTransactionFail> {
+    norito::core::classify_decode_attempt(read).map_err(|error| match error.into_local_refusal() {
+        Ok(original) => AcceptTransactionFail::MetadataDecode(original),
+        Err(completed) => AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+            reason: invalid(completed.into_error()),
+        }),
+    })
 }
 fn prepare_metadata_depths(
     metadata: &Metadata,
-) -> Result<Vec<(String, usize)>, TransactionLimitError> {
+) -> Result<Vec<(String, usize)>, AcceptTransactionFail> {
     let entries = metadata.iter();
     let mut depths = Vec::with_capacity(entries.len());
     for (key, value) in entries {
-        let parsed =
-            norito::json::parse_value(value.get()).map_err(|err| TransactionLimitError {
-                reason: format!("Metadata `{key}` is not valid JSON: {err}"),
-            })?;
+        let parsed = read_transaction_metadata(
+            || norito::json::parse_value(value.get()).map_err(norito::json::Error::into_core_error),
+            |error| {
+                let error = match error {
+                    norito::Error::Json(error) => error,
+                    other => norito::json::Error::from_decode_resource(other),
+                };
+                format!("Metadata `{key}` is not valid JSON: {error}")
+            },
+        )?;
         depths.push((key.to_string(), json_value_depth(&parsed)));
     }
     Ok(depths)
@@ -1959,25 +1987,28 @@ fn prepare_metadata_depths(
 fn ensure_metadata_depth_with_prepared(
     checked: &PreSignatureChecked<'_>,
     max_depth: usize,
-) -> Result<(), TransactionLimitError> {
-    let metadata = checked.tx.metadata();
-    if let Some(depths) = checked.metadata_depths() {
-        let depths = depths.as_ref().map_err(Clone::clone)?;
-        for (key, depth) in depths {
-            if *depth > max_depth {
-                return Err(TransactionLimitError {
-                    reason: format!(
-                        "Metadata `{key}` nesting depth {depth} exceeds limit {max_depth}"
-                    ),
-                });
-            }
-        }
-        Ok(())
+) -> Result<(), AcceptTransactionFail> {
+    let direct;
+    let depths = if let Some(depths) = checked.metadata_depths() {
+        depths?
     } else {
         #[cfg(any(test, feature = "iroha-core-tests"))]
         admission_work::note(checked.tx, |work| work.json_traversals += 1);
-        ensure_metadata_depth(metadata, max_depth)
+        direct = prepare_metadata_depths(checked.tx.metadata())?;
+        &direct
+    };
+    for (key, depth) in depths {
+        if *depth > max_depth {
+            return Err(AcceptTransactionFail::TransactionLimit(
+                TransactionLimitError {
+                    reason: format!(
+                        "Metadata `{key}` nesting depth {depth} exceeds limit {max_depth}"
+                    ),
+                },
+            ));
+        }
     }
+    Ok(())
 }
 /// Verification failed of some signature due to following reason
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2090,6 +2121,8 @@ impl SignatureVerificationFail {
 pub enum AcceptTransactionFail {
     /// Failure during limits check
     TransactionLimit(#[source] TransactionLimitError),
+    /// This node could not finish decoding transaction or IVM metadata: {0}
+    MetadataDecode(#[source] norito::core::DecodeLocalRefusal),
     /// Signed attachment schema violation: {0}
     SignedAttachments(#[source] SignedAttachmentErrorV1),
     /// Failure during signature verification
@@ -2135,7 +2168,8 @@ impl AcceptTransactionFail {
     #[must_use]
     pub fn local_refusal(&self) -> Option<&norito::core::DecodeLocalRefusal> {
         match self {
-            Self::SignedAttachments(SignedAttachmentErrorV1::LocalResource(original)) => {
+            Self::MetadataDecode(original)
+            | Self::SignedAttachments(SignedAttachmentErrorV1::LocalResource(original)) => {
                 Some(original)
             }
             _ => None,
@@ -2148,6 +2182,7 @@ impl AcceptTransactionFail {
     /// Returns the entire unchanged admission failure when it is a completed verdict.
     pub fn into_execution_deferred(self) -> Result<ExecutionDeferred, Self> {
         match self {
+            Self::MetadataDecode(original) => Ok(original.into()),
             Self::SignedAttachments(error) => error
                 .into_local_refusal()
                 .map(ExecutionDeferred::from)
@@ -3913,13 +3948,14 @@ impl<'tx> AcceptedTransaction<'tx> {
         if let Some(error) = first_unsupported_attachment_operation(tx) {
             return Err(error.into());
         }
-        let expires_at_height_meta = tx.expires_at_height().map_err(|err| {
-            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                reason: format!(
+        let expires_at_height_meta = read_transaction_metadata(
+            || tx.expires_at_height(),
+            |err| {
+                format!(
                     "Transaction metadata `expires_at_height` must be an unsigned integer: {err}"
-                ),
-            })
-        })?;
+                )
+            },
+        )?;
         if limits.require_height_ttl && expires_at_height_meta.is_none() {
             return Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
@@ -3928,13 +3964,10 @@ impl<'tx> AcceptedTransaction<'tx> {
                 },
             ));
         }
-        let tx_sequence_meta = tx.tx_sequence().map_err(|err| {
-            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                reason: format!(
-                    "Transaction metadata `tx_sequence` must be an unsigned integer: {err}"
-                ),
-            })
-        })?;
+        let tx_sequence_meta = read_transaction_metadata(
+            || tx.tx_sequence(),
+            |err| format!("Transaction metadata `tx_sequence` must be an unsigned integer: {err}"),
+        )?;
         if limits.require_sequence && tx_sequence_meta.is_none() {
             return Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
@@ -3944,8 +3977,7 @@ impl<'tx> AcceptedTransaction<'tx> {
             ));
         }
         let max_metadata_depth = usize::from(limits.max_metadata_depth().get());
-        ensure_metadata_depth_with_prepared(&checked, max_metadata_depth)
-            .map_err(AcceptTransactionFail::TransactionLimit)?;
+        ensure_metadata_depth_with_prepared(&checked, max_metadata_depth)?;
         // Attachment payloads currently carry flat structures; no additional nesting cap required.
         match &tx.instructions() {
             Executable::Instructions(instructions) => {
@@ -4057,18 +4089,10 @@ impl<'tx> AcceptedTransaction<'tx> {
                     proved.bytecode.as_ref(),
                     crate::smartcontracts::ivm::profile::interface_profile_id(),
                 )
-                .map_err(|err| {
-                    AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                        reason: format!("Failed to parse IVM metadata: {err}"),
-                    })
-                })?;
+                .map_err(|err| ivm_admission_failure(err, "parse IVM metadata"))?;
                 let code = &proved.bytecode.as_ref()[parsed.code_offset..];
-                let decoded_count =
-                    ivm::ivm_cache::validate_instruction_stream(code).map_err(|err| {
-                        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                            reason: format!("Failed to decode IVM instructions: {err}"),
-                        })
-                    })?;
+                let decoded_count = ivm::ivm_cache::validate_instruction_stream(code)
+                    .map_err(|err| ivm_admission_failure(err, "decode IVM instructions"))?;
                 let decoded_bytes = u64::try_from(code.len()).unwrap_or(u64::MAX);
                 if decoded_bytes > ivm_bytecode_size_limit {
                     return Err(AcceptTransactionFail::TransactionLimit(
@@ -4123,18 +4147,10 @@ impl<'tx> AcceptedTransaction<'tx> {
                     smart_contract.as_ref(),
                     crate::smartcontracts::ivm::profile::interface_profile_id(),
                 )
-                .map_err(|err| {
-                    AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                        reason: format!("Failed to parse IVM metadata: {err}"),
-                    })
-                })?;
+                .map_err(|err| ivm_admission_failure(err, "parse IVM metadata"))?;
                 let code = &smart_contract.as_ref()[parsed.code_offset..];
-                let decoded_count =
-                    ivm::ivm_cache::validate_instruction_stream(code).map_err(|err| {
-                        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                            reason: format!("Failed to decode IVM instructions: {err}"),
-                        })
-                    })?;
+                let decoded_count = ivm::ivm_cache::validate_instruction_stream(code)
+                    .map_err(|err| ivm_admission_failure(err, "decode IVM instructions"))?;
                 let decoded_bytes = u64::try_from(code.len()).unwrap_or(u64::MAX);
                 if decoded_bytes > ivm_bytecode_size_limit {
                     return Err(AcceptTransactionFail::TransactionLimit(
@@ -4285,7 +4301,7 @@ impl<'tx> AcceptedTransaction<'tx> {
                 payload_hash,
             },
             self.encoded_len(),
-            prepare_metadata_depths(self.metadata()?),
+            prepare_metadata_depths(self.metadata()?).ok(),
             single_ed25519_key
                 .map(PreparedEd25519Key::decoded)
                 .unwrap_or_default(),
@@ -4315,7 +4331,7 @@ impl<'tx> AcceptedTransaction<'tx> {
                 payload_hash,
             },
             self.encoded_len(),
-            prepare_metadata_depths(self.metadata()?),
+            prepare_metadata_depths(self.metadata()?).ok(),
             single_ed25519_key
                 .map(PreparedEd25519Key::decoded)
                 .unwrap_or_default(),
@@ -5041,12 +5057,20 @@ impl StateBlock<'_> {
             }
         }
         if genesis.is_none() {
-            enforce_fraud_policy(
+            match enforce_fraud_policy(
                 &state_transaction.fraud_monitoring,
                 tx.metadata(),
                 telemetry_handle,
                 &lane_assignment,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(ExecutionAttemptError::Rejected(error)) => return Err(error),
+                Err(ExecutionAttemptError::Deferred(original)) => {
+                    return Err(TransactionRejectionReason::Validation(
+                        state_transaction.defer_execution(original),
+                    ));
+                }
+            }
         }
         let faucet_claim_to_commit = staged_faucet_claim_consumption(tx, state_transaction)
             .map_err(TransactionRejectionReason::Validation)?;
@@ -6804,6 +6828,19 @@ impl FraudDisposition {
         }
     }
 }
+/// Classify the original parser error before projecting a completed invalid field
+/// onto its policy diagnostic. Enclosing limits and allocator reports leave no verdict.
+fn read_execution_metadata<T, E>(
+    read: impl FnOnce() -> Result<T, norito::Error>,
+    invalid: impl FnOnce(norito::Error) -> E,
+) -> Result<T, ExecutionAttemptError<E>> {
+    norito::core::classify_decode_attempt(read).map_err(|error| {
+        crate::execution_attempt::canonical_decode_attempt_error(error, |completed| {
+            invalid(completed.into_error())
+        })
+    })
+}
+
 #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
 #[allow(clippy::too_many_lines)]
 /// Enforce the configured fraud monitoring policy against the transaction metadata.
@@ -6812,7 +6849,7 @@ pub(crate) fn enforce_fraud_policy(
     metadata: &iroha_model_base::metadata::Metadata,
     telemetry: Option<&StateTelemetry>,
     routing: &LaneAssignment<'_>,
-) -> Result<(), TransactionRejectionReason> {
+) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
     let config = &config.policy;
     if !config.enabled {
         return Ok(());
@@ -6841,11 +6878,12 @@ pub(crate) fn enforce_fraud_policy(
             ctx.record_missing(cause);
         }
         if !config.missing_assessment_permitted {
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud monitoring requires an attached assessment".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
         warn!(
             missing_assessment_permitted = config.missing_assessment_permitted,
@@ -6856,17 +6894,18 @@ pub(crate) fn enforce_fraud_policy(
         );
         return Ok(());
     };
-    let band_str = if let Ok(s) = value.try_into_any_norito::<String>() {
-        s
-    } else {
-        #[cfg(feature = "telemetry")]
-        if let Some(ctx) = fraud_ctx.as_ref() {
-            ctx.record_invalid("band_type");
-        }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted("fraud assessment band must be a string".into()),
-        ));
-    };
+    let band_str = read_execution_metadata(
+        || value.try_into_any_norito::<String>(),
+        |_| {
+            #[cfg(feature = "telemetry")]
+            if let Some(ctx) = fraud_ctx.as_ref() {
+                ctx.record_invalid("band_type");
+            }
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "fraud assessment band must be a string".into(),
+            ))
+        },
+    )?;
     let band = if let Ok(band) = band_str.parse::<iroha_data_model::fraud::FraudRiskBandV1>() {
         band
     } else {
@@ -6874,9 +6913,12 @@ pub(crate) fn enforce_fraud_policy(
         if let Some(ctx) = fraud_ctx.as_ref() {
             ctx.record_invalid("band_value");
         }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!("fraud assessment band '{band_str}' is invalid")),
-        ));
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(format!(
+                "fraud assessment band '{band_str}' is invalid"
+            )))
+            .into(),
+        );
     };
     let tenant_value = if let Some(value) = metadata.get(FRAUD_ASSESSMENT_TENANT_NAME.as_ref()) {
         value
@@ -6891,46 +6933,51 @@ pub(crate) fn enforce_fraud_policy(
             dataspace_label = %dataspace_label,
             "fraud assessment missing tenant metadata"
         );
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                 "fraud monitoring requires metadata field 'fraud_assessment_tenant'".into(),
-            ),
-        ));
+            ))
+            .into(),
+        );
     };
-    let tenant_raw = tenant_value.try_into_any_norito::<String>().map_err(|_| {
-        #[cfg(feature = "telemetry")]
-        if let Some(ctx) = fraud_ctx.as_ref() {
-            ctx.record_invalid("tenant");
-        }
-        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-            "fraud assessment tenant must be a string".into(),
-        ))
-    })?;
+    let tenant_raw = read_execution_metadata(
+        || tenant_value.try_into_any_norito::<String>(),
+        |_| {
+            #[cfg(feature = "telemetry")]
+            if let Some(ctx) = fraud_ctx.as_ref() {
+                ctx.record_invalid("tenant");
+            }
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "fraud assessment tenant must be a string".into(),
+            ))
+        },
+    )?;
     if tenant_raw.trim().is_empty() {
         #[cfg(feature = "telemetry")]
         if let Some(ctx) = fraud_ctx.as_ref() {
             ctx.record_invalid("tenant");
         }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted("fraud assessment tenant must not be empty".into()),
-        ));
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "fraud assessment tenant must not be empty".into(),
+            ))
+            .into(),
+        );
     }
     let tenant = tenant_raw;
-    if let Some(latency_value) = metadata.get(FRAUD_ASSESSMENT_LATENCY_NAME.as_ref())
-        && latency_value
-            .try_into_any_norito::<u64>()
-            .map(|_| ())
-            .is_err()
-    {
-        #[cfg(feature = "telemetry")]
-        if let Some(ctx) = fraud_ctx.as_ref() {
-            ctx.record_invalid("latency_ms");
-        }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(
-                "fraud assessment latency must be an unsigned integer".into(),
-            ),
-        ));
+    if let Some(latency_value) = metadata.get(FRAUD_ASSESSMENT_LATENCY_NAME.as_ref()) {
+        read_execution_metadata(
+            || latency_value.try_into_any_norito::<u64>(),
+            |_| {
+                #[cfg(feature = "telemetry")]
+                if let Some(ctx) = fraud_ctx.as_ref() {
+                    ctx.record_invalid("latency_ms");
+                }
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                    "fraud assessment latency must be an unsigned integer".into(),
+                ))
+            },
+        )?;
     }
     let score_value = if let Some(value) = metadata.get(FRAUD_ASSESSMENT_SCORE_NAME.as_ref()) {
         value
@@ -6945,21 +6992,25 @@ pub(crate) fn enforce_fraud_policy(
             dataspace_label = %dataspace_label,
             "fraud assessment missing score_bps metadata"
         );
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                 "fraud monitoring requires metadata field 'fraud_assessment_score_bps'".into(),
-            ),
-        ));
+            ))
+            .into(),
+        );
     };
-    let score_raw = score_value.try_into_any_norito::<u64>().map_err(|_| {
-        #[cfg(feature = "telemetry")]
-        if let Some(ctx) = fraud_ctx.as_ref() {
-            ctx.record_invalid("score_bps");
-        }
-        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-            "fraud assessment score must be an integer basis-point value".into(),
-        ))
-    })?;
+    let score_raw = read_execution_metadata(
+        || score_value.try_into_any_norito::<u64>(),
+        |_| {
+            #[cfg(feature = "telemetry")]
+            if let Some(ctx) = fraud_ctx.as_ref() {
+                ctx.record_invalid("score_bps");
+            }
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "fraud assessment score must be an integer basis-point value".into(),
+            ))
+        },
+    )?;
     let score_bps = u16::try_from(score_raw).map_err(|_| {
         #[cfg(feature = "telemetry")]
         if let Some(ctx) = fraud_ctx.as_ref() {
@@ -6974,11 +7025,12 @@ pub(crate) fn enforce_fraud_policy(
         if let Some(ctx) = fraud_ctx.as_ref() {
             ctx.record_invalid("score_bps");
         }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!(
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(format!(
                 "fraud assessment score {score_bps} exceeds supported range (0-10000 basis points)"
-            )),
-        ));
+            )))
+            .into(),
+        );
     }
     let expected_band = expected_band_from_score(score_bps);
     if expected_band != band {
@@ -6999,18 +7051,19 @@ pub(crate) fn enforce_fraud_policy(
             ValidationFail::NotPermitted(format!(
                 "fraud assessment band {band} inconsistent with score {score_bps} bps (expected {expected_band})"
             )),
-        ));
+        ).into());
     }
     #[cfg(feature = "telemetry")]
     if let Some(ctx) = fraud_ctx.as_ref() {
         ctx.record_assessment(band);
     }
     if band < required {
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!(
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(format!(
                 "fraud assessment band {band} below required minimum {required}"
-            )),
-        ));
+            )))
+            .into(),
+        );
     }
     if !config.attesters.is_empty() {
         let tenant_label = {
@@ -7034,15 +7087,16 @@ pub(crate) fn enforce_fraud_policy(
                 tenant = %tenant_label,
                 "fraud assessment missing attestation envelope metadata"
             );
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud monitoring requires metadata field 'fraud_assessment_envelope'".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         };
-        let envelope_raw = envelope_value
-            .try_into_any_norito::<String>()
-            .map_err(|_| {
+        let envelope_raw = read_execution_metadata(
+            || envelope_value.try_into_any_norito::<String>(),
+            |_| {
                 #[cfg(feature = "telemetry")]
                 if let Some(ctx) = fraud_ctx.as_ref() {
                     ctx.record_invalid("attestation_envelope");
@@ -7051,7 +7105,8 @@ pub(crate) fn enforce_fraud_policy(
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment envelope must be a base64 string".into(),
                 ))
-            })?;
+            },
+        )?;
         let envelope_trimmed = envelope_raw.trim();
         if envelope_trimmed.is_empty() {
             #[cfg(feature = "telemetry")]
@@ -7059,9 +7114,12 @@ pub(crate) fn enforce_fraud_policy(
                 ctx.record_invalid("attestation_envelope");
                 ctx.record_attestation("unknown", "missing_envelope");
             }
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted("fraud assessment envelope must not be blank".into()),
-            ));
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                    "fraud assessment envelope must not be blank".into(),
+                ))
+                .into(),
+            );
         }
         let envelope_bytes = BASE64_STANDARD
             .decode(envelope_trimmed.as_bytes())
@@ -7084,8 +7142,9 @@ pub(crate) fn enforce_fraud_policy(
                 ))
             })?;
         let mut cursor = envelope_bytes.as_slice();
-        let assessment: FraudAssessment =
-            norito::codec::Decode::decode(&mut cursor).map_err(|err| {
+        let assessment: FraudAssessment = read_execution_metadata(
+            || norito::codec::Decode::decode(&mut cursor),
+            |err| {
                 #[cfg(feature = "telemetry")]
                 if let Some(ctx) = fraud_ctx.as_ref() {
                     ctx.record_invalid("attestation_envelope");
@@ -7102,18 +7161,20 @@ pub(crate) fn enforce_fraud_policy(
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment envelope could not be decoded".into(),
                 ))
-            })?;
+            },
+        )?;
         if !cursor.is_empty() {
             #[cfg(feature = "telemetry")]
             if let Some(ctx) = fraud_ctx.as_ref() {
                 ctx.record_invalid("attestation_envelope");
                 ctx.record_attestation("unknown", "envelope_decode");
             }
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment envelope contains trailing bytes".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
         let signature_bytes = assessment.signature.as_ref().ok_or_else(|| {
             #[cfg(feature = "telemetry")]
@@ -7165,9 +7226,12 @@ pub(crate) fn enforce_fraud_policy(
                 ctx.record_invalid("attestation_signature");
                 ctx.record_attestation(attester_label, "signature_parse");
             }
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted("fraud assessment signature must be 64 bytes".into()),
-            ));
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                    "fraud assessment signature must be 64 bytes".into(),
+                ))
+                .into(),
+            );
         }
         let signature_parse_rejection = |err: String| {
             #[cfg(feature = "telemetry")]
@@ -7224,11 +7288,12 @@ pub(crate) fn enforce_fraud_policy(
                 metadata = score_bps,
                 "fraud assessment risk_score_bps mismatch with metadata"
             );
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment score does not match attested envelope".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
         let unsigned_bytes = norito::codec::Encode::encode(&unsigned);
         let digest_bytes: [u8; 32] = iroha_crypto::Hash::new(&unsigned_bytes).into();
@@ -7239,22 +7304,26 @@ pub(crate) fn enforce_fraud_policy(
                 ctx.record_invalid("attestation_digest");
                 ctx.record_attestation(attester_label, "digest_missing");
             }
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud monitoring requires metadata field 'fraud_assessment_digest'".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         };
-        let digest_str = digest_value.try_into_any_norito::<String>().map_err(|_| {
-            #[cfg(feature = "telemetry")]
-            if let Some(ctx) = fraud_ctx.as_ref() {
-                ctx.record_invalid("attestation_digest");
-                ctx.record_attestation(attester_label, "digest_type");
-            }
-            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-                "fraud assessment digest must be a hex string".into(),
-            ))
-        })?;
+        let digest_str = read_execution_metadata(
+            || digest_value.try_into_any_norito::<String>(),
+            |_| {
+                #[cfg(feature = "telemetry")]
+                if let Some(ctx) = fraud_ctx.as_ref() {
+                    ctx.record_invalid("attestation_digest");
+                    ctx.record_attestation(attester_label, "digest_type");
+                }
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                    "fraud assessment digest must be a hex string".into(),
+                ))
+            },
+        )?;
         let digest_trimmed = digest_str.trim();
         if digest_trimmed.len() != expected_digest.len()
             || !digest_trimmed.eq_ignore_ascii_case(&expected_digest)
@@ -7273,11 +7342,12 @@ pub(crate) fn enforce_fraud_policy(
                 provided = %digest_trimmed,
                 "fraud assessment digest mismatch"
             );
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment digest does not match attested payload".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
         #[cfg(feature = "telemetry")]
         if let Some(ctx) = fraud_ctx.as_ref() {
@@ -11778,8 +11848,9 @@ pub mod tests {
             Some(batch[1].hash_as_entrypoint())
         );
     }
-    /// A block input's identities and depths are read only through its own owner under a block
-    /// proof that covers it (`specs/account_id_commitment.md` section 9.4, D1). A's owner under
+    /// A block proof can read only the identities of an input it covers. It cannot request
+    /// metadata depths, which require the input's own pre-signature checks
+    /// (`specs/account_id_commitment.md` section 9.4, D1). A's owner under
     /// B's proof yields no identity and no depth and hashes nothing, as the data model counts
     /// every identity entry point call; B's proof does not cover a copy of B, which is another
     /// input; B's own owner under B's proof reads exactly B's identities.
@@ -11818,7 +11889,7 @@ pub mod tests {
         let a_raw = identity_probe::Watch::new(&a_authority);
         let a_owner = PreparedSigned::frame(&a);
         assert!(a_owner.block_input_identities(&b_proof).is_none());
-        assert!(a_owner.block_input_depths(&b_proof).is_none());
+        assert!(a_owner.metadata.metadata_depths.get().is_none());
         assert!(a_owner.derived_identities().is_none());
         assert_eq!(a_raw.hashes(), 0);
         assert_eq!(a_watch.work(), Work::default());
@@ -11838,7 +11909,19 @@ pub mod tests {
             identities,
             *AcceptedTransaction::prepare_signed_metadata(&b).identities_for_test(&b)
         );
-        assert!(b_owner.block_input_depths(&b_proof).is_some());
+        assert!(b_owner.metadata.metadata_depths.get().is_none());
+        let checked = AcceptedTransaction::pre_signature_checks(
+            b_owner.candidate(),
+            &network,
+            Duration::ZERO,
+            TransactionParameters::default(),
+            &transaction_fixture_policy(),
+            b.creation_time(),
+        )
+        .unwrap();
+        checked.metadata_depths().unwrap().unwrap();
+        assert!(b_owner.metadata.metadata_depths.get().is_some());
+        assert!(a_owner.metadata.metadata_depths.get().is_none());
     }
     /// Under an active Norito encode-work scope the block's gate measures every input's length
     /// on the caller's thread, under the caller's budget, also when given a worker pool
@@ -13404,6 +13487,146 @@ pub mod tests {
         assert_eq!(prepared.encoded_len, expected_len);
     }
     #[test]
+    fn metadata_depth_local_refusal_defers_and_retries_the_same_preparation() {
+        use norito::core::{DecodeLimits, DecodeLocalRefusalKind, with_decode_limits_scope};
+
+        let (authority, keypair) = gen_ed25519_account();
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            "depth".parse().unwrap(),
+            Json::from_str_norito("[[[1]]]").unwrap(),
+        );
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "depth".into())])
+        .with_metadata(metadata)
+        .sign(keypair.private_key());
+        let policy = transaction_fixture_policy();
+        let validate = |prepared: Option<&PreparedTransactionMetadata>, limits| {
+            AcceptedTransaction::validate_with_now_and_signature_check(
+                prepared.map_or_else(
+                    || Candidate::bare(&signed),
+                    |owner| Candidate::owned(&signed, owner),
+                ),
+                &test_network_id(),
+                Duration::ZERO,
+                limits,
+                &policy,
+                signed.creation_time(),
+                SignatureCheck::Verify,
+            )
+        };
+        let limits = TransactionParameters::default();
+        for (bytes, depth) in [(0, usize::MAX), (usize::MAX, 2)] {
+            let budget = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, depth);
+            let prepared = with_decode_limits_scope(budget, || {
+                AcceptedTransaction::prepare_signed_metadata(&signed)
+            });
+            for owner in [None, Some(&prepared)] {
+                let fail =
+                    with_decode_limits_scope(budget, || validate(owner, limits)).unwrap_err();
+                let original = fail.local_refusal().expect("local parser refusal").clone();
+                assert_eq!(original.kind(), DecodeLocalRefusalKind::EnclosingLimit);
+                let ExecutionAttemptError::Deferred(deferred) =
+                    execution_attempt_from_admission_failure(fail)
+                else {
+                    panic!("a local parser refusal cannot reject a transaction")
+                };
+                assert_eq!(deferred.decode_refusal(), Some(&original));
+                assert!(prepared.metadata_depths.get().is_none());
+                validate(owner, limits).expect("retry with the same metadata");
+                if owner.is_some() {
+                    let cold = AcceptedTransaction::prepare_signed_metadata(&signed);
+                    assert!(prepared.metadata_depths.get().is_some());
+                    assert!(cold.metadata_depths.get().is_none());
+                    prepared.assert_same_derivation(&cold, &signed);
+                    assert!(cold.metadata_depths.get().is_none());
+                    cold.depths_of(&signed).expect("independent cold read");
+                    prepared.assert_same_derivation(&cold, &signed);
+                    with_decode_limits_scope(budget, || validate(owner, limits))
+                        .expect("a completed depth is reusable");
+                }
+                let strict = TransactionParameters {
+                    max_metadata_depth: core::num::NonZeroU16::new(3).unwrap(),
+                    ..limits
+                };
+                let failure = validate(owner, strict).unwrap_err();
+                assert!(matches!(
+                    execution_attempt_from_admission_failure(failure),
+                    ExecutionAttemptError::Rejected(TransactionRejectionReason::LimitCheck(error))
+                        if error.reason == "Metadata `depth` nesting depth 4 exceeds limit 3"
+                ));
+            }
+        }
+    }
+    // A real inherited refusal is exercised above. The JSON allocator has no
+    // failure switch in Core, so exercise both of its reports at the parser boundary.
+    #[test]
+    fn metadata_depth_preserves_the_parsers_allocation_report() {
+        use norito::json::Error;
+        for (error, demand) in [
+            (Error::AllocationFailed, 0),
+            (
+                Error::from_decode_resource(norito::Error::AllocationFailed { bytes: 137 }),
+                137,
+            ),
+        ] {
+            let refused = read_transaction_metadata::<()>(
+                || Err(error.into_core_error()),
+                |_| panic!("allocation cannot decide a metadata verdict"),
+            )
+            .unwrap_err();
+            let original = refused.into_execution_deferred().unwrap();
+            assert_eq!(
+                original.decode_refusal().unwrap().allocation_bytes(),
+                Some(demand)
+            );
+        }
+    }
+    #[test]
+    fn metadata_depth_refusal_precedes_the_malformed_integer_verdict() {
+        let (authority, keypair) = gen_ed25519_account();
+        for key in ["expires_at_height", "tx_sequence"] {
+            let mut metadata = Metadata::default();
+            metadata.insert(
+                key.parse().unwrap(),
+                Json::from_str_norito("[[[1]]]").unwrap(),
+            );
+            let signed = TransactionBuilder::new(
+                test_network_id(),
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "typed depth".into())])
+            .with_metadata(metadata)
+            .sign(keypair.private_key());
+            let validate = || {
+                AcceptedTransaction::validate_with_now(
+                    &signed,
+                    &test_network_id(),
+                    Duration::ZERO,
+                    TransactionParameters::default(),
+                    &transaction_fixture_policy(),
+                    signed.creation_time(),
+                )
+            };
+            let budget =
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 2);
+            let fail = norito::with_decode_limits_scope(budget, validate).unwrap_err();
+            assert!(fail.local_refusal().is_some(), "{fail:?}");
+            assert!(matches!(
+                validate(),
+                Err(AcceptTransactionFail::TransactionLimit(error))
+                    if error.reason.starts_with(&format!(
+                        "Transaction metadata `{key}` must be an unsigned integer:"
+                    ))
+            ));
+        }
+    }
+    #[test]
     fn prepared_metadata_depth_matches_direct_depth_check() {
         let (authority, keypair) = gen_account_in("wonderland");
         let mut metadata = Metadata::default();
@@ -13429,12 +13652,21 @@ pub mod tests {
             signed.creation_time(),
         )
         .expect("the fixture passes its checks before step S");
+        let bare = AcceptedTransaction::pre_signature_checks(
+            Candidate::bare(&signed),
+            &test_network_id(),
+            Duration::ZERO,
+            TransactionParameters::default(),
+            &transaction_fixture_policy(),
+            signed.creation_time(),
+        )
+        .unwrap();
         ensure_metadata_depth_with_prepared(&checked, 4)
             .expect("prepared metadata depth should accept equal max depth");
         assert_eq!(
             ensure_metadata_depth_with_prepared(&checked, 3)
                 .expect_err("prepared metadata depth should reject too deep metadata"),
-            ensure_metadata_depth(signed.metadata(), 3)
+            ensure_metadata_depth_with_prepared(&bare, 3)
                 .expect_err("direct metadata depth should reject too deep metadata")
         );
     }
@@ -13782,7 +14014,8 @@ pub mod tests {
         let metadata = iroha_model_base::metadata::Metadata::default();
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
-        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
+        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection);
         assert!(matches!(
             result,
             Err(TransactionRejectionReason::Validation(
@@ -14529,13 +14762,50 @@ pub mod tests {
         metadata.insert(latency_key, Json::new(120_u64));
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
-        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
+        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection);
         assert!(matches!(
             result,
             Err(TransactionRejectionReason::Validation(
                 ValidationFail::NotPermitted(_)
             ))
         ));
+    }
+    #[test]
+    fn fraud_policy_local_refusal_preserves_the_original_decode_cause() {
+        use iroha_primitives::json::Json;
+        let cfg = iroha_config::parameters::actual::FraudMonitoring {
+            policy: iroha_data_model::fraud::FraudAdmissionPolicyV1 {
+                enabled: true,
+                required_minimum_band: Some(iroha_data_model::fraud::FraudRiskBandV1::Medium),
+                ..iroha_data_model::fraud::FraudAdmissionPolicyV1::protocol_default()
+            },
+            ..Default::default()
+        };
+        let mut metadata = Metadata::default();
+        let band_key = Name::from_str("fraud_assessment_band").expect("static name");
+        metadata.insert(band_key, Json::new("high"));
+        let score_key = Name::from_str("fraud_assessment_score_bps").expect("static name");
+        metadata.insert(score_key, Json::new(650_u64));
+        let tenant_key = Name::from_str("fraud_assessment_tenant").expect("static name");
+        metadata.insert(tenant_key, Json::new("tenant-eu"));
+        let latency_key = Name::from_str("fraud_assessment_latency_ms").expect("static name");
+        metadata.insert(latency_key, Json::new(95_u64));
+        let catalog = DataSpaceCatalog::default();
+        let assignment = single_lane_assignment(&catalog);
+        let read = || super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
+        for bytes in [0, "high".len()] {
+            let budget =
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX);
+            let failure = norito::with_decode_limits_scope(budget, read).unwrap_err();
+            assert!(
+                matches!(&failure, ExecutionAttemptError::Deferred(original)
+                    if original.decode_refusal().is_some_and(|refusal|
+                        refusal.kind() == norito::core::DecodeLocalRefusalKind::EnclosingLimit)),
+                "{failure:?}"
+            );
+        }
+        read().expect("sufficient allowance admits the same assessment");
     }
     #[test]
     fn fraud_policy_accepts_sufficient_band() {
@@ -14592,6 +14862,7 @@ pub mod tests {
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
         let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("inconsistent band must be rejected");
         match result {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -14668,6 +14939,7 @@ pub mod tests {
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
         let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("short Ed25519 attestation signature must be rejected");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -14711,6 +14983,7 @@ pub mod tests {
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
         let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("all-zero Ed25519 attestation signature must be rejected");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -14774,6 +15047,7 @@ pub mod tests {
             assessment.signature = Some(signature_bytes);
             let metadata = fraud_metadata_with_assessment(&assessment);
             let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+                .map_err(crate::execution_attempt::expect_completed_rejection)
                 .expect_err("malformed Ed25519 attestation signature R must be rejected");
             match err {
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -14831,6 +15105,7 @@ pub mod tests {
             assessment.signature = Some(signature_bytes);
             let metadata = fraud_metadata_with_assessment(&assessment);
             let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+                .map_err(crate::execution_attempt::expect_completed_rejection)
                 .expect_err("malformed ML-DSA attestation signature length must be rejected");
             match err {
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -14962,7 +15237,8 @@ pub mod tests {
         })
     }
     /// Build a minimal self-describing view returning one initialized Unit table word.
-    fn minimal_ivm_contract_program() -> Vec<u8> {
+    /// Valid interface-bearing bytecode for contract and admission tests.
+    pub(crate) fn minimal_ivm_contract_program() -> Vec<u8> {
         let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
             max_cycles: 1_000,
             ..ivm::ProgramMetadata::default()

@@ -301,7 +301,7 @@ impl<'state> Ed25519EvidenceContext<'state> {
         let metadata = PreparedTransactionMetadata::with_derivation(
             identities,
             prepared.encoded_len,
-            Ok(depths.clone()),
+            Some(depths.to_vec()),
             super::PreparedEd25519Key::decoded(key),
         );
         ctx.insert(state, signature, Arc::new((metadata, proof)));

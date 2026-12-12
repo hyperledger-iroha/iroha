@@ -243,7 +243,13 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                                 )
                             },
                         );
-                        fraud.and(admission)
+                        match fraud {
+                            Ok(()) => admission,
+                            Err(ExecutionAttemptError::Rejected(completed)) => Err(completed),
+                            Err(ExecutionAttemptError::Deferred(original)) => {
+                                return Err(ExecutionAttemptError::Deferred(original));
+                            }
+                        }
                     }
                 } else {
                     admission

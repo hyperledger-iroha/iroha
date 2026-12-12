@@ -7192,18 +7192,6 @@ pub(crate) mod valid {
             } else {
                 vec![false; prepared_txs.len()]
             };
-            // Inside an active Norito scope the metadata depths of every covered input are parsed
-            // here, on the caller's thread under its budget, before the per-input validation
-            // below reads them on the workers (`specs/account_id_commitment.md` section 9.4, D2).
-            if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active()
-            {
-                for signed in prepared_txs
-                    .iter()
-                    .filter_map(|prepared| prepared.signed.as_ref())
-                {
-                    let _ = signed.block_input_depths(&static_data.inputs_checked);
-                }
-            }
             /// One input's admission verdict at the block's creation time.
             enum InputVerdict {
                 Admitted,
@@ -7292,7 +7280,15 @@ pub(crate) mod valid {
                 refusal.map_or(InputVerdict::Admitted, InputVerdict::Refused)
             };
             let static_pool = static_data.pipeline_parallelism.pool();
-            let use_parallel = static_pool.is_some() && prepared_txs.len() > 1;
+            // Metadata parsing must see the caller's thread-local allowance, which a pool
+            // worker does not inherit. Only a caller that wraps validation in its own decode
+            // or encode scope (tests, an external caller of the genesis API) takes this serial
+            // loop; node block validation opens no such scope. The Ed25519 group equations
+            // above keep their workers either way.
+            let use_parallel = static_pool.is_some()
+                && prepared_txs.len() > 1
+                && !norito::core::decode_limits_active()
+                && !norito::core::encode_work_accounting_active();
             let tx_errors: Vec<InputVerdict> = if use_parallel {
                 static_pool
                     .as_ref()
@@ -10443,7 +10439,8 @@ mod event {
             BlockValidationError::TransactionAccept(fail) => match fail {
                 AcceptTransactionFail::CryptoImplementationUnavailable(_)
                 | AcceptTransactionFail::LengthUnmeasured(_)
-                | AcceptTransactionFail::MessageUnencoded(_) => return None,
+                | AcceptTransactionFail::MessageUnencoded(_)
+                | AcceptTransactionFail::MetadataDecode(_) => return None,
                 AcceptTransactionFail::TransactionLimit(_)
                 | AcceptTransactionFail::SignedAttachments(_)
                 | AcceptTransactionFail::SignatureVerification(_)

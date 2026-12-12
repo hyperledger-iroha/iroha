@@ -70,6 +70,150 @@ fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         .expect("generate checked admission batching keypair for requested algorithm")
 }
 #[test]
+fn block_metadata_depth_budget_defers_until_the_caller_can_parse() {
+    let (mut state, authority, network, keys) = setup_world_with_account(Algorithm::Ed25519);
+    let mut pipeline = state.view().pipeline().clone();
+    pipeline.workers = 4;
+    state.set_pipeline(pipeline);
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    metadata.insert(
+        "depth".parse().unwrap(),
+        iroha_primitives::json::Json::from_str_norito("[[[1]]]").unwrap(),
+    );
+    let txs = (0..2)
+        .map(|index| {
+            TransactionBuilder::new(
+                network,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("metadata {index}"))])
+            .with_metadata(metadata.clone())
+            .sign(keys.private_key())
+        })
+        .collect();
+    let block = presigned_block_with_creation_after_txs(&checked_random_keypair(), txs);
+    for pooled in [false, true] {
+        let validate = || validate_admission_using(&block, &state, &authority, pooled);
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 2);
+        let failure = norito::with_decode_limits_scope(budget, validate).unwrap_err();
+        assert!(
+            matches!(
+                &failure,
+                BlockValidationError::ExecutionDeferred(deferred)
+                    if deferred.decode_refusal().is_some()
+            ),
+            "{failure:?}"
+        );
+        validate().expect("the same block passes after the local limit clears");
+    }
+}
+/// Both executable forms carry the same canonical interface section.
+fn ivm_metadata_inputs(
+    network: NetworkId,
+    authority: &AccountId,
+    keys: &KeyPair,
+    program: &[u8],
+) -> Vec<SignedTransaction> {
+    use iroha_data_model::transaction::{Executable, FeePaymentIntent, IvmBytecode, IvmProved};
+    let bytecode = IvmBytecode::from_compiled(program.to_vec());
+    [
+        Executable::Ivm(bytecode.clone()),
+        Executable::IvmProved(IvmProved {
+            bytecode,
+            overlay: Vec::<InstructionBox>::new().into(),
+            events_commitment: iroha_crypto::Hash::new(b"events"),
+            gas_policy_commitment: iroha_crypto::Hash::new(b"gas"),
+        }),
+    ]
+    .into_iter()
+    .map(|executable| {
+        TransactionBuilder::new(
+            network,
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), core::num::NonZeroU64::new(1_000_000)),
+        )
+        .with_executable(executable)
+        .sign(keys.private_key())
+    })
+    .collect()
+}
+#[test]
+fn pooled_ivm_metadata_refusal_defers_in_either_order() {
+    let (mut state, authority, network, keys) = setup_world_with_account(Algorithm::Ed25519);
+    let mut pipeline = state.view().pipeline().clone();
+    pipeline.workers = 4;
+    state.set_pipeline(pipeline);
+    let program = crate::tx::tests::minimal_ivm_contract_program();
+    let mut inputs = ivm_metadata_inputs(network, &authority, &keys, &program);
+    for _ in 0..2 {
+        let block =
+            presigned_block_with_creation_after_txs(&checked_random_keypair(), inputs.clone());
+        let validate = || validate_admission_using(&block, &state, &authority, true);
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let failure = norito::with_decode_limits_scope(budget, validate).unwrap_err();
+        assert!(
+            matches!(&failure, BlockValidationError::ExecutionDeferred(deferred)
+                if deferred.decode_refusal().is_some()),
+            "{failure:?}"
+        );
+        validate().expect("both interface sections decode after the allowance clears");
+        inputs.reverse();
+    }
+}
+#[test]
+fn execution_rechecks_ivm_metadata_without_recording_local_limits_as_verdicts() {
+    use crate::execution_attempt::ExecutionAttemptError;
+    use crate::tx::{AcceptedTransaction, execution_attempt_from_admission_failure};
+    use iroha_data_model::transaction::{TransactionEntrypoint, error::TransactionRejectionReason};
+
+    let (state, authority, network, keys) = setup_world_with_account(Algorithm::Ed25519);
+    let view = state.view();
+    let parameters = view.world().transaction_admission_parameters();
+    let valid = crate::tx::tests::minimal_ivm_contract_program();
+    let mut truncated = valid.clone();
+    truncated.pop();
+    for program in [&valid[..], &truncated, &[0]] {
+        for signed in ivm_metadata_inputs(network, &authority, &keys, program) {
+            let now = signed.creation_time();
+            let input = TransactionEntrypoint::External(signed);
+            let check = || {
+                AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                    &input,
+                    &network,
+                    parameters.sumeragi().max_clock_drift(),
+                    parameters.transaction(),
+                    parameters.require_crypto_policy().unwrap(),
+                    now,
+                    true,
+                )
+                .map(|_| ())
+                .map_err(execution_attempt_from_admission_failure)
+            };
+            if program == valid {
+                let budget =
+                    norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+                let failure = norito::with_decode_limits_scope(budget, check).unwrap_err();
+                assert!(
+                    matches!(&failure, ExecutionAttemptError::Deferred(original)
+                        if original.decode_refusal().is_some()),
+                    "{failure:?}"
+                );
+                check().expect("retry the same entrypoint");
+            } else {
+                let failure = check().unwrap_err();
+                assert!(
+                    matches!(&failure, ExecutionAttemptError::Rejected(
+                        TransactionRejectionReason::LimitCheck(limit))
+                        if limit.reason.starts_with("Failed to parse IVM metadata")
+                            || limit.reason.starts_with("Failed to decode IVM instructions")),
+                    "{failure:?}"
+                );
+            }
+        }
+    }
+}
+#[test]
 fn admission_batching_fixture_key_generation_preserves_algorithm() {
     for algorithm in [Algorithm::Ed25519, Algorithm::Secp256k1, Algorithm::MlDsa] {
         let key_pair = checked_random_keypair_with_algorithm(algorithm);
@@ -503,10 +647,10 @@ fn bls_batching_disabled_counts_every_bls_input_as_verified_individually() {
     }
 }
 /// Under an active Norito decode-limit scope block validation parses every covered input's
-/// metadata depths on the caller's thread, under the caller's budget, before the per-input
-/// admission reads them on the workers (`specs/account_id_commitment.md` section 9.4, D2;
+/// metadata depths during per-input admission on the caller's thread, under its budget
+/// (`specs/account_id_commitment.md` section 9.4, D2;
 /// review F3). A block whose inputs carry metadata nested deeper than the scope's depth budget,
-/// which the governed metadata depth admits, is refused for that metadata with a worker pool
+/// which the governed metadata depth admits, defers for that metadata with a worker pool
 /// exactly as serially; outside the scope it is admitted either way.
 #[test]
 fn metered_block_validation_parses_metadata_depths_on_the_callers_thread() {
@@ -547,9 +691,7 @@ fn metered_block_validation_parses_metadata_depths_on_the_callers_thread() {
     assert!(
         matches!(
             &serial,
-            Err(BlockValidationError::TransactionAccept(
-                AcceptTransactionFail::TransactionLimit(error)
-            )) if error.reason.contains("is not valid JSON")
+            Err(BlockValidationError::ExecutionDeferred(reason)) if reason.decode_refusal().is_some()
         ),
         "{serial:?}"
     );
