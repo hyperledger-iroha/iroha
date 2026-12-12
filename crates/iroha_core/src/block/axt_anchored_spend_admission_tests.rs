@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     block::valid::{
-        axt_fastpq_proof_verification_count, map_axt_fastpq_error,
+        axt_fastpq_proof_verification_count, map_axt_fastpq_error, map_axt_proof_envelope_error,
         reset_axt_fastpq_proof_verification_count, validate_axt_envelopes,
     },
     kura::Kura,
@@ -254,6 +254,42 @@ fn local_fastpq_allocation_refusal_defers_without_axt_reject_reason() {
         invalid,
         BlockValidationError::AxtEnvelopeValidationFailed(details)
             if details.reason == AxtRejectReason::Proof
+    ));
+}
+
+#[test]
+fn local_axt_envelope_decode_refusal_defers_and_malformed_envelope_rejects() {
+    let envelope = AxtProofEnvelope {
+        dsid: DataSpaceId::new(7),
+        manifest_root: [7; 32],
+        da_commitment: None,
+        proof: vec![7; 64],
+        fastpq_binding: None,
+        committed_amount: None,
+        amount_commitment: None,
+    };
+    let bytes = norito::to_bytes(&envelope).expect("encode fixture envelope");
+    let refused = norito::core::with_decode_limits_scope(
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || {
+            ivm::codec::decode_canonical_norito::<AxtProofEnvelope>(&bytes)
+                .err()
+                .expect("a zero-allocation scope refuses the decode")
+        },
+    );
+    assert!(matches!(refused, ivm::VMError::Deferred(_)));
+    assert!(matches!(
+        map_axt_proof_envelope_error(refused, 1, DataSpaceId::new(7), LaneId::new(0)),
+        BlockValidationError::ExecutionDeferred(_)
+    ));
+    let malformed = ivm::codec::decode_canonical_norito::<AxtProofEnvelope>(b"not a norito frame")
+        .err()
+        .expect("malformed envelope bytes");
+    assert!(matches!(
+        map_axt_proof_envelope_error(malformed, 1, DataSpaceId::new(7), LaneId::new(0)),
+        BlockValidationError::AxtEnvelopeValidationFailed(details)
+            if details.reason == AxtRejectReason::Proof
+                && details.snapshot_version == Some(1)
     ));
 }
 

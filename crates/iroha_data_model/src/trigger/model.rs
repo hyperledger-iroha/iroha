@@ -264,8 +264,9 @@ impl JsonDeserialize for Trigger {
         let bytes = STANDARD
             .decode(encoded.as_str())
             .map_err(|err| json::Error::Message(err.to_string()))?;
-        norito::decode_canonical::<Trigger>(&bytes)
-            .map_err(|err| json::Error::Message(err.to_string()))
+        // A resource refusal stays typed, so a caller can tell a local refusal (it retries)
+        // from bytes that are not a trigger. Other errors stay messages.
+        norito::decode_canonical::<Trigger>(&bytes).map_err(json::Error::from_decode_resource)
     }
 }
 pub mod action {
@@ -521,6 +522,63 @@ pub mod action {
         fn account_in(_domain: &str) -> AccountId {
             let kp = checked_random_keypair();
             AccountId::new(kp.public_key().clone())
+        }
+        /// Parse `value`'s JSON form under every enclosing allocation ceiling until it
+        /// completes. Each refusal on the way must stay a typed resource error: read as a
+        /// message, a node's local refusal looks like bytes that are not the value. Returns
+        /// how many ceilings refused.
+        fn typed_refusals_until_complete<T>(value: &T) -> usize
+        where
+            T: json::JsonSerialize + json::JsonDeserialize + PartialEq + core::fmt::Debug,
+        {
+            let literal = json::to_json(value).expect("fixture JSON");
+            let mut refused = 0;
+            let mut ceiling = 0_usize;
+            loop {
+                let limits = norito::core::DecodeLimits::new(
+                    usize::MAX,
+                    usize::MAX,
+                    usize::MAX,
+                    ceiling,
+                    usize::MAX,
+                );
+                match norito::core::with_decode_limits_scope(limits, || {
+                    json::from_str::<T>(&literal)
+                }) {
+                    Ok(decoded) => {
+                        assert_eq!(&decoded, value);
+                        return refused;
+                    }
+                    Err(json::Error::DecodeResource(_) | json::Error::ScopedDecodeResource(_)) => {
+                        refused += 1;
+                    }
+                    Err(error) => panic!("the refusal at ceiling {ceiling} was erased: {error:?}"),
+                }
+                ceiling += if ceiling < 4096 { 1 } else { ceiling / 256 };
+                assert!(ceiling < 1 << 24, "the fixture never completed");
+            }
+        }
+        // B8: the base64 JSON forms keep the inner decode's resource refusal typed.
+        #[test]
+        fn base64_json_forms_keep_an_inner_decode_refusal_typed() {
+            let authority = account_in("wonderland");
+            let trigger_id: TriggerId = "typed_refusal".parse().unwrap();
+            let filter = ExecuteTriggerEventFilter::new().for_trigger(trigger_id.clone());
+            let action = Action::new(
+                Executable::Ivm(IvmBytecode::from_compiled(vec![7; 256])),
+                Repeats::Exactly(1),
+                authority,
+                filter.clone(),
+            )
+            .expect("execute-trigger fixture has a matching authority");
+            assert!(typed_refusals_until_complete(&action) > 0);
+            assert!(typed_refusals_until_complete(&Trigger::new(trigger_id, action)) > 0);
+            // The event macro and the retry policy follow the same rule.
+            typed_refusals_until_complete(&filter);
+            typed_refusals_until_complete(&TimeTriggerRetryPolicy {
+                max_retries: core::num::NonZeroU32::new(3).unwrap(),
+                retry_after_ms: core::num::NonZeroU64::new(1_000).unwrap(),
+            });
         }
         #[test]
         fn bind_execute_trigger_filter_authority() {
@@ -973,8 +1031,7 @@ pub mod action {
             let bytes = STANDARD
                 .decode(encoded.as_str())
                 .map_err(|err| json::Error::Message(err.to_string()))?;
-            norito::decode_canonical::<Action>(&bytes)
-                .map_err(|err| json::Error::Message(err.to_string()))
+            norito::decode_canonical::<Action>(&bytes).map_err(json::Error::from_decode_resource)
         }
     }
 
@@ -997,7 +1054,7 @@ pub mod action {
                 .decode(encoded.as_str())
                 .map_err(|err| json::Error::Message(err.to_string()))?;
             norito::decode_canonical::<TimeTriggerRetryPolicy>(&bytes)
-                .map_err(|err| json::Error::Message(err.to_string()))
+                .map_err(json::Error::from_decode_resource)
         }
     }
     mod candidate {

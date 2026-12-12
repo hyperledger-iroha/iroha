@@ -5095,6 +5095,7 @@
    "crates/iroha_core/src/smartcontracts/ivm/host/controlled_asset_locks.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/core_codec_and_contract_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/core_query_execution_tests.rs": ["iroha-hash"],
+   "crates/iroha_core/src/smartcontracts/ivm/host/decode_refusal_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/generic_carrier.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/generic_carrier/tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/ivm/host/native_event_tests.rs": ["iroha-hash"],

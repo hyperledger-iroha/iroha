@@ -3534,6 +3534,32 @@ pub(crate) mod valid {
             next_handle_counter: None,
         })
     }
+    /// Classify a failed AXT proof-envelope decode during block validation.
+    ///
+    /// A local decoder refusal (allocator, or an enclosing decode budget) defers validation of
+    /// the whole block, as every other local refusal does; only bytes that are not an AXT proof
+    /// envelope reject it.
+    pub(super) fn map_axt_proof_envelope_error(
+        error: ivm::VMError,
+        snapshot_version: u64,
+        dataspace: DataSpaceId,
+        lane: LaneId,
+    ) -> BlockValidationError {
+        match crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error) {
+            Ok(deferred) => BlockValidationError::ExecutionDeferred(deferred),
+            Err(error) => {
+                BlockValidationError::AxtEnvelopeValidationFailed(AxtEnvelopeValidationDetails {
+                    message: format!("proof payload is not an AXT proof envelope: {error}"),
+                    reason: AxtRejectReason::Proof,
+                    snapshot_version: Some(snapshot_version),
+                    dataspace: Some(dataspace),
+                    lane: Some(lane),
+                    active_handle_era: None,
+                    next_handle_counter: None,
+                })
+            }
+        }
+    }
     #[allow(clippy::too_many_lines)]
     #[expect(
         clippy::result_large_err,
@@ -3760,14 +3786,12 @@ pub(crate) mod valid {
                 }
                 let envelope =
                     ivm::codec::decode_canonical_norito::<AxtProofEnvelope>(&proof.payload)
-                        .map_err(|err| {
-                            make_axt_error_with(
-                                AxtRejectReason::Proof,
-                                &format!("proof payload is not an AXT proof envelope: {err}"),
-                                Some(dsid),
-                                Some(policy.target_lane),
-                                None,
-                                None,
+                        .map_err(|error| {
+                            map_axt_proof_envelope_error(
+                                error,
+                                snapshot_version,
+                                dsid,
+                                policy.target_lane,
                             )
                         })?;
                 if envelope.dsid != dsid || envelope.manifest_root != policy.manifest_root {
