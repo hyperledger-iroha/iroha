@@ -39,7 +39,9 @@ use std::{
 /// holds has a short proof; a long search is spent on one that does not.
 pub(super) const LIMITS: Limits = Limits {
     steps: 600,
-    lemmas: 96,
+    // Read joins can require one conditional equation per term on each
+    // branch. Keep the decision budget fixed, but allow those equations.
+    lemmas: 384,
     instances: 16,
     depth: 1_000,
 };
@@ -111,6 +113,7 @@ fn both(a: &[FormulaId], b: &[FormulaId]) -> Vec<FormulaId> {
 fn describe(check: &Check) -> String {
     let what = match &check.failure {
         Failure::Fault(title) => title.clone(),
+        Failure::NestedCall { .. } => "failure of an imported call".to_owned(),
         Failure::Reject { identity, .. } => format!(
             "rejection with `{}`",
             identity.as_deref().unwrap_or("an unnamed error")
@@ -372,7 +375,35 @@ fn conditional_fault(
     }
     let mut faulted = check.prefix.clone();
     faulted.push(machine.arena.not(check.condition));
-    faults_are_faults(machine, aspects, source, &faulted, &describe(check));
+    if let Failure::NestedCall { binding, inputs } = &check.failure {
+        // An opaque refusal can be a child contract's nominal rejection.
+        // A generic trap or an unrelated nested call cannot stand in for it.
+        for expected in &source.checks {
+            let goal = match &expected.failure {
+                Failure::NestedCall {
+                    binding: other,
+                    inputs: args,
+                } if binding == other && inputs.len() == args.len() => {
+                    let equal = inputs
+                        .iter()
+                        .zip(args)
+                        .map(|(x, y)| machine.arena.eq(x, y))
+                        .collect();
+                    machine.arena.and(equal)
+                }
+                _ => machine.arena.falsity(),
+            };
+            let mut facts = both(&faulted, &expected.prefix);
+            facts.push(machine.arena.not(expected.condition));
+            aspects.rejections.push(
+                facts,
+                goal,
+                format!("{}, source: {}", describe(check), describe(expected)),
+            );
+        }
+    } else {
+        faults_are_faults(machine, aspects, source, &faulted, &describe(check));
+    }
 }
 
 /// A path on which the bytecode traps.
@@ -402,7 +433,10 @@ fn faults_are_faults(
 ) {
     let falsity = machine.arena.falsity();
     for check in &source.checks {
-        if matches!(check.failure, Failure::Reject { .. }) {
+        if matches!(
+            check.failure,
+            Failure::Reject { .. } | Failure::NestedCall { .. }
+        ) {
             let mut facts = both(path, &check.prefix);
             facts.push(machine.arena.not(check.condition));
             aspects.rejections.push(

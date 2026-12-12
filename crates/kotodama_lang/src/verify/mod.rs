@@ -292,6 +292,11 @@ fn note_callees(
             }
         });
     }
+    if options.bytecode && !imported.is_empty() {
+        report.assumptions.push(
+            "a compared nested call assumes deterministic authenticated dispatch given the same context, transfer prefix, binding, receiver and arguments. The callee result and effects are opaque. Views roll back".to_owned(),
+        );
+    }
     for callee in &options.callees {
         let problem = if !imported.contains(&callee.code_hash) {
             Some("does not compile to an artifact this seiyaku calls")

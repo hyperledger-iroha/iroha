@@ -654,14 +654,15 @@ fn a_counterexample_names_source_values() {
 }
 
 #[test]
-fn imported_account_view_authenticates_target_and_binding() {
+fn imported_calls_authenticate_target_binding_arguments_prefix_and_failures() {
     use crate::linker::{
         ModuleBuildGraph, SourceContractArtifact, SourceLinkRequest, SourceModuleUnit,
     };
     let pool = r"seiyaku Pool {
+        state StateMap<int, int> Counts;
         view fn owner() authorize(anyone) -> AccountId { return context::authority(); }
         view fn alternative() authorize(anyone) -> AccountId { return context::authority(); }
-        kotoage fn change() authorize(anyone) -> AccountId { return context::authority(); }
+        kotoage fn change() authorize(anyone) -> AccountId { Counts[1] = 1; return context::authority(); }
     }";
     let caller = r#"seiyaku Caller {
         import seiyaku "pool.to" as Pool;
@@ -707,12 +708,131 @@ fn imported_account_view_authenticates_target_and_binding() {
             let (_, changed) = compile(&altered, pool);
             assert_eq!(compare_with(&program, &changed).validated, 0, "{altered}");
         }
+        // When both receivers fail, a different call could propagate a
+        // different child error. Check this independently of success output.
+        let (_, changed_target) = compile(
+            &caller.replace("address: address", "address: alternate"),
+            pool,
+        );
+        let changed = compare_with(&program, &changed_target);
+        assert!(
+            changed
+                .units
+                .iter()
+                .flat_map(|unit| &unit.obligations)
+                .any(
+                    |item| item.title.contains("rejects with the error of the source")
+                        && matches!(
+                            item.status,
+                            ObligationStatus::Unknown | ObligationStatus::Refuted
+                        )
+                ),
+            "{}",
+            explain(&changed)
+        );
+        let price = r"seiyaku Prices {
+            view fn quote(quantity input, int side, quantity minimum, bool full) authorize(anyone) -> (quantity, int) {
+                return (input, side);
+            }
+        }";
+        let relay = r#"seiyaku Relay {
+            import seiyaku "pool.to" as Pool;
+            view fn relay(bytes addr, quantity a, quantity b, int side) authorize(anyone) -> (quantity, int) {
+                return Pool::at(address: addr).quote(side: side, full: true, input: a, minimum: b);
+            }
+        }"#;
+        let (program, artifact) = compile(relay, price);
+        let valid = compare_with(&program, &artifact);
+        assert_eq!(valid.validated, 1, "{}", explain(&valid));
+        for changed in [
+            relay.replace("full: true", "full: false"),
+            relay.replace("minimum: b", "minimum: a"),
+        ] {
+            let (_, altered) = compile(&changed, price);
+            assert_eq!(compare_with(&program, &altered).validated, 0);
+        }
+        let (program, _) = compile(caller, pool);
         let mutating = caller.replace(".owner()", ".change()");
         let (source, artifact) = compile(&mutating, pool);
-        assert_eq!(
-            worst(&compare_with(&source, &artifact), None),
-            ObligationStatus::Unsupported
+        let valid = compare_with(&source, &artifact);
+        assert_eq!(valid.validated, 1, "{}", explain(&valid));
+
+        // A child may consume a prefunded balance. The transfer prefix
+        // must agree even on paths where that child aborts.
+        let route = r#"seiyaku Route {
+            import seiyaku "pool.to" as Pool;
+            permission Operator;
+            state StateMap<int, int> N;
+            kotoage fn route(bytes addr, AccountId a, AccountId b, AssetDefinitionId asset,
+                quantity amount, quantity other) authorize(Operator) -> AccountId {
+                ledger::asset::transfer(source: a, destination: b, asset_definition: asset, amount: amount);
+                let result = Pool::at(address: addr).change();
+                N[1] = 1;
+                return result;
+            }
+        }"#;
+        let (source, artifact) = compile(route, pool);
+        let valid = compare_with(&source, &artifact);
+        assert_eq!(valid.validated, 1, "{}", explain(&valid));
+        for alteration in ["amount: other", "amount: 1"] {
+            let (_, artifact) = compile(&route.replace("amount: amount", alteration), pool);
+            let changed = compare_with(&source, &artifact);
+            for aspect in [
+                "rejects with the error of the source",
+                "queued ledger effects",
+            ] {
+                assert!(
+                    changed
+                        .units
+                        .iter()
+                        .flat_map(|u| &u.obligations)
+                        .any(|claim| claim.title.contains(aspect)
+                            && matches!(
+                                claim.status,
+                                ObligationStatus::Unknown | ObligationStatus::Refuted
+                            )),
+                    "{}",
+                    explain(&changed)
+                );
+            }
+        }
+        let transfer = "ledger::asset::transfer(source: a, destination: b, asset_definition: asset, amount: amount);";
+        let other = transfer.replace("amount: amount", "amount: other");
+        let ordered = route.replace(transfer, &format!("{transfer} {other}"));
+        let reversed = route.replace(transfer, &format!("{other} {transfer}"));
+        let (spec, artifact) = compile(&ordered, pool);
+        let valid = compare_with(&spec, &artifact);
+        assert_eq!(valid.validated, 1, "{}", explain(&valid));
+        let (_, artifact) = compile(&reversed, pool);
+        let changed = compare_with(&spec, &artifact);
+        assert!(
+            changed
+                .units
+                .iter()
+                .flat_map(|u| &u.obligations)
+                .any(
+                    |claim| claim.title.contains("rejects with the error of the source")
+                        && matches!(
+                            claim.status,
+                            ObligationStatus::Unknown | ObligationStatus::Refuted
+                        )
+                ),
+            "{}",
+            explain(&changed)
         );
+        // No second child, local state changes or non-transfer prefixes.
+        for prior in [
+            "let _ = Pool::at(address: addr).change();",
+            "N[1] = 2;",
+            "ledger::asset::mint(account: b, asset_definition: asset, amount: amount);",
+        ] {
+            let unsupported = route.replace("let result =", &format!("{prior} let result ="));
+            let (program, artifact) = compile(&unsupported, pool);
+            assert_eq!(
+                worst(&compare_with(&program, &artifact), None),
+                ObligationStatus::Unsupported
+            );
+        }
         let (_, rebound) = compile(caller, &pool.replace("alternative", "new_view"));
         assert_eq!(compare_with(&program, &rebound).validated, 0);
     }
@@ -761,6 +881,49 @@ fn independent_optional_reads_preserve_each_key_and_default() {
 }
 
 #[test]
+fn spilled_optional_accounts_are_resolved_at_private_calls() {
+    // Exceed the first enumeration budget. An account pointer cannot be
+    // selected as a numeric envelope. Both its present and absent values
+    // must survive the intervening reads and the private argument table.
+    let maps = (0..11)
+        .map(|i| format!("state StateMap<Name, int> A{i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let values = (0..11)
+        .map(|i| format!("A{i}.get(key: k).unwrap_or(default: 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let types = ["int"; 11].join(", ");
+    let source = format!(
+        "seiyaku Owners {{
+            {maps}
+            state StateMap<Name, AccountId> Owner;
+            fn copy_account(AccountId _ value) -> AccountId {{ return value; }}
+            view fn read(Name k, Name other, AccountId fallback, AccountId alternate)
+                authorize(anyone) -> ({types}, AccountId) {{
+                let owner = Owner.get(key: k).unwrap_or(default: fallback);
+                return ({values}, copy_account(owner));
+            }}
+        }}"
+    );
+    for options in engines() {
+        let result = report(&source, options);
+        assert_eq!(
+            result.bytecode.map(|b| (b.validated, b.total)),
+            Some((1, 1)),
+            "{}",
+            describe(bytecode(&result))
+        );
+    }
+    for other in [
+        source.replace("default: fallback", "default: alternate"),
+        source.replace("Owner.get(key: k)", "Owner.get(key: other)"),
+    ] {
+        differs(&source, &other, "read", "the result is the source result");
+    }
+}
+
+#[test]
 fn asset_definition_reads_compare_the_key_and_optional_scale() {
     let source = r"seiyaku Precision {
         error enum Failure { Missing = 1, Same = 2 }
@@ -789,6 +952,46 @@ fn asset_definition_reads_compare_the_key_and_optional_scale() {
     let calls = artifact.calls(syscalls::SYSCALL_CORE_QUERY_GET);
     assert_eq!(calls.len(), 1);
     artifact.does_not_survive(calls[0], nothing());
+}
+
+#[test]
+fn asset_definition_optional_fields_are_independent_and_only_split_when_used() {
+    // Six successful queries would have 4^6 combinations of description
+    // and scale, even though this function observes neither of those fields.
+    let source = r"seiyaku Snapshot {
+        error enum Failure { Missing = 1 }
+        view fn amounts(AssetDefinitionId a, AssetDefinitionId b, AssetDefinitionId c,
+                        AssetDefinitionId d, AssetDefinitionId e, AssetDefinitionId f)
+          authorize(anyone) -> (quantity, quantity, quantity, quantity, quantity, quantity) {
+            let x = ledger::query::asset_definition(a).expect(Failure::Missing);
+            let y = ledger::query::asset_definition(b).expect(Failure::Missing);
+            let z = ledger::query::asset_definition(c).expect(Failure::Missing);
+            let w = ledger::query::asset_definition(d).expect(Failure::Missing);
+            let u = ledger::query::asset_definition(e).expect(Failure::Missing);
+            let v = ledger::query::asset_definition(f).expect(Failure::Missing);
+            return (x.total_quantity, y.total_quantity, z.total_quantity,
+                    w.total_quantity, u.total_quantity, v.total_quantity);
+        }
+        view fn flags(AssetDefinitionId a) authorize(anyone) -> (bool, bool) {
+            let x = ledger::query::asset_definition(a).expect(Failure::Missing);
+            return (x.description.is_some(), x.numeric_scale.is_some());
+        }
+    }";
+    for options in engines() {
+        let result = report(source, options);
+        assert_eq!(
+            result.bytecode.map(|b| (b.validated, b.total)),
+            Some((2, 2)),
+            "{}",
+            describe(bytecode(&result))
+        );
+    }
+    differs(
+        source,
+        &source.replace("x.description.is_some()", "x.numeric_scale.is_some()"),
+        "flags",
+        "the result is the source result",
+    );
 }
 
 #[test]
@@ -993,8 +1196,39 @@ fn trigger_updates_compare_the_name_and_enabled_word() {
 }
 
 #[test]
+fn transfer_scope_failure_cannot_move_past_a_nominal_rejection() {
+    // Same queue on every success. If the asset is restricted, the first
+    // version traps even for a == b, while the second rejects with Same.
+    let transfer = "ledger::asset::transfer(source: a, destination: b, asset_definition: asset, amount: amount);";
+    let guard = "require(a != b, RouteError::Same);";
+    let contract = |body: &str| {
+        format!(
+            "seiyaku Route {{ permission Operator; error enum RouteError {{ Same = 1 }}
+         kotoage fn pay(AccountId a, AccountId b, AssetDefinitionId asset, quantity amount)
+             authorize(Operator) {{ {body} }} }}"
+        )
+    };
+    let before = contract(&format!("{transfer} {guard}"));
+    let after = contract(&format!("{guard} {transfer}"));
+    differs(
+        &before,
+        &after,
+        "pay",
+        "rejects with the error of the source",
+    );
+    differs(
+        &after,
+        &before,
+        "pay",
+        "rejects with the error of the source",
+    );
+}
+
+#[test]
 fn queued_instructions_are_compared_one_by_one() {
-    // Two transfers that cancel out leave every balance alone and are still two transfers.
+    // Even a self-transfer is an effect. The difference depends on
+    // transfer scope being available, so it is unknown rather than a
+    // concrete counterexample. Never accept either altered trace.
     let contract = |body: &str| {
         format!(
             "seiyaku Loopback {{ permission Operator; kotoage fn pay(AccountId a, AccountId b, AssetDefinitionId asset, quantity amount) authorize(Operator) {{ {body} }} }}"
@@ -1006,14 +1240,14 @@ fn queued_instructions_are_compared_one_by_one() {
         &contract(transfer),
         &contract(&format!("{nothing} {transfer}")),
         "pay",
-        ObligationStatus::Refuted,
+        ObligationStatus::Unknown,
         "queued ledger effects",
     );
     miscompiled(
         &contract(&format!("{nothing} {transfer}")),
         &contract(&format!("{transfer} {nothing}")),
         "pay",
-        ObligationStatus::Refuted,
+        ObligationStatus::Unknown,
         "queued ledger effects",
     );
 }
@@ -1197,7 +1431,9 @@ fn a_replaced_host_call_is_refuted() {
     let mint = treasury.calls(syscalls::SYSCALL_MINT_ASSET)[0];
     treasury.dies(mint, call(syscalls::SYSCALL_BURN_ASSET), refuted);
     let transfer = treasury.calls(syscalls::SYSCALL_TRANSFER_ASSET_SCOPED)[0];
-    treasury.dies(transfer, nothing(), refuted);
+    // Dropping or inserting a transfer can change an immediate scope
+    // fault. Its availability is an opaque host decision.
+    treasury.dies(transfer, nothing(), ObligationStatus::Unknown);
     // A transfer of the destination to itself, where an envelope was published.
     let publish = treasury
         .calls(syscalls::SYSCALL_INPUT_PUBLISH_TLV)
@@ -1209,7 +1445,7 @@ fn a_replaced_host_call_is_refuted() {
     treasury.dies(
         publish,
         call(syscalls::SYSCALL_TRANSFER_ASSET_SCOPED),
-        refuted,
+        ObligationStatus::Unknown,
     );
 }
 

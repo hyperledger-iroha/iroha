@@ -136,6 +136,9 @@ pub(super) enum Failure {
     },
     /// The operation faults.
     Fault(String),
+    /// An imported call may propagate a nominal child rejection. Require the
+    /// same invocation on a matching failure, even if neither path returns.
+    NestedCall { binding: Vec<u8>, inputs: Vec<Poly> },
 }
 
 /// A condition without which an exact execution does not continue.
@@ -195,8 +198,8 @@ pub(super) struct Machine<'p> {
     entry: Option<State>,
     /// What ledger reads return during execution: the snapshot the invocation started from.
     pub(super) observed: Ledger,
-    /// Invocation snapshot for exact comparison of imported view calls.
-    pub(super) view_snapshot: Option<Durable>,
+    /// Invocation snapshot for exact comparison of imported calls.
+    pub(super) call_snapshot: Option<Durable>,
     call_depth: usize,
     /// Execute what the program does instead of what its specification says about it: calls are
     /// unfolded, loops unrolled, and anything with more than one possible result is refused.
@@ -238,7 +241,7 @@ impl<'p> Machine<'p> {
             return_types: Vec::new(),
             entry: None,
             observed,
-            view_snapshot: None,
+            call_snapshot: None,
             call_depth: 0,
             exact: false,
             checks: Vec::new(),
@@ -2007,24 +2010,28 @@ impl<'p> Machine<'p> {
         match target {
             CallTarget::User(name) => self.user_call(state, name, args, order),
             CallTarget::Contract(method) if self.exact => {
-                let [receiver] = args else {
-                    return Err(Unsupported::new("a nested call with arguments"));
-                };
-                let binding = builtins::account_view_binding(method)
-                    .ok_or_else(|| Unsupported::new("a nested call other than an account view"))?;
-                if expr.ty != Type::AccountId {
-                    return Err(Unsupported::new(
-                        "a nested view with a different result type",
-                    ));
+                let signature = builtins::call_signature(method)
+                    .ok_or_else(|| Unsupported::new("a nested call outside the flat ABI"))?;
+                if expr.ty != signature.result
+                    || args.len() != signature.arguments.len() + 1
+                    || args[1..]
+                        .iter()
+                        .zip(&signature.arguments)
+                        .any(|(arg, ty)| &arg.ty != ty)
+                {
+                    return Err(Unsupported::new("a nested call with a different signature"));
                 }
+                let ordered: Vec<_> = order.iter().map(|i| &args[*i]).collect();
                 let mut out = Vec::new();
-                for (mut state, target) in self.eval(state, receiver)? {
-                    let value = builtins::account_view(
-                        self,
-                        &mut state,
-                        &binding,
-                        target.scalar()?.clone(),
-                    )?;
+                for (mut state, values) in self.eval_all(state, &ordered)? {
+                    // Evaluate named expressions in source order, then compare
+                    // the table in declared parameter order, receiver first.
+                    let mut slots = vec![Value::Unit; args.len()];
+                    for (&slot, value) in order.iter().zip(values) {
+                        slots[slot] = value;
+                    }
+                    slots[0].scalar()?;
+                    let value = builtins::nested_call(self, &mut state, &signature, &slots)?;
                     out.push((state, value));
                 }
                 Ok(out)

@@ -67,7 +67,7 @@ pub(super) enum Word {
     DisplacedStack(i64),
     /// A typed pointer; never zero.
     Handle(Rc<Handle>),
-    /// A register with two different machine representations after a
+    /// A register or local spill with two different machine representations after a
     /// conditional read. Resolve the decision before observing this word.
     Choice {
         yes: FormulaId,
@@ -82,7 +82,7 @@ pub(super) enum Word {
 
 impl Word {
     /// Reading a conditional representation requires a path decision. A
-    /// caller can overwrite the register without forcing that decision.
+    /// caller can copy or overwrite a local word without forcing that decision.
     pub(super) fn resolve(&self, forks: &[FormulaId]) -> Result<&Self, FormulaId> {
         let mut word = self;
         while let Word::Choice { yes, no, arms } = word {
