@@ -47161,7 +47161,7 @@ impl StateTransaction<'_, '_> {
                                 trigger_gas_limit(effective_cycles, remaining_block_budget);
                             let selector = crate::executor::requested_contract_entrypoint(
                                 &contract_call_metadata,
-                            )?
+                            ).map_err(|error| self.attempt_error_to_validation_fail(error))?
                             .ok_or_else(|| {
                                 ValidationFail::NotPermitted(
                                     "self-describing raw-IVM trigger callback requires explicit contract_entrypoint metadata"
@@ -47173,7 +47173,8 @@ impl StateTransaction<'_, '_> {
                                     &self.world,
                                     prepared_contract.code_hash(),
                                     &contract_call_metadata,
-                                )?;
+                                )
+                                .map_err(|error| self.attempt_error_to_validation_fail(error))?;
                             crate::smartcontracts::code::ensure_contract_execution_allowed(
                                 &self.world,
                                 &runtime_identity.contract_address,

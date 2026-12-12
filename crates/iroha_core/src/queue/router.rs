@@ -907,7 +907,7 @@ fn dataspace_scoped_permission_routing_decision(
     state_view: Option<&StateView<'_>>,
 ) -> Result<Option<RoutingDecision>, RoutingResolveError> {
     let mut target_dataspace: Option<DataSpaceId> = None;
-    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx);
+    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx)?;
     let Some(executable) = transaction_executable(tx) else {
         return Ok(None);
     };
@@ -994,7 +994,7 @@ fn dataspace_scoped_permission_routing_decision_with_world<W: WorldReadOnly>(
     ledger_time_ms: Option<u64>,
 ) -> Result<Option<RoutingDecision>, RoutingResolveError> {
     let mut target_dataspace: Option<DataSpaceId> = None;
-    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx);
+    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx)?;
     let Some(executable) = transaction_executable(tx) else {
         return Ok(None);
     };
@@ -1086,7 +1086,7 @@ fn scoped_permission_plan_from_target(
 ) -> Result<RoutingPlan, RoutingResolveError> {
     add_smart_contract_deploy_policy_participant(&mut target, matched_rule);
     reject_cross_dataspace_plan(
-        amx_policy_rejects_cross_dataspace(tx),
+        amx_policy_rejects_cross_dataspace(tx)?,
         target.coordinator_route,
         target.participants.iter().copied(),
     )?;
@@ -1230,7 +1230,7 @@ fn native_amx_fx_routing_plan_with_world<W: WorldReadOnly>(
         participant_dataspaces.dedup();
     }
     reject_cross_dataspace_plan(
-        amx_policy_rejects_cross_dataspace(tx),
+        amx_policy_rejects_cross_dataspace(tx)?,
         true,
         participant_dataspaces.iter().copied(),
     )?;
@@ -2493,15 +2493,19 @@ fn transaction_contains_fx_corridor_settlement<'a>(
 fn transaction_executable(tx: &dyn TransactionRoutingView) -> Option<&Executable> {
     tx.executable()
 }
-fn amx_policy_rejects_cross_dataspace(tx: &dyn TransactionRoutingView) -> bool {
-    tx.metadata()
-        .and_then(|metadata| metadata.get(AMX_POLICY_METADATA_KEY))
-        .and_then(|raw| raw.try_into_any_norito::<String>().ok())
-        .is_some_and(|policy| {
+fn amx_policy_rejects_cross_dataspace(
+    tx: &dyn TransactionRoutingView,
+) -> Result<bool, ExecutionDeferred> {
+    let value = tx
+        .metadata()
+        .and_then(|metadata| metadata.get(AMX_POLICY_METADATA_KEY));
+    Ok(
+        crate::execution_attempt::metadata_hint::<String>(value)?.is_some_and(|policy| {
             policy
                 .trim()
                 .eq_ignore_ascii_case(AMX_POLICY_REJECT_CROSS_DATASPACE)
-        })
+        }),
+    )
 }
 #[derive(Clone, Copy)]
 enum NativeDataspaceConflict {
@@ -2815,7 +2819,7 @@ fn transaction_dataspace_routing_target_info(
         return Ok(TransactionDataspaceTarget::default());
     };
     let mut target = TransactionDataspaceTarget::default();
-    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx);
+    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx)?;
     let instruction_refs = executable_instruction_refs(executable);
     let same_transaction_multisig_proposals = same_transaction_multisig_proposal_targets(
         tx.network_id(),
@@ -2901,7 +2905,7 @@ fn transaction_dataspace_routing_target_info_with_world<W: WorldReadOnly>(
     };
     let mut target = TransactionDataspaceTarget::default();
     let mut fx_overlay = FxCorridorRoutingOverlay::for_network(tx.network_id());
-    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx);
+    let reject_cross_dataspace = amx_policy_rejects_cross_dataspace(tx)?;
     let instruction_refs = executable_instruction_refs(executable);
     let same_transaction_multisig_proposals =
         same_transaction_multisig_proposal_targets_with_world(
@@ -3328,7 +3332,7 @@ fn reconcile_native_amx_participants_with_world<W: WorldReadOnly>(
         target.coordinator_route = true;
     }
     reject_cross_dataspace_plan(
-        amx_policy_rejects_cross_dataspace(tx),
+        amx_policy_rejects_cross_dataspace(tx)?,
         target.coordinator_route,
         target.participants.iter().copied(),
     )?;
@@ -8932,7 +8936,9 @@ fn resolve_policy_routing_plan(
 ) -> Result<RoutingPlan, RoutingResolveError> {
     add_smart_contract_deploy_policy_participant(&mut target, matched_rule);
     reject_cross_dataspace_plan(
-        tx.is_some_and(amx_policy_rejects_cross_dataspace),
+        tx.map(amx_policy_rejects_cross_dataspace)
+            .transpose()?
+            .unwrap_or(false),
         target.coordinator_route,
         target.participants.iter().copied(),
     )?;
@@ -11931,6 +11937,32 @@ mod tests {
                 "future-created elastic lanes must not appear in default-route plans"
             );
         }
+    }
+    #[test]
+    fn amx_policy_metadata_refusal_is_not_an_absent_policy() {
+        let (authority, signer) = gen_account_in("wonderland");
+        let build = |value| {
+            let mut metadata = Metadata::default();
+            metadata.insert(AMX_POLICY_METADATA_KEY.parse().unwrap(), value);
+            sample_transaction_with_metadata(
+                &authority,
+                signer.private_key(),
+                vec![role_registration_instruction(&authority, "metadata")],
+                metadata,
+            )
+        };
+        let tx = build(iroha_primitives::json::Json::new(
+            AMX_POLICY_REJECT_CROSS_DATASPACE,
+        ));
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal =
+            norito::with_decode_limits_scope(budget, || amx_policy_rejects_cross_dataspace(&tx));
+        assert!(refusal.unwrap_err().decode_refusal().is_some());
+        assert!(amx_policy_rejects_cross_dataspace(&tx).unwrap());
+        assert!(
+            !amx_policy_rejects_cross_dataspace(&build(iroha_primitives::json::Json::new(false)))
+                .unwrap()
+        );
     }
     #[test]
     fn default_route_sharding_rejects_retired_drain_metadata() {

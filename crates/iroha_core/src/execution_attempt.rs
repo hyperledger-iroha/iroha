@@ -498,6 +498,30 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
     }
 }
 
+/// Read one transaction metadata field before a policy assigns meaning to malformed input.
+/// Only a completed read error reaches the caller's rejection mapping.
+pub(crate) fn metadata_field<T: norito::json::JsonDeserializeOwned, E>(
+    value: &iroha_primitives::json::Json,
+    invalid: impl FnOnce(norito::Error) -> E,
+) -> Result<T, ExecutionAttemptError<E>> {
+    norito::core::classify_decode_attempt(|| value.try_into_any_norito()).map_err(|error| {
+        canonical_decode_attempt_error(error, |completed| invalid(completed.into_error()))
+    })
+}
+
+/// Some hints deliberately ignore values of the wrong type. An unfinished read
+/// cannot establish that the hint was missing or of the wrong type.
+pub(crate) fn metadata_hint<T: norito::json::JsonDeserializeOwned>(
+    value: Option<&iroha_primitives::json::Json>,
+) -> Result<Option<T>, ExecutionDeferred> {
+    let Some(value) = value else { return Ok(None) };
+    match metadata_field(value, |_| ()) {
+        Ok(decoded) => Ok(Some(decoded)),
+        Err(ExecutionAttemptError::Rejected(())) => Ok(None),
+        Err(ExecutionAttemptError::Deferred(original)) => Err(original),
+    }
+}
+
 /// Preserve a local Norito refusal before a caller constructs a deterministic rejection.
 ///
 /// Matching surviving field, element and allocation ceilings belong to the current attempt. An

@@ -12,7 +12,9 @@
 use ivm_abi::error::VmTrap;
 mod authority_admission;
 mod signature_evidence;
-use crate::execution_attempt::{ExecutionAttemptError, ExecutionDeferred};
+use crate::execution_attempt::{
+    ExecutionAttemptError, ExecutionDeferred, metadata_field, metadata_hint,
+};
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height;
 use crate::state::network_policy_routes::CapturedNetworkPolicyRoute;
@@ -417,27 +419,29 @@ fn validate_faucet_claim_executable_shape(tx: &SignedTransaction) -> Result<(), 
 /// Parse the signature-bound consensus faucet marker and derive its authority-scoped state key.
 pub(crate) fn faucet_claim_consumption_marker(
     tx: &SignedTransaction,
-) -> Result<Option<(StatePath, [u8; 32])>, ValidationFail> {
+) -> Result<Option<(StatePath, [u8; 32])>, ExecutionAttemptError<ValidationFail>> {
     let Some(version) = tx
         .metadata()
         .get(iroha_data_model::transaction::FAUCET_CLAIM_MARKER_VERSION_METADATA_KEY)
     else {
-        let prepared_faucet_without_marker = tx
-            .metadata()
-            .get(iroha_data_model::transaction::PREPARED_OPERATION_METADATA_KEY)
-            .and_then(|operation| operation.clone().try_into_any_norito::<String>().ok())
-            .is_some_and(|operation| {
-                operation == iroha_data_model::transaction::PREPARED_FAUCET_OPERATION
-            });
+        let prepared_faucet_without_marker = metadata_hint::<String>(
+            tx.metadata()
+                .get(iroha_data_model::transaction::PREPARED_OPERATION_METADATA_KEY),
+        )
+        .map_err(ExecutionAttemptError::Deferred)?
+        .is_some_and(|operation| {
+            operation == iroha_data_model::transaction::PREPARED_FAUCET_OPERATION
+        });
         if prepared_faucet_without_marker {
             return Err(ValidationFail::NotPermitted(
                 "prepared faucet operation requires faucet claim marker version metadata"
                     .to_owned(),
-            ));
+            )
+            .into());
         }
         return Ok(None);
     };
-    let version = version.clone().try_into_any_norito::<u64>().map_err(|_| {
+    let version = metadata_field::<u64, _>(version, |_| {
         ValidationFail::NotPermitted(
             "faucet claim marker version must be an unsigned integer".to_owned(),
         )
@@ -445,43 +449,43 @@ pub(crate) fn faucet_claim_consumption_marker(
     if version != iroha_data_model::transaction::FAUCET_CLAIM_MARKER_VERSION_V1 {
         return Err(ValidationFail::NotPermitted(format!(
             "unsupported faucet claim marker version {version}"
-        )));
+        ))
+        .into());
     }
-    let operation = tx
-        .metadata()
-        .get(iroha_data_model::transaction::PREPARED_OPERATION_METADATA_KEY)
-        .ok_or_else(|| {
-            ValidationFail::NotPermitted(
-                "faucet claim marker requires prepared-operation metadata".to_owned(),
-            )
-        })?
-        .clone()
-        .try_into_any_norito::<String>()
-        .map_err(|_| {
+    let operation = metadata_field::<String, _>(
+        tx.metadata()
+            .get(iroha_data_model::transaction::PREPARED_OPERATION_METADATA_KEY)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "faucet claim marker requires prepared-operation metadata".to_owned(),
+                )
+            })?,
+        |_| {
             ValidationFail::NotPermitted(
                 "faucet claim prepared-operation metadata must be a string".to_owned(),
             )
-        })?;
+        },
+    )?;
     if operation != iroha_data_model::transaction::PREPARED_FAUCET_OPERATION {
         return Err(ValidationFail::NotPermitted(
             "faucet claim marker belongs to a non-faucet prepared operation".to_owned(),
-        ));
+        )
+        .into());
     }
-    let semantic_hash = tx
-        .metadata()
-        .get(iroha_data_model::transaction::PREPARED_SEMANTIC_HASH_METADATA_KEY)
-        .ok_or_else(|| {
-            ValidationFail::NotPermitted(
-                "faucet claim marker requires semantic-hash metadata".to_owned(),
-            )
-        })?
-        .clone()
-        .try_into_any_norito::<String>()
-        .map_err(|_| {
+    let semantic_hash = metadata_field::<String, _>(
+        tx.metadata()
+            .get(iroha_data_model::transaction::PREPARED_SEMANTIC_HASH_METADATA_KEY)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "faucet claim marker requires semantic-hash metadata".to_owned(),
+                )
+            })?,
+        |_| {
             ValidationFail::NotPermitted(
                 "faucet claim semantic-hash metadata must be a string".to_owned(),
             )
-        })?;
+        },
+    )?;
     if semantic_hash.len() != Hash::LENGTH * 2
         || !semantic_hash
             .bytes()
@@ -489,7 +493,8 @@ pub(crate) fn faucet_claim_consumption_marker(
     {
         return Err(ValidationFail::NotPermitted(
             "faucet claim semantic hash must be canonical lowercase hexadecimal".to_owned(),
-        ));
+        )
+        .into());
     }
     let semantic_hash: [u8; 32] = hex::decode(semantic_hash)
         .map_err(|_| {
@@ -517,9 +522,11 @@ pub(crate) fn faucet_claim_consumption_marker(
 
 fn staged_faucet_claim_consumption(
     tx: &SignedTransaction,
-    state_transaction: &StateTransaction<'_, '_>,
+    state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<Option<(StatePath, Vec<u8>)>, ValidationFail> {
-    let Some((path, semantic_hash)) = faucet_claim_consumption_marker(tx)? else {
+    let Some((path, semantic_hash)) = faucet_claim_consumption_marker(tx)
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
+    else {
         return Ok(None);
     };
     if state_transaction
@@ -5451,27 +5458,25 @@ impl StateBlock<'_> {
         }
         let manifest_metadata = transaction_metadata
             .and_then(|metadata| metadata.get(&*CONTRACT_MANIFEST_METADATA_NAME))
-            .map(|json| json.clone().try_into_any_norito::<ContractManifest>())
-            .transpose()
-            .map_err(|_| {
-                TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                    iroha_data_model::executor::IvmAdmissionError::ManifestMalformed,
-                ))
-            })?;
+            .map(|json| {
+                metadata_field::<ContractManifest, _>(json, |_| {
+                    TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
+                        iroha_data_model::executor::IvmAdmissionError::ManifestMalformed,
+                    ))
+                })
+            })
+            .transpose()?;
+        let invalid_address = || {
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "invalid gov_contract_address metadata".to_owned(),
+            ))
+        };
         let metadata_deploy_target = transaction_metadata
             .and_then(|metadata| metadata.get(&*GOV_CONTRACT_ADDRESS_METADATA_KEY))
-            .map(|json| {
-                json.clone()
-                    .try_into_any_norito::<String>()
-                    .map_err(|_| ())
-                    .and_then(|raw| raw.parse().map_err(|_| ()))
-            })
-            .transpose()
-            .map_err(|()| {
-                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-                    "invalid gov_contract_address metadata".to_owned(),
-                ))
-            })?;
+            .map(|json| metadata_field::<String, _>(json, |_| invalid_address()))
+            .transpose()?
+            .map(|raw| raw.parse().map_err(|_| invalid_address()))
+            .transpose()?;
         let deploy_target = deploy_target.or(metadata_deploy_target);
         let meta = summary.metadata().clone();
         let offset = summary.code_offset();
@@ -5779,7 +5784,7 @@ fn enforce_manifest_quorum(
     rules: &GovernanceRules,
     tx: &SignedTransaction,
     selection: &iroha_data_model::runtime::definition::RootSelectionV1,
-) -> Result<(), TransactionRejectionReason> {
+) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
     if let Executable::Instructions(instructions) = tx.instructions()
         && instructions_allow_multisig_envelope_authority_with_selection(instructions, selection)
     {
@@ -5807,14 +5812,14 @@ fn enforce_manifest_quorum(
             format!(
                 "lane manifest quorum requires {quorum} validator approvals but {approved} were provided"
             ),
-        ));
+        ).into());
     }
     Ok(())
 }
 fn collect_manifest_approvals(
     alias: &str,
     tx: &SignedTransaction,
-) -> Result<BTreeSet<String>, TransactionRejectionReason> {
+) -> Result<BTreeSet<String>, ExecutionAttemptError<TransactionRejectionReason>> {
     let mut approvals = BTreeSet::new();
     let authority = tx.authority();
     let authority_i105 = authority.canonical_i105().map_err(|err| {
@@ -5828,7 +5833,7 @@ fn collect_manifest_approvals(
     let Some(raw) = metadata.get(&*GOV_APPROVERS_METADATA_KEY) else {
         return Ok(approvals);
     };
-    let entries = raw.try_into_any_norito::<Vec<String>>().map_err(|_| {
+    let entries = metadata_field::<Vec<String>, _>(raw, |_| {
         reject_lane_policy(
             alias,
             "`gov_manifest_approvers` metadata must be an array of account identifiers",
@@ -5840,7 +5845,8 @@ fn collect_manifest_approvals(
             return Err(reject_lane_policy(
                 alias,
                 "`gov_manifest_approvers` metadata entries must not be blank",
-            ));
+            )
+            .into());
         }
         let canonical = AccountId::canonicalize(trimmed).map_err(|err| {
             reject_lane_policy(
@@ -5852,7 +5858,8 @@ fn collect_manifest_approvals(
             return Err(reject_lane_policy(
                 alias,
                 "`gov_manifest_approvers` metadata must not duplicate approvers",
-            ));
+            )
+            .into());
         }
     }
     Ok(approvals)
@@ -5979,7 +5986,7 @@ fn enforce_manifest_protected_namespaces(
     rules: &GovernanceRules,
     tx: &SignedTransaction,
     world: &impl WorldReadOnly,
-) -> Result<(), TransactionRejectionReason> {
+) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
     if rules.protected_namespaces.is_empty() {
         return Ok(());
     }
@@ -5987,7 +5994,7 @@ fn enforce_manifest_protected_namespaces(
     let metadata_governance_contract_address = metadata
         .get(&*GOV_CONTRACT_ADDRESS_METADATA_KEY)
         .map(|value| {
-            let raw = value.try_into_any_norito::<String>().map_err(|_| {
+            let raw = metadata_field::<String, _>(value, |_| {
                 reject_lane_policy(
                     alias,
                     "`gov_contract_address` metadata must be a string value",
@@ -5998,7 +6005,7 @@ fn enforce_manifest_protected_namespaces(
                 return Err(reject_lane_policy(
                     alias,
                     "`gov_contract_address` metadata must not be blank",
-                ));
+                ).into());
             }
             trimmed.parse::<iroha_data_model::smart_contract::ContractAddress>().map_err(|err| {
                 reject_lane_policy(
@@ -6007,13 +6014,13 @@ fn enforce_manifest_protected_namespaces(
                         "`gov_contract_address` metadata `{trimmed}` is not a valid ContractAddress: {err}"
                     ),
                 )
-            })
+            }).map_err(ExecutionAttemptError::Rejected)
         })
         .transpose()?;
     let metadata_contract_address_hint = metadata
         .get(&*CONTRACT_ADDRESS_METADATA_KEY)
         .map(|value| {
-            let raw = value.try_into_any_norito::<String>().map_err(|_| {
+            let raw = metadata_field::<String, _>(value, |_| {
                 reject_lane_policy(alias, "`contract_address` metadata must be a string value")
             })?;
             let trimmed = raw.trim();
@@ -6021,7 +6028,7 @@ fn enforce_manifest_protected_namespaces(
                 return Err(reject_lane_policy(
                     alias,
                     "`contract_address` metadata must not be blank",
-                ));
+                ).into());
             }
             trimmed.parse::<iroha_data_model::smart_contract::ContractAddress>().map_err(|err| {
                 reject_lane_policy(
@@ -6030,7 +6037,7 @@ fn enforce_manifest_protected_namespaces(
                         "`contract_address` metadata `{trimmed}` is not a valid ContractAddress: {err}"
                     ),
                 )
-            })
+            }).map_err(ExecutionAttemptError::Rejected)
         })
         .transpose()?;
     let mut contract_targets = BTreeSet::new();
@@ -6128,7 +6135,7 @@ fn enforce_manifest_protected_namespaces(
         return Err(reject_lane_policy(
             alias,
             "protected contract rotations must use exactly one `CommitContractDeployment` instruction and no legacy activate/deactivate pair",
-        ));
+        ).into());
     }
     if let Some(contract_address) = metadata_governance_contract_address.clone() {
         contract_targets.insert(contract_address);
@@ -6154,7 +6161,7 @@ fn enforce_manifest_protected_namespaces(
         return Err(reject_lane_policy(
             alias,
             "transactions with contract operations must set `gov_contract_address` metadata when lane governance protects namespaces",
-        ));
+        ).into());
     }
     if let (Some(hint), Some(meta)) = (
         metadata_contract_address_hint.as_ref(),
@@ -6164,7 +6171,7 @@ fn enforce_manifest_protected_namespaces(
         return Err(reject_lane_policy(
             alias,
             "`contract_address` metadata must match `gov_contract_address` for protected operations",
-        ));
+        ).into());
     }
     if let Some(meta_contract_address) = metadata_governance_contract_address.as_ref()
         && !contract_targets.is_empty()
@@ -6175,7 +6182,7 @@ fn enforce_manifest_protected_namespaces(
         return Err(reject_lane_policy(
             alias,
             "`gov_contract_address` metadata does not match contract addresses referenced by contract instructions",
-        ));
+        ).into());
     }
     let _ = world;
     Ok(())
@@ -6184,7 +6191,7 @@ fn enforce_runtime_upgrade_hook(
     alias: &str,
     rules: &GovernanceRules,
     tx: &SignedTransaction,
-) -> Result<bool, TransactionRejectionReason> {
+) -> Result<bool, ExecutionAttemptError<TransactionRejectionReason>> {
     let contains_runtime_upgrade = contains_runtime_upgrade_instruction(tx);
     if !contains_runtime_upgrade {
         return Ok(false);
@@ -6196,23 +6203,26 @@ fn enforce_runtime_upgrade_hook(
         return Err(reject_lane_policy(
             alias,
             "runtime upgrade hook prohibits runtime upgrade instructions".to_string(),
-        ));
+        )
+        .into());
     }
     if hook.require_metadata || hook.allowed_ids.is_some() {
         let Some(key) = hook.metadata_key.as_ref() else {
             return Err(reject_lane_policy(
                 alias,
                 "runtime upgrade hook missing metadata_key despite requiring metadata".to_string(),
-            ));
+            )
+            .into());
         };
         let metadata = tx.metadata();
         let Some(raw_value) = metadata.get(key) else {
             return Err(reject_lane_policy(
                 alias,
                 format!("runtime upgrade hook requires metadata `{}`", key.as_ref()),
-            ));
+            )
+            .into());
         };
-        let value = raw_value.try_into_any_norito::<String>().map_err(|_| {
+        let value = metadata_field::<String, _>(raw_value, |_| {
             reject_lane_policy(
                 alias,
                 format!(
@@ -6229,7 +6239,8 @@ fn enforce_runtime_upgrade_hook(
                     "runtime upgrade metadata `{}` must not be blank",
                     key.as_ref()
                 ),
-            ));
+            )
+            .into());
         }
         if let Some(ids) = hook.allowed_ids.as_ref()
             && !ids.contains(trimmed)
@@ -6240,7 +6251,7 @@ fn enforce_runtime_upgrade_hook(
                     "runtime upgrade metadata `{}` value `{trimmed}` not permitted by lane manifest",
                     key.as_ref()
                 ),
-            ));
+            ).into());
         }
     }
     Ok(contains_runtime_upgrade)
@@ -18713,7 +18724,9 @@ pub mod tests {
             &rules,
             &tx,
             &crate::runtime::release_catalog().unwrap().baseline,
-        ) {
+        )
+        .map_err(crate::execution_attempt::expect_completed_rejection)
+        {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 assert!(
                     msg.contains("quorum"),
@@ -18735,6 +18748,16 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "noop".into())])
         .with_metadata(metadata)
         .sign(primary_keypair.private_key());
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let selection = &crate::runtime::release_catalog().unwrap().baseline;
+        let refusal = norito::with_decode_limits_scope(budget, || {
+            enforce_manifest_quorum(lane_alias, &rules, &tx, selection)
+        });
+        assert!(
+            matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{refusal:?}"
+        );
         let result = enforce_manifest_quorum(
             lane_alias,
             &rules,
@@ -18790,7 +18813,9 @@ pub mod tests {
             &rules,
             &tx,
             &crate::runtime::release_catalog().unwrap().baseline,
-        ) {
+        )
+        .map_err(crate::execution_attempt::expect_completed_rejection)
+        {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 assert!(
                     msg.contains("duplicate approvers"),
@@ -18831,6 +18856,7 @@ pub mod tests {
         let world = World::default();
         let world_view = world.view();
         let err = super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("missing governance metadata should reject");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
@@ -18891,6 +18917,15 @@ pub mod tests {
         .sign(keypair.private_key());
         let world = World::default();
         let world_view = world.view();
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal = norito::with_decode_limits_scope(budget, || {
+            super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
+        });
+        assert!(
+            matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{refusal:?}"
+        );
         super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
             .expect("single atomic deployment commit should pass protected address validation");
         let legacy = vec![
@@ -18915,6 +18950,7 @@ pub mod tests {
         .sign(keypair.private_key());
         let error =
             super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
+                .map_err(crate::execution_attempt::expect_completed_rejection)
                 .expect_err("legacy multi-instruction rotation must be rejected");
         match error {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message)) => {
@@ -19321,6 +19357,7 @@ pub mod tests {
         .with_instructions([instruction.clone()])
         .sign(keypair.private_key());
         let err = super::enforce_runtime_upgrade_hook("lane-0", &rules, &tx)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("missing metadata should reject");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
@@ -19341,6 +19378,15 @@ pub mod tests {
         .with_instructions([instruction])
         .with_metadata(metadata)
         .sign(keypair.private_key());
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal = norito::with_decode_limits_scope(budget, || {
+            super::enforce_runtime_upgrade_hook("lane-0", &rules, &tx)
+        });
+        assert!(
+            matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{refusal:?}"
+        );
         let ok = super::enforce_runtime_upgrade_hook("lane-0", &rules, &tx)
             .expect("runtime upgrade hook should allow");
         assert!(ok, "runtime upgrade hook should be applied");
@@ -20780,7 +20826,7 @@ pub mod tests {
             );
             assert!(
                 matches!(
-                    faucet_claim_consumption_marker(&tx),
+                    faucet_claim_consumption_marker(&tx).map_err(crate::execution_attempt::expect_completed_rejection),
                     Err(ValidationFail::NotPermitted(message))
                         if message == FAUCET_CLAIM_EXECUTABLE_SHAPE_ERROR
                 ),
@@ -20797,7 +20843,7 @@ pub mod tests {
         .with_executable(Executable::Ivm(IvmBytecode::from_compiled(Vec::new())))
         .sign(keypair.private_key());
         assert!(matches!(
-            faucet_claim_consumption_marker(&indirect),
+            faucet_claim_consumption_marker(&indirect).map_err(crate::execution_attempt::expect_completed_rejection),
             Err(ValidationFail::NotPermitted(message))
                 if message == FAUCET_CLAIM_EXECUTABLE_SHAPE_ERROR
         ));
@@ -20816,7 +20862,7 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "malformed marker".to_owned())])
         .sign(keypair.private_key());
         assert!(matches!(
-            faucet_claim_consumption_marker(&tx),
+            faucet_claim_consumption_marker(&tx).map_err(crate::execution_attempt::expect_completed_rejection),
             Err(ValidationFail::NotPermitted(message))
                 if message.contains("canonical lowercase hexadecimal")
         ));
@@ -20847,8 +20893,16 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "unmarked faucet claim".to_owned())])
         .sign(keypair.private_key());
 
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal =
+            norito::with_decode_limits_scope(budget, || faucet_claim_consumption_marker(&tx));
+        assert!(
+            matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{refusal:?}"
+        );
         assert!(matches!(
-            faucet_claim_consumption_marker(&tx),
+            faucet_claim_consumption_marker(&tx).map_err(crate::execution_attempt::expect_completed_rejection),
             Err(ValidationFail::NotPermitted(message))
                 if message
                     == "prepared faucet operation requires faucet claim marker version metadata"

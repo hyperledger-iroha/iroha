@@ -3169,6 +3169,15 @@ const fn cap_gas_limit(limit: u64, cap: Option<u64>) -> u64 {
         _ => limit,
     }
 }
+/// Keep overlay metadata deferrals out of the completed permission verdict.
+fn overlay_permission_error(
+    error: crate::pipeline::overlay::OverlayBuildError,
+) -> crate::execution_attempt::ExecutionAttemptError<ValidationFail> {
+    match error.into_execution_deferral() {
+        Ok(original) => crate::execution_attempt::ExecutionAttemptError::Deferred(original),
+        Err(completed) => overlay_build_error_to_validation_fail(completed).into(),
+    }
+}
 fn overlay_build_error_to_attempt_validation_fail(
     state: &mut StateTransaction<'_, '_>,
     error: crate::pipeline::overlay::OverlayBuildError,
@@ -3727,24 +3736,28 @@ impl ContractCallExecutionContext {
 pub(crate) fn encode_contract_argument_record(
     schema: Option<&ivm::EntrypointArgumentSchemaV1>,
     payload: Option<&Json>,
-) -> Result<Option<Vec<u8>>, ValidationFail> {
+) -> Result<Option<Vec<u8>>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     match (schema, payload) {
         (None, None) => Ok(None),
         (None, Some(_)) => Err(ValidationFail::NotPermitted(
             "zero-parameter entrypoint must not receive a payload".to_owned(),
-        )),
+        )
+        .into()),
         (Some(_), None) => Err(ValidationFail::NotPermitted(
             "parameterized entrypoint requires a payload".to_owned(),
-        )),
-        (Some(schema), Some(payload)) => {
-            ivm_abi::arguments::encode_argument_record_from_json(schema, payload)
-                .map(Some)
-                .map_err(|error| {
-                    ValidationFail::NotPermitted(format!(
-                        "contract payload does not match the entrypoint argument schema: {error}"
-                    ))
-                })
-        }
+        )
+        .into()),
+        (Some(schema), Some(payload)) => ivm_abi::arguments::encode_argument_record_from_json(
+            schema, payload,
+        )
+        .map(Some)
+        .map_err(|error| {
+            crate::execution_attempt::vm_attempt_error(error, |error| {
+                ValidationFail::NotPermitted(format!(
+                    "contract payload does not match the entrypoint argument schema: {error}"
+                ))
+            })
+        }),
     }
 }
 fn prepare_contract_argument_record_from_json(
@@ -4085,11 +4098,11 @@ pub(crate) fn parse_prepared_contract_call_execution_context(
 /// argument records are decoded or materialized.
 pub(crate) fn requested_contract_entrypoint(
     metadata: &Metadata,
-) -> Result<Option<String>, ValidationFail> {
+) -> Result<Option<String>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let entrypoint = metadata
         .get("contract_entrypoint")
         .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
+            crate::execution_attempt::metadata_field::<String, _>(raw, |err| {
                 ValidationFail::NotPermitted(format!("invalid contract_entrypoint metadata: {err}"))
             })
         })
@@ -4098,7 +4111,8 @@ pub(crate) fn requested_contract_entrypoint(
     if entrypoint.as_deref().is_some_and(str::is_empty) {
         return Err(ValidationFail::NotPermitted(
             "contract_entrypoint must not be empty".to_owned(),
-        ));
+        )
+        .into());
     }
     Ok(entrypoint)
 }
@@ -4132,7 +4146,7 @@ fn ensure_contract_invocation_metadata_binding(
     metadata: &Metadata,
     contract: &ivm::PreparedContract,
     live_alias: Option<&iroha_data_model::smart_contract::ContractAlias>,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let carries_reviewable_binding = [
         "contract_address",
         "contract_alias",
@@ -4153,7 +4167,8 @@ fn ensure_contract_invocation_metadata_binding(
     if metadata_address != invocation.contract_address {
         return Err(ValidationFail::NotPermitted(
             "top-level ContractCall address differs from contract_address metadata".to_owned(),
-        ));
+        )
+        .into());
     }
     if let Some(metadata_alias) = requested_contract_alias(metadata)?
         && live_alias != Some(&metadata_alias)
@@ -4161,23 +4176,24 @@ fn ensure_contract_invocation_metadata_binding(
         return Err(ValidationFail::NotPermitted(format!(
             "contract_alias metadata `{metadata_alias}` is not the live alias of `{}`",
             invocation.contract_address
-        )));
+        ))
+        .into());
     }
-    let code_hash_literal = metadata
-        .get("contract_code_hash")
-        .ok_or_else(|| {
+    let code_hash_literal = crate::execution_attempt::metadata_field::<String, _>(
+        metadata.get("contract_code_hash").ok_or_else(|| {
             ValidationFail::NotPermitted(
                 "top-level ContractCall requires contract_code_hash metadata".to_owned(),
             )
-        })?
-        .try_into_any_norito::<String>()
-        .map_err(|error| {
+        })?,
+        |error| {
             ValidationFail::NotPermitted(format!("invalid contract_code_hash metadata: {error}"))
-        })?;
+        },
+    )?;
     if code_hash_literal.trim() != code_hash_literal {
         return Err(ValidationFail::NotPermitted(
             "contract_code_hash metadata must use canonical spelling".to_owned(),
-        ));
+        )
+        .into());
     }
     let metadata_code_hash = code_hash_literal
         .parse::<iroha_crypto::Hash>()
@@ -4189,7 +4205,8 @@ fn ensure_contract_invocation_metadata_binding(
     if metadata_code_hash != invocation.expected_code_hash {
         return Err(ValidationFail::NotPermitted(
             "top-level ContractCall code hash differs from contract_code_hash metadata".to_owned(),
-        ));
+        )
+        .into());
     }
     let metadata_entrypoint = requested_contract_entrypoint(metadata)?.ok_or_else(|| {
         ValidationFail::NotPermitted(
@@ -4200,7 +4217,8 @@ fn ensure_contract_invocation_metadata_binding(
         return Err(ValidationFail::NotPermitted(
             "top-level ContractCall entrypoint differs from contract_entrypoint metadata"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
     let descriptor = contract
         .entrypoint_descriptor(&metadata_entrypoint)
@@ -4216,17 +4234,21 @@ fn ensure_contract_invocation_metadata_binding(
         return Err(ValidationFail::NotPermitted(
             "top-level ContractCall arguments differ from the canonical contract_payload metadata"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
     Ok(())
 }
 pub(crate) fn requested_contract_address(
     metadata: &Metadata,
-) -> Result<Option<iroha_data_model::smart_contract::ContractAddress>, ValidationFail> {
+) -> Result<
+    Option<iroha_data_model::smart_contract::ContractAddress>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     metadata
         .get("contract_address")
         .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
+            crate::execution_attempt::metadata_field::<String, _>(raw, |err| {
                 ValidationFail::NotPermitted(format!("invalid contract_address metadata: {err}"))
             })
         })
@@ -4245,14 +4267,18 @@ pub(crate) fn requested_contract_address(
             })
         })
         .transpose()
+        .map_err(Into::into)
 }
 fn requested_contract_alias(
     metadata: &Metadata,
-) -> Result<Option<iroha_data_model::smart_contract::ContractAlias>, ValidationFail> {
+) -> Result<
+    Option<iroha_data_model::smart_contract::ContractAlias>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     metadata
         .get("contract_alias")
         .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
+            crate::execution_attempt::metadata_field::<String, _>(raw, |err| {
                 ValidationFail::NotPermitted(format!("invalid contract_alias metadata: {err}"))
             })
         })
@@ -4271,6 +4297,7 @@ fn requested_contract_alias(
             })
         })
         .transpose()
+        .map_err(Into::into)
 }
 /// Resolve raw-IVM identity metadata exclusively through live world-state bindings.
 ///
@@ -4280,7 +4307,10 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     world: &impl WorldReadOnly,
     code_hash: iroha_crypto::Hash,
     metadata: &Metadata,
-) -> Result<Option<code::BoundContractIdentity>, ValidationFail> {
+) -> Result<
+    Option<code::BoundContractIdentity>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     let requested_address = requested_contract_address(metadata)?;
     let requested_alias = requested_contract_alias(metadata)?;
     let alias_address = requested_alias
@@ -4298,7 +4328,8 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     {
         return Err(ValidationFail::NotPermitted(format!(
             "contract alias metadata resolves to `{resolved}`, not requested address `{requested}`"
-        )));
+        ))
+        .into());
     }
     let Some(contract_address) = requested_address.or(alias_address) else {
         return Ok(None);
@@ -4315,7 +4346,7 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     if bound_code_hash != code_hash {
         return Err(ValidationFail::NotPermitted(format!(
             "contract instance `{contract_address}` is bound to code `{bound_code_hash}`, not executing code `{code_hash}`"
-        )));
+        )).into());
     }
     let live_alias_binding = world
         .contract_alias_bindings()
@@ -4329,7 +4360,8 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     {
         return Err(ValidationFail::NotPermitted(format!(
             "contract instance `{contract_address}` has an inconsistent live alias binding"
-        )));
+        ))
+        .into());
     }
     if requested_alias.as_ref().is_some_and(|requested| {
         live_alias.as_ref() != Some(requested)
@@ -4337,7 +4369,8 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     }) {
         return Err(ValidationFail::NotPermitted(format!(
             "contract alias metadata does not match the live alias for `{contract_address}`"
-        )));
+        ))
+        .into());
     }
     Ok(Some(code::BoundContractIdentity {
         lifecycle_revision: world
@@ -4364,13 +4397,16 @@ pub(crate) fn require_raw_contract_runtime_identity(
     world: &impl WorldReadOnly,
     code_hash: iroha_crypto::Hash,
     metadata: &Metadata,
-) -> Result<code::BoundContractIdentity, ValidationFail> {
+) -> Result<
+    code::BoundContractIdentity,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     resolve_raw_contract_runtime_identity(world, code_hash, metadata)?.ok_or_else(|| {
         ValidationFail::NotPermitted(
             "raw-IVM contract entrypoint dispatch requires a live contract_address or contract_alias binding"
                 .to_owned(),
         )
-    })
+    }).map_err(Into::into)
 }
 #[derive(Clone, Copy)]
 enum ContractArgumentSource<'a> {
@@ -7618,19 +7654,23 @@ impl Executor {
         transaction: &SignedTransaction,
     ) -> Result<(), ValidationFail> {
         use iroha_data_model::proof::ProofAttachment;
-        let md = transaction.metadata();
-        let namespace_hint = md
-            .get("contract_alias")
-            .and_then(|value| value.try_into_any_norito::<String>().ok())
-            .and_then(|raw| {
-                raw.trim()
-                    .parse::<iroha_data_model::smart_contract::ContractAlias>()
-                    .ok()
-            })
-            .map(|alias| alias.dataspace_segment().to_owned())
-            .or_else(|| {
-                md.get("contract_address")
-                    .and_then(|value| value.try_into_any_norito::<String>().ok())
+        // Process the signed transaction's bounded ZK attachments.
+        if transaction.attachments().is_some() {
+            let md = transaction.metadata();
+            let namespace_hint =
+                crate::execution_attempt::metadata_hint::<String>(md.get("contract_alias"))
+                    .map_err(|original| state_transaction.defer_execution(original))?
+                    .and_then(|raw| {
+                        raw.trim()
+                            .parse::<iroha_data_model::smart_contract::ContractAlias>()
+                            .ok()
+                    })
+                    .map(|alias| alias.dataspace_segment().to_owned());
+            let namespace_hint = if let Some(alias) = namespace_hint {
+                Some(alias)
+            } else {
+                crate::execution_attempt::metadata_hint::<String>(md.get("contract_address"))
+                    .map_err(|original| state_transaction.defer_execution(original))?
                     .and_then(|raw| {
                         raw.trim()
                             .parse::<iroha_data_model::smart_contract::ContractAddress>()
@@ -7644,9 +7684,7 @@ impl Executor {
                             .by_id(dataspace_id)
                             .map(|entry| entry.alias.clone())
                     })
-            });
-        // Process the signed transaction's bounded ZK attachments.
-        if transaction.attachments().is_some() {
+            };
             // Canonicalize verification order for determinism.
             let mut list_sorted =
                 transaction.proof_attachments_v1().map_err(|error| {
@@ -8098,7 +8136,7 @@ impl Executor {
             .map_err(|error| {
                 overlay_build_error_to_attempt_validation_fail(state_transaction, error)
             })?;
-            let selector = requested_contract_entrypoint(transaction.metadata())?.ok_or_else(|| {
+            let selector = requested_contract_entrypoint(transaction.metadata()).map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?.ok_or_else(|| {
                 ValidationFail::NotPermitted(
                     "self-describing proved raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
                         .to_owned(),
@@ -8108,7 +8146,8 @@ impl Executor {
                 &state_transaction.world,
                 summary.code_hash,
                 transaction.metadata(),
-            )?;
+            )
+            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
             let authorization = authorize_prepared_raw_contract_selector(
                 &state_transaction.world,
                 authority,
@@ -8764,14 +8803,15 @@ impl Executor {
         .map_err(|error| {
             overlay_build_error_to_attempt_validation_fail(state_transaction, error)
         })?;
-        let selector = requested_contract_entrypoint(md)?.ok_or_else(|| {
+        let selector = requested_contract_entrypoint(md).map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?.ok_or_else(|| {
             ValidationFail::NotPermitted(
                 "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
                     .to_owned(),
             )
         })?;
         let runtime_identity =
-            require_raw_contract_runtime_identity(&state_transaction.world, summary.code_hash, md)?;
+            require_raw_contract_runtime_identity(&state_transaction.world, summary.code_hash, md)
+                .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
         code::ensure_contract_execution_allowed(
             &state_transaction.world,
             &runtime_identity.contract_address,

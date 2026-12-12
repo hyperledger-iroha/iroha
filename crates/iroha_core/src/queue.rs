@@ -2504,6 +2504,18 @@ impl Queue {
             reason: reason.into(),
         }
     }
+    /// Queue admission and execution distinguish the same metadata refusal.
+    fn governance_field<T: norito::json::JsonDeserializeOwned>(
+        value: &iroha_primitives::json::Json,
+        invalid: impl FnOnce(norito::Error) -> Error,
+    ) -> Result<T, Error> {
+        crate::execution_attempt::metadata_field(value, invalid).map_err(|error| match error {
+            crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                Error::Deferred(original)
+            }
+            crate::execution_attempt::ExecutionAttemptError::Rejected(completed) => completed,
+        })
+    }
     fn enforce_manifest_quorum(
         alias: &str,
         rules: &GovernanceRules,
@@ -2686,7 +2698,7 @@ impl Queue {
         let Some(raw) = metadata.get(&*GOV_APPROVERS_METADATA_KEY) else {
             return Ok(approvals);
         };
-        let entries = raw.try_into_any_norito::<Vec<String>>().map_err(|_| {
+        let entries = Self::governance_field::<Vec<String>>(raw, |_| {
             Self::enforcement_error(
                 alias,
                 "`gov_manifest_approvers` metadata must be an array of account identifiers",
@@ -2752,7 +2764,7 @@ impl Queue {
         let metadata_governance_contract_address = metadata
             .get(&*GOV_CONTRACT_ADDRESS_METADATA_KEY)
             .map(|value| {
-                let raw = value.try_into_any_norito::<String>().map_err(|_| {
+                let raw = Self::governance_field::<String>(value, |_| {
                     Self::enforcement_error(
                         alias,
                         "`gov_contract_address` metadata must be a string value",
@@ -2780,7 +2792,7 @@ impl Queue {
         let metadata_contract_address_hint = metadata
             .get(&*CONTRACT_ADDRESS_METADATA_KEY)
             .map(|value| {
-                let raw = value.try_into_any_norito::<String>().map_err(|_| {
+                let raw = Self::governance_field::<String>(value, |_| {
                     Self::enforcement_error(
                         alias,
                         "`contract_address` metadata must be a string value",
@@ -2984,7 +2996,7 @@ impl Queue {
                     format!("runtime upgrade hook requires metadata `{}`", key.as_ref()),
                 ));
             };
-            let value = raw_value.try_into_any_norito::<String>().map_err(|_| {
+            let value = Self::governance_field::<String>(raw_value, |_| {
                 Self::enforcement_error(
                     alias,
                     format!(
@@ -8859,6 +8871,16 @@ pub mod tests {
             &time_source,
             vec![activate.clone()],
             metadata,
+        );
+        let checked = CheckedTransaction::new_unchecked(tx.clone());
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let read = norito::with_decode_limits_scope(budget, || {
+            Queue::collect_manifest_approvals("gov", &checked)
+        });
+        assert!(
+            matches!(&read, Err(Error::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{read:?}"
         );
         let err = queue
             .push(tx, state.view())
